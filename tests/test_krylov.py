@@ -340,3 +340,215 @@ class TestIntegration:
 
         assert info == 0
         np.testing.assert_allclose(x, x_true, rtol=1e-7)
+
+
+@pytest.mark.parametrize("solver,A,expected", [
+    (fgmres, [[0, 1], [1, 0]], [0, 1]),
+    (fgmrez, [[0, -1j], [1j, 0]], [0, 1j]),
+    (fgmres, [[2, 1], [1, 3]], [0.6, -0.2]),
+    (fgmrez, [[2, 1], [1, 3]], [0.6, -0.2]),
+])
+def test_last_arnoldi_column(solver, A, expected):
+    A = np.array(A)
+    calls = []
+    def matvec(v):
+        calls.append(v.copy())
+        assert len(calls) <= 6, "breakdown retried beyond iteration budget"
+        return A @ v
+
+    b = np.array([1., 0.])
+    history = []
+    x, info = solver(matvec, b, x0=np.zeros(2), restart=2, maxiter=2,
+                     tol=1e-13, callback=history.append)
+    assert info == 0
+    np.testing.assert_allclose(x, expected, atol=1e-14, rtol=1e-14)
+    assert len(history) == 2
+    np.testing.assert_array_equal(calls[-1], x)
+
+
+@pytest.mark.parametrize("solver", [fgmres, fgmrez])
+def test_flexible_rank_loss(solver):
+    directions = iter([np.array([[1., 1.], [1., 2.]]), np.array([[2., 1.], [1., 1.]])])
+    b = np.array([1., 0.])
+    history = []
+    x, info = solver(np.eye(2), b, M=lambda v: next(directions) @ v,
+                     restart=2, maxiter=2, callback=history.append)
+    assert info == len(history) == 2
+    assert np.isfinite(history).all()
+    np.testing.assert_allclose(x, [0.5, 0.5], atol=1e-14, rtol=1e-14)
+    np.testing.assert_allclose(history[-1], np.linalg.norm(b - x), rtol=1e-14)
+
+
+@pytest.mark.parametrize("solver", [pcg, fgmres, fgmrez])
+def test_float32_true_residual(solver):
+    h = 2.**-15
+    A = np.array([[1., 1.], [1., 1. + h]], dtype=np.float32)
+    b = np.array([0., -h], dtype=np.float32)
+    history = []
+    x, info = solver(A, b, maxiter=2, tol=1e-7, atol=0, callback=history.append)
+    relative = np.linalg.norm((b - A.astype(np.float64) @ x) / h)
+    assert np.isfinite(relative)
+    assert (info == 0) == (relative <= 1e-7)
+    assert len(history) == 2
+
+
+@pytest.mark.parametrize("solver", [pcg, fgmres, fgmrez])
+@pytest.mark.parametrize("power", [-700, 700])
+def test_scaled_rhs(solver, power):
+    b = np.array([2.**power])
+    calls = []
+    def matvec(v):
+        calls.append(None)
+        assert len(calls) <= 4
+        return v.copy()
+    x, info = solver(matvec, b, x0=np.zeros(1), tol=.1, atol=0, maxiter=1)
+    assert info == 0
+    assert abs((b - x)[0] / b[0]) <= .1
+
+
+@pytest.mark.parametrize("solver", [pcg, fgmres, fgmrez])
+@pytest.mark.parametrize("atol", [0., 1e-7])
+def test_zero_rhs_absolute_tolerance(solver, atol):
+    history = []
+    x, info = solver(np.eye(1), np.zeros(1), x0=np.array([1e-8]),
+                     atol=atol, maxiter=1, callback=history.append)
+    assert info == 0
+    assert abs(x[0]) <= atol
+    assert len(history) == (1 if atol == 0 else 0)
+
+
+@pytest.mark.parametrize("solver", [pcg, fgmres, fgmrez])
+@pytest.mark.parametrize("x0,converged", [(1.-1e-9, True), (0., False)])
+def test_initial_guess_zero_budget(solver, x0, converged):
+    history = []
+    x, info = solver(np.eye(1), np.ones(1), x0=np.array([x0]),
+                     maxiter=0, callback=history.append)
+    np.testing.assert_array_equal(x, [x0])
+    assert (info == 0) == converged
+    assert history == []
+
+
+@pytest.mark.parametrize("solver", [fgmres, fgmrez])
+@pytest.mark.parametrize("restart", [0, -1, 1.5])
+def test_invalid_restart(solver, restart):
+    with pytest.raises(ValueError, match="restart"):
+        solver(np.eye(1), np.ones(1), restart=restart, maxiter=1)
+
+
+def test_planczos_noncommuting_spd():
+    A = np.array([[2., 1.], [1., 2.]])
+    inv = np.diag([1., 9.])
+    eigs = planczos(A, np.array([1., 0.]), M=lambda v: inv @ v, m=2)
+    np.testing.assert_allclose(eigs, [10 - np.sqrt(73), 10 + np.sqrt(73)], rtol=1e-13)
+
+
+@pytest.mark.parametrize("solver", [pcg, fgmres, fgmrez])
+@pytest.mark.parametrize("budget", [1, 2])
+def test_estimated_zero_requires_a_true_residual_check(solver, budget):
+    b = np.ones(1)
+    history = []
+    products = []
+    def matvec(v):
+        products.append(None)
+        assert len(products) <= 1 + 2 * budget
+        return v.copy()
+
+    x, info = solver(matvec, b, x0=np.array([2.**60]), maxiter=budget,
+                     tol=1e-12, callback=history.append)
+    assert len(history) == budget
+    if budget == 1:
+        assert info == 1
+        np.testing.assert_array_equal(x, [0.])
+    else:
+        assert info == 0
+        np.testing.assert_array_equal(x, b)
+    np.testing.assert_array_equal(history, [1., 0.][:budget])
+
+
+@pytest.mark.parametrize("solver", [pcg, fgmres, fgmrez])
+def test_rhs_norm_exceeds_float64_range(solver):
+    b = np.full(2, .75 * np.finfo(np.float64).max)
+    x, info = solver(np.eye(2), b, maxiter=2, tol=.1, atol=0)
+    assert info == 0
+    assert np.linalg.norm((b - x) / b[0]) <= .1 * np.sqrt(2.)
+
+
+@pytest.mark.parametrize("solver", [pcg, fgmres, fgmrez])
+@pytest.mark.parametrize("exponent", [-700, 0, 700])
+def test_relative_tolerance_boundary(solver, exponent):
+    b = np.ldexp([3., 4.], exponent)
+    x0 = np.ldexp([1.75, 4.], exponent)
+    at_boundary = .25
+    just_below = np.nextafter(at_boundary, 0.)
+    for tol, converged in [(at_boundary, True), (just_below, False)]:
+        _, info = solver(np.eye(2), b, x0=x0, tol=tol, maxiter=0)
+        assert (info == 0) == converged
+
+
+@pytest.mark.parametrize("solver", [pcg, fgmres, fgmrez])
+def test_extreme_finite_relative_tolerance(solver):
+    tiny = 2.**-1074
+    for coefficient in (1., .75):
+        b = np.array([coefficient * 2.**700, 0.])
+        x0 = np.array([b[0], 2.**-374])
+        _, info = solver(np.eye(2), b, x0=x0, tol=tiny, atol=0, maxiter=0)
+        assert (info == 0) == (x0[1] <= tiny * b[0])
+
+    b = np.full(4, .75 * 2.**-500)
+    tol = float(np.finfo(np.float64).max)
+    x0 = b.copy()
+    x0[0] = 2.**530
+    assert x0[0] - b[0] > tol * (2. * b[0])
+    _, info = solver(np.eye(4), b, x0=x0, tol=tol, atol=0, maxiter=0)
+    assert info > 0
+
+
+@pytest.mark.parametrize("solver", [pcg, fgmres, fgmrez])
+def test_combined_tolerance_after_one_step(solver):
+    A = np.diag([1., 3.])
+    b = np.ones(2)
+    for tol, atol, converged in [(.4, .5, False), (.6, 0., True), (0., .75, True)]:
+        history = []
+        x, info = solver(A, b, M=lambda v: .0625 * v, maxiter=1,
+                         tol=tol, atol=atol, callback=history.append)
+        residual = np.linalg.norm(b - A @ x)
+        assert (residual <= max(atol, tol * np.sqrt(2.))) == converged
+        assert (info == 0) == converged
+        np.testing.assert_allclose(history, [residual], rtol=1e-14)
+
+
+@pytest.mark.parametrize("solver", [pcg, fgmres, fgmrez])
+@pytest.mark.parametrize("key", ["tol", "atol"])
+def test_invalid_tolerance(solver, key):
+    for invalid in (-1., np.nan, np.inf):
+        with pytest.raises(ValueError, match=key):
+            solver(np.eye(1), np.ones(1), maxiter=0, **{key: invalid})
+
+
+@pytest.mark.parametrize("solver", [pcg, fgmres])
+def test_single_precision_linear_operator(solver):
+    from scipy.sparse import csc_matrix
+    from scipy.sparse.linalg import splu
+
+    lu = splu(csc_matrix(np.diag([1., .5]), dtype=np.float32))
+    A = LinearOperator((2, 2), matvec=lu.solve, dtype=np.float32)
+    x, info = solver(A, np.ones(2, dtype=np.float32), maxiter=2)
+    assert info == 0
+    np.testing.assert_allclose(x, [1., .5], rtol=1e-6)
+
+
+def test_fgmres_single_precision_preconditioner():
+    from scipy.sparse import csc_matrix
+    from scipy.sparse.linalg import splu
+
+    A = np.diag([1., 2.])
+    b = np.array([1., 0.], dtype=np.float32)
+    M = splu(csc_matrix(A, dtype=np.float32))
+    x, info = fgmres(A, b, M=M, maxiter=2)
+    assert info == 0
+    assert x.dtype == b.dtype
+    np.testing.assert_array_equal(A @ x, b)
+
+
+def test_planczos_zero_steps():
+    assert planczos(np.eye(2), np.ones(2), m=0).shape == (0,)

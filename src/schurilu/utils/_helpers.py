@@ -2,6 +2,8 @@
 Utility functions for schurilu.
 """
 
+from __future__ import annotations
+
 from typing import Optional, Union, Any
 import numpy as np
 import numpy.typing as npt
@@ -23,12 +25,11 @@ def ensure_csr(A: Union[spmatrix, npt.ArrayLike]) -> csr_matrix:
     A_csr : scipy.sparse.csr_matrix
         Matrix in CSR format.
     """
-    if sparse.issparse(A):
-        if not sparse.isspmatrix_csr(A):
-            return A.tocsr()
-        return A
-    else:
-        return sparse.csr_matrix(A)
+    A = A.tocsr() if sparse.issparse(A) else csr_matrix(A)
+    if not A.has_canonical_format:
+        A = A.copy()
+        A.sum_duplicates()
+    return A
 
 
 def get_dtype(
@@ -42,28 +43,16 @@ def get_dtype(
     A : sparse matrix or array
         Input matrix.
     dtype : dtype, optional
-        Explicit dtype. If None, uses A's dtype.
+        Explicit dtype. If None, uses A's dtype. Integer and boolean
+        types use float64.
 
     Returns
     -------
     dtype : numpy dtype
         The dtype to use (always floating point).
     """
-    if dtype is not None:
-        return np.dtype(dtype)
-
-    if sparse.issparse(A):
-        input_dtype = A.dtype
-    elif hasattr(A, "dtype"):
-        input_dtype = A.dtype
-    else:
-        return np.dtype(np.float64)
-
-    # Convert integer types to float64
-    if np.issubdtype(input_dtype, np.integer):
-        return np.dtype(np.float64)
-
-    return np.dtype(input_dtype)
+    dtype = np.dtype(getattr(A, "dtype", np.float64) if dtype is None else dtype)
+    return np.dtype(np.float64) if dtype.kind in "biu" else dtype
 
 
 def is_complex_dtype(dtype: npt.DTypeLike) -> bool:

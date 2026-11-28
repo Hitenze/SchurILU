@@ -455,3 +455,79 @@ class TestGeMSLRILUKOneStep:
 
         assert residual < 1e-8
         assert iterations[0] <= 15, f"Expected <=15 iterations, got {iterations[0]}"
+
+
+def test_arnoldi_dominant_mode(monkeypatch):
+    monkeypatch.setattr(np.random, "randn", lambda n: np.array([1., .1]))
+    A = np.diag([.1, .9])
+    V, H, m, steps = arnoldi(lambda v: A @ v, 2, neig=2, neig_keep=1)
+    assert (m, steps) == (1, 2)
+    np.testing.assert_allclose(H, [[.9]], rtol=1e-14)
+    np.testing.assert_allclose(A @ V, V @ H, atol=1e-14)
+
+
+def test_arnoldi_keeps_real_conjugate_pair():
+    A = np.array([[0., -2.], [2., 0.]])
+    V, H, m, _ = arnoldi(lambda v: A @ v, 2, neig=1, neig_keep=1)
+    assert m == 2
+    np.testing.assert_allclose(A @ V, V @ H, atol=1e-14)
+
+
+@pytest.mark.parametrize("theta", [0., .5, np.nextafter(1., 0.)])
+def test_shifted_full_rank_schur_solve(theta):
+    A = np.array([[1., .5], [.5, 1.]])
+    b = np.array([0., 1.])
+    pre = GeMSLR(A, p=[0, 1], lev_ptr=[0, 1, 2], rank_k=1, theta=theta)
+    np.testing.assert_allclose(pre.solve(b), [-2/3, 4/3], rtol=1e-14)
+
+
+def test_shift_on_unrepresented_modes():
+    A = np.diag([1., 2.])
+    pre = GeMSLR(A, p=[0, 1], lev_ptr=[0, 1, 2], rank_k=0, theta=.5)
+    np.testing.assert_array_equal(pre.solve([0., 1.]), [0., 1.])
+
+
+def test_undefined_shift():
+    with pytest.raises(ValueError, match="theta"):
+        GeMSLR(np.eye(2), p=[0, 1], lev_ptr=[0, 1, 2], theta=1)
+
+
+def test_arnoldi_magnitude_tie_keeps_larger_mode():
+    A = np.diag([.5, -.5, .9])
+    V, H, m, _ = arnoldi(lambda v: A @ v, 3, neig=3, neig_keep=2)
+    assert m == 2
+    np.testing.assert_allclose(np.sort(abs(np.linalg.eigvals(H))), [.5, .9], rtol=1e-14)
+    np.testing.assert_allclose(A @ V, V @ H, atol=1e-14)
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.complex64])
+def test_zero_rank_preserves_precision(dtype):
+    pre = GeMSLR(np.eye(2, dtype=np.float32), p=[0, 1], lev_ptr=[0, 1, 2], rank_k=0)
+    b = np.ones(2, dtype=dtype)
+    x = pre.solve(b)
+    assert x.dtype == b.dtype
+    np.testing.assert_array_equal(x, b)
+
+
+def test_singular_projected_solve_uses_shift_baseline():
+    with pytest.warns(RuntimeWarning, match="singular"):
+        pre = GeMSLR(np.ones((2, 2)), p=[0, 1], lev_ptr=[0, 1, 2], rank_k=1, theta=.5)
+    np.testing.assert_array_equal(pre.solve([0., 1.]), [-2., 2.])
+
+
+def test_shift_changes_only_omitted_mode(monkeypatch):
+    monkeypatch.setattr(np.random, "randn", lambda n: np.array([1., 0.]))
+    A = np.array([[1., .5, 0.], [.5, 1., 0.], [0., 0., 1.]])
+    theta = np.nextafter(1., 0.)
+    pre = GeMSLR(A, p=[0, 1, 2], lev_ptr=[0, 1, 3], rank_k=1, theta=theta)
+    np.testing.assert_allclose(
+        pre.solve([0., 1., 1.]), [-2 / 3, 4 / 3, 1 / (1 - theta)], rtol=1e-14
+    )
+
+
+def test_shift_on_noncoordinate_retained_mode(monkeypatch):
+    monkeypatch.setattr(np.random, "randn", np.ones)
+    A = np.array([[1., .5, .5], [.5, 1., 0.], [.5, 0., 1.]])
+    pre = GeMSLR(A, p=[0, 1, 2], lev_ptr=[0, 1, 3], rank_k=1,
+                 theta=np.nextafter(1., 0.))
+    np.testing.assert_allclose(pre.solve([0., 1., 1.]), [-2., 2., 2.], rtol=1e-14)

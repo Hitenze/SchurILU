@@ -2,15 +2,32 @@
 ILUT factorization with threshold-based dropping and Schur complement support.
 """
 
+from __future__ import annotations
+
 from typing import Optional, Union, List, Tuple
 import numpy as np
 import numpy.typing as npt
-from scipy import sparse
+from scipy.linalg import norm
 from scipy.sparse import csr_matrix, spmatrix
 import heapq
 
-from schurilu.preconditioners._base import ILUResult
+from schurilu.preconditioners._base import ILUResult, _inverse_pivot
 from schurilu.utils._helpers import ensure_csr, get_dtype
+
+
+def _keep_entries(columns, work, threshold, limit):
+    entries = [(col, work[col], abs(work[col])) for col in columns
+               if abs(work[col]) >= threshold]
+    entries.sort(key=lambda entry: -entry[2])
+    return sorted(entries[:limit], key=lambda entry: entry[0])
+
+
+def _discarded_sum(columns, kept, work, upper_row_sums=None):
+    kept_cols = {col for col, _, _ in kept}
+    dropped = (col for col in columns if col not in kept_cols)
+    if upper_row_sums is None:
+        return sum(work[col] for col in dropped)
+    return sum(work[col] * upper_row_sums[col] for col in dropped)
 
 
 def ilut(
@@ -107,9 +124,6 @@ def ilut(
         A = A.astype(dtype)
 
     nS = n - nB
-    zero_tol = (
-        1e-14 if np.issubdtype(dtype, np.floating) and dtype == np.float64 else 1e-6
-    )
 
     # Get CSR data
     A_indptr = A.indptr
@@ -148,6 +162,7 @@ def ilut(
 
     # Store U data for elimination
     U_values = [{} for _ in range(n)]
+    upper_row_sums = np.zeros(nB, dtype=dtype) if modified else None
 
     L_ptr = 0
     U_ptr = 0
@@ -158,18 +173,12 @@ def ilut(
         row_start = A_indptr[i]
         row_end = A_indptr[i + 1]
 
-        drop = np.zeros(1, dtype=dtype)[0]
         dd = np.zeros(1, dtype=dtype)[0]
         lenl = 0
         lenu = 0
 
         # Compute row norm for dropping
-        row_norm = np.zeros(1, dtype=np.float64)[0]
-        for k in range(row_start, row_end):
-            row_norm += np.abs(A_data[k]) ** 2
-        row_norm = np.sqrt(row_norm)
-        if row_norm == 0:
-            row_norm = 1.0
+        row_norm = norm(A_data[row_start:row_end]) if row_end > row_start else 0.0
 
         # Copy row entries to working arrays
         iL = np.zeros(n, dtype=np.int64)
@@ -228,38 +237,17 @@ def ilut(
                     w[ucol] = -uval * dpiv
                     lenu += 1
 
-        # Apply MILU
+        lower = iL[:lenl]
+        upper = iU[:lenu]
+        l_entries = _keep_entries(lower, w, drolb * row_norm, lfilb)
+        u_entries = _keep_entries(upper[upper < nB], w, drolb * row_norm, lfilb)
+        u_entries += _keep_entries(upper[upper >= nB], w, drolef * row_norm, lfilef)
         if modified:
-            dd = dd + drop
-
-        # Store diagonal (as inverse)
-        if abs(dd) < zero_tol:
-            # Preserve sign, default to positive
-            if dd.real >= 0 or (dd.real == 0 and getattr(dd, "imag", 0) >= 0):
-                dd = zero_tol
-            else:
-                dd = -zero_tol
-        D[i] = 1.0 / dd
-
-        # Apply dropping and lfil limit for L
-        drol_l = drolb
-        lfil_l = lfilb
-        tol_l = drol_l * row_norm
-
-        # Collect L entries with values
-        l_entries = []
-        for j in range(lenl):
-            col = iL[j]
-            val = w[col]
-            if np.abs(val) >= tol_l:
-                l_entries.append((col, val, np.abs(val)))
-
-        # Sort by magnitude (descending) and keep top lfil
-        l_entries.sort(key=lambda x: -x[2])
-        l_entries = l_entries[:lfil_l]
-
-        # Sort by column for storage
-        l_entries.sort(key=lambda x: x[0])
+            dd += _discarded_sum(lower, l_entries, w, upper_row_sums)
+            dd += _discarded_sum(upper, u_entries, w)
+        D[i] = _inverse_pivot(dd, A_data[row_start:row_end])
+        if modified:
+            upper_row_sums[i] = 1 / D[i] + sum(val for _, val, _ in u_entries)
 
         # Store L entries
         final_lenl = len(l_entries)
@@ -275,33 +263,6 @@ def ilut(
                 L_data[L_ptr + idx] = val
         L_ptr += final_lenl
         L_indptr[i + 1] = L_ptr
-
-        # Apply dropping and lfil limit for U
-        drol_u = drolb if i < nB else drolef
-        lfil_u = lfilb
-        tol_u = drol_u * row_norm
-
-        # Collect U entries with values
-        u_entries = []
-        for j in range(lenu):
-            col = iU[j]
-            val = w[col]
-            # Use different limits for F part (cols >= nB)
-            if col >= nB:
-                tol_check = drolef * row_norm
-                lfil_check = lfilef
-            else:
-                tol_check = drolb * row_norm
-                lfil_check = lfilb
-            if np.abs(val) >= tol_check:
-                u_entries.append((col, val, np.abs(val)))
-
-        # Sort by magnitude (descending) and keep top lfil_u
-        u_entries.sort(key=lambda x: -x[2])
-        u_entries = u_entries[:lfil_u]
-
-        # Sort by column for storage
-        u_entries.sort(key=lambda x: x[0])
 
         # Store U entries
         final_lenu = len(u_entries)
@@ -334,18 +295,12 @@ def ilut(
         row_start = A_indptr[i]
         row_end = A_indptr[i + 1]
 
-        drop = np.zeros(1, dtype=dtype)[0]
         dd = np.zeros(1, dtype=dtype)[0]
         lenl = 0  # E part (cols < nB)
         lenu = 0  # S part off-diagonals
 
         # Compute row norm for dropping
-        row_norm = np.zeros(1, dtype=np.float64)[0]
-        for k in range(row_start, row_end):
-            row_norm += np.abs(A_data[k]) ** 2
-        row_norm = np.sqrt(row_norm)
-        if row_norm == 0:
-            row_norm = 1.0
+        row_norm = norm(A_data[row_start:row_end]) if row_end > row_start else 0.0
 
         iL = np.zeros(n, dtype=np.int64)
         iU = np.zeros(n, dtype=np.int64)
@@ -405,23 +360,13 @@ def ilut(
                     w[ucol] = -uval * dpiv
                     lenu += 1
 
+        lower = iL[:lenl]
+        upper = iU[:lenu]
+        l_entries = _keep_entries(lower, w, drolef * row_norm, lfilef)
+        s_entries = _keep_entries(upper, w, drols * row_norm, lfils)
         if modified:
-            dd = dd + drop
-
-        # Apply dropping and lfil limit for L (E part)
-        tol_l = drolef * row_norm
-        lfil_l = lfilef
-
-        l_entries = []
-        for j in range(lenl):
-            col = iL[j]
-            val = w[col]
-            if np.abs(val) >= tol_l:
-                l_entries.append((col, val, np.abs(val)))
-
-        l_entries.sort(key=lambda x: -x[2])
-        l_entries = l_entries[:lfil_l]
-        l_entries.sort(key=lambda x: x[0])
+            dd += _discarded_sum(lower, l_entries, w, upper_row_sums)
+            dd += _discarded_sum(upper, s_entries, w)
 
         final_lenl = len(l_entries)
         if final_lenl > 0:
@@ -436,21 +381,6 @@ def ilut(
                 L_data[L_ptr + idx] = val
         L_ptr += final_lenl
         L_indptr[i + 1] = L_ptr
-
-        # Apply dropping and lfil limit for S off-diagonals
-        tol_s = drols * row_norm
-        lfil_s = lfils
-
-        s_entries = []
-        for j in range(lenu):
-            col = iU[j]
-            val = w[col]
-            if np.abs(val) >= tol_s:
-                s_entries.append((col, val, np.abs(val)))
-
-        s_entries.sort(key=lambda x: -x[2])
-        s_entries = s_entries[:lfil_s]
-        s_entries.sort(key=lambda x: x[0])
 
         # Store S entries (diagonal + off-diagonal)
         si = i - nB

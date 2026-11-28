@@ -650,3 +650,90 @@ class TestComplexTypes:
         assert result.S.dtype == np.complex128
         assert result.E.dtype == np.complex128
         assert result.F.dtype == np.complex128
+
+
+@pytest.mark.parametrize("factor", [ilu0, iluk, ilut])
+@pytest.mark.parametrize("partial", [False, True])
+@pytest.mark.parametrize("rhs", [1, 1+2j])
+def test_solve_rhs_promotion(factor, partial, rhs):
+    A = np.diag([2., 4.]) if partial else np.array([[2.]])
+    b = np.array([rhs, rhs] if partial else [rhs])
+    x = factor(A, nB=1).solve(b)
+    np.testing.assert_array_equal(x, [rhs / 2, rhs] if partial else [rhs / 2])
+
+
+@pytest.mark.parametrize("factor", [ilu0, iluk, ilut])
+def test_duplicate_csr_diagonal(factor):
+    A = csr_matrix(([1., 2.], [0, 0], [0, 2]), shape=(1, 1))
+    x = factor(A).solve([1.])
+    np.testing.assert_array_equal(A.data, [1., 2.])
+    np.testing.assert_array_equal(A.indices, [0, 0])
+    np.testing.assert_array_equal(A.indptr, [0, 2])
+    np.testing.assert_allclose(x, [1/3], rtol=1e-15)
+
+
+@pytest.mark.parametrize("factor", [ilu0, iluk, ilut])
+@pytest.mark.parametrize("dtype", [np.float64, np.complex128, np.float32, np.complex64])
+def test_well_scaled_scalar_pivot(factor, dtype):
+    b = np.array([1e-8], dtype=dtype)
+    np.testing.assert_allclose(factor(b.reshape(1, 1)).solve(b), [1], rtol=np.finfo(dtype).eps)
+
+
+@pytest.mark.parametrize("factor", [ilu0, iluk, ilut])
+def test_tiny_pivot_preserves_phase(factor):
+    A = np.array([[-1e-25j, 1.], [0., 1.]])
+    result = factor(A)
+    pivot = 1 / result.D[0]
+    assert pivot.real == 0 and pivot.imag < -1e-25
+    assert np.isfinite(factor(np.zeros((1, 1))).D).all()
+
+
+@pytest.mark.parametrize("droptol,lfil", [(0., 0), (.3, 2), (.1, 2)])
+def test_ilut_compensates_discarded_entries(droptol, lfil):
+    A = np.array([[4., 1.], [1., 4.]])
+    L, U = ilut(A, droptol=droptol, lfil=lfil, modified=True).to_complete()
+    np.testing.assert_allclose((L @ U) @ np.ones(2), [5., 5.], rtol=1e-15)
+
+
+def test_ilut_coupling_fill_limit_during_elimination():
+    A = np.array([[4., 1., 2.], [1., 4., 0.], [2., 0., 4.]])
+    result = ilut(A, nB=1, droptol=0, lfil=[2, 0, 2])
+    assert result.E.nnz == result.F.nnz == 0
+    assert result.L[1:, :1].nnz == result.U[:1, 1:].nnz == 0
+    np.testing.assert_array_equal(result.S.toarray(), A[1:, 1:])
+
+
+@pytest.mark.parametrize("limits", [(0, 2, 1), (2, 1, 0), (1, 0, 2)])
+def test_ilut_independent_block_limits(limits):
+    A = np.ones((6, 6)) + np.diag(np.arange(6) + 5.)
+    result = ilut(A, nB=3, droptol=0, lfil=limits)
+    lb, ef, s = limits
+    for block, expected in [(result.L[:3, :3], lb), (result.U[:3, :3], lb),
+                            (result.E, ef), (result.F, ef), (result.S, s + 1)]:
+        assert max(np.diff(block.indptr)) == expected
+
+
+def test_partial_milut_row_sums():
+    A = np.array([[6., -2., 1., 3.], [1., 4., 2., 1.],
+                  [-1., 2., 5., 1.], [2., 3., -1., 7.]])
+    fac = ilut(A, nB=2, droptol=0, lfil=[1, 1, 0], modified=True)
+    LB, UB = fac.to_complete()
+    L = np.block([[LB.toarray(), np.zeros((2, 2))], [fac.E.toarray(), np.eye(2)]])
+    U = np.block([[UB.toarray(), fac.F.toarray()], [np.zeros((2, 2)), fac.S.toarray()]])
+    np.testing.assert_allclose((L @ U).sum(axis=1), A.sum(axis=1), rtol=1e-15)
+
+
+@pytest.mark.parametrize("thresholds", [(1., 0., 0.), (0., 1., 0.), (0., 0., 1.)])
+def test_ilut_independent_block_thresholds(thresholds):
+    A = np.ones((4, 4)) + 4 * np.eye(4)
+    result = ilut(A, nB=2, droptol=thresholds, lfil=4)
+    b, ef, s = thresholds
+    assert result.L[:2, :2].nnz == result.U[:2, :2].nnz == (0 if b else 1)
+    assert result.E.nnz == result.F.nnz == (0 if ef else 4)
+    assert result.S.nnz == (2 if s else 4)
+
+
+@pytest.mark.parametrize("factor", [ilu0, iluk, ilut])
+def test_integral_factor_dtype(factor):
+    np.testing.assert_array_equal(factor(np.eye(2, dtype=bool)).solve([1, 2]), [1, 2])
+    np.testing.assert_array_equal(factor([[2]], dtype=np.int32).solve([1]), [.5])

@@ -176,3 +176,16 @@ class TestMultilevelPartition:
         assert C.shape[0] == n - nB
         assert B.nnz > 0
         assert C.nnz > 0
+
+
+def test_opposite_signed_edges_are_connected():
+    assert connected_components([[4, 1], [-1, 4]]) == [[0, 1]]
+    assert connected_components(csr_matrix([[4, 1], [-1, 4]])) == [[0, 1]]
+
+
+def test_connectivity_preserves_noncanonical_csr():
+    A = csr_matrix(([4., 2., 3., 5.], [0, 1, 1, 1], [0, 3, 4]), shape=(2, 2))
+    assert connected_components(A) == [[0, 1]]
+    np.testing.assert_array_equal(A.indptr, [0, 3, 4])
+    np.testing.assert_array_equal(A.indices, [0, 1, 1, 1])
+    np.testing.assert_array_equal(A.data, [4., 2., 3., 5.])

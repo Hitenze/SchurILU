@@ -92,3 +92,30 @@ class TestFSAI0Properties:
         M = (pre.L.T @ pre.L).toarray()
         w = np.linalg.eigvalsh(M)
         assert np.all(w > 0)
+
+
+def test_integer_spd_with_real_and_complex_rhs():
+    pre = _fsai0()(sparse.csr_matrix([[2]]))
+    np.testing.assert_allclose(pre.solve([1]), [.5], rtol=1e-15)
+    np.testing.assert_allclose(pre.solve([1+2j]), [.5+1j], rtol=1e-15)
+
+
+@pytest.mark.parametrize("dtype", [np.float64, np.complex128, np.float32, np.complex64])
+def test_fsai_scalar_pivot_at_local_scale(dtype):
+    b = np.array([1e-8], dtype=dtype)
+    pre = _fsai0()(sparse.csr_matrix(b.reshape(1, 1)))
+    np.testing.assert_allclose(pre.solve(b), [1.], rtol=2*np.finfo(dtype).eps)
+
+
+def test_fsai_hermitian_phase_change():
+    A = sparse.csr_matrix([[2., 1.], [1., 3.]])
+    b = np.array([1., 2.])
+    phases = np.array([1j, 1.])
+    rotated = sparse.diags(phases) @ A @ sparse.diags(phases.conj())
+    expected = phases * _fsai0()(A).solve(b)
+    np.testing.assert_allclose(_fsai0()(rotated).solve(phases * b), expected, rtol=1e-14)
+
+
+def test_boolean_spd():
+    pre = _fsai0()(sparse.csr_matrix(np.eye(2, dtype=bool)))
+    np.testing.assert_array_equal(pre.solve([1, 2]), [1, 2])

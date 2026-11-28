@@ -2,12 +2,34 @@
 Base class for ILU factorization results.
 """
 
+from __future__ import annotations
+
 from typing import Optional, Tuple, Union, Any
 import numpy as np
 import numpy.typing as npt
 from scipy import sparse
 from scipy.sparse import csr_matrix, diags
 from scipy.sparse.linalg import LinearOperator
+
+
+def _pivot_floor(entries):
+    precision = np.finfo(entries.dtype)
+    scale = np.max(np.abs(entries), initial=0)
+    return max(precision.tiny, precision.eps * (scale or 1))
+
+
+def _inverse_pivot(pivot, row):
+    floor = _pivot_floor(row)
+    magnitude = abs(pivot)
+    if magnitude < floor:
+        if magnitude == 0:
+            pivot = floor
+        else:
+            phase = pivot.real / magnitude
+            if np.iscomplexobj(pivot):
+                phase += 1j * (pivot.imag / magnitude)
+            pivot = phase * floor
+    return 1.0 / pivot
 
 
 class ILUResult:
@@ -149,7 +171,8 @@ class ILUResult:
         x : ndarray
             Solution vector.
         """
-        b_arr = np.asarray(b).flatten()
+        b_arr = np.asarray(b).reshape(-1)
+        b_arr = b_arr.astype(np.result_type(self.dtype, b_arr.dtype), copy=False)
 
         if self.nB == self.n:
             # Full factorization: solve L * y = b, then U * x = D * y
@@ -174,7 +197,7 @@ class ILUResult:
         """Solve with partial factorization (B block only)."""
         n = self.n
         nB = self.nB
-        x = np.zeros(n, dtype=self.dtype)
+        x = np.empty(n, dtype=b.dtype)
 
         # Only solve the B block part
         b_B = b[:nB]

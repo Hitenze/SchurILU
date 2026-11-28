@@ -168,3 +168,14 @@ class TestFD3DEdgeCases:
         eigs = np.linalg.eigvalsh(A.toarray())
         assert np.min(eigs) < 0  # has negative eigenvalues
 
+
+
+def test_csr_conversion_preserves_sparse_family():
+    from scipy import sparse
+    from schurilu.utils import ensure_csr
+
+    csc = getattr(sparse, "csc_array", sparse.csc_matrix)
+    A = csc([[1., 1.], [0., 1.]])
+    B = ensure_csr(A)
+    assert type(B) is type(A.tocsr())
+    assert ensure_csr(B) is B

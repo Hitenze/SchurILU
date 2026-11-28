@@ -2,17 +2,16 @@
 Preconditioned Lanczos for eigenvalue estimation.
 """
 
+from __future__ import annotations
+
 from typing import Optional, Union, Callable, Any
 import numpy as np
 import numpy.typing as npt
-from scipy.linalg import eigh_tridiagonal
+from scipy.linalg import eigh_tridiagonal, norm
 from scipy.sparse import spmatrix
 from scipy.sparse.linalg import LinearOperator
 
-# Type alias for preconditioner
-Preconditioner = Union[
-    LinearOperator, Callable[[npt.NDArray[Any]], npt.NDArray[Any]], Any
-]
+from ._common import Preconditioner, iteration_limit, operators
 
 
 def planczos(
@@ -30,11 +29,12 @@ def planczos(
     Parameters
     ----------
     A : sparse matrix or LinearOperator
-        The system matrix.
+        Hermitian system matrix.
     v0 : ndarray
-        Starting vector (will be normalized).
+        Nonzero starting residual. The left-preconditioned basis starts
+        with M^{-1} v0.
     M : LinearOperator or callable, optional
-        Preconditioner. Can be:
+        Fixed Hermitian positive definite inverse action. Can be:
         - LinearOperator with matvec method
         - Callable that takes a vector and returns M^{-1} * v
         - Object with solve() method (like ILUResult)
@@ -53,90 +53,53 @@ def planczos(
     approximate the eigenvalues of M^{-1} * A. The approximation improves
     with more iterations.
 
+    The residual basis is orthonormal in the M^{-1} inner product.
+
     For SPD matrices, the eigenvalues are real and positive. The extreme
     eigenvalues (largest and smallest) converge fastest.
     """
-    n = len(v0)
-    dtype = v0.dtype
+    matvec, psolve = operators(A, M)
+    v0 = np.asarray(v0)
+    m = min(iteration_limit(m, "m", 0), len(v0))
+    if m == 0:
+        return np.empty(0, dtype=np.result_type(v0.real.dtype, np.float32))
+    length = norm(v0)
+    if length == 0:
+        raise ValueError("v0 must be nonzero")
+    q = v0 / length
+    z = psolve(q)
+    metric = np.vdot(q, z).real
+    if metric <= 0:
+        raise ValueError("M must apply a positive definite inverse")
+    q = q / np.sqrt(metric)
+    z = z / np.sqrt(metric)
 
-    # Get matrix-vector product
-    if hasattr(A, 'matvec'):
-        matvec = A.matvec
-    elif hasattr(A, '__matmul__'):
-        matvec = lambda v: A @ v
-    else:
-        matvec = A
-
-    # Get preconditioner application
-    if M is None:
-        psolve = lambda v: v.copy()
-    elif hasattr(M, 'solve'):
-        psolve = M.solve
-    elif hasattr(M, 'matvec'):
-        psolve = M.matvec
-    elif callable(M):
-        psolve = M
-    else:
-        psolve = lambda v: v.copy()
-
-    # Normalize starting vector
-    v = v0.copy()
-    v = v / np.linalg.norm(v)
-
-    # Storage for Lanczos vectors
-    V = np.zeros((n, m + 1), dtype=dtype)
-    V[:, 0] = v
-
-    # Tridiagonal matrix elements
-    alpha = np.zeros(m, dtype=dtype)
-    beta = np.zeros(m, dtype=dtype)
-
-    v_prev = np.zeros(n, dtype=dtype)
-    beta_prev = 0.0
-
+    Q, Z = [], []
+    diagonal, offdiag = [], []
     for j in range(m):
-        # Matrix-vector product: w = A * v
-        w = matvec(V[:, j])
-
-        # Apply preconditioner: z = M^{-1} * w
-        z = psolve(w)
-
-        # Lanczos recurrence
-        alpha[j] = np.dot(V[:, j], z)
-
-        # Orthogonalize
-        w = z - alpha[j] * V[:, j]
-        if j > 0:
-            w = w - beta[j - 1] * V[:, j - 1]
-
-        # Reorthogonalize (full reorthogonalization for stability)
-        for i in range(j + 1):
-            h = np.dot(w, V[:, i])
-            w = w - h * V[:, i]
-
-        beta[j] = np.linalg.norm(w)
-
-        # Check for breakdown
-        if beta[j] < 1e-14:
-            # Early termination - invariant subspace found
-            m = j + 1
+        Q.append(q)
+        Z.append(z)
+        w = matvec(z)
+        if j:
+            w = w - offdiag[-1] * Q[j - 1]
+        alpha = np.vdot(z, w).real
+        diagonal.append(alpha)
+        if j + 1 == m:
             break
+        w = w - alpha * q
+        for qi, zi in zip(Q, Z):
+            w = w - np.vdot(zi, w) * qi
 
-        V[:, j + 1] = w / beta[j]
+        zw = psolve(w)
+        metric = np.vdot(w, zw).real
+        if metric < 0:
+            raise ValueError("M must apply a positive definite inverse")
+        beta = np.sqrt(metric)
+        if beta <= np.finfo(q.dtype).eps * (abs(alpha) + (offdiag[-1] if j else 0)):
+            break
+        offdiag.append(beta)
+        q, z = w / beta, zw / beta
 
-    # Compute eigenvalues of tridiagonal matrix
-    if m == 1:
-        return np.array([alpha[0]], dtype=dtype)
-
-    # Use scipy's specialized tridiagonal eigenvalue solver
-    d = alpha[:m].real.astype(np.float64)
-    e = beta[:m - 1].real.astype(np.float64)
-
-    try:
-        eigs = eigh_tridiagonal(d, e, eigvals_only=True)
-    except Exception:
-        # Fallback to general eigenvalue solver
-        T = np.diag(d) + np.diag(e, 1) + np.diag(e, -1)
-        eigs = np.linalg.eigvalsh(T)
-
-    return eigs.astype(dtype)
+    if len(diagonal) == 1:
+        return np.asarray(diagonal)
+    return eigh_tridiagonal(diagonal, offdiag, eigvals_only=True)

@@ -2,6 +2,8 @@
 ILU(k) factorization with level-based fill-in and Schur complement support.
 """
 
+from __future__ import annotations
+
 from typing import Optional, Union, List, Tuple
 import numpy as np
 import numpy.typing as npt
@@ -9,7 +11,7 @@ from scipy import sparse
 from scipy.sparse import csr_matrix, spmatrix
 import heapq
 
-from schurilu.preconditioners._base import ILUResult
+from schurilu.preconditioners._base import ILUResult, _inverse_pivot
 from schurilu.utils._helpers import ensure_csr, get_dtype
 
 
@@ -90,9 +92,6 @@ def iluk(
         A = A.astype(dtype)
 
     nS = n - nB
-    zero_tol = (
-        1e-14 if np.issubdtype(dtype, np.floating) and dtype == np.float64 else 1e-6
-    )
 
     # Get CSR data
     A_indptr = A.indptr
@@ -304,14 +303,7 @@ def iluk(
         if modified:
             dd = dd + drop
 
-        # Store diagonal (as inverse)
-        if abs(dd) < zero_tol:
-            # Preserve sign, default to positive
-            if dd.real >= 0 or (dd.real == 0 and getattr(dd, "imag", 0) >= 0):
-                dd = zero_tol
-            else:
-                dd = -zero_tol
-        D[i] = 1.0 / dd
+        D[i] = _inverse_pivot(dd, A_data[row_start:row_end])
 
         # Store U entries
         if lenu > 0:

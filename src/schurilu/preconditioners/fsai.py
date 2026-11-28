@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import numpy as np
-from scipy import sparse
 from scipy.sparse import csr_matrix
 from scipy.sparse.linalg import LinearOperator
 from scipy.linalg import cholesky, solve_triangular, LinAlgError
+
+from schurilu.preconditioners._base import _pivot_floor
+from schurilu.utils._helpers import ensure_csr, get_dtype
 
 
 class FSAI0Result:
@@ -14,9 +16,9 @@ class FSAI0Result:
         self.dtype = L.dtype
 
     def solve(self, b: np.ndarray) -> np.ndarray:
-        x = np.asarray(b, dtype=self.dtype).reshape(-1)
+        x = np.asarray(b).reshape(-1)
         y = self.L @ x
-        z = self.L.T @ y
+        z = self.L.conjugate(copy=False).T @ y
         return np.asarray(z)
 
     def __call__(self, b: np.ndarray) -> np.ndarray:
@@ -39,30 +41,28 @@ def _row_block(A: csr_matrix, row: int) -> tuple[np.ndarray, np.ndarray, float]:
     vals = A.data[start:end]
     mask_off = cols != row
     Pi = cols[mask_off]
-    # For SPD A, A[Pi,i] == A[i,Pi]; use row i values directly
-    K_rhs = vals[mask_off].astype(A.dtype, copy=False)
+    K_rhs = vals[mask_off].conj()
     # diagonal
     diag = 0.0
     pos = np.where(cols == row)[0]
     if pos.size:
         diag = vals[int(pos[0])]
-    return Pi, K_rhs, float(diag)
+    return Pi, K_rhs, float(np.real(diag))
 
 
 def fsai0(A: csr_matrix) -> FSAI0Result:
-    if not sparse.isspmatrix_csr(A):
-        A = A.tocsr()
-    A = A.tocsr()
+    A = ensure_csr(A)
+    A = A.astype(get_dtype(A), copy=False)
     n = A.shape[0]
     dtype = A.dtype
-    zero_tol = 1e-14 if (np.issubdtype(dtype, np.floating) and dtype == np.float64) else 1e-6
 
     indptr = np.empty(n + 1, dtype=np.int32)
     indices_list: list[int] = []
-    data_list: list[float] = []
+    data_list = []
     indptr[0] = 0
 
     for i in range(n):
+        zero_tol = _pivot_floor(A.data[A.indptr[i]:A.indptr[i + 1]])
         Pi, K_rhs, K_ii = _row_block(A, i)
         k = Pi.size
 
@@ -73,15 +73,15 @@ def fsai0(A: csr_matrix) -> FSAI0Result:
             try:
                 Lc = cholesky(Ka, lower=True, overwrite_a=False, check_finite=False)
             except LinAlgError:
-                tau = max(zero_tol, zero_tol * float(np.max(np.diag(Ka))))
+                tau = _pivot_floor(Ka)
                 Lc = cholesky(Ka + tau * np.eye(Ka.shape[0], dtype=Ka.dtype), lower=True, overwrite_a=False, check_finite=False)
             y = solve_triangular(Lc, K_rhs, lower=True, trans='N', check_finite=False)
-            y = solve_triangular(Lc, y, lower=True, trans='T', check_finite=False)
-            S = K_ii - float(y @ K_rhs)
+            y = solve_triangular(Lc, y, lower=True, trans='C', check_finite=False)
+            S = K_ii - np.vdot(K_rhs, y).real
             if S <= zero_tol or not np.isfinite(S):
                 S = zero_tol
             d = 1.0 / np.sqrt(S)
-            off_vals = (-d) * y
+            off_vals = (-d) * y.conj()
             diag_val = d
             # Append off-diagonals then diagonal (diag last)
             indices_list.extend(Pi.tolist())

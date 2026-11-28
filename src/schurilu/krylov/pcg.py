@@ -2,16 +2,16 @@
 Preconditioned Conjugate Gradient solver.
 """
 
+from __future__ import annotations
+
 from typing import Optional, Union, Callable, Tuple, Any
 import numpy as np
 import numpy.typing as npt
+from scipy.linalg import norm
 from scipy.sparse import spmatrix
 from scipy.sparse.linalg import LinearOperator
 
-# Type alias for preconditioner
-Preconditioner = Union[
-    LinearOperator, Callable[[npt.NDArray[Any]], npt.NDArray[Any]], Any
-]
+from ._common import Preconditioner, initial_state, iteration_limit, operators, scale_power2, true_residual
 
 
 def pcg(
@@ -28,7 +28,7 @@ def pcg(
     Preconditioned Conjugate Gradient for solving Ax = b.
 
     The matrix A must be symmetric positive definite (SPD).
-    The preconditioner M should approximate A^{-1}.
+    The preconditioner M must apply a fixed SPD approximation of A^{-1}.
 
     Parameters
     ----------
@@ -45,13 +45,14 @@ def pcg(
         - Object with solve() method (like ILUResult)
         Default is identity (no preconditioning).
     tol : float, optional
-        Relative tolerance for convergence. Default is 1e-6.
+        Finite nonnegative relative tolerance. Default is 1e-6.
     maxiter : int, optional
         Maximum number of iterations. Default is 1000.
     atol : float, optional
-        Absolute tolerance. If None, uses tol * ||b||.
+        Finite nonnegative absolute tolerance (default zero).
+        Convergence requires ||b - A x|| <= max(atol, tol * ||b||).
     callback : callable, optional
-        Called after each iteration with the current residual norm.
+        Receives the absolute residual norm or its estimate once per iteration.
 
     Returns
     -------
@@ -59,88 +60,47 @@ def pcg(
         The solution vector.
     info : int
         0: successful convergence
-        >0: did not converge, info = number of iterations
+        >0: did not converge, info = iterations used (1 for a zero budget)
     """
-    n = len(b)
-
-    # Get matrix-vector product
-    if hasattr(A, 'matvec'):
-        matvec = A.matvec
-    elif hasattr(A, '__matmul__'):
-        matvec = lambda v: A @ v
-    else:
-        matvec = A
-
-    # Get preconditioner application
-    if M is None:
-        psolve = lambda v: v.copy()
-    elif hasattr(M, 'solve'):
-        psolve = M.solve
-    elif hasattr(M, 'matvec'):
-        psolve = M.matvec
-    elif callable(M):
-        psolve = M
-    else:
-        psolve = lambda v: v.copy()
-
-    # Initial guess
-    if x0 is None:
-        x = np.zeros(n, dtype=b.dtype)
-    else:
-        x = x0.copy()
-
-    # Compute initial residual
-    r = b - matvec(x)
-    bnorm = np.linalg.norm(b)
-
-    if bnorm == 0:
-        bnorm = 1.0
-
-    # Determine tolerance
-    if atol is None:
-        atol = tol * bnorm
-
-    # Check initial convergence
-    rnorm = np.linalg.norm(r)
-    if rnorm <= atol or rnorm <= tol * bnorm:
+    maxiter = iteration_limit(maxiter, "maxiter", 0)
+    matvec, psolve = operators(A, M)
+    b = np.asarray(b)
+    dtype = np.result_type(b.dtype, getattr(A, "dtype", b.dtype), np.float32)
+    x, tolerance = initial_state(b, x0, dtype, tol, atol)
+    r, exponent = true_residual(A, b, x)
+    threshold = tolerance(exponent)
+    if norm(r) <= threshold:
         return x, 0
+    if maxiter == 0:
+        return x, 1
 
-    # Apply preconditioner
-    z = psolve(r)
-    p = z.copy()
-    rho = np.dot(r, z)
-
-    for k in range(maxiter):
-        # Matrix-vector product
+    r = r.astype(x.dtype)
+    p = None
+    for k in range(1, maxiter + 1):
+        z = psolve(r)
+        rho = np.vdot(r, z)
+        p = z.copy() if p is None else z + (rho / rho_prev) * p
         Ap = matvec(p)
-
-        # Step length
-        alpha = rho / np.dot(p, Ap)
-
-        # Update solution and residual
-        x = x + alpha * p
+        curvature = np.vdot(p, Ap)
+        if curvature.real <= 0 or rho.real <= 0:
+            if callback is not None:
+                verified, verified_exp = true_residual(A, b, x)
+                callback(np.ldexp(norm(verified), verified_exp))
+            return x, k
+        alpha = rho / curvature
+        x = x + scale_power2(alpha * p, exponent)
         r = r - alpha * Ap
-
-        # Compute residual norm
-        rnorm = np.linalg.norm(r)
-
+        rnorm = norm(r)
+        rho_prev = rho
+        if rnorm <= threshold or k == maxiter:
+            residual, exponent = true_residual(A, b, x)
+            threshold = tolerance(exponent)
+            rnorm = norm(residual)
+            r = residual.astype(x.dtype)
+            p = None
         if callback is not None:
-            callback(rnorm)
-
-        # Check convergence
-        if rnorm <= atol or rnorm <= tol * bnorm:
+            callback(np.ldexp(rnorm, exponent))
+        if rnorm <= threshold:
             return x, 0
 
-        # Apply preconditioner
-        z = psolve(r)
-
-        # New rho
-        rho_new = np.dot(r, z)
-
-        # Direction update
-        beta = rho_new / rho
-        p = z + beta * p
-        rho = rho_new
-
-    # Did not converge
-    return x, k + 1
+    return x, maxiter

@@ -5,12 +5,16 @@ This module provides Fiedler vector-based spectral partitioning for
 creating multilevel orderings suitable for GeMSLR preconditioners.
 """
 
+from __future__ import annotations
+
 from typing import List, Tuple, Optional, Union, Any
 import numpy as np
 import numpy.typing as npt
 from scipy.sparse import csr_matrix, diags, issparse, spmatrix
 from scipy.sparse.linalg import eigsh
 from collections import deque
+
+from schurilu.utils._helpers import ensure_csr
 
 
 def unweighted_laplacian(
@@ -82,14 +86,9 @@ def connected_components(A: Union[spmatrix, npt.ArrayLike]) -> List[List[int]]:
     components : list of lists
         Each element is a list of node indices in that component.
     """
-    n = A.shape[0]
-
-    if not issparse(A):
-        A = csr_matrix(A)
-
-    # Make symmetric for undirected graph
-    A_sym = A + A.T
-    A_csr = A_sym.tocsr()
+    pattern = ensure_csr(A) != 0
+    n = pattern.shape[0]
+    A_csr = pattern.maximum(pattern.T).tocsr()
 
     marker = np.zeros(n, dtype=np.int32)
     components = []

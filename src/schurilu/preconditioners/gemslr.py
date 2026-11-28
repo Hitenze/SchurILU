@@ -7,16 +7,44 @@ This module implements the GeMSLR preconditioner which combines:
 3. Low-rank correction for Schur complement approximation
 """
 
+from __future__ import annotations
+
 from typing import Optional, List, Tuple, Callable, Any, Dict, Union
 import warnings
 import numpy as np
 import numpy.typing as npt
+from scipy.linalg import eigvals, schur
 from scipy.sparse import csr_matrix, issparse, spmatrix
 from scipy.sparse.linalg import LinearOperator
 
 from schurilu.preconditioners.ilut import ilut
 from schurilu.preconditioners.iluk import iluk
 from schurilu.reordering import multilevel_partition
+
+
+def _dominant_real_schur(H, target):
+    """Real Schur subspace for the largest-magnitude eigenvalues."""
+    T, Q = schur(H, output="real")
+    keep = min(target, len(T))
+    if 0 < keep < len(T):
+        radii = np.sort(abs(eigvals(T)))[::-1]
+        boundary = radii[keep - 1]
+        slack = 8 * np.finfo(T.dtype).eps * boundary
+
+        def selected(real, imag):
+            return np.hypot(real, imag) >= boundary - slack
+
+        T, rotation, count = schur(T, output="real", sort=selected)
+        Q = Q @ rotation
+        if count > keep and radii[0] > boundary + slack:
+            def larger(real, imag):
+                return np.hypot(real, imag) > boundary + slack
+
+            T, rotation, _ = schur(T, output="real", sort=larger)
+            Q = Q @ rotation
+        if T[keep, keep - 1] != 0:
+            keep += 1
+    return T[:keep, :keep], Q[:, :keep]
 
 
 def arnoldi(
@@ -40,9 +68,11 @@ def arnoldi(
     neig : int, optional
         Target number of eigenvalues to find. Default is 5.
     neig_keep : int, optional
-        Number of eigenvalues to keep. Default is same as neig.
+        Target number to keep, rounded up at a real conjugate-pair boundary.
+        Default is the same as neig.
     tol : float, optional
-        Convergence tolerance for eigenvalues. Default is 1e-12.
+        Absolute invariant-subspace residual tolerance for early stopping.
+        Default is 1e-12.
     maxiter : int, optional
         Maximum number of Arnoldi iterations. Default is 600.
     orthtol : float, optional
@@ -53,14 +83,12 @@ def arnoldi(
     V : ndarray
         Matrix of Ritz vectors (n x m), orthonormal columns.
     H : ndarray
-        Upper triangular Schur form (m x m).
+        Real quasi-triangular Schur form (m x m).
     m : int
-        Number of converged eigenvalues.
+        Number of retained Ritz values.
     converged : int
         Total number of iterations performed.
     """
-    from scipy.linalg import schur
-
     if neig_keep is None:
         neig_keep = neig
 
@@ -114,71 +142,20 @@ def arnoldi(
 
         H[i + 1, i] = t
 
-        # Check for breakdown
-        if t < orthtol:
-            # Lucky breakdown - all eigenvalues are accurate
-            m = i + 1
-            break
+        final = t <= orthtol or i + 1 == m
+        if not final:
+            V[:, i + 1] /= t
+        if final or ((i + 1) % check_interval == 0 and i + 1 >= neig):
+            k = i + 1
+            projected = H[:k, :k]
+            if not final:
+                _, Q = _dominant_real_schur(projected, neig)
+                if t * np.linalg.norm(Q[-1, :]) > tol:
+                    continue
+            T, Q = _dominant_real_schur(projected, neig_keep)
+            return V[:, :k] @ Q, T, len(T), tits
 
-        V[:, i + 1] = V[:, i + 1] / t
-
-        # Periodically check for convergence
-        if (i + 1) % check_interval == 0 or i == m - 1:
-            m1 = i + 1
-            Hc = H[:m1, :m1]
-            Vc = V[:, :m1]
-
-            # Schur decomposition with sorting by eigenvalue magnitude (descending)
-            # sort='ouc' = outside unit circle = largest magnitude first
-            try:
-                # Sort by magnitude descending
-                def sort_func(x):
-                    return np.abs(x)
-
-                # schur with sort returns (T, Z, sdim) - 3 values
-                H1, X1, sdim = schur(Hc, output="real", sort=sort_func)
-                eigenvalues = np.diag(H1)
-                vals = np.abs(eigenvalues)
-
-                # Compute residuals using Schur vectors
-                vres = np.abs(H[m1, m1 - 1]) * np.abs(X1[m1 - 1, :])
-
-                # Count converged eigenvalues (top neig_keep)
-                converged_count = np.sum(vres[:neig] < tol)
-
-                if converged_count >= neig:
-                    m_out = min(neig_keep, m1)
-                    V_out = Vc @ X1[:, :m_out]
-                    H_out = H1[:m_out, :m_out]
-                    return V_out, H_out, m_out, tits
-
-            except Exception:
-                pass
-
-    # End of iterations - extract what we have
-    m1 = min(tits, m)
-    if m1 == 0:
-        return np.zeros((n, 0)), np.zeros((0, 0)), 0, tits
-
-    Hc = H[:m1, :m1]
-    Vc = V[:, :m1]
-
-    try:
-        # Sort by magnitude descending
-        def sort_func(x):
-            return np.abs(x)
-
-        # schur with sort returns (T, Z, sdim) - 3 values
-        H1, X1, sdim = schur(Hc, output="real", sort=sort_func)
-
-        m_out = min(neig_keep, m1)
-        V_out = Vc @ X1[:, :m_out]
-        H_out = H1[:m_out, :m_out]
-
-        return V_out, H_out, m_out, tits
-
-    except Exception:
-        return np.zeros((n, 0)), np.zeros((0, 0)), 0, tits
+    return V[:, :0], H[:0, :0], 0, tits
 
 
 class GeMSLR:
@@ -213,7 +190,8 @@ class GeMSLR:
     rank_k : int, optional
         Target rank for low-rank correction. Default is 5.
     theta : float, optional
-        Spectrum shift parameter. Default is 0.0.
+        Shift on the unrepresented subspace, scaled by 1 / (1 - theta).
+        Must differ from 1. Default is 0.0.
     arnoldi_tol : float, optional
         Tolerance for Arnoldi eigenvalue computation. Default is 1e-12.
     arnoldi_maxiter : int, optional
@@ -261,7 +239,10 @@ class GeMSLR:
         self.lfil = lfil
         self.level_k = level_k
         self.rank_k = rank_k
+        if theta == 1:
+            raise ValueError("theta must differ from 1")
         self.theta = theta
+        self._schur_scale = float(1 / (1.0 - theta))
         self.arnoldi_tol = arnoldi_tol
         self.arnoldi_maxiter = arnoldi_maxiter
 
@@ -406,11 +387,8 @@ class GeMSLR:
             level["G"] = np.zeros((0, 0))
             return
 
-        # Build low-rank correction
-        # G = (I - H)^{-1} - (1-theta)^{-1} * I
-        I_m = np.eye(m)
         try:
-            G = np.linalg.inv(I_m - H) - (1.0 / (1.0 - self.theta)) * I_m
+            G = np.linalg.inv(np.eye(m) - H)
         except np.linalg.LinAlgError:
             warnings.warn(
                 "Low-rank correction matrix (I - H) is singular; "
@@ -418,7 +396,8 @@ class GeMSLR:
                 RuntimeWarning,
                 stacklevel=2,
             )
-            G = np.zeros((m, m))
+            V = V[:, :0]
+            G = H[:0, :0]
 
         level["Z"] = V  # Ritz vectors
         level["G"] = G  # Low-rank coefficient matrix
@@ -449,7 +428,7 @@ class GeMSLR:
         1. Split x into (xB, xC)
         2. zB = ILU(B)^{-1} * xB
         3. zC = xC - E * zB
-        4. zC = zC + Z * G * Z' * zC  (low-rank correction)
+        4. Apply the projected inverse on Z and the shift on its complement
         5. yC = solve_level(zC, levi+1)  (recursive)
         6. yB = zB - ILU(B)^{-1} * F * yC
         7. return (yB, yC)
@@ -476,11 +455,20 @@ class GeMSLR:
         zC = xC - level["E"] @ zB
 
         # Apply low-rank correction
-        if level["Z"].shape[1] > 0:
-            zC = zC + level["Z"] @ (level["G"] @ (level["Z"].T @ zC))
+        Z = level["Z"]
+        if Z.shape[1]:
+            coefficients = Z.T @ zC
+            corrected = Z @ (level["G"] @ coefficients)
+            if Z.shape[1] < len(zC):
+                omitted = zC - Z @ coefficients
+                if self._schur_scale != 1:
+                    omitted -= Z @ (Z.T @ omitted)
+                corrected += self._schur_scale * omitted
+        else:
+            corrected = self._schur_scale * zC
 
         # Recursive solve with C
-        yC = self._solve_level(zC, levi + 1)
+        yC = self._solve_level(corrected, levi + 1)
 
         # Back-substitute
         yB = zB - level["ilu_B"].solve(level["F"] @ yC)

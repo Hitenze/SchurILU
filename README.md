@@ -52,11 +52,16 @@ All factorizations support:
 - float32, float64, complex64, complex128
 - CSR sparse matrix input
 
+ILU uses a pivot floor of `max(tiny, eps * row_max)` in the factor's real
+precision. `row_max` is the largest magnitude in the original row, or 1 for
+an all-zero row. Smaller pivots are raised to the floor with their phase
+preserved. A zero pivot takes the positive floor.
+
 ### FSAI0 Preconditioner
 
 - **fsai0**: Factorized Sparse Approximate Inverse (pattern from A)
-  - Builds M = L^T L ≈ A^{-1} from A's sparsity pattern
-  - Suitable for SPD matrices
+  - Builds the approximate inverse `L.conj().T @ L` from the sparsity pattern of A
+  - Supports real symmetric and complex Hermitian positive definite matrices
 
 ### GeMSLR Preconditioner
 
@@ -83,6 +88,11 @@ All factorizations support:
 - **fgmrez**: Flexible GMRES (complex)
 - **pcg**: Preconditioned Conjugate Gradient
 - **planczos**: Preconditioned Lanczos for eigenvalue estimation
+
+`pcg`, `fgmres`, and `fgmrez` return `info=0` when the recomputed Euclidean
+residual satisfies `||b - A x|| <= max(atol, tol * ||b||)`. Both tolerances
+must be finite and nonnegative. The defaults are `tol=1e-6` and zero
+absolute tolerance. For `b=0`, only `atol` contributes.
 
 ## Usage
 
@@ -178,17 +188,17 @@ pre = GeMSLR(A, nlev=3, k=4, droptol=1e-3, rank_k=10)
 # Solve with FGMRES
 x, info = fgmres(A, b, M=pre, tol=1e-10)
 
-# For exact factorization (rapid convergence with full rank)
-pre_exact = GeMSLR(A, nlev=2, k=2, droptol=0.0, rank_k=50,
-                   arnoldi_tol=1e-14, arnoldi_maxiter=100)
+# Disable threshold dropping and allow all block fill
+pre = GeMSLR(A, nlev=2, k=2, droptol=0.0, lfil=A.shape[0], rank_k=50,
+             arnoldi_tol=1e-14, arnoldi_maxiter=100)
 ```
 
 Key parameters:
 - `nlev`: Number of levels in the multilevel hierarchy
 - `k`: Number of partitions per level (must be power of 2)
-- `droptol`: Drop tolerance for ILU (0 = exact)
+- `droptol`: ILUT magnitude threshold. At zero, the per-row fill limit `lfil` still applies.
 - `rank_k`: Target rank for low-rank correction
-- `theta`: Spectrum shift parameter (default 0)
+- `theta`: Spectrum shift (default 0). Omitted Schur modes receive a factor of `1 / (1 - theta)`.
 
 ## API Reference
 
@@ -241,13 +251,13 @@ V, H, m, iters = arnoldi(matvec, n, neig=5, tol=1e-12, maxiter=600)
 - `matvec`: Callable for matrix-vector product
 - `n`: Matrix dimension
 - `neig`: Target number of eigenvalues
-- `tol`: Convergence tolerance
+- `tol` sets the absolute invariant-subspace residual threshold for early stopping.
 - `maxiter`: Maximum iterations
 
 **Returns:**
 - `V`: Ritz vectors (n x m)
-- `H`: Upper triangular Schur form (m x m)
-- `m`: Number of converged eigenvalues
+- `H`: Real quasi-triangular Schur form (m x m)
+- `m`: Number of retained Ritz values, including when the iteration limit is reached
 - `iters`: Total iterations performed
 
 ## Testing
@@ -286,3 +296,10 @@ If you use SchurILU in academic work, please consider citing the relevant papers
 ## License
 
 MIT License
+
+## Release provenance
+
+All 17 Python files in the PyPI 0.1.1 wheel match commit
+`0221d146d22132d5370de7215c53dca23d7d6694` byte for byte.
+The `v0.1.1` tag points to `61b739132ad0eaa8afe66cd6c979ab10f108ce5c`
+and matches 12 of those files.

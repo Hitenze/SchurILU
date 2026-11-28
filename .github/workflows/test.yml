@@ -34,3 +34,32 @@ jobs:
         run: |
           coverage report --fail-under=80
 
+  wheel-smoke:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - python: '3.8'
+            numpy: 'numpy==1.20.0'
+            scipy: 'scipy==1.6.0'
+          - python: '3.9.25'
+            numpy: 'numpy==1.20.3'
+            scipy: 'scipy==1.6.3'
+          - python: '3.13'
+            numpy: numpy
+            scipy: scipy
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Build wheel
+        run: python -m pip wheel --no-deps --wheel-dir "$RUNNER_TEMP/wheels" .
+      - name: Install and solve outside the checkout
+        working-directory: ${{ runner.temp }}
+        run: |
+          python -m venv smoke
+          smoke/bin/python -m pip install wheels/*.whl '${{ matrix.numpy }}' '${{ matrix.scipy }}'
+          smoke/bin/python -m pip check
+          smoke/bin/python -I "$GITHUB_WORKSPACE/tests/wheel_smoke.py"
