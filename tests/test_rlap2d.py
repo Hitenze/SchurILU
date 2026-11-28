@@ -2,30 +2,25 @@
 Tests for rotated 2D Laplacian (rlap2d).
 """
 
+from decimal import Inexact, localcontext
+
 import numpy as np
 import pytest
 
-from schurilu.utils import fd3d
-
-
-def _get_rlap2d():
-    # Local import to avoid import error before implementation
-    from schurilu.utils import rlap2d
-    return rlap2d
+from schurilu.utils import fd3d, rlap2d
 
 
 class TestRLap2DStructure:
-    def test_reduces_to_5pt_when_epsilon_one(self):
+    @pytest.mark.parametrize("theta", [0.37, 0.25, np.float32(0.37)])
+    def test_reduces_to_5pt_when_epsilon_one(self, theta):
         nx, ny = 4, 5
-        rlap2d = _get_rlap2d()
-        A = rlap2d(nx, ny, epsilon=1.0, theta=0.37)
+        A = rlap2d(nx, ny, epsilon=1.0, theta=theta)
         B = fd3d(nx, ny, 1)
         np.testing.assert_array_equal(A.toarray(), B.toarray())
 
     def test_theta_zero_axis_aligned_coeffs(self):
         nx, ny = 4, 4
         eps = 3.0
-        rlap2d = _get_rlap2d()
         A = rlap2d(nx, ny, epsilon=eps, theta=0.0)
         M = A.toarray()
         n = nx * ny
@@ -53,7 +48,6 @@ class TestRLap2DStructure:
 
     def test_corners_nonzero_for_rotated_anisotropy(self):
         nx, ny = 5, 5
-        rlap2d = _get_rlap2d()
         A = rlap2d(nx, ny, epsilon=2.0, theta=np.pi / 4)
         M = A.toarray()
         r = 2 + 2 * nx
@@ -68,7 +62,6 @@ class TestRLap2DStructure:
 
 class TestRLap2DProperties:
     def test_symmetric_spd(self):
-        rlap2d = _get_rlap2d()
         A = rlap2d(4, 4, epsilon=2.5, theta=0.7)
         M = A.toarray()
         np.testing.assert_allclose(M, M.T, rtol=0, atol=1e-14)
@@ -76,7 +69,6 @@ class TestRLap2DProperties:
         assert np.all(w > 0)
 
     def test_shift_reduces_eigenvalues(self):
-        rlap2d = _get_rlap2d()
         A0 = rlap2d(5, 6, epsilon=1.7, theta=0.3, shift=0.0)
         A1 = rlap2d(5, 6, epsilon=1.7, theta=0.3, shift=0.5)
         e0 = np.linalg.eigvalsh(A0.toarray())
@@ -84,6 +76,108 @@ class TestRLap2DProperties:
         np.testing.assert_allclose(e1, e0 - 0.5, rtol=1e-10)
 
     def test_dtype_respected(self):
-        rlap2d = _get_rlap2d()
         A = rlap2d(3, 4, epsilon=2.0, theta=0.2, dtype=np.float32)
         assert A.dtype == np.float32
+
+
+@pytest.mark.parametrize("nx, ny", [(3, 1), (1, 3)])
+@pytest.mark.parametrize("dtype", [np.float32, np.complex64])
+def test_scaled_shifted_isotropic_strip(nx, ny, dtype):
+    A = rlap2d(nx, ny, 1, 0.37, D=np.uint8(2), shift=np.float64(0.5), dtype=dtype)
+    assert A.dtype == dtype
+    np.testing.assert_array_equal(A.toarray(), [[7.5, -2, 0], [-2, 7.5, -2], [0, -2, 7.5]])
+
+
+@pytest.mark.parametrize("epsilon", [np.nextafter(1., 0.), np.nextafter(1., 2.)])
+def test_weak_anisotropy_keeps_corner_couplings(epsilon):
+    A = rlap2d(3, 3, epsilon, np.pi / 4)
+    expected = (epsilon - 1) * 0.25 * np.array([-1, 1, 1, -1])
+    np.testing.assert_allclose(A.toarray()[4, [0, 2, 6, 8]], expected, atol=0, rtol=5e-16)
+
+
+@pytest.mark.parametrize("epsilon, theta, scale", [
+    (np.float16(40000), np.float16(0.25), 1.),
+    (np.nextafter(1., 2.), np.float32(0.37), 1.),
+    (np.float32(1e30), 0.25, 1e10),
+    (1., 0.37, np.float32(1e38)),
+    (float(np.finfo(np.float64).max), 0.003, 1e-300),
+    (1e307, 0.3, np.nextafter(0., 1.)),
+])
+def test_scaled_diffusion_tensor(epsilon, theta, scale):
+    A = rlap2d(3, 3, epsilon, theta, D=scale).toarray()
+    e, t, d = float(epsilon), float(theta), float(scale)
+    angle_cos, angle_sin = np.cos(t), np.sin(t)
+    expected = [2 * (d + d * e),
+                -(d * e * angle_cos**2 + d * angle_sin**2),
+                -(d * e * angle_sin**2 + d * angle_cos**2),
+                -(d * (e - 1)) * np.sin(2 * t) / 4]
+    np.testing.assert_allclose(A[4, [4, 1, 3, 0]], expected, atol=0, rtol=1e-15)
+
+
+def test_extended_precision_ratio():
+    epsilon = np.nextafter(np.longdouble(1), np.longdouble(2))
+    A = rlap2d(3, 3, epsilon, 0., dtype=np.longdouble)
+    assert A[4, 1] == -epsilon
+
+
+@pytest.mark.parametrize("shift", [0.4, np.nextafter(0.4, 0.), np.nextafter(0.4, 1.)])
+def test_shift_near_isotropic_diagonal(shift):
+    A = rlap2d(1, 1, 1., 0.37, D=0.1, shift=shift)
+    assert A[0, 0] == 0.4 - shift
+    assert A.nnz == int(shift != 0.4)
+
+
+@pytest.mark.parametrize("epsilon, scale, shift, expected", [
+    (3., 0.1, 0.8, 0.),
+    (np.nextafter(1., 2.), 1., 4., 2.**-51),
+    (2.**54, 1., 2.**55, 2.),
+    (2.**1023, 1., 2.**1023, 2.**1023),
+    (float(np.finfo(np.float64).max), 1e-300, 359538626.97246313, 1.9687838584696228e-8),
+    (1., 0., np.nextafter(0., 1.), -np.nextafter(0., 1.)),
+])
+def test_shifted_trace(epsilon, scale, shift, expected):
+    A = rlap2d(1, 1, epsilon, 0., D=scale, shift=shift)
+    assert A[0, 0] == expected
+
+
+def test_complex_shift_promotes_real_matrix():
+    epsilon = 2.**1023
+    A = rlap2d(1, 1, epsilon, 0., shift=complex(epsilon, 1.25))
+    assert A.dtype == np.complex128
+    assert A[0, 0] == complex(epsilon, -1.25)
+
+
+@pytest.mark.parametrize("epsilon, units", [(0.5, 3), (3.5, 9)])
+def test_subnormal_scale(epsilon, units):
+    scale = np.nextafter(0., 1.)
+    A = rlap2d(1, 1, epsilon, 0., D=scale)
+    assert A[0, 0] == units * scale
+
+
+@pytest.mark.parametrize("epsilon, scale, shift, lower", [
+    (1 + 2.**-23, 0.25, -2.**-60, 1.),
+    (1., 2.**-152, -2.**-205, 0.),
+])
+def test_shift_rounds_to_float32(epsilon, scale, shift, lower):
+    A = rlap2d(1, 1, epsilon, 0., D=scale, shift=shift, dtype=np.float32)
+    assert A[0, 0] == np.nextafter(np.float32(lower), np.float32(np.inf))
+
+
+def test_extended_precision_shift():
+    scale = np.longdouble('0.1')
+    with localcontext() as context:
+        context.traps[Inexact] = True
+        A = rlap2d(1, 1, 1., 0., D=scale, shift=0.25, dtype=np.longdouble)
+    assert A[0, 0] == 4 * scale - np.longdouble(0.25)
+
+
+@pytest.mark.parametrize("integer", [np.int8, np.uint8])
+def test_numpy_integer_grid_sizes(integer):
+    A = rlap2d(integer(16), integer(16), 1., 0.)
+    np.testing.assert_array_equal(A.toarray(), fd3d(16, 16, 1).toarray())
+
+
+@pytest.mark.parametrize("nx, ny", [(-2, -2), (-1, 0)])
+def test_negative_grid_size(nx, ny):
+    with pytest.raises(ValueError):
+        rlap2d(nx, ny, 1., 0.)

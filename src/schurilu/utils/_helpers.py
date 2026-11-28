@@ -4,6 +4,8 @@ Utility functions for schurilu.
 
 from __future__ import annotations
 
+from fractions import Fraction
+from operator import index
 from typing import Optional, Union, Any
 import numpy as np
 import numpy.typing as npt
@@ -201,6 +203,23 @@ def fd3d(
     return A
 
 
+def _shifted_diagonal(scale, epsilon, shift, real_dtype):
+    """Evaluate 2 * scale * (1 + epsilon) - shift for one real component."""
+    try:
+        d = Fraction(*scale.as_integer_ratio())
+        e = Fraction(*epsilon.as_integer_ratio())
+        value = 2 * d * (1 + e) - Fraction(*shift.as_integer_ratio())
+    except (ValueError, OverflowError):
+        return 2 * (scale + scale * epsilon) - shift
+    if not value:
+        return real_dtype.type(0)
+    limits = np.finfo(real_dtype)
+    exponent = abs(value.numerator).bit_length() - value.denominator.bit_length()
+    unit_exponent = int(max(exponent, limits.minexp) - limits.nmant)
+    significand = round(value / (Fraction(2) ** unit_exponent))
+    return np.ldexp(real_dtype.type(significand), unit_exponent)
+
+
 def rlap2d(
     nx: int,
     ny: int,
@@ -218,7 +237,8 @@ def rlap2d(
     nx, ny : int
         Number of grid points in x and y directions.
     epsilon : float
-        Anisotropy ratio (>0).
+        Anisotropy ratio (>0) along the y axis before rotation. A ratio of 1
+        gives the five-point Laplacian at every angle.
     theta : float
         Rotation angle in radians.
     shift : float, optional
@@ -233,27 +253,45 @@ def rlap2d(
     A : scipy.sparse.csr_matrix
         (nx*ny) x (nx*ny) sparse matrix in unit scaling.
     """
+    nx, ny = index(nx), index(ny)
+    if nx < 0 or ny < 0:
+        raise ValueError("grid dimensions must be nonnegative")
     dtype = np.dtype(dtype)
+    real_dtype = np.empty((), dtype=dtype).real.dtype
+    epsilon = np.asarray(epsilon).item()
+    dx = np.asarray(D).item()
 
-    C = float(np.cos(theta))
-    S = float(np.sin(theta))
-    CC = C * C
-    SS = S * S
-    CS = C * S
+    if epsilon == 1:
+        c_n = c_w = -dx
+        c_ne = 0.0
+    else:
+        work_dtype = np.result_type(np.float64, real_dtype, np.asarray(theta).dtype,
+                                    np.asarray(epsilon).dtype, np.asarray(dx).real.dtype)
+        angle = work_dtype.type(theta)
+        ratio = work_dtype.type(epsilon)
+        dy = dx * ratio
+        cosine, sine = np.cos(angle), np.sin(angle)
+        c_n = -((dy * cosine) * cosine + (dx * sine) * sine)
+        c_w = -((dx * cosine) * cosine + (dy * sine) * sine)
+        c_ne = (((dx * (ratio - 1)) * cosine) * sine) * 0.5
 
-    alpha = epsilon * CC + SS
-    gamma = epsilon * SS + CC
-    beta = (epsilon - 1.0) * CS
-
-    c_n = -D * alpha
-    c_s = -D * alpha
-    c_w = -D * gamma
-    c_e = -D * gamma
-    c_ne = +0.5 * D * beta
-    c_sw = +0.5 * D * beta
-    c_nw = -0.5 * D * beta
-    c_se = -0.5 * D * beta
-    c_c = 2.0 * D * (alpha + gamma)
+    if dtype.kind in "fc" and np.isrealobj(epsilon):
+        if dtype.kind == "f" and np.iscomplexobj(shift) and shift != 0:
+            c_n, c_w, c_ne = dtype.type(c_n), dtype.type(c_w), dtype.type(c_ne)
+            dtype = np.result_type(dtype, shift)
+            real_dtype = np.empty((), dtype=dtype).real.dtype
+        shift = np.asarray(shift).item()
+        c_c = _shifted_diagonal(dx.real, epsilon, shift.real, real_dtype)
+        if dtype.kind == "c" and (np.iscomplexobj(dx) or np.iscomplexobj(shift)):
+            center = np.empty((), dtype=dtype)
+            center.real = c_c
+            center.imag = _shifted_diagonal(dx.imag, epsilon, shift.imag, real_dtype)
+            c_c = center[()]
+        shift = 0
+    else:
+        c_c = 2 * (dx + dx * epsilon)
+    c_s, c_e, c_sw = c_n, c_w, c_ne
+    c_nw = c_se = -c_ne
 
     n = nx * ny
     rows: list[int] = []

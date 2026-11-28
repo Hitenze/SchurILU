@@ -13,7 +13,7 @@ from schurilu.reordering import (
     connected_components,
 )
 
-__version__ = "0.1.2"
+__version__ = "0.1.3"
 
 __all__ = [
     # Preconditioners
