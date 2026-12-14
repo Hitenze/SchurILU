@@ -11,6 +11,8 @@ from scipy import sparse
 from scipy.sparse import csr_matrix, diags
 from scipy.sparse.linalg import LinearOperator
 
+from schurilu import backend as _backend
+
 
 def _pivot_floor(entries):
     precision = np.finfo(entries.dtype)
@@ -30,6 +32,21 @@ def _inverse_pivot(pivot, row):
                 phase += 1j * (pivot.imag / magnitude)
             pivot = phase * floor
     return 1.0 / pivot
+
+
+def _result_from_arrays(arrays, n: int, nB: int, dtype) -> "ILUResult":
+    """Build an ILUResult from the arrays returned by the compiled kernels."""
+    Lp, Lj, La, Up, Uj, Ua, Sp, Sj, Sa, D = arrays
+    L = csr_matrix((La, Lj, Lp), shape=(n, n), dtype=dtype)
+    U = csr_matrix((Ua, Uj, Up), shape=(n, n), dtype=dtype)
+    if nB < n:
+        nS = n - nB
+        S = csr_matrix((Sa, Sj, Sp), shape=(nS, nS), dtype=dtype)
+        E = L[nB:, :nB].tocsr()
+        F = U[:nB, nB:].tocsr()
+    else:
+        E = F = S = None
+    return ILUResult(L, D, U, E=E, F=F, S=S, n=n, nB=nB)
 
 
 class ILUResult:
@@ -174,12 +191,45 @@ class ILUResult:
         b_arr = np.asarray(b).reshape(-1)
         b_arr = b_arr.astype(np.result_type(self.dtype, b_arr.dtype), copy=False)
 
+        if b_arr.shape[0] == self.n and _backend._use_compiled(b_arr.dtype):
+            return self._solve_compiled(b_arr)
+
         if self.nB == self.n:
             # Full factorization: solve L * y = b, then U * x = D * y
             return self._solve_full(b_arr)
         else:
             # Partial factorization: only solve B block
             return self._solve_partial(b_arr)
+
+    def _compiled_factors(self, dtype: np.dtype):
+        """Factor arrays in `dtype` for the compiled solve, cached per dtype."""
+        key = (np.dtype(dtype), id(self.L), id(self.U), id(self.D))
+        cache = self.__dict__.setdefault("_compiled_cache", {})
+        hit = cache.get(key[0])
+        if hit is not None and hit[0] == key:
+            return hit[1]
+        L = self.L.tocsr() if not isinstance(self.L, csr_matrix) else self.L
+        U = self.U.tocsr() if not isinstance(self.U, csr_matrix) else self.U
+        Lp, Lj, La = _backend._csr_args(L)
+        Up, Uj, Ua = _backend._csr_args(U)
+        if Lp.dtype != Up.dtype:
+            Lp, Lj = Lp.astype(np.int64), Lj.astype(np.int64)
+            Up, Uj = Up.astype(np.int64), Uj.astype(np.int64)
+        arrays = (
+            Lp, Lj, np.ascontiguousarray(La, dtype=dtype),
+            Up, Uj, np.ascontiguousarray(Ua, dtype=dtype),
+            np.ascontiguousarray(np.asarray(self.D).reshape(-1), dtype=dtype),
+        )
+        cache[key[0]] = (key, arrays)
+        return arrays
+
+    def _solve_compiled(self, b: npt.NDArray[Any]) -> npt.NDArray[Any]:
+        """Triangular solves with the compiled kernels."""
+        Lp, Lj, La, Up, Uj, Ua, D = self._compiled_factors(b.dtype)
+        return _backend._core.lu_solve(
+            Lp, Lj, La, Up, Uj, Ua, D, np.ascontiguousarray(b),
+            self.nB, self.nB != self.n,
+        )
 
     def _solve_full(self, b: npt.NDArray[Any]) -> npt.NDArray[Any]:
         """Solve with full factorization."""

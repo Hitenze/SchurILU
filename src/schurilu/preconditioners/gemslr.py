@@ -104,12 +104,13 @@ def arnoldi(
 
     # Initialize
     m = min(neig + 10, maxiter, n)  # Krylov subspace dimension
-    V = np.zeros((n, m + 1))
+    # Basis vectors are stored as rows so that each one is contiguous.
+    V = np.zeros((m + 1, n))
     H = np.zeros((m + 1, m))
 
     # Random starting vector
     v0 = np.random.randn(n)
-    V[:, 0] = v0 / np.linalg.norm(v0)
+    V[0] = v0 / np.linalg.norm(v0)
 
     alpha = 1.0 / np.sqrt(2.0)  # Re-orthogonalization threshold
     tits = 0
@@ -119,32 +120,32 @@ def arnoldi(
         tits += 1
 
         # Compute A*v
-        V[:, i + 1] = matvec(V[:, i])
+        V[i + 1] = matvec(V[i])
 
         # Store norm before orthogonalization
-        normv = np.linalg.norm(V[:, i + 1])
+        normv = np.linalg.norm(V[i + 1])
 
         # Modified Gram-Schmidt
         for j in range(i + 1):
-            h = np.dot(V[:, j], V[:, i + 1])
+            h = np.dot(V[j], V[i + 1])
             H[j, i] = h
-            V[:, i + 1] = V[:, i + 1] - h * V[:, j]
+            V[i + 1] = V[i + 1] - h * V[j]
 
         # Re-orthogonalization if needed
-        t = np.linalg.norm(V[:, i + 1])
+        t = np.linalg.norm(V[i + 1])
         while t >= orthtol and t < alpha * normv:
             normv = t
             for j in range(i + 1):
-                h = np.dot(V[:, j], V[:, i + 1])
+                h = np.dot(V[j], V[i + 1])
                 H[j, i] += h
-                V[:, i + 1] = V[:, i + 1] - h * V[:, j]
-            t = np.linalg.norm(V[:, i + 1])
+                V[i + 1] = V[i + 1] - h * V[j]
+            t = np.linalg.norm(V[i + 1])
 
         H[i + 1, i] = t
 
         final = t <= orthtol or i + 1 == m
         if not final:
-            V[:, i + 1] /= t
+            V[i + 1] /= t
         if final or ((i + 1) % check_interval == 0 and i + 1 >= neig):
             k = i + 1
             projected = H[:k, :k]
@@ -153,9 +154,9 @@ def arnoldi(
                 if t * np.linalg.norm(Q[-1, :]) > tol:
                     continue
             T, Q = _dominant_real_schur(projected, neig_keep)
-            return V[:, :k] @ Q, T, len(T), tits
+            return V[:k].T @ Q, T, len(T), tits
 
-    return V[:, :0], H[:0, :0], 0, tits
+    return V[:0].T, H[:0, :0], 0, tits
 
 
 class GeMSLR:

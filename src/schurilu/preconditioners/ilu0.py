@@ -10,7 +10,8 @@ import numpy.typing as npt
 from scipy import sparse
 from scipy.sparse import csr_matrix, spmatrix
 
-from schurilu.preconditioners._base import ILUResult, _inverse_pivot
+from schurilu import backend as _backend
+from schurilu.preconditioners._base import ILUResult, _inverse_pivot, _result_from_arrays
 from schurilu.utils._helpers import ensure_csr, get_dtype
 
 
@@ -88,6 +89,11 @@ def ilu0(
     # Convert A to the desired dtype
     if A.dtype != dtype:
         A = A.astype(dtype)
+
+    if _backend._use_compiled(dtype):
+        indptr, indices, data = _backend._csr_args(A)
+        arrays = _backend._core.ilu0(indptr, indices, data, n, int(nB), bool(modified))
+        return _result_from_arrays(arrays, n, nB, dtype)
 
     nS = n - nB
 

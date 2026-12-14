@@ -11,8 +11,28 @@ from scipy.linalg import norm
 from scipy.sparse import csr_matrix, spmatrix
 import heapq
 
-from schurilu.preconditioners._base import ILUResult, _inverse_pivot
+from schurilu import backend as _backend
+from schurilu.preconditioners._base import ILUResult, _inverse_pivot, _result_from_arrays
+from operator import index
+
 from schurilu.utils._helpers import ensure_csr, get_dtype
+
+def _all_int(*values):
+    try:
+        for v in values:
+            index(v)
+    except TypeError:
+        return False
+    return True
+
+
+def _all_real(*values):
+    return all(
+        isinstance(v, (int, float, np.integer, np.floating))
+        and not isinstance(v, bool)
+        for v in values
+    )
+
 
 
 def _keep_entries(columns, work, threshold, limit):
@@ -122,6 +142,19 @@ def ilut(
     # Convert A to the desired dtype
     if A.dtype != dtype:
         A = A.astype(dtype)
+
+    if (
+        _backend._use_compiled(dtype)
+        and _all_int(lfilb, lfilef, lfils)
+        and _all_real(drolb, drolef, drols)
+    ):
+        indptr, indices, data = _backend._csr_args(A)
+        arrays = _backend._core.ilut(
+            indptr, indices, data, n, int(nB),
+            float(drolb), float(drolef), float(drols),
+            index(lfilb), index(lfilef), index(lfils), bool(modified),
+        )
+        return _result_from_arrays(arrays, n, nB, dtype)
 
     nS = n - nB
 

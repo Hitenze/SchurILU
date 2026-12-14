@@ -11,8 +11,28 @@ from scipy import sparse
 from scipy.sparse import csr_matrix, spmatrix
 import heapq
 
-from schurilu.preconditioners._base import ILUResult, _inverse_pivot
+from schurilu import backend as _backend
+from schurilu.preconditioners._base import ILUResult, _inverse_pivot, _result_from_arrays
+from operator import index
+
 from schurilu.utils._helpers import ensure_csr, get_dtype
+
+def _all_int(*values):
+    try:
+        for v in values:
+            index(v)
+    except TypeError:
+        return False
+    return True
+
+
+def _all_real(*values):
+    return all(
+        isinstance(v, (int, float, np.integer, np.floating))
+        and not isinstance(v, bool)
+        for v in values
+    )
+
 
 
 def iluk(
@@ -91,6 +111,14 @@ def iluk(
     if A.dtype != dtype:
         A = A.astype(dtype)
 
+    if _backend._use_compiled(dtype) and _all_int(lfilb, lfilef, lfils):
+        indptr, indices, data = _backend._csr_args(A)
+        arrays = _backend._core.iluk(
+            indptr, indices, data, n, int(nB),
+            index(lfilb), index(lfilef), index(lfils), bool(modified),
+        )
+        return _result_from_arrays(arrays, n, nB, dtype)
+
     nS = n - nB
 
     # Get CSR data
@@ -134,6 +162,7 @@ def iluk(
     wL = np.zeros(n, dtype=dtype)
     iU = np.zeros(n, dtype=np.int64)
     wU = np.zeros(n, dtype=dtype)
+    lU = np.zeros(n, dtype=np.int32)
 
     # Store U levels and data for symbolic access
     U_levels = [[] for _ in range(n)]  # U_levels[i] = [(col, level), ...]
@@ -279,6 +308,7 @@ def iluk(
             if levu[col] >= 0 and levu[col] <= lfil_check:
                 iU[final_lenu] = col
                 wU[final_lenu] = wU[j]
+                lU[final_lenu] = levu[col]
                 final_lenu += 1
             iw[col] = -1
             levu[col] = -1
@@ -317,13 +347,14 @@ def iluk(
             order = np.argsort(iU[:lenu])
             sorted_cols = iU[:lenu][order]
             sorted_vals = wU[:lenu][order]
+            sorted_levs = lU[:lenu][order]
             U_indices[U_ptr : U_ptr + lenu] = sorted_cols
             U_data[U_ptr : U_ptr + lenu] = sorted_vals
 
             # Store levels and values for symbolic access
             for j in range(lenu):
                 col = sorted_cols[j]
-                U_levels[i].append((col, 0))  # Original entries have level 0
+                U_levels[i].append((col, int(sorted_levs[j])))
                 U_values[i][col] = sorted_vals[j]
 
         U_ptr += lenu

@@ -11,7 +11,7 @@ SchurILU focuses on:
 - **GeMSLR**: General Multilevel Schur Low-Rank preconditioner
 - Work with SciPy's Krylov solvers
 
-This library is intended as a transparent, research-friendly reference implementation in pure Python. It is not designed to compete with production C/C++ libraries such as hypre or parGeMSLR, but rather to offer an accessible platform for algorithmic experimentation and prototyping.
+This library is intended as a transparent, research-friendly reference implementation. The factorizations and triangular solves also ship as compiled C++ kernels (built with nanobind) that give the same results as the Python code, about 100x faster; the Python code remains the readable reference and the fallback where no compiled wheel exists.
 
 > **Status: Alpha (v0.1.x)**
 >
@@ -33,6 +33,25 @@ cd SchurILU
 pip install -e .
 ```
 
+Wheels with the compiled kernels are built for Linux (x86_64, aarch64),
+macOS (Intel, Apple silicon) and Windows (x86_64, ARM64) on Python 3.10 and
+newer. Elsewhere, including Python 3.8 and 3.9, pip installs the pure-Python
+package, which gives the same results more slowly. Building from source needs a
+C++17 compiler; without one the pure-Python package is installed. Set
+`SCHURILU_PURE_PYTHON=1` to build the pure-Python package on purpose.
+
+### Choosing the kernels
+
+```python
+import schurilu
+schurilu.get_backend()          # "cpp" when the compiled kernels are installed
+schurilu.set_backend("python")  # use the pure-Python reference code
+with schurilu.use_backend("python"):
+    M = schurilu.ilut(A)
+```
+
+The environment variable `SCHURILU_BACKEND=python` does the same at import.
+
 For development (includes pytest):
 
 ```bash
@@ -44,7 +63,7 @@ pip install -e ".[dev]"
 ### ILU Factorizations
 
 - **ilu0**: ILU(0) with no fill-in
-- **iluk**: ILU(k) with level-based fill
+- **iluk**: ILU(k) with level-based fill (Saad, Alg. 10.5)
 - **ilut**: ILUT with threshold-based dropping
 
 All factorizations support:
@@ -80,7 +99,18 @@ preserved. A zero pivot takes the positive floor.
 - **unweighted_laplacian**: Graph Laplacian construction
 - **connected_components**: Graph connectivity analysis
 
+- **rcm**, **amd**, **nested_dissection**, **reorder**: fill-reducing orderings
+  on the pattern of A + A^T; `permute(A, p)` returns `A[p][:, p]`. AMD and
+  nested dissection run in the compiled extension.
+
 > **Note**: The built-in spectral partitioner is a naive implementation for research/prototyping. For better partition quality, consider using METIS and passing a custom permutation to `GeMSLR(A, p=your_perm, lev_ptr=your_lev_ptr)`.
+
+### SuperLU for small drop tolerances
+
+`superlu(A, droptol=1e-4, ordering="nd")` reorders A and factors it with the
+SuperLU that ships in SciPy (`spilu`, or `splu` when `droptol=None`). With a
+nested dissection ordering this is usually faster than ILUT for drop
+tolerances of 1e-4 and below.
 
 ### Krylov Solvers
 
@@ -264,7 +294,11 @@ V, H, m, iters = arnoldi(matvec, n, neig=5, tol=1e-12, maxiter=600)
 
 ```bash
 pytest tests/ -v
+SCHURILU_BACKEND=python pytest tests/ -q   # the pure-Python kernels
 ```
+
+`tests/test_backend_equivalence.py` checks that the compiled and pure-Python
+kernels give the same factors and solves.
 
 ## Examples
 

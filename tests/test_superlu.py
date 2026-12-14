@@ -1,0 +1,79 @@
+"""Tests for the SuperLU preconditioner path."""
+
+import numpy as np
+import pytest
+import scipy.sparse as sp
+
+import schurilu
+from schurilu import backend
+
+
+def lap2d(m):
+    T = sp.diags([-1.0, 2.0, -1.0], [-1, 0, 1], shape=(m, m))
+    I = sp.eye(m)
+    return (sp.kron(I, T) + sp.kron(T, I)).tocsr()
+
+
+def convdiff(m, beta=30.0):
+    h = 1.0 / (m + 1)
+    T = sp.diags([-1 - beta * h / 2, 2.0, -1 + beta * h / 2], [-1, 0, 1], shape=(m, m))
+    I = sp.eye(m)
+    return (sp.kron(I, T) + sp.kron(T, I)).tocsr()
+
+
+ORDERINGS = ["natural", "rcm"] + (["amd", "nd"] if backend.compiled_available() else [])
+
+
+@pytest.mark.parametrize("ordering", ORDERINGS)
+@pytest.mark.parametrize("A", [lap2d(20), convdiff(20)], ids=["lap", "convdiff"])
+def test_exact_factorization_solves(A, ordering):
+    M = schurilu.superlu(A, droptol=None, ordering=ordering)
+    b = np.random.default_rng(0).standard_normal(A.shape[0])
+    assert np.allclose(A @ M.solve(b), b, atol=1e-10)
+    assert np.allclose(M @ b, M.solve(b))
+
+
+@pytest.mark.parametrize("ordering", ORDERINGS)
+def test_incomplete_preconditions_fgmres(ordering):
+    A = convdiff(40)
+    b = A @ np.ones(A.shape[0])
+    M = schurilu.superlu(A, droptol=1e-4, ordering=ordering)
+    x, info = schurilu.fgmres(A, b, M=M, tol=1e-10, maxiter=100)
+    assert info == 0
+    assert np.allclose(x, 1.0, atol=1e-7)
+    assert M.nnz > 0
+
+
+def test_complex_and_float32():
+    A = lap2d(10)
+    Az = (A + 0.5j * sp.eye(A.shape[0])).tocsr()
+    M = schurilu.superlu(Az, droptol=None)
+    b = np.arange(A.shape[0]) + 1j
+    assert np.allclose(Az @ M.solve(b), b)
+    M32 = schurilu.superlu(A.astype(np.float32), droptol=None)
+    assert M32.solve(np.ones(A.shape[0])).dtype == np.float32
+    # Complex right-hand side on a real factorization.
+    Mr = schurilu.superlu(A, droptol=None)
+    assert np.allclose(A @ Mr.solve(b), b)
+
+
+def test_given_perm_and_errors():
+    A = lap2d(8)
+    p = np.random.default_rng(1).permutation(A.shape[0])
+    M = schurilu.superlu(A, droptol=None, perm=p)
+    assert np.array_equal(M.perm, p)
+    b = np.ones(A.shape[0])
+    assert np.allclose(A @ M.solve(b), b)
+    with pytest.raises(ValueError):
+        schurilu.superlu(A, perm=[0, 1])
+    with pytest.raises(ValueError):
+        schurilu.superlu(sp.csr_matrix((3, 4)))
+    with pytest.raises(ValueError):
+        M.solve(np.ones(3))
+
+
+def test_falls_back_to_rcm_without_extension(monkeypatch):
+    monkeypatch.setattr(backend, "_core", None)
+    A = lap2d(8)
+    M = schurilu.superlu(A, droptol=None, ordering="nd")
+    assert np.array_equal(M.perm, schurilu.rcm(A))

@@ -88,26 +88,31 @@ def _fgmres(A, b, x0, M, tol, maxiter, restart, atol, callback, *, complex_work)
 
     while used < maxiter:
         m = min(restart, maxiter - used, len(b))
-        V = np.empty((len(b), m + 1), dtype=dtype)
-        Z = np.empty((len(b), m), dtype=dtype)
+        # Basis vectors are stored as rows so that each one is contiguous.
+        V = np.empty((m + 1, len(b)), dtype=dtype)
+        Z = np.empty((m, len(b)), dtype=dtype)
         R = np.zeros((m + 1, m), dtype=dtype)
         cs = np.empty(m, dtype=dtype)
         sn = np.empty(m, dtype=dtype)
         g = np.zeros(m + 1, dtype=dtype)
         g[0] = 1
-        V[:, 0] = r / beta
+        V[0] = r / beta
 
         for j in range(m):
-            Z[:, j] = psolve(V[:, j])
-            w = matvec(Z[:, j])
+            Z[j] = psolve(V[j])
+            # Own copy of the product, so the updates below can run in place.
+            w = matvec(Z[j])
+            w = np.array(w, dtype=np.result_type(w, dtype))
+            tmp = np.empty_like(w)
             col_norm = norm(w)
             for i in range(j + 1):
-                R[i, j] = np.vdot(V[:, i], w)
-                w = w - R[i, j] * V[:, i]
+                R[i, j] = np.vdot(V[i], w)
+                np.multiply(V[i], R[i, j], out=tmp)
+                w -= tmp
             subdiag = norm(w)
             breakdown = subdiag <= eps * col_norm
             if not breakdown:
-                V[:, j + 1] = w / subdiag
+                V[j + 1] = w / subdiag
 
             for i in range(j):
                 a, d = R[i:i + 2, j]
@@ -125,7 +130,7 @@ def _fgmres(A, b, x0, M, tol, maxiter, restart, atol, callback, *, complex_work)
                     y = lstsq(R[:k, :k], g[:k], cond=k * eps)[0]
                 else:
                     y = solve_triangular(R[:k, :k], g[:k])
-                x = x + scale_power2((Z[:, :k] @ y) * beta, exponent)
+                x = x + scale_power2((Z[:k].T @ y) * beta, exponent)
                 r, exponent = true_residual(A, b, x)
                 threshold = tolerance(exponent)
                 beta = norm(r)

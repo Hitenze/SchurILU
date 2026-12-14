@@ -1,0 +1,51 @@
+name: Wheels
+
+# Builds the wheels and the sdist. Runs on tags and by hand; publishing to
+# PyPI is a separate, manual step.
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+
+jobs:
+  compiled:
+    name: Compiled wheels on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # ubuntu-24.04-arm builds aarch64 natively; macos-13 is Intel,
+        # macos-14 is Apple silicon; windows-11-arm builds ARM64.
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-13, macos-14, windows-latest, windows-11-arm]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pypa/cibuildwheel@v3.1.4
+        env:
+          CIBW_ARCHS: native
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheels-${{ matrix.os }}
+          path: wheelhouse/*.whl
+
+  pure:
+    name: Pure-Python wheel and sdist
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Build
+        run: |
+          python -m pip install build
+          SCHURILU_PURE_PYTHON=1 python -m build --wheel
+          python -m build --sdist
+      - name: Check the pure wheel has no compiled code
+        run: |
+          ls dist
+          test -f dist/schurilu-*-py3-none-any.whl
+          ! unzip -l dist/schurilu-*-py3-none-any.whl | grep -E '\.(so|pyd)$'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pure-and-sdist
+          path: dist/*

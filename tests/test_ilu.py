@@ -174,6 +174,59 @@ class TestILUK:
 
         np.testing.assert_allclose(x_solved, x_true, rtol=1e-10)
 
+    @staticmethod
+    def _level_pattern(A, k):
+        """Level-of-fill pattern of ILU(k) (Saad, Alg. 10.5), dense reference."""
+        n = A.shape[0]
+        lev = np.where(A != 0, 0, n + k + 1)
+        np.fill_diagonal(lev, 0)
+        for i in range(1, n):
+            for p in range(i):
+                if lev[i, p] > k:
+                    continue
+                for j in range(p + 1, n):
+                    lev[i, j] = min(lev[i, j], lev[i, p] + lev[p, j] + 1)
+            lev[i, lev[i] > k] = n + k + 1
+        return lev <= k
+
+    def test_iluk_level_of_fill_small(self):
+        """Fill from a U entry of level 1 must get level 2, not 1."""
+        A = csr_matrix(np.array([[4.0, 0, 0, -1], [-1, 4, 0, 0], [0, -1, 4, 0], [0, 0, 0, 4]]))
+        result = iluk(A, lfil=1)
+        # (1,3) has level 1, so (2,3) has level 2 and is dropped
+        assert result.U.toarray()[1, 3] != 0
+        assert result.U.toarray()[2, 3] == 0
+        assert iluk(A, lfil=2).U.toarray()[2, 3] != 0
+
+    @pytest.mark.parametrize("k", [0, 1, 2, 3])
+    @pytest.mark.parametrize("seed", [0, 1, 2])
+    def test_iluk_matches_level_of_fill(self, k, seed):
+        """ILU(k) pattern should match the textbook level-of-fill pattern."""
+        rng = np.random.default_rng(seed)
+        n = 30
+        Ad = np.where(rng.random((n, n)) < 0.1, rng.standard_normal((n, n)), 0.0)
+        Ad += 4 * np.eye(n)
+        result = iluk(csr_matrix(Ad), lfil=k)
+        pat = self._level_pattern(Ad, k)
+        np.testing.assert_array_equal(result.L.toarray() != 0, np.tril(pat, -1))
+        np.testing.assert_array_equal(result.U.toarray() != 0, np.triu(pat, 1))
+
+    @pytest.mark.parametrize("k", [1, 2])
+    def test_iluk_level_of_fill_schur(self, k):
+        """With nB < n, L[:, :nB] and the U rows of B match full ILU(k)."""
+        A = fd3d(5, 5, 2)
+        Ad = A.toarray()
+        n = A.shape[0]
+        nB = n // 2
+        result = iluk(A, lfil=k, nB=nB)
+        pat = self._level_pattern(Ad, k)
+        np.testing.assert_array_equal(
+            result.L.toarray()[:, :nB] != 0, np.tril(pat, -1)[:, :nB]
+        )
+        np.testing.assert_array_equal(
+            result.U.toarray()[:nB] != 0, np.triu(pat, 1)[:nB]
+        )
+
     def test_iluk_complex128(self):
         """ILUK should work with complex128."""
         A = fd3d(5, 5, 1)
