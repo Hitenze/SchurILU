@@ -3,7 +3,7 @@ Reordering module for matrix permutations and graph partitioning.
 
 This module provides spectral graph partitioning methods for creating
 multilevel domain decomposition orderings, and fill-reducing orderings
-(RCM, AMD, nested dissection).
+(RCM, AMD, nested dissection) and the ddPQ ordering.
 """
 
 from schurilu.reordering.ordering import (
@@ -13,6 +13,7 @@ from schurilu.reordering.ordering import (
     reorder,
     permute,
 )
+from schurilu.reordering.ddpq import ddpq
 
 from schurilu.reordering.spectral import (
     unweighted_laplacian,
@@ -31,4 +32,5 @@ __all__ = [
     "nested_dissection",
     "reorder",
     "permute",
+    "ddpq",
 ]

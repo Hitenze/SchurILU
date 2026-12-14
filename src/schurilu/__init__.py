@@ -18,6 +18,7 @@ from schurilu.reordering import (
     nested_dissection,
     reorder,
     permute,
+    ddpq,
 )
 
 __version__ = "0.1.3"
@@ -57,4 +58,6 @@ __all__ = [
     "nested_dissection",
     "reorder",
     "permute",
+    # Nonsymmetric ordering for diagonal dominance
+    "ddpq",
 ]
