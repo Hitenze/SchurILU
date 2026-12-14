@@ -7,6 +7,7 @@
 #include <tuple>
 
 #include "ilu.hpp"
+#include "iluc.hpp"
 #include "order.hpp"
 
 namespace nb = nanobind;
@@ -92,6 +93,19 @@ template <class T, class I> static void bind_type(nb::module_ &m) {
           nb::arg("indptr"), nb::arg("indices"), nb::arg("data"), nb::arg("n"),
           nb::arg("nB"), nb::arg("drolb"), nb::arg("drolef"), nb::arg("drols"),
           nb::arg("lfilb"), nb::arg("lfilef"), nb::arg("lfils"), nb::arg("modified"));
+    m.def("iluc",
+          [](In1<I> Ap, In1<I> Aj, In1<T> Aa, idx_t n, double droptol, idx_t lfil) {
+              check_csr(n, n, Ap, Aj, Aa.shape(0));
+              std::unique_ptr<Factor<T>> F;
+              {
+                  nb::gil_scoped_release release;
+                  F = std::make_unique<Factor<T>>(
+                      iluc<T, I>(n, Ap.data(), Aj.data(), Aa.data(), droptol, lfil));
+              }
+              return factor_to_tuple(std::move(*F));
+          },
+          nb::arg("indptr"), nb::arg("indices"), nb::arg("data"), nb::arg("n"),
+          nb::arg("droptol"), nb::arg("lfil"));
     m.def("lu_solve",
           [](In1<I> Lp, In1<I> Lj, In1<T> La, In1<I> Up, In1<I> Uj, In1<T> Ua, In1<T> D,
              In1<T> b, idx_t m_, bool restrict_cols) {

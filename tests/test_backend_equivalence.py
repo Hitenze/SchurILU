@@ -3,8 +3,8 @@ The compiled kernels must reproduce the pure-Python reference factorizations.
 
 Each case factors the same matrix with both backends and compares the sparsity
 patterns exactly and the values to within a few rounding errors (they are
-bit-identical on IEEE hardware for real types; complex division may differ in
-the last bit between NumPy builds).
+bit-identical on IEEE hardware for real types; for complex types, division and
+NumPy's abs may differ from the C++ kernels in the last bit).
 """
 
 import numpy as np
@@ -12,7 +12,7 @@ import pytest
 from scipy import sparse
 
 import schurilu
-from schurilu import backend, ilu0, iluk, ilut
+from schurilu import backend, ilu0, iluk, ilut, iluc
 from schurilu.utils import fd3d
 
 pytestmark = pytest.mark.skipif(
@@ -139,9 +139,17 @@ def test_ilut_matches(name, droptol, lfil, modified):
         _same_result(*_both(ilut, A, droptol=droptol, lfil=lfil, nB=nB, modified=modified))
 
 
+@pytest.mark.parametrize("name", list(MATRICES))
+@pytest.mark.parametrize("droptol,lfil", [(0.0, None), (1e-3, None), (1e-1, None), (1e-2, 2), (1e-4, 0)])
+def test_iluc_matches(name, droptol, lfil):
+    A = MATRICES[name]()
+    _same_result(*_both(iluc, A, droptol=droptol, lfil=lfil))
+
+
 def test_real_factors_are_bit_identical():
     A = fd3d(10, 10, 1)
-    for func, kw in [(ilu0, {}), (iluk, {"lfil": 2}), (ilut, {"droptol": 1e-3, "lfil": 4})]:
+    for func, kw in [(ilu0, {}), (iluk, {"lfil": 2}), (ilut, {"droptol": 1e-3, "lfil": 4}),
+                     (iluc, {"droptol": 1e-3, "lfil": 4})]:
         ref, out = _both(func, A, **kw)
         np.testing.assert_array_equal(out.L.data, ref.L.data)
         np.testing.assert_array_equal(out.U.data, ref.U.data)
