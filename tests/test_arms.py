@@ -598,3 +598,14 @@ def test_armsc_rejects_overflowed_superlu(monkeypatch):
         M = arms(np.eye(2), variant="armsc", nlev=0)
     assert M.last_solver == "ilut"
     np.testing.assert_allclose(M.solve(np.ones(2)), np.ones(2))
+
+
+def test_arms_nonfinite_factors():
+    with np.errstate(over="ignore"), pytest.raises(RuntimeError, match="non-finite factors"):
+        arms(np.diag([1.0, 1e-310]), nlev=0, scale=False, last_ordering=False)
+
+
+def test_arms_nonfinite_solve():
+    M = arms(np.diag([1e-300, 1.0]), nlev=0, scale=False, last_ordering=False)
+    with np.errstate(over="ignore"), pytest.raises(ValueError, match="NaN or Inf"):
+        M.solve(np.array([1e10, 1.0]))

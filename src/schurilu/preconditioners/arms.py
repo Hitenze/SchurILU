@@ -442,6 +442,8 @@ class _TriFactors:
     """L (strict lower, unit diag), U (strict upper) and pivots of a block."""
 
     def __init__(self, L, piv, dinv, U):
+        if not all(np.isfinite(a).all() for a in (piv, dinv, L.data, U.data)):
+            raise RuntimeError("ARMS produced non-finite factors; check scaling and pivoting")
         self.L = L
         self.piv = piv
         self.dinv = dinv
@@ -607,13 +609,17 @@ class ARMSResult:
         ``b`` may be a vector of length n or an (n, k) array.
         """
         x = self._check_b(b)
-        if self.backend != "cpp" or x.dtype not in _backend._SUPPORTED or not self.n:
-            return self._apply(x)
-        op = self._native(x.dtype)
-        if x.ndim == 1:
-            return _backend._core.apply(op, x)
-        for col in x.T:
-            col[:] = _backend._core.apply(op, np.ascontiguousarray(col))
+        if self.backend == "cpp" and x.dtype in _backend._SUPPORTED and self.n:
+            op = self._native(x.dtype)
+            if x.ndim == 1:
+                x = _backend._core.apply(op, x)
+            else:
+                for col in x.T:
+                    col[:] = _backend._core.apply(op, np.ascontiguousarray(col))
+        else:
+            x = self._apply(x)
+        if not np.isfinite(x).all():
+            raise ValueError("ARMS preconditioner returned NaN or Inf")
         return x
 
     def _solve_reference(self, b):
