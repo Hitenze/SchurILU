@@ -1,9 +1,3 @@
-// Shared helpers for the schurilu C++ kernels.
-//
-// The arithmetic helpers below reproduce NumPy's scalar semantics exactly
-// (complex multiply, Smith-style complex division, hypot-based abs) so that
-// the compiled kernels give the same results as the pure-Python reference
-// implementation, bit for bit on IEEE hardware when FP contraction is off.
 #pragma once
 
 #include <algorithm>
@@ -11,6 +5,8 @@
 #include <complex>
 #include <cstdint>
 #include <limits>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace schurilu {

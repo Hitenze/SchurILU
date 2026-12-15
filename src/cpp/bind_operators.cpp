@@ -139,8 +139,8 @@ template <class T> Action<T> parse_action(nb::handle desc, idx_t n) {
     if (tag == "gemslr" || tag == "schur_error") {
         fields(t, 7);
         const idx_t k = nb::cast<idx_t>(t[1]);
+        if (k < 0 || (tag == "gemslr" && k > n)) throw nb::value_error("invalid interior size");
         const idx_t nc = tag == "gemslr" ? n - k : n;
-        if (k < 0 || nc < 0) throw nb::value_error("invalid interior size");
         auto E = csr<T>(t[3], nc, k);
         auto F = csr<T>(t[4], k, nc);
         auto B = parse_action<T>(t[2], k);

@@ -70,25 +70,10 @@ template <class T, class I> static void bind_type(nb::module_ &m) {
           [](In1<I> Lp, In1<I> Lj, In1<T> La, In1<I> Up, In1<I> Uj, In1<T> Ua, In1<T> D,
              In1<T> b, idx_t m_, bool restrict_cols) {
               const idx_t n = idx_t(b.shape(0));
-              if (m_ < 0 || m_ > n || Lp.shape(0) < size_t(m_ + 1) ||
-                  Up.shape(0) < size_t(m_ + 1) || D.shape(0) < size_t(m_))
+              if (m_ < 0 || m_ > n || D.shape(0) < size_t(m_))
                   throw nb::value_error("inconsistent factor sizes");
-              // Validate the index ranges used by the solve.
-              for (idx_t i = 0; i < m_; ++i) {
-                  if (Lp.data()[i + 1] < Lp.data()[i] || Up.data()[i + 1] < Up.data()[i])
-                      throw nb::value_error("indptr must be non-decreasing");
-              }
-              if (m_ > 0 && (size_t(Lp.data()[m_]) > Lj.shape(0) ||
-                             size_t(Lp.data()[m_]) > La.shape(0) ||
-                             size_t(Up.data()[m_]) > Uj.shape(0) ||
-                             size_t(Up.data()[m_]) > Ua.shape(0)))
-                  throw nb::value_error("indptr exceeds factor storage");
-              for (idx_t k = Lp.data()[0]; m_ > 0 && k < idx_t(Lp.data()[m_]); ++k)
-                  if (Lj.data()[k] < 0 || Lj.data()[k] >= n)
-                      throw nb::value_error("column index out of range");
-              for (idx_t k = Up.data()[0]; m_ > 0 && k < idx_t(Up.data()[m_]); ++k)
-                  if (Uj.data()[k] < 0 || Uj.data()[k] >= n)
-                      throw nb::value_error("column index out of range");
+              check_csr(n, m_, Lp, Lj, La.shape(0));
+              check_csr(n, m_, Up, Uj, Ua.shape(0));
               std::vector<T> x(n);
               {
                   nb::gil_scoped_release release;
@@ -165,8 +150,6 @@ template <class I> static void bind_index(nb::module_ &m) {
     bind_type<std::complex<double>, I>(m);
     bind_type<std::complex<float>, I>(m);
 }
-
-void bind_arms(nb::module_ &m);
 
 NB_MODULE(_core, m) {
     m.doc() = "Compiled kernels for schurilu";

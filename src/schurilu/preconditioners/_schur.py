@@ -48,11 +48,13 @@ class TwoLevel:
         rhs = b.astype(dtype, copy=False)
         if self.p is not None:
             rhs = rhs[self.p]
-        z = f._forward_solve_block(rhs[:k], k)
+        z = rhs[:k].copy()
+        f._forward(z)
         y = vector(self._apply(rhs[k:] - f.E @ z), self.n - k, "Schur solver output")
         if not np.isfinite(y).all():
             raise ValueError("Schur solver returned NaN or Inf")
-        x = np.concatenate((f._backward_solve_block(z - f.F @ y, k), y))
+        x = np.concatenate((z - f.F @ y, y))
+        f._backward(x)
         if self.q is None:
             return x
         out = np.empty_like(x)

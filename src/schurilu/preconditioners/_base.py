@@ -12,7 +12,7 @@ from scipy.sparse import csr_matrix, diags
 from scipy.sparse.linalg import LinearOperator
 
 from schurilu import backend as _backend
-from schurilu._operators import csr
+from schurilu._operators import csr, vector
 
 
 def _magnitudes(entries):
@@ -236,21 +236,15 @@ class ILUResult:
         ValueError
             If b does not hold exactly one vector of length n.
         """
-        b_arr = np.asarray(b)
-        if b_arr.shape not in ((self.n,), (self.n, 1)):
-            raise ValueError(
-                f"b must have shape ({self.n},) or ({self.n}, 1), got {b_arr.shape}"
-            )
-        b_arr = b_arr.reshape(-1)
-        b_arr = b_arr.astype(np.result_type(self.dtype, b_arr.dtype), copy=False)
+        b = vector(b, self.n)
+        dtype = np.result_type(self.dtype, b.dtype)
+        if self.backend == "cpp" and dtype in _backend._SUPPORTED:
+            return self._solve_compiled(np.ascontiguousarray(b, dtype=dtype))
 
-        if self.backend == "cpp" and b_arr.dtype in _backend._SUPPORTED:
-            return self._solve_compiled(b_arr)
-
-        if self.nB == self.n:
-            return self._solve_full(b_arr)
-        else:
-            return self._solve_partial(b_arr)
+        x = b.astype(dtype, copy=True)
+        self._forward(x)
+        self._backward(x)
+        return x
 
     def with_schur_solver(self, solver, *, p=None, q=None):
         """Complete a partial factorization with an inverse action on S.
@@ -285,100 +279,25 @@ class ILUResult:
         """Triangular solves with the compiled kernels."""
         Lp, Lj, La, Up, Uj, Ua, D = self._compiled_factors(b.dtype)
         return _backend._core.lu_solve(
-            Lp, Lj, La, Up, Uj, Ua, D, np.ascontiguousarray(b),
+            Lp, Lj, La, Up, Uj, Ua, D, b,
             self.nB, self.nB != self.n,
         )
 
-    def _solve_full(self, b: npt.NDArray[Any]) -> npt.NDArray[Any]:
-        """Solve with full factorization."""
-        return self._backward_solve(self._forward_solve(b))
+    def _forward(self, x):
+        """Solve with the unit lower factor of the leading block in place."""
+        ptr, col, data = self.L.indptr, self.L.indices, self.L.data
+        for i in range(self.nB):
+            for j in range(ptr[i], ptr[i + 1]):
+                x[i] -= data[j] * x[col[j]]
 
-    def _solve_partial(self, b: npt.NDArray[Any]) -> npt.NDArray[Any]:
-        """Solve with partial factorization (B block only)."""
-        n = self.n
-        nB = self.nB
-        x = np.empty(n, dtype=b.dtype)
-
-        b_B = b[:nB]
-        z = self._forward_solve_block(b_B, nB)
-        x[:nB] = self._backward_solve_block(z, nB)
-        x[nB:] = b[nB:]
-
-        return x
-
-    def _forward_solve(self, b: npt.NDArray[Any]) -> npt.NDArray[Any]:
-        """Solve with the implicit unit diagonal of L."""
-        n = self.n
-        y = b.copy()
-
-        L_indptr = self.L.indptr
-        L_indices = self.L.indices
-        L_data = self.L.data
-
-        for i in range(n):
-            start = L_indptr[i]
-            end = L_indptr[i + 1]
-            for k in range(start, end):
-                j = L_indices[k]
-                y[i] -= L_data[k] * y[j]
-
-        return y
-
-    def _backward_solve(self, z: npt.NDArray[Any]) -> npt.NDArray[Any]:
-        """Solve with U using the reciprocal pivots in D."""
-        n = self.n
-        x = z.copy()
-
-        U_indptr = self.U.indptr
-        U_indices = self.U.indices
-        U_data = self.U.data
-
-        for i in range(n - 1, -1, -1):
-            start = U_indptr[i]
-            end = U_indptr[i + 1]
-            for k in range(start, end):
-                j = U_indices[k]
-                x[i] -= U_data[k] * x[j]
+    def _backward(self, x):
+        """Exclude the transformed coupling from the upper solve."""
+        ptr, col, data = self.U.indptr, self.U.indices, self.U.data
+        for i in range(self.nB - 1, -1, -1):
+            for j in range(ptr[i], ptr[i + 1]):
+                if col[j] < self.nB:
+                    x[i] -= data[j] * x[col[j]]
             x[i] *= self.D[i]
-
-        return x
-
-    def _forward_solve_block(self, b: npt.NDArray[Any], nB: int) -> npt.NDArray[Any]:
-        """Forward solve for B block only."""
-        y = b.copy()
-
-        L_indptr = self.L.indptr
-        L_indices = self.L.indices
-        L_data = self.L.data
-
-        for i in range(nB):
-            start = L_indptr[i]
-            end = L_indptr[i + 1]
-            for k in range(start, end):
-                j = L_indices[k]
-                if j < nB:
-                    y[i] -= L_data[k] * y[j]
-
-        return y
-
-    def _backward_solve_block(self, z: npt.NDArray[Any], nB: int) -> npt.NDArray[Any]:
-        """Backward solve for B block only, including diagonal from D."""
-        x = z.copy()
-
-        U_indptr = self.U.indptr
-        U_indices = self.U.indices
-        U_data = self.U.data
-
-        for i in range(nB - 1, -1, -1):
-            start = U_indptr[i]
-            end = U_indptr[i + 1]
-            for k in range(start, end):
-                j = U_indices[k]
-                if j < nB:
-                    x[i] -= U_data[k] * x[j]
-            x[i] *= self.D[i]
-
-        return x
 
     def __call__(self, b: npt.ArrayLike) -> npt.NDArray[Any]:
         """Apply the preconditioner to a single right-hand side."""
