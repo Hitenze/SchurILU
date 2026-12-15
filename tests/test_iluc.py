@@ -428,3 +428,17 @@ def test_iluc_bitwise_equivalence(drop, dtype):
     for a, b in zip(*both):
         assert a.dtype == b.dtype and a.shape == b.shape
         assert a.tobytes() == b.tobytes()
+
+
+@pytest.mark.parametrize("be", BACKENDS)
+@pytest.mark.parametrize("transpose", [False, True])
+def test_crout_accumulation_order(be, transpose):
+    A = np.eye(4)
+    A[:3, 3] = [.75, 2. ** -54, 1.]
+    A[2, :2] = 1.
+    if transpose:
+        A = A.T
+    for drop, expected in [("itsol", .25), ("matlab", .25 - 2. ** -54)]:
+        M = iluc(A, droptol=0, drop=drop, backend=be)
+        value = M.L[3, 2] if transpose else M.U[2, 3]
+        assert value == expected

@@ -288,10 +288,22 @@ def _factor(A: csr_matrix, tol: float, lfil: int, drop: int, dtype) -> ILUResult
     U_val: List[List[Any]] = [[] for _ in range(n)]
     L_idx: List[List[int]] = [[] for _ in range(n)]
     L_val: List[List[Any]] = [[] for _ in range(n)]
-    # Transposed access to the finished factors:
-    #   l_row[k] = [(j, L(k, j)) for j < k],  u_col[k] = [(j, U(j, k)) for j < k]
-    l_row: List[List[Tuple[int, Any]]] = [[] for _ in range(n)]
-    u_col: List[List[Tuple[int, Any]]] = [[] for _ in range(n)]
+    # Each active column or row is queued at its next unprocessed entry.
+    l_row: List[List[Tuple[int, int]]] = [[] for _ in range(n)]
+    u_col: List[List[Tuple[int, int]]] = [[] for _ in range(n)]
+
+    def contributions(k, waiting, indices, values):
+        active = waiting[k]
+        if strict:
+            active.reverse()  # ITSOL traverses each linked list head first.
+        else:
+            active.sort()
+        for j, pos in active:
+            if pos + 1 < len(indices[j]):
+                waiting[indices[j][pos + 1]].append((j, pos + 1))
+            yield j, values[j][pos]
+        active.clear()
+
     inv_piv = [0.0] * n
 
     estimator = _InverseNormEstimator(n, drop) if drop >= _DROP_INVNORM else None
@@ -302,7 +314,7 @@ def _factor(A: csr_matrix, tol: float, lfil: int, drop: int, dtype) -> ILUResult
         row = slice(A.indptr[k], A.indptr[k + 1])
         cols, vals = A.indices[row], A.data[row]
         wu = {int(j): v for j, v in zip(cols, vals) if j > k}
-        for j, lkj in l_row[k]:
+        for j, lkj in contributions(k, l_row, L_idx, L_val):
             idx, val = U_idx[j], U_val[j]
             for p in range(bisect_right(idx, k), len(idx)):
                 c = idx[p]
@@ -315,7 +327,7 @@ def _factor(A: csr_matrix, tol: float, lfil: int, drop: int, dtype) -> ILUResult
         col = slice(C.indptr[k], C.indptr[k + 1])
         rows, entries = C.indices[col], C.data[col]
         wl = {int(i): v for i, v in zip(rows, entries) if i > k}
-        for j, ujk in u_col[k]:
+        for j, ujk in contributions(k, u_col, U_idx, U_val):
             idx, val = L_idx[j], L_val[j]
             for p in range(bisect_right(idx, k), len(idx)):
                 r = idx[p]
@@ -362,10 +374,10 @@ def _factor(A: csr_matrix, tol: float, lfil: int, drop: int, dtype) -> ILUResult
         l_vals = [wl[r] * inv for r in l_keep]
         U_idx[k], U_val[k] = u_keep, u_vals
         L_idx[k], L_val[k] = l_keep, l_vals
-        for c, v in zip(u_keep, u_vals):
-            u_col[c].append((k, v))
-        for r, v in zip(l_keep, l_vals):
-            l_row[r].append((k, v))
+        if u_keep:
+            u_col[u_keep[0]].append((k, 0))
+        if l_keep:
+            l_row[l_keep[0]].append((k, 0))
 
         # Only retained entries contribute to the update u_mm -= l_mk u_km.
         if len(l_keep) < len(u_keep):

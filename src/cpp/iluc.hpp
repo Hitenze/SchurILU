@@ -85,7 +85,7 @@ Factor<T> iluc(idx_t n, const I *Ap, const I *Aj, const T *Aa, double droptol,
     std::vector<std::vector<idx_t>> Uwait(n), Lwait(n);
     std::vector<T> wu(n, T(0)), wl(n, T(0));
     std::vector<char> mu(n, 0), ml(n, 0);
-    std::vector<idx_t> upat, lpat, lrow, ucol;
+    std::vector<idx_t> upat, lpat;
     upat.reserve(n);
     lpat.reserve(n);
     std::vector<KeepEntry<T>> ukeep, lkeep;
@@ -112,8 +112,13 @@ Factor<T> iluc(idx_t n, const I *Ap, const I *Aj, const T *Aa, double droptol,
             }
         }
 
-        lrow = Lwait[k];
-        std::sort(lrow.begin(), lrow.end());
+        // ITSOL traverses the active lists in reverse insertion order.
+        auto active = [drop](std::vector<idx_t> entries) {
+            if (drop < 0) std::sort(entries.begin(), entries.end());
+            else std::reverse(entries.begin(), entries.end());
+            return entries;
+        };
+        auto lrow = active(std::move(Lwait[k]));
         for (idx_t i : lrow) {
             const T lki = Lt.val[Lt.ptr[i] + Lnext[i]];
             for (idx_t q = Unext[i]; q < U.ptr[i + 1] - U.ptr[i]; ++q) {
@@ -130,8 +135,7 @@ Factor<T> iluc(idx_t n, const I *Ap, const I *Aj, const T *Aa, double droptol,
             }
         }
 
-        ucol = Uwait[k];
-        std::sort(ucol.begin(), ucol.end());
+        auto ucol = active(std::move(Uwait[k]));
         for (idx_t i : ucol) {
             const T uik = U.val[U.ptr[i] + Unext[i]];
             const idx_t len = Lt.ptr[i + 1] - Lt.ptr[i];
@@ -225,8 +229,6 @@ Factor<T> iluc(idx_t n, const I *Ap, const I *Aj, const T *Aa, double droptol,
             if (++Unext[i] < U.ptr[i + 1] - U.ptr[i])
                 Uwait[U.idx[U.ptr[i] + Unext[i]]].push_back(i);
         }
-        std::vector<idx_t>().swap(Lwait[k]);
-        std::vector<idx_t>().swap(Uwait[k]);
         if (Lt.ptr[k + 1] > Lt.ptr[k]) Lwait[Lt.idx[Lt.ptr[k]]].push_back(k);
         if (U.ptr[k + 1] > U.ptr[k]) Uwait[U.idx[U.ptr[k]]].push_back(k);
     }
