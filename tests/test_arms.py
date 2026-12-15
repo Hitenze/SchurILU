@@ -85,3 +85,29 @@ def test_arms_input_checks():
         arms(fd3d(4, 4), last="dense")
     with pytest.raises(ValueError):
         arms(sparse.csr_matrix(np.ones((2, 3))))
+
+
+def test_arms_superlu_failure_falls_back(monkeypatch):
+    import sys
+
+    slu = sys.modules["schurilu.preconditioners.superlu"]
+    real = slu.superlu
+    A = fd3d(6, 6)
+
+    def fail_incomplete(S, droptol=1e-4, **kw):
+        if droptol:
+            raise RuntimeError("Factor is exactly singular")
+        return real(S, droptol=droptol, **kw)
+
+    monkeypatch.setattr(slu, "superlu", fail_incomplete)
+    with pytest.warns(RuntimeWarning, match="complete LU"):
+        M = arms(A)
+    assert np.allclose(A @ M.solve(np.ones(36)), 1)
+
+    def fail_all(S, **kw):
+        raise RuntimeError("Factor is exactly singular")
+
+    monkeypatch.setattr(slu, "superlu", fail_all)
+    with pytest.warns(RuntimeWarning, match="using ILUT"):
+        M = arms(A)
+    assert np.isfinite(M.solve(np.ones(36))).all()

@@ -10,6 +10,7 @@ last Schur complement is factored with ILUT.
 
 from __future__ import annotations
 
+import warnings
 from typing import Any, List, Optional, Sequence, Union
 
 import numpy as np
@@ -147,9 +148,21 @@ def arms(
         levels.append(lv)
         S = r.S.tocsr()
         S.sum_duplicates()
+    factor = None
     if last == "superlu":
         from schurilu.preconditioners.superlu import superlu
-        factor = superlu(S, droptol=droptol_last or None)
-    else:
+        for dt in dict.fromkeys([droptol_last or None, None]):
+            try:
+                factor = superlu(S, droptol=dt)
+                break
+            except RuntimeError as e:
+                err = e
+        if factor is None:
+            warnings.warn(f"SuperLU failed on the last level ({err}); using ILUT there",
+                          RuntimeWarning, stacklevel=2)
+        elif dt != (droptol_last or None):
+            warnings.warn("incomplete SuperLU failed on the last level; using a complete LU there",
+                          RuntimeWarning, stacklevel=2)
+    if factor is None:
         factor = ilut(S, droptol=droptol_last, lfil=lfil_last, drop_fill=drop_fill)
     return ARMSResult(levels, factor, n, dtype)
