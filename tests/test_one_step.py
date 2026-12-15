@@ -1,12 +1,13 @@
 """Exact settings (full fill, no dropping, full rank) must give one-step convergence."""
 
 import os
+from inspect import signature
 
 import numpy as np
 import pytest
 from scipy import sparse
 
-from schurilu import GeMSLR, backend, fgmres, fgmrez, ilu0, iluc, iluk, ilut, ilutp, superlu
+from schurilu import GeMSLR, arms, backend, fgmres, fgmrez, ilu0, iluc, iluk, ilut, ilutp, superlu
 from schurilu.utils import fd3d, rlap2d
 
 BACKENDS = ["python"] + (["cpp"] if backend.compiled_available() else [])
@@ -39,16 +40,21 @@ EXACT = {
 }
 
 
-def _iterations(A, M, require=True):
-    count = [0]
+def _iterations(A, M, *, check_backward=False):
+    history = []
     b = np.ones(A.shape[0], dtype=np.result_type(A.dtype, np.float64))
     solver = fgmrez if np.iscomplexobj(A) else fgmres
-    x, info = solver(A, b, M=M, tol=1e-10, maxiter=20, callback=lambda r: count.__setitem__(0, count[0] + 1))
-    if not require:
-        return count[0]
-    assert info == 0
-    assert np.linalg.norm(b - A @ x) <= 1e-9 * np.linalg.norm(b)
-    return count[0]
+    x, info = solver(A, b, M=M, tol=1e-10, maxiter=20, callback=history.append)
+    r = b - A @ x
+    rho = np.linalg.norm(r) / np.linalg.norm(b)
+    assert (info == 0) == (rho <= 1e-10)
+    if check_backward:
+        scale = np.max(abs(A).sum(axis=1)) * np.linalg.norm(x, np.inf) + 1
+        assert np.linalg.norm(r, np.inf) / scale < 1e-12
+        assert info == 0 or info == len(history) == 20
+    else:
+        assert info == 0
+    return len(history)
 
 
 @pytest.mark.parametrize("backend_name", BACKENDS)
@@ -101,8 +107,20 @@ def test_gemslr_nonsymmetric_dense_couplings_one_step(backend_name, ilu_type, co
         assert _iterations(A, M) == 1
 
 
-# Ill-conditioned ones (saylr4, fs_760_3) stall even with a complete LU,
-# so the exact ILU must do as well as SuperLU without dropping.
+@pytest.mark.parametrize("backend_name", BACKENDS)
+@pytest.mark.parametrize("variant", ["itsol", "armsc"])
+@pytest.mark.parametrize("matrix", ["lap2d", "helmholtz", "rlap2d"])
+def test_multilevel_arms_full_fill(backend_name, variant, matrix):
+    A = MATRICES[matrix]()
+    n = A.shape[0]
+    opts = (dict(tol_dd=.95, bsize=4) if variant == "itsol" else
+            dict(tol_ind=.95, last="ilut", droptol_last=0, lfil_last=n))
+    with backend.use_backend(backend_name):
+        M = arms(A, variant=variant, lfil=n, droptol=0, **opts)
+        assert M.levels
+        assert _iterations(A, M) == 1
+
+
 _SMALL = ["nos3", "saylr4", "orsirr_1", "sherman3", "fs_760_3", "young1c", "qc324"]
 
 
@@ -113,7 +131,12 @@ def test_suitesparse_exact_one_step(backend_name, name):
     if not os.path.exists(path):
         pytest.skip("matrix not available")
     from scipy.io import mmread
-    A = sparse.csr_matrix(mmread(path))
+    options = {"spmatrix": False} if "spmatrix" in signature(mmread).parameters else {}
+    A = sparse.csr_matrix(mmread(path, **options))
+    # A complete LU can reach roundoff before the requested tolerance.
+    sensitive = name in ("saylr4", "fs_760_3")
     with backend.use_backend(backend_name):
-        reference = _iterations(A, superlu(A, droptol=None), require=False)
-        assert _iterations(A, iluc(A, droptol=0.0, drop="matlab", lfil=None), require=False) <= max(reference, 1)
+        for factor in (EXACT["superlu"], EXACT["iluc"]):
+            steps = _iterations(A, factor(A), check_backward=sensitive)
+            if not sensitive:
+                assert steps == 1
