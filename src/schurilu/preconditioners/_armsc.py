@@ -7,11 +7,14 @@ import warnings
 import numpy as np
 from scipy.sparse import csr_matrix
 
+from schurilu._operators import csr, native
+from schurilu.preconditioners._arms_superlu import ExportedLU
 from schurilu.preconditioners._base import ILUResult
 from schurilu.preconditioners._params import check_int, check_real
 from schurilu.preconditioners.arms import ARMSResult
 from schurilu.preconditioners.ilut import ilut
 from schurilu.reordering.ddpq import ddpq
+from schurilu.reordering.ordering import permute
 from schurilu.utils import ensure_csr
 
 
@@ -35,7 +38,16 @@ class _Level:
 
 
 class _ArmsCResult(ARMSResult):
-    def _apply(self, x, ref):
+    def _native(self, dtype):
+        op = native(self.last, self.n - sum(lv.nB for lv in self.levels), dtype)
+        for lv in reversed(self.levels):
+            lu = ("ilu", lv.nB, csr(lv.lower.L, dtype), csr(lv.upper.U, dtype),
+                  np.ascontiguousarray(lv.upper.D, dtype=dtype))
+            block = ("armsc", lv.nB, lu, csr(lv.E, dtype), csr(lv.F, dtype), op)
+            op = ("permute", lv.p, lv.q, block)
+        return op
+
+    def _apply(self, x):
         # ILUResult solves one vector at a time. _check_b gave us a copy.
         if x.ndim == 1:
             return self._solve(x, 0)
@@ -71,12 +83,12 @@ def _last_level(S, last, droptol, lfil, drop_fill):
         for dt in [droptol, None] if droptol else [None]:
             try:
                 result = factor(S, droptol=dt)
-                # The complex worker checks the exported factors on import.
                 if not np.iscomplexobj(S.data):
-                    L, U = result.lu.L, result.lu.U
-                    if (not np.isfinite(L.data).all() or not np.isfinite(U.data).all()
-                            or np.any(U.diagonal() == 0)):
-                        raise RuntimeError("SuperLU produced a zero pivot or non-finite factors")
+                    lu = result.lu
+                    if not np.isfinite(lu.U.data).all():
+                        raise RuntimeError("SuperLU produced non-finite factors")
+                    result = ExportedLU(lu.L, lu.U, result.perm[np.argsort(lu.perm_r)],
+                                        result.perm[np.argsort(lu.perm_c)])
             except RuntimeError as exc:
                 errors.append(str(exc))
                 continue
@@ -152,7 +164,7 @@ def _armsc(
         p, q, nB = ddpq(S, tol=tol_ind, scan=pq_scan)
         if nB >= m or nB == 0 or nB < min_block:
             break
-        A1 = S[p][:, q].tocsr()
+        A1 = permute(S, p, q)
         r = ilut(A1, droptol=droptol, lfil=lfil, nB=nB, drop_fill=drop_fill)
         lv = _Level()
         lv.p, lv.q, lv.nB = p, q, nB

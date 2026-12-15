@@ -8,35 +8,46 @@ namespace schurilu {
 
 template <class T> struct PivotedLU {
     CsrBuilder<T> L, U;
-    std::vector<T> D;
+    std::vector<T> D, pivots;
     std::vector<idx_t> perm;
     idx_t swaps = 0, zeros = 0;
 
-    explicit PivotedLU(idx_t n) : L(n), U(n), D(n), perm(n) {
+    explicit PivotedLU(idx_t n, bool save_pivots = false)
+        : L(n), U(n), D(n), pivots(save_pivots ? n : 0), perm(n) {
         std::iota(perm.begin(), perm.end(), 0);
     }
 };
 
-template <class T, class I>
-PivotedLU<T> ilutp(idx_t n, const I *p, const I *a, const T *v,
-                   double tol_l, double tol_u, idx_t max_l, idx_t max_u,
-                   double permtol, idx_t band) {
-    using R = real_t<T>;
-    struct Entry {
-        idx_t col;
-        T value;
-        R magnitude;
-    };
-    auto by_col = [](const Entry &x, const Entry &y) { return x.col < y.col; };
-    auto by_size = [](const Entry &x, const Entry &y) {
-        if (std::isnan(x.magnitude) != std::isnan(y.magnitude))
-            return std::isnan(y.magnitude);
+template <class T> struct RowEntry {
+    idx_t col;
+    T value;
+    real_t<T> magnitude;
+
+    static bool by_col(const RowEntry &x, const RowEntry &y) { return x.col < y.col; }
+    static bool by_size(const RowEntry &x, const RowEntry &y) {
+        if (std::isnan(x.magnitude) != std::isnan(y.magnitude)) return std::isnan(y.magnitude);
         if (x.magnitude > y.magnitude) return true;
         if (x.magnitude < y.magnitude) return false;
         return x.col < y.col;
-    };
+    }
+};
 
-    PivotedLU<T> f(n);
+template <class T>
+void keep_largest(std::vector<RowEntry<T>> &row, idx_t limit) {
+    if (idx_t(row.size()) > limit) {
+        std::nth_element(row.begin(), row.begin() + limit, row.end(), RowEntry<T>::by_size);
+        row.resize(limit);
+    }
+    std::sort(row.begin(), row.end(), RowEntry<T>::by_col);
+}
+
+template <class T, class I>
+PivotedLU<T> ilutp(idx_t n, const I *p, const I *a, const T *v,
+                   double tol_l, double tol_u, idx_t max_l, idx_t max_u,
+                   double permtol, idx_t band, const double *arms_means = nullptr) {
+    using R = real_t<T>;
+    using Entry = RowEntry<T>;
+    PivotedLU<T> f(n, arms_means != nullptr);
     auto &L = f.L;
     auto &U = f.U;
     auto pos = f.perm;
@@ -59,9 +70,10 @@ PivotedLU<T> ilutp(idx_t n, const I *p, const I *a, const T *v,
             idx_t j = pos[a[k]];
             touch(j);
             w[j] = v[k];
-            mean += absval(v[k]);
+            if (!arms_means) mean += absval(v[k]);
         }
-        if (p[i + 1] > p[i]) mean /= double(p[i + 1] - p[i]);
+        if (arms_means) mean = arms_means[i];
+        else if (p[i + 1] > p[i]) mean /= double(p[i + 1] - p[i]);
 
         row.clear();
         while (!lower.empty()) {
@@ -77,21 +89,18 @@ PivotedLU<T> ilutp(idx_t n, const I *p, const I *a, const T *v,
             }
             row.push_back({j, mult, mag});
         }
-        if (idx_t(row.size()) > max_l) {
-            std::nth_element(row.begin(), row.begin() + max_l, row.end(), by_size);
-            row.resize(max_l);
-            std::sort(row.begin(), row.end(), by_col);
-        }
+        if (idx_t(row.size()) > max_l) keep_largest(row, max_l);
         for (const auto &e : row) L.push(e.col, e.value);
         L.ptr[i + 1] = idx_t(L.idx.size());
 
         row.clear();
+        double threshold = arms_means && !permtol ? R(tol_u) * absval(w[i]) : tol_u * mean;
         for (idx_t j : upper) {
             R mag = absval(w[j]);
-            if (mag > tol_u * mean) row.push_back({j, w[j], mag});
+            if (mag > threshold) row.push_back({j, w[j], mag});
         }
         idx_t keep = std::min(max_u, idx_t(row.size()));
-        std::partial_sort(row.begin(), row.begin() + keep, row.end(), by_size);
+        std::partial_sort(row.begin(), row.begin() + keep, row.end(), Entry::by_size);
         row.resize(keep);
         T d = w[i];
         if (permtol > 0 && band > 0) {
@@ -112,6 +121,7 @@ PivotedLU<T> ilutp(idx_t n, const I *p, const I *a, const T *v,
             if (d == T(0)) d = T(1);
             ++f.zeros;
         }
+        if (arms_means) f.pivots[i] = d;
         f.D[i] = div(T(1), d);
         // U uses original column numbers until the last pivot is known.
         for (const auto &e : row) U.push(f.perm[e.col], e.value);
@@ -121,7 +131,7 @@ PivotedLU<T> ilutp(idx_t n, const I *p, const I *a, const T *v,
         row.clear();
         for (idx_t k = U.ptr[i]; k < U.ptr[i + 1]; ++k)
             row.push_back({pos[U.idx[k]], U.val[k], R(0)});
-        std::sort(row.begin(), row.end(), by_col);
+        std::sort(row.begin(), row.end(), Entry::by_col);
         idx_t k = U.ptr[i];
         for (const auto &e : row) {
             U.idx[k] = e.col;

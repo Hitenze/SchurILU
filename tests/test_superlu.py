@@ -21,7 +21,7 @@ def convdiff(m, beta=30.0):
     return (sp.kron(I, T) + sp.kron(T, I)).tocsr()
 
 
-ORDERINGS = ["natural", "rcm"] + (["amd", "nd"] if backend.compiled_available() else [])
+ORDERINGS = ["natural", "rcm", "amd", "nd"]
 
 
 @pytest.mark.parametrize("ordering", ORDERINGS)
@@ -72,8 +72,8 @@ def test_given_perm_and_errors():
         M.solve(np.ones(3))
 
 
-def test_falls_back_to_rcm_without_extension(monkeypatch):
+def test_uses_python_nd_without_extension(monkeypatch):
     monkeypatch.setattr(backend, "_core", None)
     A = lap2d(8)
     M = schurilu.superlu(A, droptol=None, ordering="nd")
-    assert np.array_equal(M.perm, schurilu.rcm(A))
+    assert np.array_equal(M.perm, schurilu.nested_dissection(A))

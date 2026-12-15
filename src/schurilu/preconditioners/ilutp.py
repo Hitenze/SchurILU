@@ -22,7 +22,7 @@ from scipy.sparse import csr_matrix, spmatrix
 
 from schurilu import backend as _backend
 from schurilu._operators import csr
-from schurilu.preconditioners._base import ILUResult, _magnitudes
+from schurilu.preconditioners._base import ILUResult, _magnitudes, _subtract_scaled
 from schurilu.utils._helpers import ensure_csr, get_dtype
 
 
@@ -279,12 +279,7 @@ def _factor(n, indptr, indices, data, tnorm, w, mark, col, pos, dinv,
                             heapq.heappush(heap, c)
                         else:
                             upper.append(c)
-                row = U_vals[j]
-                if dtype.kind == "c":
-                    w.real[q] -= fact.real * row.real - fact.imag * row.imag
-                    w.imag[q] -= fact.real * row.imag + fact.imag * row.real
-                else:
-                    w[q] -= fact * row
+                _subtract_scaled(w, q, fact, U_vals[j])
             lc.append(j)
             lv.append(fact)
 

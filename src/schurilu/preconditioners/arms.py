@@ -21,11 +21,12 @@ from typing import Any, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import numpy.typing as npt
-from scipy import sparse
 from scipy.sparse import csr_matrix, spmatrix
-from scipy.sparse.linalg import LinearOperator, spsolve_triangular
+from scipy.sparse.linalg import LinearOperator
 
-from schurilu.preconditioners._base import _magnitudes
+from schurilu import backend as _backend
+from schurilu._operators import csr
+from schurilu.preconditioners._base import _magnitudes, _subtract_scaled
 from schurilu.preconditioners._params import check_int, check_real
 from schurilu.reordering.ddpq import ddpq
 from schurilu.utils._helpers import ensure_csr, get_dtype
@@ -211,7 +212,7 @@ def _pilu(B, F, E, C, droptol, lfil, dtype):
                                 heapq.heappush(heap, c)
                             else:
                                 upper.append(c)
-                    w[uc] -= fact * uv
+                    _subtract_scaled(w, uc, fact, uv)
                 gc, gv = W_c[j], W_v[j]
                 if gc.size:
                     new = gc[~mark2[gc]]
@@ -219,7 +220,7 @@ def _pilu(B, F, E, C, droptol, lfil, dtype):
                         mark2[new] = True
                         w2[new] = 0
                         touched2.extend(new.tolist())
-                    w2[gc] -= fact * gv
+                    _subtract_scaled(w2, gc, fact, gv)
                 lc.append(j)
                 lv.append(fact)
         # L row
@@ -286,7 +287,7 @@ def _pilu(B, F, E, C, droptol, lfil, dtype):
                         w[new] = 0
                         for c in new.tolist():
                             heapq.heappush(heap, c)
-                    w[uc] -= fact * uv
+                    _subtract_scaled(w, uc, fact, uv)
                 gc.append(j)
                 gv.append(fact)
         gcols = np.asarray(gc, dtype=np.int64)
@@ -305,7 +306,7 @@ def _pilu(B, F, E, C, droptol, lfil, dtype):
                     mark2[new] = True
                     w2[new] = 0
                     touched2.extend(new.tolist())
-                w2[wc] -= fact * wv
+                _subtract_scaled(w2, wc, fact, wv)
         scols = np.sort(np.asarray(touched2, dtype=np.int64))
         svals = w2[scols].copy()
         if touched2:
@@ -390,7 +391,7 @@ def _ilut_last(S, drop5, drop6, fil5, fil6, pivot, permtol, dtype):
                                 heapq.heappush(heap, c)
                             else:
                                 upper.append(c)
-                    w[uc] -= fact * U_v[j]
+                    _subtract_scaled(w, uc, fact, U_v[j])
                 lc.append(j)
                 lv.append(fact)
         lcols, lvals = _keep_largest(np.asarray(lc, dtype=np.int64), np.asarray(lv, dtype=dtype), fil5)
@@ -445,27 +446,13 @@ class _TriFactors:
         self.piv = piv
         self.dinv = dinv
         self.U = U
-        n = L.shape[0]
-        self.n = n
-        if n:
-            eye = sparse.identity(n, dtype=L.dtype, format="csr")
-            self._Lfull = (L + eye).tocsr()
-            self._Lfull.sort_indices()
-            self._Ufull = (U + sparse.diags(piv, format="csr")).tocsr()
-            self._Ufull.sort_indices()
+        self.n = L.shape[0]
+
+    def _native(self, dtype):
+        return ("ilu", self.n, csr(self.L, dtype), csr(self.U, dtype),
+                np.ascontiguousarray(self.dinv, dtype=dtype))
 
     def lsolve(self, b):
-        if self.n == 0:
-            return b.copy()
-        return spsolve_triangular(self._Lfull, b, lower=True, unit_diagonal=True)
-
-    def usolve(self, b):
-        if self.n == 0:
-            return b.copy()
-        return spsolve_triangular(self._Ufull, b, lower=False)
-
-    # Keep the operation order of ITSOL Lsol and Usol for reference comparisons.
-    def lsolve_ref(self, b):
         x = np.array(b, copy=True)
         ip, ix, dv = self.L.indptr, self.L.indices, self.L.data
         for i in range(self.n):
@@ -473,7 +460,7 @@ class _TriFactors:
                 x[i] = x[i] - dv[k] * x[ix[k]]
         return x
 
-    def usolve_ref(self, b):
+    def usolve(self, b):
         x = np.array(b, copy=True)
         ip, ix, dv = self.U.indptr, self.U.indices, self.U.data
         for i in range(self.n - 1, -1, -1):
@@ -595,6 +582,7 @@ class ARMSResult:
         self.params = params
         self.variant = params["variant"]
         self.last_solver = last_solver
+        self.backend = "cpp" if _backend._use_compiled(dtype) else "python"
 
     @property
     def nlev(self) -> int:
@@ -619,19 +607,35 @@ class ARMSResult:
         ``b`` may be a vector of length n or an (n, k) array.
         """
         x = self._check_b(b)
-        return self._apply(x, ref=False)
+        if self.backend != "cpp" or x.dtype not in _backend._SUPPORTED or not self.n:
+            return self._apply(x)
+        op = self._native(x.dtype)
+        if x.ndim == 1:
+            return _backend._core.apply(op, x)
+        for col in x.T:
+            col[:] = _backend._core.apply(op, np.ascontiguousarray(col))
+        return x
 
     def _solve_reference(self, b):
-        """Same as :meth:`solve` but with the triangular solves done row by
-        row in exactly the order of ITSOL's ``Lsol``/``Usol``.  Used by the
-        tests to compare with the C reference to the last bit."""
-        x = self._check_b(b)
-        return self._apply(x, ref=True)
+        """Apply the stored factors with the Python reference implementation."""
+        return self._apply(self._check_b(b))
 
-    def _lu(self, fac, ref):
-        return (fac.lsolve_ref, fac.usolve_ref) if ref else (fac.lsolve, fac.usolve)
+    def _native(self, dtype):
+        def scaled(level, op):
+            if level.p is None and level.D1 is None:
+                return op
+            return ("scaled_order", level.p, level.q, level.D1, level.D2, op)
 
-    def _apply(self, x, ref):
+        op = self.last._fac._native(dtype)
+        if self.last.colperm is not None:
+            op = ("permute", None, self.last.colperm, op)
+        op = scaled(self.last, op)
+        for level in reversed(self.levels):
+            op = scaled(level, ("arms", level.nB, level._fac._native(dtype),
+                                csr(level.E, dtype), csr(level.F, dtype), op))
+        return op
+
+    def _apply(self, x):
         if self.n == 0:
             return x
         two_d = x.ndim == 2
@@ -643,9 +647,8 @@ class ARMSResult:
                 seg *= lv.D1[:, None] if two_d else lv.D1
             work = np.empty_like(seg)
             work[lv.p] = seg
-            lsol, usol = self._lu(lv._fac, ref)
-            y1 = lsol(work[: lv.nB])
-            z1 = usol(y1)
+            y1 = lv._fac.lsolve(work[: lv.nB])
+            z1 = lv._fac.usolve(y1)
             seg[: lv.nB] = y1
             seg[lv.nB :] = work[lv.nB :] - lv.E @ z1
             first += lv.nB
@@ -657,8 +660,7 @@ class ARMSResult:
         work = seg.copy()
         if last.p is not None:
             work[last.p] = seg
-        lsol, usol = self._lu(last._fac, ref)
-        y = usol(lsol(work))
+        y = last._fac.usolve(last._fac.lsolve(work))
         if last.colperm is not None:
             tmp = np.empty_like(y)
             tmp[last.colperm] = y
@@ -672,11 +674,10 @@ class ARMSResult:
         for lv in reversed(self.levels):
             first -= lv.nB
             seg = x[first : first + lv.n]
-            lsol, usol = self._lu(lv._fac, ref)
             x2 = seg[lv.nB :]
-            work1 = seg[: lv.nB] - lsol(lv.F @ x2)
+            work1 = seg[: lv.nB] - lv._fac.lsolve(lv.F @ x2)
             work = np.empty_like(seg)
-            work[: lv.nB] = usol(work1)
+            work[: lv.nB] = lv._fac.usolve(work1)
             work[lv.nB :] = x2
             seg[:] = work[lv.q]
             if lv.D2 is not None:
@@ -843,6 +844,41 @@ def arms(
     raise ValueError(f"variant must be 'itsol' or 'armsc', got {variant!r}")
 
 
+def _native_itsol(A, params, bsize, last_solver):
+    n = A.shape[0]
+    blocks, order, tri, perm, swaps = _backend._core.arms(
+        *csr(A, A.dtype), n, params["droptol"], tuple(min(v, n) for v in params["lfil"]),
+        min(params["nlev"], n), bsize, params["tol_dd"], params["permtol"],
+        params["scale"], params["last_ordering"], params["last_pivot"], params["pq_scan"] == "c",
+    )
+
+    def matrix(arrays, width):
+        p, j, a = arrays
+        if not params["scale"]:
+            a = a.astype(A.dtype, copy=False)
+        return csr_matrix((a, j, p), shape=(len(p) - 1, width))
+
+    def factors(tri):
+        L, pivots, dinv, U = tri
+        k = len(pivots)
+        return _TriFactors(matrix(L, k), pivots, dinv, matrix(U, k))
+
+    def ordering(values):
+        return tuple(v if v.size else None for v in values)
+
+    levels = []
+    size = n
+    for transform, data, E, F in blocks:
+        fac = factors(data)
+        k = fac.n
+        levels.append(ARMSLevel(size, k, *ordering(transform), fac,
+                                matrix(E, k), matrix(F, size - k)))
+        size -= k
+    last = ARMSLastLevel(size, *ordering(order), factors(tri),
+                         perm if params["last_pivot"] else None, swaps)
+    return ARMSResult(n, levels, last, A.dtype, params, last_solver)
+
+
 def _arms_itsol(
     A: Union[spmatrix, npt.ArrayLike],
     nlev: int,
@@ -916,6 +952,9 @@ def _arms_itsol(
         return ARMSResult(0, [], last, dt, params, last_solver)
 
     bsize_eff = bsize if bsize < n else n - 1
+    if _backend._use_compiled(dt):
+        return _native_itsol(A, params, bsize_eff, last_solver)
+
     S = A
     levels: List[ARMSLevel] = []
     for _ in range(nlev):

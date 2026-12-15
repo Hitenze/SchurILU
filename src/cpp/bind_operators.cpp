@@ -113,6 +113,25 @@ template <class T> Action<T> parse_action(nb::handle desc, idx_t n) {
         return two_level(f, csr<T>(t[2], n - k, k), csr<T>(t[3], k, n - k),
                          parse_action<T>(t[4], n - k));
     }
+    if (tag == "arms" || tag == "armsc") {
+        fields(t, 6);
+        idx_t k = nb::cast<idx_t>(t[1]);
+        if (k <= 0 || k >= n) throw nb::value_error("invalid ARMS block size");
+        auto f = triangles<T>(t[2], k);
+        if (f.k != k) throw nb::value_error("invalid ARMS factors");
+        auto E = csr<T>(t[3], n - k, k);
+        auto F = csr<T>(t[4], k, n - k);
+        auto next = parse_action<T>(t[5], n - k);
+        if (tag == "armsc") return two_level(f, E, F, std::move(next));
+        return arms_level(f, E, F, std::move(next));
+    }
+    if (tag == "scaled_order") {
+        fields(t, 6);
+        auto d1 = t[3].is_none() ? nullptr : array<double>(t[3], n);
+        auto d2 = t[4].is_none() ? nullptr : array<double>(t[4], n);
+        return scaled_order(n, permutation(t[1], n), permutation(t[2], n), d1, d2,
+                            parse_action<T>(t[5], n));
+    }
     if (tag == "permute") {
         fields(t, 4);
         return permuted(n, permutation(t[1], n), permutation(t[2], n), parse_action<T>(t[3], n));

@@ -166,10 +166,13 @@ template <class I> static void bind_index(nb::module_ &m) {
     bind_type<std::complex<float>, I>(m);
 }
 
+void bind_arms(nb::module_ &m);
+
 NB_MODULE(_core, m) {
     m.doc() = "Compiled kernels for schurilu";
     bind_operators(m);
     bind_krylov(m);
+    bind_arms(m);
     bind_factors(m);
     bind_index<std::int32_t>(m);
     bind_index<std::int64_t>(m);

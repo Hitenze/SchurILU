@@ -62,4 +62,38 @@ Action<T> permuted(idx_t n, const idx_t *p, const idx_t *q, Action<T> inner) {
     };
 }
 
+// ITSOL stores untransformed E and F, so each needs one extra triangular solve.
+template <class T>
+Action<T> arms_level(Triangles<T> f, Csr<T> E, Csr<T> F, Action<T> inner) {
+    return [f, E, F, inner = std::move(inner), rhs = std::vector<T>(E.rows),
+            z = std::vector<T>(f.k)](const T *x, T *y) mutable {
+        std::copy_n(x, f.k, y);
+        f.forward(y);
+        std::copy_n(y, f.k, z.data());
+        f.backward(z.data());
+        std::copy_n(x + f.k, E.rows, rhs.data());
+        E(z.data(), rhs.data(), true);
+        inner(rhs.data(), y + f.k);
+        F(y + f.k, z.data());
+        f.forward(z.data());
+        for (idx_t i = 0; i < f.k; ++i) y[i] -= z[i];
+        f.backward(y);
+    };
+}
+
+template <class T>
+Action<T> scaled_order(idx_t n, const idx_t *p, const idx_t *q, const double *d1,
+                       const double *d2, Action<T> inner) {
+    return [=, inner = std::move(inner), rhs = std::vector<T>(n), z = std::vector<T>(n)]
+           (const T *x, T *y) mutable {
+        for (idx_t i = 0; i < n; ++i)
+            rhs[p ? p[i] : i] = d1 ? x[i] * real_t<T>(d1[i]) : x[i];
+        inner(rhs.data(), z.data());
+        for (idx_t i = 0; i < n; ++i) {
+            T v = z[q ? q[i] : i];
+            y[i] = d2 ? v * real_t<T>(d2[i]) : v;
+        }
+    };
+}
+
 } // namespace schurilu

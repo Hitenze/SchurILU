@@ -22,6 +22,16 @@ def _magnitudes(entries):
     return np.abs(entries)
 
 
+def _subtract_scaled(w, columns, multiplier, row):
+    """Evaluate complex products in the same order as the scalar C++ kernel."""
+    if w.dtype.kind == "c":
+        a = w.dtype.type(multiplier)
+        w.real[columns] -= a.real * row.real - a.imag * row.imag
+        w.imag[columns] -= a.real * row.imag + a.imag * row.real
+    else:
+        w[columns] -= multiplier * row
+
+
 def _pivot_floor(entries):
     precision = np.finfo(entries.dtype)
     mags = _magnitudes(entries)

@@ -19,6 +19,7 @@ from scipy.sparse import csc_matrix, issparse, spmatrix
 from scipy.sparse.linalg import splu, spilu
 from scipy.sparse.csgraph import structural_rank
 
+from schurilu._operators import permutation
 from schurilu.preconditioners._params import check_finite_matrix, check_real
 from schurilu.reordering import ordering as _ordering
 
@@ -94,9 +95,7 @@ def superlu(
     fill_factor : float
         Upper bound on fill for ``spilu``, as a multiple of ``nnz(A)``.
     ordering : str
-        ``"nd"`` (default), ``"amd"``, ``"rcm"`` or ``"natural"``. ``"nd"``
-        and ``"amd"`` need the compiled extension; without it ``"rcm"`` is
-        used instead.
+        "nd" (default), "amd", "rcm" or "natural".
     perm : array_like, optional
         A symmetric ordering to use instead of ``ordering``.
     diag_pivot_thresh : float, optional
@@ -113,16 +112,11 @@ def superlu(
     if A.shape[0] != A.shape[1]:
         raise ValueError(f"matrix must be square, got shape {A.shape}")
     if perm is not None:
-        p = np.asarray(perm, dtype=np.int64)
-        if p.shape != (n,) or not np.array_equal(np.sort(p), np.arange(n)):
-            raise ValueError("perm must be a permutation of range(n)")
+        p = permutation(perm, n, "perm")
     elif str(ordering).lower() == "natural":
         p = np.arange(n, dtype=np.int64)
     else:
-        try:
-            p = _ordering.reorder(A, ordering)
-        except ImportError:
-            p = _ordering.rcm(A)
+        p = _ordering.reorder(A, ordering)
     dtype = np.result_type(A.dtype, np.float64) if A.dtype.kind not in "fc" else A.dtype
     if dtype not in (np.float32, np.float64, np.complex64, np.complex128):
         dtype = np.complex128 if A.dtype.kind == "c" else np.float64

@@ -39,6 +39,7 @@ endif()
 
 nanobind_add_module(_core STABLE_ABI NB_STATIC NOMINSIZE
   src/cpp/bindings.cpp
+  src/cpp/bind_arms.cpp
   src/cpp/bind_factor.cpp
   src/cpp/bind_krylov.cpp
   src/cpp/bind_operators.cpp

@@ -131,3 +131,23 @@ def test_arnoldi_sparse_and_callable(dtype):
             assert rank == 3 and 13 < steps <= 370
             assert V.dtype == H.dtype == dtype
             assert np.linalg.norm(A @ V - V @ H) < (1e-4 if d.real.dtype == np.float32 else 1e-6)
+
+
+@pytest.mark.parametrize("options", [
+    {"variant": "itsol", "bsize": 5},
+    {"variant": "armsc", "last": "ilut"},
+    {"variant": "armsc", "last": "superlu"},
+])
+def test_krylov_with_arms(monkeypatch, options):
+    with si.use_backend("cpp"):
+        A = fd3d(10, 10, 1)
+        M = si.arms(A, nlev=3, **options)
+        b = np.linspace(0., 1., 100)
+        expected = M.solve(b)
+        monkeypatch.setattr(M, "solve", lambda _: pytest.fail("Python ARMS solve"))
+        if options["variant"] == "armsc":
+            monkeypatch.setattr(M.last, "solve", lambda _: pytest.fail("Python last solve"))
+        x, info = si.fgmres(A, b, M=M, maxiter=100, tol=1e-10)
+        assert info == 0
+        assert np.linalg.norm(A @ x - b) < 1e-10 * np.linalg.norm(b)
+        assert np.isfinite(expected).all()

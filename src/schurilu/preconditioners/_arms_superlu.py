@@ -29,16 +29,13 @@ def _worker():
     np.savez("perm.npz", rows=result.perm[np.argsort(lu.perm_r)], cols=result.perm[np.argsort(lu.perm_c)])
 
 
-class _ComplexSuperLU:
+class ExportedLU:
     """Apply exported SuperLU factors with the package's triangular solves."""
 
-    def __init__(self, directory):
+    def __init__(self, L, U, rows, cols):
         from schurilu.preconditioners._base import ILUResult
 
-        L = sparse.load_npz(directory / "lower.npz")
-        U = sparse.load_npz(directory / "upper.npz")
-        with np.load(directory / "perm.npz", allow_pickle=False) as perm:
-            self.rows, self.cols = perm["rows"], perm["cols"]
+        self.rows, self.cols = rows, cols
         with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
             dinv = 1.0 / U.diagonal()
         if not all(np.isfinite(a).all() for a in (dinv, L.data, U.data)):
@@ -47,6 +44,11 @@ class _ComplexSuperLU:
         self.n = L.shape[0]
         self.nnz = L.nnz + U.nnz
         self._factors = ILUResult(sparse.tril(L, -1, format="csr"), dinv, sparse.triu(U, 1, format="csr"))
+
+        self.backend = self._factors.backend
+
+    def _native(self, dtype):
+        return ("permute", self.rows, self.cols, self._factors._native(dtype))
 
     def solve(self, b):
         y = self._factors.solve(np.asarray(b)[self.rows])
@@ -77,7 +79,10 @@ def isolated_superlu(S, droptol):
             detail = run.stdout.decode(errors="replace").strip().splitlines()
             message = detail[-1] if detail else "no diagnostic"
             raise RuntimeError(f"complex SuperLU worker exited with status {run.returncode}: {message}")
-        return _ComplexSuperLU(directory)
+        L = sparse.load_npz(directory / "lower.npz")
+        U = sparse.load_npz(directory / "upper.npz")
+        with np.load(directory / "perm.npz", allow_pickle=False) as perm:
+            return ExportedLU(L, U, perm["rows"], perm["cols"])
 
 
 if __name__ == "__main__":
