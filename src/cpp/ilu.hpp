@@ -156,212 +156,110 @@ void keep_entries(const idx_t *cols, idx_t ncols, const std::vector<T> &w,
 }
 
 template <class T, class I>
-Factor<T> ilut(idx_t n, idx_t nB, const I *Ap, const I *Aj, const T *Aa,
-               double drolb, double drolef, double drols, idx_t lfilb,
-               idx_t lfilef, idx_t lfils, bool modified, bool drop_fill = true,
+Factor<T> ilut(idx_t n, idx_t nB, const I *ptr, const I *col, const T *val,
+               double tolB, double tolEF, double tolS, idx_t fillB,
+               idx_t fillEF, idx_t fillS, bool modified, bool drop_fill = true,
                bool drop_row = true, bool l2 = false) {
     using R = real_t<T>;
-    const idx_t nS = n - nB;
-    const idx_t nnz = n > 0 ? idx_t(Ap[n]) : 0;
-    idx_t est = nB * std::max<idx_t>(lfilb, 0) + nS * std::max<idx_t>(lfilef, 0);
-    est = std::min<idx_t>(std::max<idx_t>(est, nnz), 4 * nnz + n);
-    Factor<T> F(n, nB, std::max<idx_t>(est, 1));
-    auto &L = F.L;
-    auto &U = F.U;
-    auto &S = F.S;
-    auto &D = F.D;
+    const idx_t nnz = ptr[n];
+    const idx_t estimate = nB * fillB + (n - nB) * fillEF;
+    Factor<T> f(n, nB, std::clamp(estimate, nnz, 4 * nnz + n));
+    auto &U = f.U;
+    std::vector<T> row(n), upper_sum(modified ? nB : 0);
+    std::vector<idx_t> mark(n, -1), lower, upper, interior, coupling;
+    std::vector<KeepEntry<T>> kept_l, kept_u, kept_f;
+    PivotQueue pending;
 
-    std::vector<idx_t> iw(n, -1), iL(n), iU(n), iUb, iUef;
-    std::vector<T> w(n, T(0));
-    std::vector<T> urs;  // upper row sums for modified ILUT
-    if (modified) urs.assign(nB, T(0));
-    std::vector<KeepEntry<T>> lkeep, ukeep, ukeep2;
-    std::vector<char> kept(n, 0);
-    PivotQueue heap;
-
-    // Python's sum() over the dropped entries, in discovery order.
-    auto discarded_sum = [&](const idx_t *cols, idx_t ncols,
-                             const std::vector<KeepEntry<T>> &k1,
-                             const std::vector<KeepEntry<T>> *k2, bool weighted) {
-        for (const auto &e : k1) kept[e.col] = 1;
-        if (k2)
-            for (const auto &e : *k2) kept[e.col] = 1;
-        T s = T(0);
-        bool first = true;
-        for (idx_t p = 0; p < ncols; ++p) {
-            const idx_t c = cols[p];
-            if (kept[c]) continue;
-            const T term = weighted ? mul(w[c], urs[c]) : w[c];
-            s = first ? term : s + term;
-            first = false;
-        }
-        for (const auto &e : k1) kept[e.col] = 0;
-        if (k2)
-            for (const auto &e : *k2) kept[e.col] = 0;
-        return s;
-    };
-
-    // B part
-    for (idx_t i = 0; i < nB; ++i) {
-        const idx_t rs = Ap[i], re = Ap[i + 1];
-        T dd = T(0);
-        idx_t lenl = 0, lenu = 0;
-        const R rnorm = l2 ? row_norm2(Aa + rs, re - rs) : row_mean_abs(Aa + rs, re - rs);
-        for (idx_t k = rs; k < re; ++k) {
-            const idx_t col = Aj[k];
-            const T val = Aa[k];
-            if (col < i) {
-                iw[col] = lenl;
-                iL[lenl++] = col;
-                w[col] = val;
-            } else if (col > i) {
-                iw[col] = lenu;
-                iU[lenu++] = col;
-                w[col] = val;
-            } else {
-                dd = val;
+    for (idx_t i = 0; i < n; ++i) {
+        const idx_t start = ptr[i], end = ptr[i + 1], split = std::min(i, nB);
+        const R scale = l2 ? row_norm2(val + start, end - start)
+                           : row_mean_abs(val + start, end - start);
+        const R left = R(i < nB ? tolB : tolEF) * scale;
+        const R right = R(i < nB ? tolEF : tolS) * scale;
+        lower.clear();
+        upper.clear();
+        auto insert = [&](idx_t j, T v) {
+            row[j] = v;
+            mark[j] = i;
+            if (j < split) {
+                lower.push_back(j);
+                pending.push(j);
+            } else if (j != i) {
+                upper.push_back(j);
             }
-        }
-        const R thr_b = R(drolb) * rnorm;
-        const R thr_ef = R(drolef) * rnorm;
-        for (idx_t j = 0; j < lenl; ++j) heap.push(iL[j]);
-        while (!heap.empty()) {
-            const idx_t jpiv = heap.top();
-            heap.pop();
-            const T dpiv = mul(w[jpiv], D[jpiv]);
-            w[jpiv] = dpiv;
-            for (idx_t k = U.ptr[jpiv]; k < U.ptr[jpiv + 1]; ++k) {
-                const idx_t ucol = U.idx[k];
-                const T uval = U.val[k];
-                if (iw[ucol] >= 0) {
-                    w[ucol] = w[ucol] - mul(uval, dpiv);
-                } else if (ucol == i) {
-                    dd = dd - mul(uval, dpiv);
-                } else if (drop_fill && absval(mul(uval, dpiv)) < (ucol >= nB ? thr_ef : thr_b)) {
-                    // Fill rejected before elimination contributes its raw
-                    // value to the row sum, even in the lower triangle.
-                    if (modified) dd = dd - mul(uval, dpiv);
-                } else if (ucol < i) {
-                    iw[ucol] = lenl;
-                    iL[lenl++] = ucol;
-                    w[ucol] = mul(-uval, dpiv);
-                    heap.push(ucol);
+        };
+        row[i] = T(0);
+        mark[i] = i;
+        for (idx_t k = start; k < end; ++k) insert(col[k], val[k]);
+
+        while (!pending.empty()) {
+            const idx_t j = pending.top();
+            pending.pop();
+            const T multiplier = mul(row[j], f.D[j]);
+            row[j] = multiplier;
+            for (idx_t k = U.ptr[j]; k < U.ptr[j + 1]; ++k) {
+                const idx_t c = U.idx[k];
+                const T update = mul(U.val[k], multiplier);
+                if (mark[c] == i) {
+                    row[c] -= update;
+                } else if (drop_fill && absval(update) < (c < nB ? left : right)) {
+                    if (modified) row[i] -= update;
                 } else {
-                    iw[ucol] = lenu;
-                    iU[lenu++] = ucol;
-                    w[ucol] = mul(-uval, dpiv);
+                    insert(c, mul(-U.val[k], multiplier));
                 }
             }
         }
-        keep_entries(iL.data(), lenl, w, drop_row ? thr_b : R(0), lfilb, lkeep);
-        iUb.clear();
-        iUef.clear();
-        for (idx_t j = 0; j < lenu; ++j) (iU[j] < nB ? iUb : iUef).push_back(iU[j]);
-        keep_entries(iUb.data(), idx_t(iUb.size()), w, drop_row ? thr_b : R(0), lfilb, ukeep);
-        keep_entries(iUef.data(), idx_t(iUef.size()), w, drop_row ? thr_ef : R(0), lfilef, ukeep2);
-        if (modified) {
-            dd = dd + discarded_sum(iL.data(), lenl, lkeep, nullptr, true);
-            dd = dd + discarded_sum(iU.data(), lenu, ukeep, &ukeep2, false);
+
+        auto select = [&](const auto &cols, R threshold, idx_t limit, auto &kept) {
+            keep_entries(cols.data(), idx_t(cols.size()), row, drop_row ? threshold : R(0),
+                         limit, kept);
+        };
+        select(lower, left, i < nB ? fillB : fillEF, kept_l);
+        if (i >= nB) {
+            select(upper, right, fillS, kept_u);
+        } else if (nB == n) {
+            select(upper, left, fillB, kept_u);
+        } else {
+            interior.clear();
+            coupling.clear();
+            for (idx_t j : upper) (j < nB ? interior : coupling).push_back(j);
+            select(interior, left, fillB, kept_u);
+            select(coupling, right, fillEF, kept_f);
+            kept_u.insert(kept_u.end(), kept_f.begin(), kept_f.end());
         }
-        bool replaced;
-        D[i] = inverse_pivot(dd, Aa + rs, re - rs, drolb, replaced);
-        F.note_pivot(replaced, i);
+
         if (modified) {
-            T s = T(0);
-            bool first = true;
-            for (const auto &e : ukeep) { s = first ? w[e.col] : s + w[e.col]; first = false; }
-            for (const auto &e : ukeep2) { s = first ? w[e.col] : s + w[e.col]; first = false; }
-            urs[i] = div(T(1), D[i]) + s;
+            // Dropped multipliers carry the row sum of the corresponding U row.
+            for (const auto &e : kept_l) mark[e.col] = -1;
+            for (const auto &e : kept_u) mark[e.col] = -1;
+            T dl = 0, du = 0;
+            for (idx_t j : lower)
+                if (mark[j] == i) dl += mul(row[j], upper_sum[j]);
+            for (idx_t j : upper)
+                if (mark[j] == i) du += row[j];
+            row[i] += dl;
+            row[i] += du;
         }
-        for (const auto &e : lkeep) L.push(e.col, w[e.col]);
-        L.ptr[i + 1] = idx_t(L.idx.size());
-        for (const auto &e : ukeep) U.push(e.col, w[e.col]);
-        for (const auto &e : ukeep2) U.push(e.col, w[e.col]);
+        for (const auto &e : kept_l) f.L.push(e.col, row[e.col]);
+        f.L.ptr[i + 1] = idx_t(f.L.idx.size());
+        if (i < nB) {
+            bool replaced;
+            f.D[i] = inverse_pivot(row[i], val + start, end - start, tolB, replaced);
+            f.note_pivot(replaced, i);
+            for (const auto &e : kept_u) U.push(e.col, row[e.col]);
+            if (modified) {
+                T sum = 0;
+                for (const auto &e : kept_u) sum += row[e.col];
+                upper_sum[i] = div(T(1), f.D[i]) + sum;
+            }
+        } else {
+            f.S.push(i - nB, row[i]);
+            for (const auto &e : kept_u) f.S.push(e.col - nB, row[e.col]);
+            f.S.ptr[i - nB + 1] = idx_t(f.S.idx.size());
+        }
         U.ptr[i + 1] = idx_t(U.idx.size());
-        for (idx_t j = 0; j < lenl; ++j) {
-            iw[iL[j]] = -1;
-            w[iL[j]] = T(0);
-        }
-        for (idx_t j = 0; j < lenu; ++j) {
-            iw[iU[j]] = -1;
-            w[iU[j]] = T(0);
-        }
     }
-
-    // Schur part
-    for (idx_t i = nB; i < n; ++i) {
-        const idx_t rs = Ap[i], re = Ap[i + 1];
-        T dd = T(0);
-        idx_t lenl = 0, lenu = 0;
-        const R rnorm = l2 ? row_norm2(Aa + rs, re - rs) : row_mean_abs(Aa + rs, re - rs);
-        for (idx_t k = rs; k < re; ++k) {
-            const idx_t col = Aj[k];
-            const T val = Aa[k];
-            if (col < nB) {
-                iw[col] = lenl;
-                iL[lenl++] = col;
-                w[col] = val;
-            } else if (col != i) {
-                iw[col] = lenu;
-                iU[lenu++] = col;
-                w[col] = val;
-            } else {
-                dd = val;
-            }
-        }
-        const R thr_l = R(drolef) * rnorm;
-        const R thr_s = R(drols) * rnorm;
-        for (idx_t j = 0; j < lenl; ++j) heap.push(iL[j]);
-        while (!heap.empty()) {
-            const idx_t jpiv = heap.top();
-            heap.pop();
-            const T dpiv = mul(w[jpiv], D[jpiv]);
-            w[jpiv] = dpiv;
-            for (idx_t k = U.ptr[jpiv]; k < U.ptr[jpiv + 1]; ++k) {
-                const idx_t ucol = U.idx[k];
-                const T uval = U.val[k];
-                if (iw[ucol] >= 0) {
-                    w[ucol] = w[ucol] - mul(uval, dpiv);
-                } else if (ucol == i) {
-                    dd = dd - mul(uval, dpiv);
-                } else if (drop_fill && absval(mul(uval, dpiv)) < (ucol < nB ? thr_l : thr_s)) {
-                    // Small fill-in is dropped as it is created
-                    if (modified) dd = dd - mul(uval, dpiv);
-                } else if (ucol < nB) {
-                    iw[ucol] = lenl;
-                    iL[lenl++] = ucol;
-                    w[ucol] = mul(-uval, dpiv);
-                    heap.push(ucol);
-                } else {
-                    iw[ucol] = lenu;
-                    iU[lenu++] = ucol;
-                    w[ucol] = mul(-uval, dpiv);
-                }
-            }
-        }
-        keep_entries(iL.data(), lenl, w, drop_row ? thr_l : R(0), lfilef, lkeep);
-        keep_entries(iU.data(), lenu, w, drop_row ? thr_s : R(0), lfils, ukeep);
-        if (modified) {
-            dd = dd + discarded_sum(iL.data(), lenl, lkeep, nullptr, true);
-            dd = dd + discarded_sum(iU.data(), lenu, ukeep, nullptr, false);
-        }
-        for (const auto &e : lkeep) L.push(e.col, w[e.col]);
-        L.ptr[i + 1] = idx_t(L.idx.size());
-        const idx_t si = i - nB;
-        S.push(si, dd);
-        for (const auto &e : ukeep) S.push(e.col - nB, w[e.col]);
-        S.ptr[si + 1] = idx_t(S.idx.size());
-        for (idx_t j = 0; j < lenl; ++j) {
-            iw[iL[j]] = -1;
-            w[iL[j]] = T(0);
-        }
-        for (idx_t j = 0; j < lenu; ++j) {
-            iw[iU[j]] = -1;
-            w[iU[j]] = T(0);
-        }
-    }
-    for (idx_t i = nB; i < n; ++i) U.ptr[i + 1] = U.ptr[nB];
-    return F;
+    return f;
 }
 
 template <class T, class I>
