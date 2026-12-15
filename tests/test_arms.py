@@ -608,3 +608,17 @@ def test_arms_nonfinite_solve():
     M = arms(np.diag([1e-300, 1.0]), nlev=0, scale=False, last_ordering=False)
     with np.errstate(over="ignore"), pytest.raises(ValueError, match="NaN or Inf"):
         M.solve(np.array([1e10, 1.0]))
+
+
+@pytest.mark.parametrize("options", [dict(bsize=5), dict(variant="armsc", last="ilut", tol_ind=.9)])
+@pytest.mark.parametrize("width", [0, 1, 5])
+def test_arms_strided_rhs(options, width):
+    A = fd3d(8, 8)
+    M = arms(A, **options)
+    B = np.random.default_rng(123).standard_normal((64, width * 2))[:, ::2] * (1 + 2j)
+    original = B.copy()
+    X = M.solve(B)
+    assert X.shape == B.shape
+    for j in range(width):
+        np.testing.assert_allclose(X[:, j], M.solve(B[:, j]))
+    np.testing.assert_array_equal(B, original)

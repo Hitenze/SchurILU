@@ -601,7 +601,7 @@ class ARMSResult:
         if not np.all(np.isfinite(b)):
             raise ValueError("b contains non-finite values")
         dtype = np.result_type(self.dtype, b.dtype, np.float64)
-        return b.astype(dtype, copy=True)
+        return b.astype(dtype, order="F", copy=True)
 
     def solve(self, b: npt.ArrayLike) -> npt.NDArray[Any]:
         """Apply the preconditioner: return ``M^{-1} b``.
@@ -611,11 +611,7 @@ class ARMSResult:
         x = self._check_b(b)
         if self.backend == "cpp" and x.dtype in _backend._SUPPORTED and self.n:
             op = self._native(x.dtype)
-            if x.ndim == 1:
-                x = _backend._core.apply(op, x)
-            else:
-                for col in x.T:
-                    col[:] = _backend._core.apply(op, np.ascontiguousarray(col))
+            x = _backend._core.apply(op, x).reshape(x.shape, order="F")
         else:
             x = self._apply(x)
         if not np.isfinite(x).all():

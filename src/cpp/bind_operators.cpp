@@ -61,12 +61,15 @@ template <class T> void bind_apply(nb::module_ &m) {
         return to_numpy(std::move(columns));
     }, nb::arg("op"), nb::arg("v").noconvert());
 
-    m.def("apply", [](nb::tuple op, In1<T> b) {
-        auto fn = parse_action<T>(op, b.shape(0));
-        std::vector<T> x(b.shape(0));
+    using Columns = nb::ndarray<const T, nb::f_contig, nb::device::cpu>;
+    m.def("apply", [](nb::tuple op, Columns b) {
+        if (b.ndim() != 1 && b.ndim() != 2) throw nb::value_error("expected a vector or matrix");
+        const size_t n = b.shape(0);
+        auto fn = parse_action<T>(op, n);
+        std::vector<T> x(b.size());
         {
             nb::gil_scoped_release release;
-            if (!x.empty()) fn(b.data(), x.data());
+            for (size_t i = 0; i < x.size(); i += n) fn(b.data() + i, x.data() + i);
         }
         return to_numpy(std::move(x));
     }, nb::arg("op"), nb::arg("b").noconvert());
