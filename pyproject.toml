@@ -8,7 +8,7 @@ build-backend = "scikit_build_core.build"
 [project]
 name = "schurilu"
 version = "0.1.3"
-description = "NumPy/SciPy ILU and Schur-complement preconditioners for fair, reproducible Krylov baselines."
+description = "Incomplete LU and Schur complement preconditioners for sparse linear systems."
 readme = "README.md"
 license = {text = "MIT"}
 requires-python = ">=3.8"
@@ -70,9 +70,7 @@ wheel.py-api = "cp312"
 sdist.include = ["/src/cpp/", "/CMakeLists.txt"]
 sdist.exclude = ["/build/", "/.github/", "/examples/", "/benchmarks/"]
 
-# Pure-Python wheel (py3-none-any) where the extension can't be built:
-# Python 3.8 and 3.9 (nanobind needs 3.10+), or on request with
-# SCHURILU_PURE_PYTHON=1. Everything still works there, only slower.
+# Build a pure Python wheel on Python < 3.10 or when explicitly requested.
 [[tool.scikit-build.overrides]]
 if.python-version = "<3.10"
 wheel.cmake = false

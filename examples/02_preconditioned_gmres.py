@@ -32,7 +32,6 @@ def solve_with_history(A, b, M=None, label=""):
 
 
 def main():
-    # Create problem
     nx, ny, nz = 10, 10, 10
     A = fd3d(nx, ny, nz)
     n = A.shape[0]
@@ -45,7 +44,6 @@ def main():
     print(f"Matrix nnz: {A.nnz}")
     print("-" * 50)
 
-    # Build preconditioners
     M_ilu0 = ilu0(A)
     M_iluk = iluk(A, lfil=2)
     M_ilut = ilut(A, droptol=1e-3, lfil=15)
@@ -55,13 +53,11 @@ def main():
     print(f"ILUT fill factor:   {M_ilut.nnz / A.nnz:.2f}")
     print("-" * 50)
 
-    # Solve with different preconditioners
     res_none = solve_with_history(A, b, M=None, label="No preconditioner")
     res_ilu0 = solve_with_history(A, b, M=M_ilu0, label="ILU(0)")
     res_iluk = solve_with_history(A, b, M=M_iluk, label="ILU(2)")
     res_ilut = solve_with_history(A, b, M=M_ilut, label="ILUT")
 
-    # Plot convergence
     plt.figure(figsize=(8, 6))
     plt.semilogy(res_none, 'k-', label='No preconditioner', linewidth=2)
     plt.semilogy(res_ilu0, 'b-', label='ILU(0)', linewidth=2)

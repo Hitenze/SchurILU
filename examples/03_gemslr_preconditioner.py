@@ -33,9 +33,8 @@ def solve_with_history(A, b, M, label=""):
 
 
 def main():
-    # Create problem: 3D Laplacian with diagonal shift
     nx, ny, nz = 10, 10, 10
-    shift = 0.2 # Makes problem harder
+    shift = 0.2
     A = fd3d(nx, ny, nz, shift=shift)
     n = A.shape[0]
 
@@ -48,18 +47,14 @@ def main():
     print(f"Diagonal shift: {shift}")
     print("=" * 60)
 
-    # Build preconditioners
     print("\nBuilding preconditioners...")
 
-    # ILU(0) baseline
     M_ilu0 = ilu0(A)
     print(f"  ILU(0): nnz = {M_ilu0.nnz}, fill = {M_ilu0.nnz / A.nnz:.2f}x")
 
-    # ILUT baseline
     M_ilut = ilut(A, droptol=1e-3, lfil=20)
     print(f"  ILUT:   nnz = {M_ilut.nnz}, fill = {M_ilut.nnz / A.nnz:.2f}x")
 
-    # GeMSLR with different configurations
     M_gemslr_no_lr = GeMSLR(A, nlev=3, k=4, droptol=1e-3, rank_k=0)
     print(f"  GeMSLR (no LR): nnz = {M_gemslr_no_lr.nnz}, fill = {M_gemslr_no_lr.fill_factor():.2f}x")
 
@@ -70,16 +65,13 @@ def main():
     print("=" * 60)
     print("\nSolving with FGMRES...")
 
-    # Solve with different preconditioners
     res_ilu0 = solve_with_history(A, b, M_ilu0, "ILU(0)")
     res_ilut = solve_with_history(A, b, M_ilut, "ILUT")
     res_gemslr_no_lr = solve_with_history(A, b, M_gemslr_no_lr, "GeMSLR (no LR)")
     res_gemslr = solve_with_history(A, b, M_gemslr, "GeMSLR (rank=10)")
 
-    # Plot convergence comparison
     fig, axes = plt.subplots(1, 2, figsize=(14, 5))
 
-    # Convergence plot
     ax1 = axes[0]
     ax1.semilogy(res_ilu0, 'b-', label='ILU(0)', linewidth=2)
     ax1.semilogy(res_ilut, 'g-', label='ILUT', linewidth=2)
@@ -92,7 +84,6 @@ def main():
     ax1.legend(fontsize=10)
     ax1.grid(True, alpha=0.3)
 
-    # Visualize permuted matrix structure
     ax2 = axes[1]
     p, lev_ptr = M_gemslr.p, M_gemslr.lev_ptr
     Ap = A[p, :][:, p]
@@ -100,7 +91,6 @@ def main():
     ax2.spy(Ap, markersize=0.3)
     ax2.set_title('Permuted Matrix (Multilevel Structure)', fontsize=14)
 
-    # Draw level boundaries
     for ptr in lev_ptr[1:-1]:
         ax2.axhline(y=ptr - 0.5, color='red', linewidth=1, linestyle='--')
         ax2.axvline(x=ptr - 0.5, color='red', linewidth=1, linestyle='--')
