@@ -66,6 +66,22 @@ def _row_mean_abs(row):
     return np.cumsum(_magnitudes(row))[-1] / real(row.size)
 
 
+def _row_norm2(values):
+    """Scaled sum of squares in the same order as common.hpp::row_norm2."""
+    real = np.finfo(values.dtype).dtype.type
+    scale, ssq = real(0), real(1)
+    for x in np.ascontiguousarray(values).view(real):
+        ax = abs(x)
+        if ax > scale:
+            r = scale / ax
+            ssq = real(1) + ssq * r * r
+            scale = ax
+        elif ax:
+            r = ax / scale
+            ssq += r * r
+    return scale * np.sqrt(ssq)
+
+
 def _replacement_pivot_size(row, droptol):
     """Choose an ITSOL-style replacement on the scale of the original row.
 

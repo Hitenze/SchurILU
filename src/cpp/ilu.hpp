@@ -476,7 +476,8 @@ void keep_entries(const idx_t *cols, idx_t ncols, const std::vector<T> &w,
 template <class T, class I>
 Factor<T> ilut(idx_t n, idx_t nB, const I *Ap, const I *Aj, const T *Aa,
                double drolb, double drolef, double drols, idx_t lfilb,
-               idx_t lfilef, idx_t lfils, bool modified, bool drop_fill = true) {
+               idx_t lfilef, idx_t lfils, bool modified, bool drop_fill = true,
+               bool l2 = false) {
     using R = real_t<T>;
     const idx_t nS = n - nB;
     const idx_t nnz = n > 0 ? idx_t(Ap[n]) : 0;
@@ -523,7 +524,7 @@ Factor<T> ilut(idx_t n, idx_t nB, const I *Ap, const I *Aj, const T *Aa,
         const idx_t rs = Ap[i], re = Ap[i + 1];
         T dd = T(0);
         idx_t lenl = 0, lenu = 0;
-        const R rnorm = row_mean_abs(Aa + rs, re - rs);
+        const R rnorm = l2 ? row_norm2(Aa + rs, re - rs) : row_mean_abs(Aa + rs, re - rs);
         for (idx_t k = rs; k < re; ++k) {
             const idx_t col = Aj[k];
             const T val = Aa[k];
@@ -610,7 +611,7 @@ Factor<T> ilut(idx_t n, idx_t nB, const I *Ap, const I *Aj, const T *Aa,
         const idx_t rs = Ap[i], re = Ap[i + 1];
         T dd = T(0);
         idx_t lenl = 0, lenu = 0;
-        const R rnorm = row_mean_abs(Aa + rs, re - rs);
+        const R rnorm = l2 ? row_norm2(Aa + rs, re - rs) : row_mean_abs(Aa + rs, re - rs);
         for (idx_t k = rs; k < re; ++k) {
             const idx_t col = Aj[k];
             const T val = Aa[k];

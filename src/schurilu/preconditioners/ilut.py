@@ -16,6 +16,7 @@ from schurilu.preconditioners._base import (
     _factor_input,
     _result_from_arrays,
     _row_mean_abs,
+    _row_norm2,
     _warn_replaced_pivots,
 )
 from schurilu.preconditioners._rows import RowFactors
@@ -30,14 +31,15 @@ def ilut(
     dtype: Optional[npt.DTypeLike] = None,
     drop_fill: bool = True,
     *,
+    row_scale: str = "mean",
     backend: Optional[str] = None,
 ) -> ILUResult:
     """
     Compute the ILUT factorization with optional Schur complement.
 
     Entries smaller in magnitude than ``droptol * r_i`` are dropped.
-    Here ``r_i`` is the mean magnitude of the stored entries in the original
-    row of A, including explicit zeros. Empty rows have size zero.
+    By default, ``r_i`` is the mean magnitude of the stored entries in
+    the original row of A, including explicit zeros. Empty rows have scale zero.
 
     Parameters
     ----------
@@ -63,6 +65,9 @@ def ilut(
         If True (default), discard small fill as it is created during
         elimination. If False, allow it to affect later updates before
         applying the same threshold to the completed row.
+    row_scale : {"mean", "l2"}, optional
+        Scale the drop tolerance by the mean absolute entry (default) or
+        the Euclidean norm of the original row.
 
     Returns
     -------
@@ -72,12 +77,15 @@ def ilut(
 
     Notes
     -----
-    A zero or tiny pivot is replaced using ``(1e-4 + droptol_B) * r_i``,
+    A zero or tiny pivot is replaced using ``(1e-4 + droptol_B)`` times
+    the row mean magnitude, independent of ``row_scale``,
     keeping its sign or complex phase and taking a positive real value for
     exact zeros. Both ILUT and modified ILUT warn once if any pivots were
     replaced. The result reports ``n_pivot_replaced`` and the zero-based
     ``first_pivot_replaced`` (-1 if none).
     """
+    if not isinstance(row_scale, str) or row_scale not in ("mean", "l2"):
+        raise ValueError("row_scale must be 'mean' or 'l2'")
     A, dtype = _factor_input(A, dtype)
     n = A.shape[0]
     nB = check_nB(nB, n)
@@ -88,11 +96,12 @@ def ilut(
         indptr, indices, data = _backend._csr_args(A)
         arrays = _backend._core.ilut(
             indptr, indices, data, n, int(nB),
-            *tolerances, *limits, bool(modified), bool(drop_fill),
+            *tolerances, *limits, bool(modified), bool(drop_fill), row_scale == "l2",
         )
         result = _result_from_arrays(arrays, n, nB, dtype)
     else:
-        result = _factor(A, nB, tolerances, limits, modified, drop_fill)
+        norm = _row_norm2 if row_scale == "l2" else _row_mean_abs
+        result = _factor(A, nB, tolerances, limits, modified, drop_fill, norm)
     _warn_replaced_pivots(result.n_pivot_replaced, result.first_pivot_replaced, "ilut")
     return result
 
@@ -105,7 +114,7 @@ def _keep_entries(columns, row, threshold, limit):
     return sorted(kept)
 
 
-def _factor(A, nB, tolerances, limits, modified, drop_fill):
+def _factor(A, nB, tolerances, limits, modified, drop_fill, norm):
     factors = RowFactors(A, nB)
     real = np.finfo(A.dtype).dtype.type
     tol_b, tol_ef, tol_s = (real(t) for t in tolerances)
@@ -117,7 +126,7 @@ def _factor(A, nB, tolerances, limits, modified, drop_fill):
         values = A.data[start:end]
         row = dict(zip(A.indices[start:end].tolist(), values))
         row.setdefault(i, zero)
-        scale = _row_mean_abs(values)
+        scale = norm(values)
         split = min(i, nB)
         if i < nB:
             left, right = tol_b * scale, tol_ef * scale

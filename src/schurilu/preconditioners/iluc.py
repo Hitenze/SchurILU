@@ -22,7 +22,6 @@ The "matlab" option uses the original row and column 2-norms.
 from __future__ import annotations
 
 import heapq
-import math
 import warnings
 from bisect import bisect_right
 from numbers import Integral
@@ -35,7 +34,12 @@ from scipy.sparse import csr_matrix, spmatrix
 
 from schurilu import backend as _backend
 from schurilu._params import check_int, check_real
-from schurilu.preconditioners._base import ILUResult, _factor_input, _result_from_arrays
+from schurilu.preconditioners._base import (
+    ILUResult,
+    _factor_input,
+    _result_from_arrays,
+    _row_norm2,
+)
 
 # Weight of the diagonal-based threshold in the blended threshold
 # ``BLEND * diag_tol + (1 - BLEND) * tol`` (ITSOL uses 0.1).
@@ -68,21 +72,6 @@ def _sum_abs(values, start=0.0):
     for v in values:
         total += abs(v)
     return total
-
-
-def _norm2(values):
-    """Scaled sum of squares in the same order as common.hpp::row_norm2."""
-    scale, ssq = 0.0, 1.0
-    for x in np.ascontiguousarray(values).view(np.float64):
-        ax = abs(x)
-        if ax > scale:
-            r = scale / ax
-            ssq = 1.0 + ssq * r * r
-            scale = ax
-        elif ax:
-            r = ax / scale
-            ssq += r * r
-    return scale * math.sqrt(ssq)
 
 
 def _select(work: Dict[int, Any], threshold: float, lfil: int, strict: bool) -> List[int]:
@@ -345,8 +334,8 @@ def _factor(A: csr_matrix, tol: float, lfil: int, drop: int, dtype) -> ILUResult
         inv_piv[k] = inv
 
         if drop == _DROP_MATLAB:
-            thr_l = tol * _norm2(entries)
-            thr_u = tol * _norm2(vals)
+            thr_l = tol * _row_norm2(entries)
+            thr_u = tol * _row_norm2(vals)
         elif drop == _DROP_STANDARD:
             thr_l = thr_u = blend_keep * diag_tol
         elif drop == _DROP_AVERAGE:

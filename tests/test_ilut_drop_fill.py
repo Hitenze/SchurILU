@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 from scipy import sparse
 
-from schurilu import backend, ilut
+from schurilu import backend, factor_nnz, ilut
 from schurilu.utils import fd3d, rlap2d
 
 BACKENDS = ["python"] + (["cpp"] if backend.compiled_available() else [])
@@ -62,12 +62,14 @@ def test_drop_fill_reduces_fill(backend_name):
 @pytest.mark.skipif(len(BACKENDS) < 2, reason="needs the compiled backend")
 @pytest.mark.parametrize("seed", range(40))
 @pytest.mark.parametrize("drop_fill", [False, True])
-def test_drop_fill_backends_agree(seed, drop_fill):
+@pytest.mark.parametrize("row_scale", ["mean", "l2"])
+def test_drop_fill_backends_agree(seed, drop_fill, row_scale):
     rng = np.random.default_rng(seed)
     n = int(rng.integers(5, 50))
     A = _random(n, seed, complex_=bool(seed % 4 == 3))
     kw = dict(droptol=[0.05, 0.1, 0.02][: 1 + seed % 3], lfil=int(rng.integers(2, 10)),
               nB=int(rng.integers(0, n + 1)), modified=bool(seed % 2), drop_fill=drop_fill)
+    kw["row_scale"] = row_scale
     out = {}
     for b in BACKENDS:
         with backend.use_backend(b):
@@ -213,3 +215,19 @@ def test_ilut_empty_row_is_safe(backend_name, nB):
         if M is not None:
             assert np.isfinite(M.data).all()
     assert np.isfinite(res.D).all()
+
+
+@pytest.mark.parametrize("backend_name", BACKENDS)
+@pytest.mark.parametrize("tau,default_nnz,l2_nnz", [(0.01, 43722, 35727), (0.001, 82595, 81399)])
+def test_poisson_row_thresholds(backend_name, tau, default_nnz, l2_nnz):
+    A = fd3d(64, 64)
+    default = ilut(A, tau, 10, backend=backend_name)
+    legacy = ilut(A, tau, 10, row_scale="l2", drop_fill=False, backend=backend_name)
+    assert factor_nnz(default) == default_nnz
+    assert factor_nnz(legacy) == l2_nnz
+
+
+@pytest.mark.parametrize("value", ["inf", "l1", None, 2, np.array(["mean"])])
+def test_ilut_invalid_row_scale(value):
+    with pytest.raises(ValueError, match="row_scale"):
+        ilut(np.eye(2), row_scale=value)
