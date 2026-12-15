@@ -15,7 +15,8 @@ def _fsai0():
 
 
 class TestFSAI0Structure:
-    def test_pattern_matches_A_and_diag_last(self):
+    def test_pattern_is_lower_triangle_of_A_and_diag_last(self):
+        # Classic FSAI: G is lower triangular with the pattern of tril(A).
         A = fd3d(4, 4, 1)
         fsai0 = _fsai0()
         pre = fsai0(A)
@@ -23,21 +24,17 @@ class TestFSAI0Structure:
 
         assert sparse.isspmatrix_csr(L)
         assert L.shape == A.shape
+        assert L.has_sorted_indices
 
         n = A.shape[0]
         for i in range(n):
-            a_start, a_end = A.indptr[i], A.indptr[i + 1]
-            a_cols = A.indices[a_start:a_end]
-            # Remove diagonal from A row pattern
-            a_cols_wo_diag = [c for c in a_cols if c != i]
+            a_cols = A.indices[A.indptr[i]:A.indptr[i + 1]]
+            a_lower = sorted(c for c in a_cols if c < i)
 
-            l_start, l_end = L.indptr[i], L.indptr[i + 1]
-            l_cols = L.indices[l_start:l_end]
-            # Diagonal should be last entry
+            l_cols = L.indices[L.indptr[i]:L.indptr[i + 1]]
+            # Diagonal should be last entry, off-diagonals ascending
             assert l_cols[-1] == i
-            # Off-diagonal pattern should match A's off-diagonal
-            l_off = l_cols[:-1]
-            assert set(l_off) == set(a_cols_wo_diag)
+            assert list(l_cols[:-1]) == a_lower
 
     def test_dtype_respected(self):
         A = fd3d(3, 3, 1, dtype=np.float32)
@@ -119,3 +116,117 @@ def test_fsai_hermitian_phase_change():
 def test_boolean_spd():
     pre = _fsai0()(sparse.csr_matrix(np.eye(2, dtype=bool)))
     np.testing.assert_array_equal(pre.solve([1, 2]), [1, 2])
+
+
+@pytest.mark.parametrize("A", [fd3d(5, 4, 1), fd3d(3, 3, 3)])
+def test_G_A_GH_has_unit_diagonal(A):
+    G = _fsai0()(A).L
+    np.testing.assert_allclose((G @ A @ G.conj().T).diagonal(), 1.0, rtol=1e-13)
+
+
+@pytest.mark.parametrize("dtype", [np.float64, np.complex128])
+def test_dense_pattern_gives_inverse_cholesky_factor(dtype):
+    # With a full lower pattern FSAI is exact: G = L^{-1} for A = L L^H, so
+    # G A G^H = I and M = G^H G = A^{-1}.
+    rng = np.random.default_rng(3)
+    n = 12
+    X = rng.standard_normal((n, n))
+    if np.dtype(dtype).kind == "c":
+        X = X + 1j * rng.standard_normal((n, n))
+    Ad = X @ X.conj().T + n * np.eye(n)
+    G = _fsai0()(sparse.csr_matrix(Ad.astype(dtype))).L.toarray()
+    Lc = np.linalg.cholesky(Ad)
+    np.testing.assert_allclose(G, np.linalg.inv(Lc), rtol=1e-11, atol=1e-13)
+    np.testing.assert_allclose(G @ Ad @ G.conj().T, np.eye(n), atol=1e-11)
+
+
+def test_fsai_reduces_pcg_iterations_on_laplacian():
+    from schurilu.krylov import pcg
+    A = fd3d(32, 32, 1)
+    b = np.ones(A.shape[0])
+    counts = []
+    for M in (None, _fsai0()(A).to_linear_operator()):
+        n_it = [0]
+        _, info = pcg(A, b, M=M, tol=1e-8, maxiter=2000,
+                      callback=lambda r: n_it.__setitem__(0, n_it[0] + 1))
+        assert info == 0
+        counts.append(n_it[0])
+    assert counts[1] < counts[0]
+
+
+@pytest.mark.parametrize("repair", [False, True])
+def test_fsai_rejects_rectangular_and_nonfinite(repair):
+    with pytest.raises(ValueError, match="square"):
+        _fsai0()(sparse.csr_matrix((3, 4)), repair=repair)
+    for invalid in (np.nan, np.inf, -np.inf):
+        with pytest.raises(ValueError, match="NaN or Inf"):
+            _fsai0()(sparse.csr_matrix([[invalid]]), repair=repair)
+
+
+def test_fsai_requires_explicit_repair():
+    A = sparse.csr_matrix([[3, 2j], [0, 2]])
+    with pytest.raises(np.linalg.LinAlgError, match="Hermitian"):
+        _fsai0()(A)
+    with pytest.raises(TypeError, match="repair"):
+        _fsai0()(A, repair="False")
+    with pytest.warns(RuntimeWarning, match="Hermitian"):
+        G = _fsai0()(A, repair=True).L
+    expected = _fsai0()((A + A.conj().T) / 2).L
+    np.testing.assert_array_equal(G.toarray(), expected.toarray())
+
+
+@pytest.mark.parametrize("n", [3, 80])
+def test_fsai_rejects_indefinite_even_if_local_blocks_are_positive(n):
+    # Every local 2-by-2 block has eigenvalues 0.2 and 1.8.
+    A = sparse.diags([0.8, 1.0, 0.8], [-1, 0, 1], shape=(n, n), format="csr")
+    with pytest.raises(np.linalg.LinAlgError, match="positive definite"):
+        _fsai0()(A)
+    with pytest.warns(RuntimeWarning, match="shift"):
+        pre = _fsai0()(A, repair=True)
+    assert np.isfinite(pre.solve(np.ones(n))).all()
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.complex64, np.float64, np.complex128])
+def test_fsai_shift_survives_ill_conditioned_indefinite_block(dtype):
+    # Adding only an epsilon above -lambda_min to the leading 3-by-3
+    # block can leave Cholesky with a nonpositive final pivot.
+    A = sparse.csr_matrix([[65 - 1e-10, 6, 0, 1],
+                           [6, 36, -48, 1],
+                           [0, -48, 65, 1],
+                           [1, 1, 1, 1]], dtype=dtype)
+    original = A.toarray()
+    with pytest.raises(np.linalg.LinAlgError, match="positive definite"):
+        _fsai0()(A)
+    with pytest.warns(RuntimeWarning, match="shift") as caught:
+        first = _fsai0()(A, repair=True)
+    assert len(caught) == 1
+    assert np.isfinite(first.solve(np.ones(4, dtype=dtype))).all()
+    assert np.all(first.L.diagonal().real > 0)
+    with pytest.warns(RuntimeWarning, match="shift"):
+        second = _fsai0()(A, repair=True)
+    np.testing.assert_array_equal(first.L.data, second.L.data)
+    np.testing.assert_array_equal(A.toarray(), original)
+
+
+def test_fsai_failed_shift_reports_row(monkeypatch):
+    from schurilu.preconditioners import fsai
+
+    def fail(*args, **kwargs):
+        raise np.linalg.LinAlgError("Internal potrf")
+
+    monkeypatch.setattr(fsai, "cholesky", fail)
+    with pytest.warns(RuntimeWarning, match="shift"):
+        with pytest.raises(np.linalg.LinAlgError, match="shift.*row 1") as exc:
+            _fsai0()(fd3d(2), repair=True)
+    assert "potrf" not in str(exc.value)
+
+
+def test_fsai_rejects_scaled_singular_matrix():
+    # Cholesky alone may round the singular last pivot to a positive value.
+    with pytest.raises(np.linalg.LinAlgError, match="positive definite"):
+        _fsai0()(np.full((2, 2), 2.0))
+
+
+def test_fsai_hermitian_check_uses_local_scale():
+    with pytest.raises(np.linalg.LinAlgError, match="Hermitian"):
+        _fsai0()(sparse.diags([1e30, 1 + 1j]))

@@ -1,11 +1,13 @@
 from __future__ import annotations
 
-import numpy as np
-from scipy.sparse import csr_matrix
-from scipy.sparse.linalg import LinearOperator
-from scipy.linalg import cholesky, solve_triangular, LinAlgError
+import warnings
 
-from schurilu.preconditioners._base import _pivot_floor
+import numpy as np
+from scipy.linalg import LinAlgError, cholesky, eigvalsh, solve_triangular
+from scipy.sparse import csr_matrix
+from scipy.sparse.csgraph import connected_components
+from scipy.sparse.linalg import ArpackError, LinearOperator, eigsh
+
 from schurilu.utils._helpers import ensure_csr, get_dtype
 
 
@@ -16,8 +18,12 @@ class FSAI0Result:
         self.dtype = L.dtype
 
     def solve(self, b: np.ndarray) -> np.ndarray:
-        x = np.asarray(b).reshape(-1)
-        y = self.L @ x
+        x = np.asarray(b)
+        if x.shape not in ((self.n,), (self.n, 1)):
+            raise ValueError(
+                f"b must have shape ({self.n},) or ({self.n}, 1), got {x.shape}"
+            )
+        y = self.L @ x.reshape(-1)
         z = self.L.conjugate(copy=False).T @ y
         return np.asarray(z)
 
@@ -35,73 +41,167 @@ class FSAI0Result:
         return f"FSAI0Result(n={self.n}, nnz(L)={self.L.nnz}, dtype={self.dtype})"
 
 
-def _row_block(A: csr_matrix, row: int) -> tuple[np.ndarray, np.ndarray, float]:
-    start, end = A.indptr[row], A.indptr[row + 1]
-    cols = A.indices[start:end]
-    vals = A.data[start:end]
-    mask_off = cols != row
-    Pi = cols[mask_off]
-    K_rhs = vals[mask_off].conj()
-    # diagonal
-    diag = 0.0
-    pos = np.where(cols == row)[0]
-    if pos.size:
-        diag = vals[int(pos[0])]
-    return Pi, K_rhs, float(np.real(diag))
+def _principal_submatrix(
+    indptr: np.ndarray, indices: np.ndarray, data: np.ndarray, P: np.ndarray, dtype
+) -> np.ndarray:
+    """Dense A[P, P] for sorted, distinct P, read straight from canonical CSR."""
+    k = P.size
+    starts = indptr[P]
+    lens = indptr[P + 1] - starts
+    total = int(lens.sum())
+    out = np.zeros((k, k), dtype=dtype)
+    if total == 0:
+        return out
+    offs = np.repeat(starts - (np.cumsum(lens) - lens), lens)
+    idx = np.arange(total) + offs
+    rowid = np.repeat(np.arange(k), lens)
+    cols = indices[idx]
+    pos = np.searchsorted(P, cols)
+    hit = pos < k
+    hit[hit] = P[pos[hit]] == cols[hit]
+    out[rowid[hit], pos[hit]] = data[idx[hit]]
+    return out
 
 
-def fsai0(A: csr_matrix) -> FSAI0Result:
-    A = ensure_csr(A, finite=True)
-    A = A.astype(get_dtype(A), copy=False)
+def _magnitude(x):
+    return np.hypot(x.real, x.imag) if np.iscomplexobj(x) else np.abs(x)
+
+
+def _is_positive_definite(A, diag, off, radii):
+    """Local FSAI blocks can all be positive definite even if A is indefinite."""
+    if np.any(diag <= 0):
+        return False
+    # Weak diagonal dominance with a strict row per component certifies
+    # positive definiteness, e.g. for Dirichlet Laplacians.
+    strict = diag > radii
+    if strict.all():
+        return True
+    if np.all(diag >= radii):
+        ncomp, labels = connected_components(off, directed=False)
+        if np.unique(labels[strict]).size == ncomp:
+            return True
+    # Scale by a diagonal congruence to control the dynamic range. For
+    # large matrices use a sparse eigenvalue estimate with a fixed start.
     n = A.shape[0]
-    dtype = A.dtype
+    scale = 1.0 / np.sqrt(diag.astype(np.float64))
+    with np.errstate(over="ignore", invalid="ignore"):
+        B = A.multiply(scale[:, None]).multiply(scale).tocsr()
+    if not np.isfinite(B.data).all():
+        return False
+    try:
+        if n <= 64:
+            smallest = eigvalsh(B.toarray(), check_finite=False)[0]
+        else:
+            start = np.random.default_rng(0).standard_normal(n)
+            smallest = eigsh(B, k=1, which="SA", v0=start, tol=1e-6,
+                             maxiter=256, return_eigenvectors=False)[0]
+    except (ArpackError, LinAlgError) as exc:
+        raise LinAlgError("fsai0 could not verify positive definiteness") from exc
+    return smallest > 64 * np.finfo(np.float64).eps
 
-    indptr = np.empty(n + 1, dtype=np.int32)
+
+def _factor(A):
+    """Compute the last row of the inverse Cholesky factor of each local block."""
+    n = A.shape[0]
+    indptr = np.empty(n + 1, dtype=np.int64)
     indices_list: list[int] = []
     data_list = []
     indptr[0] = 0
-
     for i in range(n):
-        zero_tol = _pivot_floor(A.data[A.indptr[i]:A.indptr[i + 1]])
-        Pi, K_rhs, K_ii = _row_block(A, i)
-        k = Pi.size
-
-        if k > 0:
-            # Build K_a = A[Pi, Pi]
-            Ka = A[Pi][:, Pi].toarray()
-            # Solve Ka y = K_rhs via Cholesky with a small ridge guard
-            try:
-                Lc = cholesky(Ka, lower=True, overwrite_a=False, check_finite=False)
-            except LinAlgError:
-                tau = _pivot_floor(Ka)
-                try:
-                    Lc = cholesky(Ka + tau * np.eye(Ka.shape[0], dtype=Ka.dtype), lower=True,
-                                  overwrite_a=False, check_finite=False)
-                except LinAlgError as e:
-                    raise LinAlgError(f"fsai0 needs a symmetric positive definite matrix; "
-                                      f"the block for row {i} is not positive definite") from e
-            y = solve_triangular(Lc, K_rhs, lower=True, trans='N', check_finite=False)
-            y = solve_triangular(Lc, y, lower=True, trans='C', check_finite=False)
-            S = K_ii - np.vdot(K_rhs, y).real
-            if S <= zero_tol or not np.isfinite(S):
-                S = zero_tol
-            d = 1.0 / np.sqrt(S)
-            off_vals = (-d) * y.conj()
-            diag_val = d
-            # Append off-diagonals then diagonal (diag last)
-            indices_list.extend(Pi.tolist())
-            data_list.extend(off_vals.tolist())
-            indices_list.append(i)
-            data_list.append(diag_val)
+        start, end = A.indptr[i], A.indptr[i + 1]
+        cols = A.indices[start:end]
+        # Positive definiteness guarantees a stored, positive diagonal.
+        P = cols[:np.searchsorted(cols, i, side="right")]
+        if P.size == 1:
+            data_list.append(1 / np.sqrt(A.data[start].real))
         else:
-            # Only diagonal
-            kii_eff = K_ii if K_ii > zero_tol and np.isfinite(K_ii) else zero_tol
-            d = 1.0 / np.sqrt(kii_eff)
-            indices_list.append(i)
-            data_list.append(d)
-
+            K = _principal_submatrix(A.indptr, A.indices, A.data, P, A.dtype)
+            rhs = np.zeros(P.size, dtype=A.dtype)
+            rhs[-1] = 1
+            try:
+                L = cholesky(K, lower=True, check_finite=False)
+                y = solve_triangular(L, rhs, lower=True, trans="C", check_finite=False)
+            except LinAlgError as exc:
+                raise LinAlgError(f"fsai0 failed to factor the local block for row {i}") from exc
+            data_list.extend(y.conj().tolist())
+        indices_list.extend(P.tolist())
         indptr[i + 1] = len(indices_list)
 
-    L = csr_matrix((np.asarray(data_list, dtype=dtype), np.asarray(indices_list, dtype=np.int32), indptr), shape=(n, n))
+    data = np.asarray(data_list, dtype=A.dtype)
+    if not np.isfinite(data).all():
+        raise LinAlgError("fsai0 obtained a non-finite factor")
+    L = csr_matrix((data, np.asarray(indices_list, dtype=np.int64), indptr), shape=A.shape)
     L.eliminate_zeros()
     return FSAI0Result(L)
+
+
+def fsai0(A: csr_matrix, *, repair: bool = False) -> FSAI0Result:
+    """
+    Build the classic lower-triangular FSAI(0) factor for a Hermitian
+    positive definite matrix A.
+
+    For each row i, P contains i and the stored columns j < i of row i.
+    If A[P, P] = C C^H, G[i, P] is the last row of C^{-1}. Thus
+    diag(G A G^H) = 1. The result stores G as L and applies G^H G.
+
+    A must be square and finite. By default, failed Hermitian or positive
+    definiteness checks raise LinAlgError. When diagonal dominance cannot
+    certify positive definiteness, the check uses the smallest eigenvalue
+    after diagonal scaling (a sparse estimate for n > 64).
+
+    With repair=True, use the Hermitian part of A if necessary and shift
+    its diagonal to strict dominance if the positive definiteness check
+    or a local solve fails. Each correction emits a RuntimeWarning.
+    """
+    if not isinstance(repair, (bool, np.bool_)):
+        raise TypeError("repair must be a boolean")
+    A = ensure_csr(A, finite=True)
+    if A.ndim != 2 or A.shape[0] != A.shape[1]:
+        raise ValueError(f"Matrix A must be square, got shape {A.shape}")
+    A = A.astype(get_dtype(A), copy=False)
+    eps = np.finfo(A.dtype).eps
+    adjoint = A.conjugate().T
+    delta = (A - adjoint).tocoo()
+    # Bound roundoff at the scale of each pair of rows, so that a large
+    # entry elsewhere cannot mask a non-Hermitian small block.
+    scale = np.sqrt(_magnitude(A.diagonal()))
+    if np.any(_magnitude(delta.data) > 64 * eps * scale[delta.row] * scale[delta.col]):
+        if not repair:
+            raise LinAlgError("fsai0 requires a Hermitian matrix")
+        warnings.warn("fsai0 is using the Hermitian part of A", RuntimeWarning, stacklevel=2)
+        A = (0.5 * A + 0.5 * adjoint).tocsr()
+        A.sort_indices()
+
+    diag = A.diagonal().real
+    off = csr_matrix((_magnitude(A.data), A.indices, A.indptr), shape=A.shape, copy=True)
+    off.setdiag(0)
+    off.eliminate_zeros()
+    radii = np.asarray(off.sum(axis=1)).ravel()
+    try:
+        if not _is_positive_definite(A, diag, off, radii):
+            kind = "Hermitian" if np.iscomplexobj(A) else "symmetric"
+            raise LinAlgError(f"fsai0 needs a {kind} positive definite matrix")
+        return _factor(A)
+    except LinAlgError:
+        if not repair:
+            raise
+
+    # A small shift based solely on the least eigenvalue may round away.
+    # Gershgorin's bound plus a scale-dependent margin makes the shifted
+    # matrix and every principal submatrix strictly diagonally dominant.
+    scale = _magnitude(A.data).max(initial=0)
+    margin = max(np.finfo(A.dtype).tiny, np.sqrt(eps) * (scale or 1.0))
+    shift = (radii - diag).max(initial=0) + margin
+    warnings.warn(
+        f"fsai0 could not confirm a positive definite matrix, shifting the diagonal by {shift:g}",
+        RuntimeWarning, stacklevel=2,
+    )
+    A = A.copy()
+    A.setdiag(diag + shift)
+    A.sort_indices()
+    if not np.isfinite(A.data).all():
+        raise LinAlgError("fsai0 diagonal shift overflowed")
+    try:
+        return _factor(A)
+    except LinAlgError as exc:
+        raise LinAlgError(f"fsai0 failed after diagonal shift of {shift:g}: {exc}") from None
