@@ -1,106 +1,46 @@
-#!/usr/bin/env python
-"""
-Example 3: GeMSLR Multilevel Preconditioner
+"""Change the rank of the GeMSLR correction with the hierarchy held fixed."""
 
-Demonstrates:
-- Building a GeMSLR preconditioner with automatic partitioning
-- Comparing GeMSLR vs ILU for FGMRES convergence
-- Visualizing the multilevel structure
-"""
-
-import numpy as np
 import matplotlib.pyplot as plt
+import numpy as np
 
-from schurilu import GeMSLR, ilu0, ilut, fgmres
+import schurilu as si
 from schurilu.utils import fd3d
 
 
-def solve_with_history(A, b, M, label=""):
-    """Solve and track residual history."""
-    residuals = []
-    bnorm = np.linalg.norm(b)
-
-    def callback(r):
-        residuals.append(r / bnorm)
-
-    x, info = fgmres(A, b, M=M, tol=1e-10, maxiter=300, restart=30, callback=callback)
-
-    res_final = np.linalg.norm(b - A @ x) / np.linalg.norm(b)
-    status = "converged" if info == 0 else f"info={info}"
-    print(f"{label:20s}: {len(residuals):3d} iters, residual = {res_final:.2e} ({status})")
-
-    return residuals
-
-
 def main():
-    nx, ny, nz = 10, 10, 10
-    shift = 0.2
-    A = fd3d(nx, ny, nz, shift=shift)
+    A = fd3d(10, 10, 10, shift=.2)
     n = A.shape[0]
+    b = A @ np.random.default_rng(42).standard_normal(n)
+    bnorm = np.linalg.norm(b)
+    base = si.GeMSLR(A, nlev=3, k=4, droptol=1e-3, rank_k=0)
+    corrected = si.GeMSLR(A, p=base.p, lev_ptr=base.lev_ptr, droptol=1e-3, rank_k=10)
+    methods = [
+        ("ILU(0)", si.ilu0(A)),
+        ("ILUT", si.ilut(A, droptol=1e-3, lfil=20)),
+        ("GeMSLR, rank 0", base),
+        ("GeMSLR, rank 10", corrected),
+    ]
 
-    np.random.seed(42)
-    x_true = np.random.randn(n)
-    b = A @ x_true
-
-    print(f"Problem size: {n}")
-    print(f"Matrix nnz: {A.nnz}")
-    print(f"Diagonal shift: {shift}")
-    print("=" * 60)
-
-    print("\nBuilding preconditioners...")
-
-    M_ilu0 = ilu0(A)
-    print(f"  ILU(0): nnz = {M_ilu0.nnz}, fill = {M_ilu0.nnz / A.nnz:.2f}x")
-
-    M_ilut = ilut(A, droptol=1e-3, lfil=20)
-    print(f"  ILUT:   nnz = {M_ilut.nnz}, fill = {M_ilut.nnz / A.nnz:.2f}x")
-
-    M_gemslr_no_lr = GeMSLR(A, nlev=3, k=4, droptol=1e-3, rank_k=0)
-    print(f"  GeMSLR (no LR): nnz = {M_gemslr_no_lr.nnz}, fill = {M_gemslr_no_lr.fill_factor():.2f}x")
-
-    M_gemslr = GeMSLR(A, nlev=3, k=4, droptol=1e-3, rank_k=10)
-    print(f"  GeMSLR (rank=10): nnz = {M_gemslr.nnz}, fill = {M_gemslr.fill_factor():.2f}x")
-    print(f"    - ILU nnz: {M_gemslr.nnz_ilu}, LowRank nnz: {M_gemslr.nnz_lowrank}")
-
-    print("=" * 60)
-    print("\nSolving with FGMRES...")
-
-    res_ilu0 = solve_with_history(A, b, M_ilu0, "ILU(0)")
-    res_ilut = solve_with_history(A, b, M_ilut, "ILUT")
-    res_gemslr_no_lr = solve_with_history(A, b, M_gemslr_no_lr, "GeMSLR (no LR)")
-    res_gemslr = solve_with_history(A, b, M_gemslr, "GeMSLR (rank=10)")
-
-    fig, axes = plt.subplots(1, 2, figsize=(14, 5))
-
-    ax1 = axes[0]
-    ax1.semilogy(res_ilu0, 'b-', label='ILU(0)', linewidth=2)
-    ax1.semilogy(res_ilut, 'g-', label='ILUT', linewidth=2)
-    ax1.semilogy(res_gemslr_no_lr, 'r--', label='GeMSLR (no LR)', linewidth=2)
-    ax1.semilogy(res_gemslr, 'r-', label='GeMSLR (rank=10)', linewidth=2)
-
-    ax1.set_xlabel('Iteration', fontsize=12)
-    ax1.set_ylabel('Estimated Relative Residual', fontsize=12)
-    ax1.set_title('FGMRES Convergence Comparison', fontsize=14)
-    ax1.legend(fontsize=10)
-    ax1.grid(True, alpha=0.3)
-
-    ax2 = axes[1]
-    p, lev_ptr = M_gemslr.p, M_gemslr.lev_ptr
-    Ap = A[p, :][:, p]
-
-    ax2.spy(Ap, markersize=0.3)
-    ax2.set_title('Permuted Matrix (Multilevel Structure)', fontsize=14)
-
-    for ptr in lev_ptr[1:-1]:
-        ax2.axhline(y=ptr - 0.5, color='red', linewidth=1, linestyle='--')
-        ax2.axvline(x=ptr - 0.5, color='red', linewidth=1, linestyle='--')
-
-    plt.tight_layout()
-    plt.savefig('gemslr_comparison.png', dpi=150)
+    fig, (curve, pattern) = plt.subplots(1, 2, figsize=(11, 5), constrained_layout=True)
+    print("Method              Entries    Fill    Steps   Relative residual    Info")
+    for name, M in methods:
+        history = []
+        x, info = si.fgmres(A, b, M=M, tol=1e-10, maxiter=300, restart=30, callback=history.append)
+        rho = np.linalg.norm(b - A @ x) / bnorm
+        count = si.factor_nnz(M)
+        print(f"{name:18} {count:8} {count / A.nnz:7.2f} {len(history):7} {rho:19.3e} {info:7}")
+        curve.semilogy(np.arange(1, len(history) + 1), np.asarray(history) / bnorm, label=name)
+    curve.set(xlabel="Inner iteration", ylabel="Relative residual estimate", title="FGMRES(30)")
+    curve.grid(alpha=.25)
+    curve.legend()
+    pattern.spy(A[base.p][:, base.p], markersize=.35)
+    pattern.set_title(f"GeMSLR ordering ({base.partition})")
+    for cut in base.lev_ptr[1:-1]:
+        pattern.axhline(cut - .5, color="#b84f19", linewidth=1.)
+        pattern.axvline(cut - .5, color="#b84f19", linewidth=1.)
+    fig.savefig("gemslr_comparison.png", dpi=150)
     plt.show()
-    print("\nSaved: gemslr_comparison.png")
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     main()
-

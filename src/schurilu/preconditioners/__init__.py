@@ -11,8 +11,10 @@ from schurilu.preconditioners.gemslr import GeMSLR, arnoldi
 from schurilu.preconditioners.fsai import fsai0, FSAI0Result
 from schurilu.preconditioners.superlu import superlu, SuperLUResult
 from schurilu.preconditioners.arms import arms, ARMSResult
+from schurilu.preconditioners._storage import factor_nnz
 
 __all__ = [
+    "factor_nnz",
     "ilu0",
     "iluk",
     "ilut",

@@ -2,34 +2,47 @@
 
 ## Choosing the kernels
 
-The default mode, `"auto"`, uses compiled kernels when available. Set
-`SCHURILU_BACKEND=python` before import or use `set_backend("python")` to
-change the global selection. A `use_backend` context restores the previous
-selection on exit. Keep construction and solves in the same context when
-comparing implementations.
+Use `backend="python"` or `backend="cpp"` on individual calls. Factors
+retain their backend for `solve`, `__call__` and `to_linear_operator`.
+The Krylov solver can use a different backend.
 
 ```python
-import schurilu
+import numpy as np
+import schurilu as si
 from schurilu.utils import fd3d
 
-print(schurilu.get_backend(), schurilu.backend.compiled_available())
-with schurilu.use_backend("python"):
-    M = schurilu.ilut(fd3d(4))
-    y = M.solve([1., 1., 1., 1.])
+A = fd3d(12, 12)
+M = si.ilut(A, backend="python")
+x, info = si.fgmres(A, np.ones(A.shape[0]), M=M, backend="auto")
+print(M.backend, info, si.factor_nnz(M) / A.nnz)
 ```
+
+An omitted backend inherits the innermost `with si.use_backend("python"):`
+setting in the current thread or async task. Otherwise the process default
+applies. `SCHURILU_BACKEND` sets the initial default and `si.set_backend`
+changes it. `si.get_backend()` reports the current selection.
+
+Explicit `"auto"` chooses C++ for supported working types when the extension
+loads and Python otherwise. It preserves the algorithm and its dropping
+parameters. Explicit `"cpp"` raises `ImportError` for a missing extension
+and `TypeError` for an unsupported working type. Test availability with
+`si.backend.compiled_available()`.
 
 | Method | Implementation |
 |---|---|
-| `ilu0`, `iluk`, `ilut`, `iluc`, ILU triangular solves, `ddpq` | Python or C++ |
-| `ilutp` | Python in `"auto"` and `"python"` modes. Explicit `"cpp"` mode raises `NotImplementedError`. |
-| `arms` | Python reduction for `"itsol"`. The `"armsc"` variant uses the selected ILUT kernels. |
-| `fsai0`, `superlu` | NumPy/SciPy and SciPy's SuperLU, respectively |
-| `GeMSLR` | Selected ILU kernels with independently chosen partitioning |
-| AMD, nested dissection, k-way partitioning | Require the compiled extension. RCM and spectral partitioning work without it. |
+| `ilu0`, `iluk`, `ilut`, `iluc`, `ilutp`, triangular and two-level solves | Python or C++ |
+| `arms` | Python or C++ reduction and solves for ITSOL. The armsC level loop calls the selected ordering, permutation and partial ILUT kernels. |
+| `fsai0` | Python or C++ local factorizations and inverse application. Both use the same positive definiteness checks. |
+| `GeMSLR` | Python or C++ block extraction, ILU, Schur action and recursive solve. Partitioning is selected separately. |
+| `fgmres`, `fgmrez`, `pcg`, `planczos`, `arnoldi` | Python or C++ iterations. SciPy solves the small projected eigenproblems. |
+| `ddpq`, RCM, AMD, nested dissection, `permute` | Python or C++. RCM uses SciPy in Python mode. |
+| k-way and spectral partitioning | k-way requires the extension. Spectral partitioning uses Python and SciPy. |
+| `superlu` | SciPy's `spilu` or `splu` |
 
-`get_backend()` reports the resolved ILU backend. For instance, `"auto"` may
-resolve to `"cpp"` while `ilutp` still runs in Python.
-`set_backend("cpp")` requires the extension and raises `ImportError` without it.
+Pass the sparse matrix and the factor object directly to a C++ Krylov
+solver to keep matrix-vector products and supported preconditioner
+applications in C++. A Python callable or SciPy `LinearOperator` invokes
+Python on each application.
 
 ## ILU factorizations
 
@@ -115,6 +128,31 @@ values for `(B, E/F, S)`. Two values `(x, y)` expand to `(x, y, x)`.
 - A partial `solve(b)` applies the triangular solves to the leading block
   and passes the remaining components through unchanged.
 
+Use `M.with_schur_solver(solver, p=p, q=q)` to apply the full two-level
+preconditioner in the original ordering. The solver acts on a reduced
+right-hand side and may be a factor with `solve`, a callable, an inverse
+matrix or a `LinearOperator`. With a symmetric permutation supply only
+`p`. Omit both permutations for the original ordering.
+
+For `A[p][:, q]`, split `b[p]` into `b_B` and `b_C`. The preconditioner
+computes `z = solve(L_B, b_B)`, `y = solver(b_C - E @ z)` and
+`x_B = solve(U_B, z - F @ y)`, then scatters `(x_B, y)` into `x[q]`.
+Each call to `with_schur_solver` shares the elimination with `M`.
+
+### Comparing fill
+
+Use `factor_nnz(M) / A.nnz`. This counts the strict triangular parts and one
+pivot per eliminated row. `ILUResult.nnz` counts the sparse blocks only.
+A partial ILU includes the reduced matrix. A two-level solve counts its
+interface solver instead, so an opaque callback has no measurable count.
+GeMSLR includes the couplings and dense correction arrays. These are
+numerical entry counts and exclude index arrays and workspace.
+
+With a stable elimination, zero dropping and enough fill reproduce LU.
+For example, use `ilut(A, droptol=0, lfil=A.shape[0])`. Inspect the
+replacement pivot count and the final residual. Ill-conditioning can limit
+the attainable accuracy even with complete LU.
+
 ## ARMS
 
 `arms(A, nlev=None, *, droptol=None, lfil=None, variant="itsol", **options)`
@@ -184,6 +222,12 @@ print(info, M.partition, M.nlev, M.fill_factor())
 - `rank_k=5` sets the target correction rank. Set it to zero to disable the
   correction. Omitted modes receive a factor of `1 / (1 - theta)`, with
   `theta=0` by default. `M.nnz_ilu`, `M.nnz_lowrank` and `M.nnz` report storage.
+- Supplying both `p` and `lev_ptr` fixes the hierarchy on either backend.
+  The permutation maps new positions to original indices. Level pointers
+  start at zero and end at the matrix order.
+- When the requested rank and the matrix-vector product budget cover the
+  entire interface, GeMSLR forms the correction on the coordinate basis.
+  This costs quadratic storage in the interface size.
 - Thick-restart Arnoldi uses a private random generator with
   `arnoldi_seed=0`. Set `arnoldi_rand_init=False` for an all-ones start.
   The defaults per level are `arnoldi_tol=1e-12`, `arnoldi_maxiter=600`
@@ -205,7 +249,9 @@ leaves the cycle count unrestricted within the `maxiter=600` budget.
   warns and uses spectral partitioning without the extension unless
   `return_domains=True`, which requires compiled support.
 - `reorder` selects `rcm`, `amd` (default) or `nested_dissection`.
-  `permute(A, p)` returns `A[p][:, p]`.
+  `permute(A, p, q)` returns `A[p][:, q]`. Omitting `q` reuses `p`.
+  C++ RCM starts at a pseudo-peripheral vertex. SciPy can select a different
+  ordering. Reuse the same permutation to compare factorizations.
 
 ## FSAI(0) and SuperLU
 
@@ -228,9 +274,8 @@ print(info)
 ```
 
 `superlu(A, droptol=1e-4, fill_factor=20.0, ordering="nd")` calls SciPy's
-`spilu`. Use `droptol=0` or `None` for complete LU via `splu`. Without the
-extension, SuperLU substitutes RCM for AMD or nested dissection.
-An explicit `perm` overrides `ordering`.
+`spilu`. Use `droptol=0` or `None` for complete LU via `splu`. Both backends
+offer AMD and nested dissection. An explicit `perm` overrides `ordering`.
 
 ## Solvers and right-hand sides
 
@@ -241,7 +286,10 @@ preconditioner. `planczos` estimates eigenvalues using preconditioned Lanczos.
 `fgmres`, `fgmrez` and `pcg` return `(x, info)`. Success (`info=0`) requires
 the recomputed residual to satisfy `||b - A x|| <= max(atol, tol * ||b||)`.
 Defaults are `tol=1e-6`, zero absolute tolerance and `maxiter=1000`.
-The callback receives an absolute residual norm or an estimate each iteration.
+FGMRES uses right preconditioning. `maxiter` counts inner iterations across
+restarts. The callback receives an absolute residual norm or estimate at
+each iteration. Check the returned solution directly with
+`np.linalg.norm(b - A @ x) / np.linalg.norm(b)` for nonzero `b`.
 PCG returns `info=-k` for breakdown at iteration `k`. A preconditioner that
 returns NaN or Inf raises `ValueError`.
 

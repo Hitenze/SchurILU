@@ -450,14 +450,17 @@ class GeMSLR:
 
     @property
     def nnz(self) -> int:
-        """Total nonzeros in preconditioner."""
+        """Strict triangular entries and dense correction storage."""
         return self.nnz_ilu + self.nnz_lowrank
 
     def fill_factor(self) -> float:
-        """Compute fill factor relative to original matrix."""
+        """Count pivots, couplings and low-rank storage relative to nnz(A)."""
+        from ._storage import factor_nnz
+
+        count = factor_nnz(self)
         if self.A_orig.nnz == 0:
-            return 0.0 if self.nnz == 0 else float("inf")
-        return self.nnz / self.A_orig.nnz
+            return 0.0 if count == 0 else float("inf")
+        return count / self.A_orig.nnz
 
     def __repr__(self) -> str:
         s = f"GeMSLR(n={self.n}, nlev={self.nlev}"

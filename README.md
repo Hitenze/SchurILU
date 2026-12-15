@@ -37,9 +37,31 @@ print(info, np.linalg.norm(b - A @ x) / np.linalg.norm(b))
 ```
 
 `M.solve(b)` applies the preconditioner once. Use `M.to_linear_operator()` with
-SciPy iterative solvers. By default, SchurILU uses compiled kernels where
-available. To select an implementation, use `schurilu.use_backend("python")` or
-`schurilu.use_backend("cpp")` as a context manager.
+SciPy iterative solvers. Choose `backend="python"` or `backend="cpp"` on
+the factorization and the solver independently. The default, `"auto"`,
+selects C++ when available for the working precision. `M.backend` records
+the implementation used to build and apply the factors.
+
+## Change only the Schur solver
+
+Eliminate the first 90 variables once. Both preconditioners use the same
+interior factors and coupling blocks.
+
+```python
+import schurilu as si
+from scipy.sparse import diags
+from scipy.sparse.linalg import splu
+from schurilu.utils import fd3d
+
+A = fd3d(10, 10)
+f = si.ilu0(A, nB=90)
+diagonal = f.with_schur_solver(diags(1 / f.S.diagonal()))
+direct = f.with_schur_solver(splu(f.S.tocsc()))
+```
+
+Pass either object as `M` to `fgmres`. The
+[interface example](examples/04_schur_solver.py) compares both choices
+on a grid split by one column of unknowns.
 
 ## Methods
 
@@ -71,7 +93,8 @@ directory containing the Matrix Market files listed in
 |---------|-------------|
 | [01_ilu_basics.py](examples/01_ilu_basics.py) | ILU factorizations and sparsity visualization |
 | [02_preconditioned_gmres.py](examples/02_preconditioned_gmres.py) | FGMRES convergence with ILU preconditioners |
-| [03_gemslr_preconditioner.py](examples/03_gemslr_preconditioner.py) | GeMSLR multilevel preconditioner comparison |
+| [03_gemslr_preconditioner.py](examples/03_gemslr_preconditioner.py) | GeMSLR with a fixed hierarchy and two correction ranks |
+| [04_schur_solver.py](examples/04_schur_solver.py) | Two solves with the same approximate Schur complement |
 
 ## Related publications
 
