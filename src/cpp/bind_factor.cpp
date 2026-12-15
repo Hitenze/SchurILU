@@ -24,7 +24,7 @@ template <class T> static void bind_factor(nb::module_ &m) {
                                to_numpy(std::move(f.L.val)), to_numpy(std::move(f.U.ptr)),
                                to_numpy(std::move(f.U.idx)), to_numpy(std::move(f.U.val)),
                                to_numpy(std::move(f.D)), to_numpy(std::move(f.perm)),
-                               f.swaps, f.zeros);
+                               f.swaps, f.zeros, f.first_zero);
     });
 }
 

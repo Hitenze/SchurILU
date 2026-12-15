@@ -1,5 +1,3 @@
-"""Fill counts for comparing factorizations with different storage conventions."""
-
 import numpy as np
 from scipy.sparse import issparse
 from scipy.sparse.linalg import SuperLU
@@ -14,12 +12,7 @@ from .superlu import SuperLUResult
 
 
 def factor_nnz(M) -> int:
-    """Count numerical entries used to apply a factor, counting each pivot once.
-
-    Include the reduced matrix for a partial ILU. A completed two-level
-    preconditioner counts the supplied interface solver in its place.
-    Exclude indices, permutations, scaling vectors and workspace.
-    """
+    """Count stored factor entries, including each pivot once."""
     if isinstance(M, ILUResult):
         return M.nnz + M.nB
     if isinstance(M, TwoLevel):

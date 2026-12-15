@@ -1,8 +1,7 @@
-"""armsC reduction with SchurILU partial ILUT factors and a separate last solve."""
-
 from __future__ import annotations
 
 import warnings
+from typing import NamedTuple
 
 import numpy as np
 from scipy.sparse import csr_matrix
@@ -11,7 +10,7 @@ from schurilu._operators import csr, native
 from schurilu._params import check_int, check_real
 from schurilu.preconditioners._arms_superlu import ExportedLU
 from schurilu.preconditioners._base import ILUResult
-from schurilu.preconditioners.arms import ARMSResult
+from schurilu.preconditioners.arms import ARMSResult, _coupling
 from schurilu.preconditioners.ilut import ilut
 from schurilu.reordering.ddpq import ddpq
 from schurilu.reordering.ordering import permute
@@ -24,8 +23,14 @@ def _triple(value, name, check):
     return tuple(check(v, f"{name}[{i}]") for i, v in enumerate(entries))
 
 
-class _Level:
-    __slots__ = ("E", "F", "lower", "nB", "p", "q", "upper")
+class _Level(NamedTuple):
+    p: np.ndarray
+    q: np.ndarray
+    nB: int
+    lower: ILUResult
+    upper: ILUResult
+    E: csr_matrix
+    F: csr_matrix
 
     @property
     def n(self):
@@ -47,7 +52,6 @@ class _ArmsCResult(ARMSResult):
         return op
 
     def _apply(self, x):
-        # ILUResult solves one vector at a time. _check_b gave us a copy.
         if x.ndim == 1:
             return self._solve(x, 0)
         for column in x.T:
@@ -60,10 +64,10 @@ class _ArmsCResult(ARMSResult):
         lv = self.levels[lev]
         nB = lv.nB
         y = b[lv.p]
-        y1 = lv.lower.solve(y[:nB])  # L_B^{-1} b_B
-        y2 = y[nB:] - lv.E @ y1  # b_C - E U^{-1} y1
+        y1 = lv.lower.solve(y[:nB])
+        y2 = y[nB:] - _coupling(lv.E, y1)
         x2 = self._solve(y2, lev + 1)
-        x1 = lv.upper.solve(y1 - lv.F @ x2)  # U_B^{-1} (y1 - L^{-1} F x2)
+        x1 = lv.upper.solve(y1 - _coupling(lv.F, x2))
         x = np.empty_like(y)
         x[lv.q] = np.concatenate([x1, x2])
         return x
@@ -156,7 +160,7 @@ def _armsc(
     }
     dtype = np.result_type(A.dtype, np.float64)
     S = A.astype(dtype, copy=False)
-    levels = []
+    levels: list[_Level] = []
     while len(levels) < nlev and S.shape[0] > 0:
         m = S.shape[0]
         p, q, nB = ddpq(S, tol=tol_ind, scan=pq_scan)
@@ -164,16 +168,13 @@ def _armsc(
             break
         A1 = permute(S, p, q)
         r = ilut(A1, droptol=droptol, lfil=lfil, nB=nB, drop_fill=drop_fill)
-        lv = _Level()
-        lv.p, lv.q, lv.nB = p, q, nB
         LB = r.L[:nB, :nB].tocsr()
         UB = r.U[:nB, :nB].tocsr()
         empty = csr_matrix((nB, nB), dtype=dtype)
-        lv.lower = ILUResult(LB, np.ones(nB, dtype=dtype), empty, n=nB, nB=nB)
-        lv.upper = ILUResult(empty, np.asarray(r.D[:nB]), UB, n=nB, nB=nB)
-        lv.E = r.E
-        lv.F = r.F
-        levels.append(lv)
+        lower = ILUResult(LB, np.ones(nB, dtype=dtype), empty, n=nB, nB=nB)
+        upper = ILUResult(empty, np.asarray(r.D[:nB]), UB, n=nB, nB=nB)
+        assert r.E is not None and r.F is not None and r.S is not None
+        levels.append(_Level(p, q, nB, lower, upper, r.E, r.F))
         S = r.S.tocsr()
         S.sum_duplicates()
     factor, solver = _last_level(S, last, droptol_last, lfil_last, drop_fill)

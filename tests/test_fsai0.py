@@ -1,5 +1,3 @@
-"""Lower-triangular FSAI(0) factors, solves and optional matrix repair."""
-
 import warnings
 
 import numpy as np
@@ -12,7 +10,6 @@ from schurilu.utils import fd3d
 
 class TestFSAI0Structure:
     def test_pattern_is_lower_triangle_of_A_and_diag_last(self):
-        # Classic FSAI: G is lower triangular with the pattern of tril(A).
         A = fd3d(4, 4, 1)
         pre = fsai0(A)
         L = pre.L
@@ -27,7 +24,6 @@ class TestFSAI0Structure:
             a_lower = sorted(c for c in a_cols if c < i)
 
             l_cols = L.indices[L.indptr[i]:L.indptr[i + 1]]
-            # Diagonal should be last entry, off-diagonals ascending
             assert l_cols[-1] == i
             assert list(l_cols[:-1]) == a_lower
 
@@ -68,14 +64,11 @@ class TestFSAI0Properties:
         np.testing.assert_allclose(y1, y2, rtol=0, atol=1e-14)
 
     def test_tiny_diagonal_is_guarded(self):
-        # Diagonal matrix with extremely small positive entries
         n = 6
         d = np.full(n, 1e-300)
         A = sparse.diags(d, format="csr")
         pre = fsai0(A)
-        # No inf or nan in L
         assert np.isfinite(pre.L.data).all()
-        # M = L^T L should be SPD
         M = (pre.L.T @ pre.L).toarray()
         w = np.linalg.eigvalsh(M)
         assert np.all(w > 0)
@@ -116,8 +109,6 @@ def test_G_A_GH_has_unit_diagonal(A):
 
 @pytest.mark.parametrize("dtype", [np.float64, np.complex128])
 def test_dense_pattern_gives_inverse_cholesky_factor(dtype):
-    # With a full lower pattern FSAI is exact: G = L^{-1} for A = L L^H, so
-    # G A G^H = I and M = G^H G = A^{-1}.
     rng = np.random.default_rng(3)
     n = 12
     X = rng.standard_normal((n, n))
@@ -166,7 +157,6 @@ def test_fsai_requires_explicit_repair():
 
 @pytest.mark.parametrize("n", [3, 80])
 def test_fsai_rejects_indefinite_even_if_local_blocks_are_positive(n):
-    # Every local 2-by-2 block has eigenvalues 0.2 and 1.8.
     A = sparse.diags([0.8, 1.0, 0.8], [-1, 0, 1], shape=(n, n), format="csr")
     with pytest.raises(np.linalg.LinAlgError, match="positive definite"):
         fsai0(A)
@@ -177,8 +167,6 @@ def test_fsai_rejects_indefinite_even_if_local_blocks_are_positive(n):
 
 @pytest.mark.parametrize("dtype", [np.float32, np.complex64, np.float64, np.complex128])
 def test_fsai_shift_survives_ill_conditioned_indefinite_block(dtype):
-    # Adding only an epsilon above -lambda_min to the leading 3-by-3
-    # block can leave Cholesky with a nonpositive final pivot.
     A = sparse.csr_matrix([[65 - 1e-10, 6, 0, 1],
                            [6, 36, -48, 1],
                            [0, -48, 65, 1],
@@ -211,7 +199,6 @@ def test_fsai_failed_shift_reports_row(monkeypatch):
 
 
 def test_fsai_rejects_scaled_singular_matrix():
-    # Cholesky alone may round the singular last pivot to a positive value.
     with pytest.raises(np.linalg.LinAlgError, match="positive definite"):
         fsai0(np.full((2, 2), 2.0))
 
@@ -279,3 +266,14 @@ def test_prescribed_pattern_after_cancellation():
     np.testing.assert_array_equal(L.indptr, [0, 1, 3, 6])
     np.testing.assert_array_equal(L.indices, [0, 0, 1, 0, 1, 2])
     np.testing.assert_allclose(L[2, 0], 0., atol=1e-15)
+
+
+def test_banded_biharmonic_operator():
+    n = 2000
+    A = sparse.diags([1., -4., 6., -4., 1.], [-2, -1, 0, 1, 2], shape=(n, n), format="csr")
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        G = fsai0(A).L
+    np.testing.assert_allclose((G @ A @ G.T).diagonal(), np.ones(n), rtol=2e-14)
+    with pytest.raises(np.linalg.LinAlgError, match="positive definite"):
+        fsai0(A - 1.e-5 * sparse.eye(n))

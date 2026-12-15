@@ -1,5 +1,3 @@
-"""Change the rank of the GeMSLR correction with the hierarchy held fixed."""
-
 import matplotlib.pyplot as plt
 import numpy as np
 

@@ -1,5 +1,3 @@
-"""Real and complex Arnoldi bases, retained modes and restart limits."""
-
 import warnings
 
 import numpy as np
@@ -19,10 +17,8 @@ def _complex_nonhermitian(n, seed=0):
 
 
 class TestArnoldi:
-    """Tests for Arnoldi eigenvalue computation."""
 
     def test_arnoldi_orthonormal_output(self):
-        """Arnoldi should return orthonormal vectors."""
         n = 50
         A = diags([1., 2., 1.], [-1, 0, 1], shape=(n, n)).toarray()
 
@@ -31,12 +27,10 @@ class TestArnoldi:
 
         V, H, m, steps = arnoldi(matvec, n, neig=5, tol=1e-10, maxiter=100)
 
-        if m > 0:
-            VtV = V.T @ V
-            np.testing.assert_allclose(VtV, np.eye(m), atol=1e-10)
+        assert 5 <= m <= n and 0 < steps <= 100
+        np.testing.assert_allclose(V.T @ V, np.eye(m), atol=1e-10, rtol=0)
 
     def test_arnoldi_finds_eigenvalues(self):
-        """Arnoldi should find eigenvalues of diagonal matrix."""
         n = 30
         eigenvalues_true = np.linspace(0.1, 1.0, n)
         A = np.diag(eigenvalues_true)
@@ -46,8 +40,9 @@ class TestArnoldi:
 
         V, H, m, steps = arnoldi(matvec, n, neig=5, neig_keep=5, tol=1e-8, maxiter=200)
 
-        assert m >= 0
-        assert steps > 0
+        assert m == 5 and 0 < steps <= 200
+        np.testing.assert_allclose(np.sort(np.linalg.eigvals(H)), eigenvalues_true[-5:], rtol=1e-10)
+        assert np.linalg.norm(A @ V - V @ H) < 1e-8
 
 
 def test_arnoldi_dominant_mode():
@@ -78,10 +73,10 @@ def test_complex_ritz_pairs_are_eigenpairs():
     A = _complex_nonhermitian(40, seed=4).toarray()
     with warnings.catch_warnings():
         warnings.simplefilter("error")
-        V, H, m, _ = arnoldi(lambda v: A @ v, 40, neig=4, tol=1e-12,
-                             maxiter=400, dtype=np.complex128)
-    np.testing.assert_allclose(V.conj().T @ V, np.eye(m), atol=1e-12)
-    resid = np.linalg.norm(A @ V - V @ H) / np.linalg.norm(A)
+        V, H, m, _ = arnoldi(A.dot, 40, neig=4, tol=1e-12, maxiter=400, dtype=np.complex128)
+    assert m >= 4
+    np.testing.assert_allclose(V.conj().T @ V, np.eye(m), atol=1e-12, rtol=0)
+    resid = np.linalg.norm(A.dot(V) - V.dot(H)) / np.linalg.norm(A)
     assert resid < 1e-8
 
 
@@ -111,5 +106,20 @@ def test_arnoldi_thick_restart_converges():
 def test_arnoldi_respects_maxiter_budget():
     n = 300
     A = diags(np.linspace(0.0, 1.0, n) ** 3).tocsr()
-    _, _, _, its = arnoldi(lambda v: A @ v, n, neig=3, tol=1e-15, maxiter=40)
-    assert its <= 40 + 13          # at most one cycle past the budget
+    calls = 0
+
+    def matvec(v):
+        nonlocal calls
+        calls += 1
+        return A @ v
+
+    _, _, _, its = arnoldi(matvec, n, neig=3, tol=1e-15, maxiter=40)
+    assert calls == its == 40
+
+
+def test_normalize_before_narrowing():
+    A = np.array([[1., .5], [.5, 1.]], np.float32)
+    for power in (-200, 200):
+        V, H, m, _ = arnoldi(A, 2, neig=2, v0=[2.**power, 0.], dtype=np.float32)
+        assert m == 2 and V.dtype == np.float32
+        np.testing.assert_allclose(np.sort(np.linalg.eigvals(H)), [.5, 1.5], rtol=2e-7)

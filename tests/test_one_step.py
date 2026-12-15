@@ -1,5 +1,3 @@
-"""Exact settings (full fill, no dropping, full rank) must give one-step convergence."""
-
 import os
 from inspect import signature
 
@@ -23,7 +21,7 @@ def _nonsym(n=40, seed=0):
 MATRICES = {
     "lap2d": lambda: fd3d(8, 8),
     "lap3d": lambda: fd3d(4, 4, 4),
-    "fd3d_shifted": lambda: fd3d(6, 6, shift=1.0),  # indefinite
+    "fd3d_shifted": lambda: fd3d(6, 6, shift=1.0),
     "helmholtz": lambda: fd3d(6, 6, shift=-(0.8 + 0.05j), dtype=np.complex128),
     "rlap2d": lambda: rlap2d(8, 8, 1e-3, np.pi / 6),
     "rlap2d_shifted": lambda: rlap2d(8, 8, 1e-2, np.pi / 4, shift=0.5),
@@ -69,7 +67,7 @@ def test_exact_ilu_one_step(backend_name, kernel, matrix):
 
 @pytest.mark.parametrize("backend_name", BACKENDS)
 def test_ilu0_one_step_without_fill(backend_name):
-    A = fd3d(30)  # tridiagonal: ILU(0) is exact
+    A = fd3d(30)
     with backend.use_backend(backend_name):
         assert _iterations(A, ilu0(A)) == 1
 
@@ -94,7 +92,6 @@ def test_gemslr_full_rank_one_step(backend_name, ilu_type, nlev, matrix):
 @pytest.mark.parametrize("ilu_type", ["ilut", "iluk"])
 @pytest.mark.parametrize("complex_matrix", [False, True])
 def test_gemslr_nonsymmetric_dense_couplings_one_step(backend_name, ilu_type, complex_matrix):
-    # Dense couplings exercise full-rank correction on both interfaces.
     n = 24
     rng = np.random.default_rng(41)
     A = rng.normal(size=(n, n))
@@ -134,7 +131,6 @@ def test_suitesparse_exact_one_step(backend_name, name):
     from scipy.io import mmread
     options = {"spmatrix": False} if "spmatrix" in signature(mmread).parameters else {}
     A = sparse.csr_matrix(mmread(path, **options))
-    # A complete LU can reach roundoff before the requested tolerance.
     sensitive = name in ("saylr4", "fs_760_3")
     rng = np.random.default_rng(352)
     truth = rng.standard_normal(A.shape[0])

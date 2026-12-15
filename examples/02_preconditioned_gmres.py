@@ -1,5 +1,3 @@
-"""Compare fill, iteration counts and true residuals on one linear system."""
-
 import matplotlib.pyplot as plt
 import numpy as np
 

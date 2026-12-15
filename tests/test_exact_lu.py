@@ -1,5 +1,3 @@
-"""With no dropping, every ILU kernel must give the exact LU (no pivoting)."""
-
 import numpy as np
 import pytest
 from scipy import sparse
@@ -11,7 +9,6 @@ BACKENDS = ["python"] + (["cpp"] if backend.compiled_available() else [])
 
 
 def _lu(A):
-    """Dense LU without pivoting and its symbolic fill pattern."""
     A = np.array(A)
     n = A.shape[0]
     L = np.eye(n, dtype=A.dtype)
@@ -72,7 +69,7 @@ def test_exact_lu(backend_name, kernel, name):
         pattern[M.row, M.col] = True
     np.fill_diagonal(pattern, True)
     np.fill_diagonal(P, True)
-    if kernel == "iluc_itsol":  # the ITSOL rule also drops exact zeros
+    if kernel == "iluc_itsol":
         assert not (pattern & ~P).any()
     else:
         assert np.array_equal(pattern, P)

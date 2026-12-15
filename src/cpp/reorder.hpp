@@ -15,7 +15,6 @@ inline std::vector<idx_t> inverse_order(const idx_t *p, idx_t n) {
     return inverse;
 }
 
-// Store source positions so a permutation also works for integer and boolean data.
 template <class I>
 std::vector<CsrBuilder<idx_t>> reorder_blocks(idx_t n, const I *ptr, const I *col,
                                               const idx_t *p, const idx_t *q,

@@ -1,4 +1,3 @@
-// ILU kernels on canonical CSR rows, with optional partial elimination.
 #pragma once
 
 #include <functional>
@@ -41,8 +40,6 @@ Factor<T> fixed_pattern(idx_t n, idx_t nB, const I *ptr, const I *col, const T *
         if constexpr (Levels) {
             const idx_t left = i < nB ? fillB : fillEF;
             const idx_t right = i < nB ? fillEF : fillS;
-            // All paths to a pivot go through smaller columns. Its level
-            // is final when popped, so each column enters the heap once.
             while (!pending.empty()) {
                 const idx_t j = pending.top();
                 pending.pop();
@@ -66,17 +63,15 @@ Factor<T> fixed_pattern(idx_t n, idx_t nB, const I *ptr, const I *col, const T *
         T dropped = 0;
         for (auto it = lower.begin(); it != lower.end(); ++it) {
             const idx_t j = *it, begin = U.ptr[j], stop = U.ptr[j + 1];
-            const T multiplier = mul(row[j], f.D[j]);
+            const T multiplier = scalar_mul(row[j], f.D[j]);
             f.L.push(j, multiplier);
             level[j] = -1;
 
-            // For a dense pivot row it is cheaper to look up our few
-            // target columns. MILU needs every discarded update.
             if (!modified && stop - begin > 8 * (lower.end() - it + idx_t(upper.size()))) {
                 auto update = [&](idx_t c) {
                     auto p = std::lower_bound(U.idx.begin() + begin, U.idx.begin() + stop, c);
                     if (p != U.idx.begin() + stop && *p == c)
-                        row[c] += mul(-U.val[p - U.idx.begin()], multiplier);
+                        row[c] += scalar_mul(-U.val[p - U.idx.begin()], multiplier);
                 };
                 for (auto p = it + 1; p != lower.end(); ++p) update(*p);
                 update(i);
@@ -84,8 +79,8 @@ Factor<T> fixed_pattern(idx_t n, idx_t nB, const I *ptr, const I *col, const T *
             } else {
                 for (idx_t k = begin; k < stop; ++k) {
                     const idx_t c = U.idx[k];
-                    if (level[c] >= 0) row[c] += mul(-U.val[k], multiplier);
-                    else if (modified) dropped -= mul(U.val[k], multiplier);
+                    if (level[c] >= 0) row[c] += scalar_mul(-U.val[k], multiplier);
+                    else if (modified) dropped -= scalar_mul(U.val[k], multiplier);
                 }
             }
         }
@@ -123,24 +118,23 @@ Factor<T> iluk(idx_t n, idx_t nB, const I *ptr, const I *col, const T *val,
     return fixed_pattern<true>(n, nB, ptr, col, val, fillB, fillEF, fillS, modified);
 }
 
-// ILUT
 template <class T> struct KeepEntry {
     real_t<T> mag;
     idx_t pos;
     idx_t col;
 };
 
-// Mirrors _keep_entries: keep |w| >= threshold, the `limit` largest (ties
-// broken by first appearance, as Python's stable sort does), in column order.
 template <class T>
 void keep_entries(const idx_t *cols, idx_t ncols, const std::vector<T> &w,
                   real_t<T> threshold, idx_t limit,
-                  std::vector<KeepEntry<T>> &out, bool strict = false) {
+                  std::vector<KeepEntry<T>> &out, bool strict = false,
+                  const real_t<T> *coefficients = nullptr, real_t<T> weight = 1) {
     out.clear();
     for (idx_t p = 0; p < ncols; ++p) {
         const idx_t c = cols[p];
-        const real_t<T> a = absval(w[c]);
-        if (strict ? a > threshold : a >= threshold) out.push_back({a, p, c});
+        const real_t<T> a = absval(w[c] * weight);
+        const real_t<T> test = coefficients ? coefficients[c] : a;
+        if (strict ? test > threshold : test >= threshold) out.push_back({a, p, c});
     }
     const idx_t m = slice_len(idx_t(out.size()), limit);
     if (m < idx_t(out.size())) {
@@ -159,23 +153,38 @@ template <class T, class I>
 Factor<T> ilut(idx_t n, idx_t nB, const I *ptr, const I *col, const T *val,
                double tolB, double tolEF, double tolS, idx_t fillB,
                idx_t fillEF, idx_t fillS, bool modified, bool drop_fill = true,
-               bool drop_row = true, bool l2 = false) {
+               bool drop_row = true, bool l2 = false, bool coefficient = false) {
     using R = real_t<T>;
     const idx_t nnz = ptr[n];
     const idx_t estimate = nB * fillB + (n - nB) * fillEF;
     Factor<T> f(n, nB, std::clamp(estimate, nnz, 4 * nnz + n));
     auto &U = f.U;
     std::vector<T> row(n), upper_sum(modified ? nB : 0);
+    std::vector<R> lower_magnitude(drop_row && coefficient ? nB : 0);
     std::vector<idx_t> mark(n, -1), lower, upper, interior, coupling;
     std::vector<KeepEntry<T>> kept_l, kept_u, kept_f;
     PivotQueue pending;
 
     for (idx_t i = 0; i < n; ++i) {
         const idx_t start = ptr[i], end = ptr[i + 1], split = std::min(i, nB);
-        const R scale = l2 ? row_norm2(val + start, end - start)
-                           : row_mean_abs(val + start, end - start);
-        const R left = R(i < nB ? tolB : tolEF) * scale;
-        const R right = R(i < nB ? tolEF : tolS) * scale;
+        auto norm = [&](const T *v) {
+            return l2 ? row_norm2(v, end - start) : row_mean_abs(v, end - start);
+        };
+        R scale = norm(val + start);
+        const R weight = drop_weight<T>(scale, end - start);
+        R left = R(i < nB ? tolB : tolEF), right = R(i < nB ? tolEF : tolS);
+        if (std::isinf(scale)) {
+            const R divisor = std::numeric_limits<R>::min();
+            std::vector<T> scaled(end - start);
+            for (idx_t k = start; k < end; ++k) scaled[k - start] = val[k] * divisor;
+            scale = norm(scaled.data()) * weight;
+            left = left * scale / divisor;
+            right = right * scale / divisor;
+        } else {
+            scale *= weight;
+            left *= scale;
+            right *= scale;
+        }
         lower.clear();
         upper.clear();
         auto insert = [&](idx_t j, T v) {
@@ -195,26 +204,29 @@ Factor<T> ilut(idx_t n, idx_t nB, const I *ptr, const I *col, const T *val,
         while (!pending.empty()) {
             const idx_t j = pending.top();
             pending.pop();
-            const T multiplier = mul(row[j], f.D[j]);
+            if (!lower_magnitude.empty()) lower_magnitude[j] = absval(row[j] * weight);
+            const T multiplier = scalar_mul(row[j], f.D[j]);
             row[j] = multiplier;
             for (idx_t k = U.ptr[j]; k < U.ptr[j + 1]; ++k) {
                 const idx_t c = U.idx[k];
-                const T update = mul(U.val[k], multiplier);
+                const T update = scalar_mul(U.val[k], multiplier);
                 if (mark[c] == i) {
                     row[c] -= update;
-                } else if (drop_fill && absval(update) < (c < nB ? left : right)) {
+                } else if (drop_fill && absval(update * weight) < (c < nB ? left : right)) {
                     if (modified) row[i] -= update;
                 } else {
-                    insert(c, mul(-U.val[k], multiplier));
+                    insert(c, scalar_mul(-U.val[k], multiplier));
                 }
             }
         }
 
         auto select = [&](const auto &cols, R threshold, idx_t limit, auto &kept) {
             keep_entries(cols.data(), idx_t(cols.size()), row, drop_row ? threshold : R(0),
-                         limit, kept);
+                         limit, kept, false, nullptr, weight);
         };
-        select(lower, left, i < nB ? fillB : fillEF, kept_l);
+        keep_entries(lower.data(), idx_t(lower.size()), row, drop_row ? left : R(0),
+                     i < nB ? fillB : fillEF, kept_l, false,
+                     lower_magnitude.empty() ? nullptr : lower_magnitude.data(), weight);
         if (i >= nB) {
             select(upper, right, fillS, kept_u);
         } else if (nB == n) {
@@ -229,12 +241,11 @@ Factor<T> ilut(idx_t n, idx_t nB, const I *ptr, const I *col, const T *val,
         }
 
         if (modified) {
-            // Dropped multipliers carry the row sum of the corresponding U row.
             for (const auto &e : kept_l) mark[e.col] = -1;
             for (const auto &e : kept_u) mark[e.col] = -1;
             T dl = 0, du = 0;
             for (idx_t j : lower)
-                if (mark[j] == i) dl += mul(row[j], upper_sum[j]);
+                if (mark[j] == i) dl += scalar_mul(row[j], upper_sum[j]);
             for (idx_t j : upper)
                 if (mark[j] == i) du += row[j];
             row[i] += dl;
@@ -250,7 +261,7 @@ Factor<T> ilut(idx_t n, idx_t nB, const I *ptr, const I *col, const T *val,
             if (modified) {
                 T sum = 0;
                 for (const auto &e : kept_u) sum += row[e.col];
-                upper_sum[i] = div(T(1), f.D[i]) + sum;
+                upper_sum[i] = reciprocal(f.D[i]) + sum;
             }
         } else {
             f.S.push(i - nB, row[i]);
@@ -269,7 +280,7 @@ void lower_solve(idx_t m, bool restrict_cols, const I *Lp, const I *Lj, const T 
         for (idx_t k = Lp[i]; k < idx_t(Lp[i + 1]); ++k) {
             const idx_t j = Lj[k];
             if (restrict_cols && j >= m) continue;
-            yi = yi - mul(La[k], x[j]);
+            yi = yi - scalar_mul(La[k], x[j]);
         }
         x[i] = yi;
     }
@@ -283,9 +294,9 @@ void upper_solve(idx_t m, bool restrict_cols, const I *Up, const I *Uj, const T 
         for (idx_t k = Up[i]; k < idx_t(Up[i + 1]); ++k) {
             const idx_t j = Uj[k];
             if (restrict_cols && j >= m) continue;
-            xi = xi - mul(Ua[k], x[j]);
+            xi = xi - scalar_mul(Ua[k], x[j]);
         }
-        x[i] = mul(xi, D[i]);
+        x[i] = scalar_mul(xi, D[i]);
     }
 }
 

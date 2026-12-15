@@ -1,5 +1,3 @@
-"""ILUTP column pivoting, factor accuracy and input validation."""
-
 import warnings
 
 import numpy as np
@@ -67,7 +65,6 @@ def assert_valid(res, n):
 
 
 def dense_lu_colpiv(M):
-    """Column-pivoting LU of M via LAPACK partial pivoting on M.T."""
     P, L, U = sla.lu(M.T)
     perm = np.argmax(P, axis=0)
     d = np.diag(U)
@@ -95,9 +92,6 @@ def test_complex_complete_factorization():
     M = random_sparse(30, 0.3, 3, shift=0.1, dtype=complex).toarray()
     res = ilutp(sp.csr_matrix(M), droptol=0.0, lfil=30, permtol=1.0)
     assert res.dtype == np.complex128
-    # LAPACK picks complex pivots by |re|+|im|; ILUTP uses the modulus, so
-    # check the partial-pivoting property directly: each pivot has the
-    # largest modulus in its row of U.
     U = res.to_complete()[1].toarray()
     for i in range(30):
         assert abs(U[i, i]) >= np.abs(U[i, i:]).max() * (1 - 1e-12)
@@ -117,10 +111,7 @@ def test_solve_is_exact_for_complete_factorization():
     np.testing.assert_allclose(op.matvec(b), res.solve(b))
 
 
-# rules of the algorithm
-
 def test_pivot_rule_threshold():
-    # row 0: diag 1, off-diagonal 3. Swap iff 3 * permtol > 1.
     A = sp.csr_matrix(np.array([[1.0, 3.0], [2.0, 5.0]]))
     assert ilutp(A, droptol=0, permtol=0.3).npivots == 0
     assert ilutp(A, droptol=0, permtol=0.34).npivots == 1
@@ -143,8 +134,8 @@ def test_pivot_ties_choose_smaller_column():
 def test_mband_limits_pivot_candidates():
     A = sp.csr_matrix(np.array([[1e-3, 0.0, 5.0], [0.0, 1.0, 0.0], [1.0, 0.0, 1.0]]))
     assert ilutp(A, droptol=0, permtol=1.0, mband=0).npivots == 0
-    assert ilutp(A, droptol=0, permtol=1.0, mband=1).npivots == 0   # only the diagonal itself
-    assert ilutp(A, droptol=0, permtol=1.0, mband=2).npivots == 0   # column 2 is outside
+    assert ilutp(A, droptol=0, permtol=1.0, mband=1).npivots == 0
+    assert ilutp(A, droptol=0, permtol=1.0, mband=2).npivots == 0
     assert ilutp(A, droptol=0, permtol=1.0, mband=3).npivots == 1
     assert ilutp(A, droptol=0, permtol=1.0).npivots == 1
 
@@ -184,12 +175,10 @@ def test_larger_droptol_gives_fewer_entries():
 
 
 def test_drop_rules_l_absolute_u_relative_to_row_mean():
-    # row 1 = [-a, 4, 1]; pivot of row 0 is 1 so l_10 = -a.
     for a, kept in ((0.05, True), (0.01, False)):
         A = sp.csr_matrix(np.array([[1.0, 1.0, 0.0], [-a, 4.0, 1.0], [0.0, 1.0, 4.0]]))
         res = ilutp(A, droptol=(0.02, 0.0), permtol=0.0)
         assert (res.L[1].nnz == 1) == kept
-    # row 0 = [10, 0.4, 0.1, ...]: mean modulus 3.5, tol_U = 0.1 keeps |u| > 0.35
     A = sp.csr_matrix(np.array([[10.0, 0.4, 0.1], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]))
     res = ilutp(A, droptol=(0.0, 0.1), permtol=0.0)
     assert res.U[0].indices.tolist() == [1]
@@ -232,8 +221,6 @@ def test_input_not_modified_and_accepts_formats():
         np.testing.assert_array_equal(r.U.data, r1.U.data)
 
 
-# corner cases
-
 def test_empty_matrix():
     res = ilutp(sp.csr_matrix((0, 0)))
     assert res.n == 0 and res.nnz == 0 and res.perm.size == 0
@@ -262,7 +249,6 @@ def test_zero_diagonal_needs_pivoting():
     res = ilutp(A, droptol=0.0, permtol=0.1)
     assert res.npivots == 1 and res.nzero_pivots == 0
     np.testing.assert_allclose(A @ res.solve([1.0, 2.0]), [1.0, 2.0])
-    # without pivoting the zero pivot is replaced instead
     res0 = ilutp(A, droptol=0.0, permtol=0.0)
     assert res0.nzero_pivots >= 1 and res0.npivots == 0
 
@@ -281,25 +267,24 @@ def test_missing_and_explicit_zero_diagonal():
     A[3, 3] = 0.0
     A = A.tocsr()
     A.eliminate_zeros()
-    res_missing = ilutp(A, droptol=0.0, lfil=16, permtol=0.1)
-    A2 = A.tolil()
-    A2[3, 3] = 0.0
-    A2 = A2.tocsr()
-    assert_valid(res_missing, 16)
-    np.testing.assert_allclose(product(res_missing), A.toarray()[:, res_missing.perm], atol=1e-12)
+    A2 = A.copy()
+    A2.setdiag(A.diagonal())
+    assert A2.nnz == A.nnz + 1
+    for matrix in (A, A2):
+        result = ilutp(matrix, droptol=0., lfil=16, permtol=.1)
+        assert_valid(result, 16)
+        np.testing.assert_allclose(product(result), A.toarray()[:, result.perm], atol=1e-12, rtol=0)
 
 
 def test_explicit_zeros_count_in_row_mean():
-    # ITSOL divides the row sum by the number of stored entries
     rows = [0, 0, 0, 0, 1, 2, 3]
     cols = [0, 1, 2, 3, 1, 2, 3]
     vals = [4.0, 0.3, 0.0, 0.0, 1.0, 1.0, 1.0]
     A = sp.csr_matrix((vals, (rows, cols)), shape=(4, 4))
     assert A.nnz == 7
-    # row 0: mean = 4.3/4 = 1.075, tol_U=0.25 -> threshold 0.26875 keeps 0.3
     res = ilutp(A, droptol=(0.0, 0.25), permtol=0.0)
     assert res.U[0].indices.tolist() == [1]
-    A.eliminate_zeros()  # mean = 4.3/2 -> threshold 0.5375 drops 0.3
+    A.eliminate_zeros()
     res = ilutp(A, droptol=(0.0, 0.25), permtol=0.0)
     assert res.U[0].nnz == 0
 
@@ -318,7 +303,6 @@ def test_empty_row_and_column():
 
 
 def test_structurally_singular():
-    # two identical rows -> exact LU hits a zero pivot that must be replaced
     M = np.array([[1.0, 2.0, 0.0], [1.0, 2.0, 0.0], [0.0, 1.0, 3.0]])
     res = ilutp(sp.csr_matrix(M), droptol=0.0, permtol=1.0)
     assert res.nzero_pivots == 1
@@ -360,17 +344,14 @@ def test_float32_and_integer_input():
 
 
 def test_breakdown_warns():
-    # tiny pivots, no pivoting, no dropping: growth overflows
     n = 60
     A = sp.diags([np.full(n, 1e-200), np.full(n - 1, 1e200), np.full(n - 1, 1e200)], [0, 1, -1]).tocsr()
-    with pytest.warns(RuntimeWarning, match="Inf or NaN"):
+    with pytest.warns(RuntimeWarning, match="ilutp: factors contain NaN or Inf"):
         ilutp(A, droptol=0.0, lfil=n, permtol=0.0)
     with warnings.catch_warnings():
         warnings.simplefilter("error")
-        ilutp(A, droptol=0.0, lfil=n, permtol=1.0)  # pivoting avoids it
+        ilutp(A, droptol=0.0, lfil=n, permtol=1.0)
 
-
-# parameter checks
 
 @pytest.mark.parametrize("kw, exc", [
     (dict(droptol=-1e-3), ValueError),
@@ -422,10 +403,7 @@ def test_solve_rejects_wrong_shape():
             res.solve(b)
 
 
-# as a preconditioner
-
 def _run_fgmres(A, M, b):
-    """Run FGMRES and return (x, info, number of iterations)."""
     count = [0]
 
     def cb(_res):
@@ -451,7 +429,6 @@ def test_gmres_on_zero_diagonal_saddle_point():
     x, info, its = _run_fgmres(A, res, b)
     assert info == 0
     assert np.linalg.norm(b - A @ x) <= 1e-6 * np.linalg.norm(b)
-    # without a preconditioner FGMRES(50) does not converge in 300 steps
     _, info0, _ = _run_fgmres(A, None, b)
     assert info0 != 0
     assert its <= 60

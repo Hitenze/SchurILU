@@ -5,6 +5,8 @@
 #include "reorder.hpp"
 #include "ddpq.hpp"
 
+#include <nanobind/stl/complex.h>
+
 template <class Kernel, class... Args>
 static auto run_factor(Kernel kernel, Args... args) {
     nb::gil_scoped_release release;
@@ -34,16 +36,18 @@ template <class T, class I> static void bind_type(nb::module_ &m) {
     m.def("ilut",
           [](In1<I> Ap, In1<I> Aj, In1<T> Aa, idx_t n, idx_t nB, double db, double def,
              double ds, idx_t lb, idx_t lef, idx_t ls, bool modified, bool drop_fill,
-             bool drop_row, bool l2) {
+             bool drop_row, bool l2, bool coefficient) {
               check_csr<true>(n, nB, Ap, Aj, Aa.shape(0));
               auto F = run_factor(ilut<T, I>, n, nB, Ap.data(), Aj.data(), Aa.data(),
-                                  db, def, ds, lb, lef, ls, modified, drop_fill, drop_row, l2);
+                                  db, def, ds, lb, lef, ls, modified, drop_fill, drop_row, l2,
+                                  coefficient);
               return factor_to_tuple(std::move(F));
           },
           nb::arg("indptr"), nb::arg("indices"), nb::arg("data"), nb::arg("n"),
           nb::arg("nB"), nb::arg("drolb"), nb::arg("drolef"), nb::arg("drols"),
           nb::arg("lfilb"), nb::arg("lfilef"), nb::arg("lfils"), nb::arg("modified"),
-          nb::arg("drop_fill") = true, nb::arg("drop_row") = true, nb::arg("l2") = false);
+          nb::arg("drop_fill") = true, nb::arg("drop_row") = true, nb::arg("l2") = false,
+          nb::arg("coefficient") = false);
     m.def("iluc",
           [](In1<I> Ap, In1<I> Aj, In1<T> Aa, idx_t n, double droptol, idx_t lfil,
              int drop) {
@@ -140,7 +144,16 @@ template <class I> static void bind_index(nb::module_ &m) {
     bind_type<std::complex<float>, I>(m);
 }
 
+template <class R> static Contraction numpy_contraction(const char *name) {
+    const R x = R(1) + std::numeric_limits<R>::epsilon();
+    auto z = nb::module_::import_("numpy").attr(name)(std::complex<R>(x, x));
+    const R r = nb::cast<R>((z * z).attr("real"));
+    return r > 0 ? Contraction::first : r < 0 ? Contraction::second : Contraction::none;
+}
+
 NB_MODULE(_core, m) {
+    scalar_fma<float> = numpy_contraction<float>("complex64");
+    scalar_fma<double> = numpy_contraction<double>("complex128");
     m.doc() = "Compiled kernels for schurilu";
     bind_operators(m);
     bind_krylov(m);

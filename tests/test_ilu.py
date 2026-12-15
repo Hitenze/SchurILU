@@ -1,7 +1,3 @@
-"""
-Tests for ILU factorization modules (ilu0, iluk, ilut).
-"""
-
 import numpy as np
 import pytest
 from scipy.sparse import csr_matrix, coo_matrix, diags
@@ -11,16 +7,13 @@ from tests.conftest import fd3d, tridiag
 
 
 class TestILU0:
-    """Tests for ILU0 factorization."""
 
     def test_ilu0_returns_ilu_result(self):
-        """ILU0 should return an ILUResult object."""
         A = fd3d(5, 5, 1)
         result = ilu0(A)
         assert isinstance(result, ILUResult)
 
     def test_ilu0_dimensions(self):
-        """ILU0 should return factors with correct dimensions."""
         A = fd3d(5, 5, 1)
         n = A.shape[0]
         result = ilu0(A)
@@ -30,7 +23,6 @@ class TestILU0:
         assert result.D.shape == (n,)
 
     def test_ilu0_tridiagonal_exact(self):
-        """ILU0 on tridiagonal matrix should give exact LU."""
         A = tridiag(4, -1, -1, 10)
         result = ilu0(A)
 
@@ -40,7 +32,6 @@ class TestILU0:
         np.testing.assert_allclose(LU.toarray(), A.toarray(), rtol=1e-12)
 
     def test_ilu0_solve(self):
-        """ILU0 solve should work as preconditioner."""
         A = fd3d(5, 5, 1)
         n = A.shape[0]
         x_true = np.random.randn(n)
@@ -49,12 +40,10 @@ class TestILU0:
         result = ilu0(A)
         x_solved = result.solve(b)
 
-        # ILU0 won't be exact, but should reduce residual
         residual = np.linalg.norm(A @ x_solved - b) / np.linalg.norm(b)
         assert residual < 0.5
 
     def test_ilu0_schur_complement(self):
-        """ILU0 with nB < n should return Schur complement."""
         A = fd3d(5, 5, 1)
         n = A.shape[0]
         nB = n // 2
@@ -68,22 +57,19 @@ class TestILU0:
         assert result.S.shape == (n - nB, n - nB)
 
     def test_ilu0_float32(self):
-        """ILU0 should work with float32."""
         A = fd3d(5, 5, 1, dtype=np.float32)
         result = ilu0(A)
         assert result.dtype == np.float32
 
     def test_ilu0_complex128(self):
-        """ILU0 should work with complex128."""
         A = fd3d(5, 5, 1)
         A = A.astype(np.complex128) + 0.1j * diags(
-            [1], [0], shape=A.shape, format="csr"
+            [1.], [0], shape=A.shape, format="csr"
         )
         result = ilu0(A)
         assert result.dtype == np.complex128
 
     def test_ilu0_linear_operator(self):
-        """ILU0 should provide a linear operator."""
         A = fd3d(5, 5, 1)
         result = ilu0(A)
         M = result.to_linear_operator()
@@ -94,16 +80,13 @@ class TestILU0:
 
 
 class TestILUK:
-    """Tests for ILUK factorization."""
 
     def test_iluk_returns_ilu_result(self):
-        """ILUK should return an ILUResult object."""
         A = fd3d(5, 5, 1)
         result = iluk(A, lfil=1)
         assert isinstance(result, ILUResult)
 
     def test_iluk_tridiagonal_exact(self):
-        """ILUK on tridiagonal matrix should give exact LU."""
         A = tridiag(4, -1, -1, 10)
         result = iluk(A, lfil=1)
 
@@ -113,7 +96,6 @@ class TestILUK:
         np.testing.assert_allclose(LU.toarray(), A.toarray(), rtol=1e-12)
 
     def test_iluk_high_lfil_exact(self):
-        """ILUK with high lfil should give exact LU."""
         A = fd3d(5, 5, 1)
         n = A.shape[0]
         result = iluk(A, lfil=n)
@@ -124,7 +106,6 @@ class TestILUK:
         np.testing.assert_allclose(LU.toarray(), A.toarray(), rtol=1e-10, atol=1e-12)
 
     def test_iluk_schur_complement(self):
-        """ILUK with nB < n should return Schur complement."""
         A = fd3d(5, 5, 1)
         n = A.shape[0]
         nB = n // 2
@@ -136,13 +117,11 @@ class TestILUK:
         assert result.S.shape == (n - nB, n - nB)
 
     def test_iluk_high_lfil_schur_exact(self):
-        """ILUK with high lfil should give exact Schur complement."""
         A = fd3d(5, 5, 1)
         A_dense = A.toarray()
         n = A.shape[0]
         nB = n // 2
 
-        # Compute exact Schur complement
         B = A_dense[:nB, :nB]
         F_block = A_dense[:nB, nB:]
         E_block = A_dense[nB:, :nB]
@@ -154,7 +133,6 @@ class TestILUK:
         np.testing.assert_allclose(result.S.toarray(), S_exact, rtol=1e-10)
 
     def test_iluk_solve(self):
-        """ILUK solve should give exact solution for high lfil."""
         A = tridiag(4, -1, -1, 10)
         x_true = np.random.randn(10)
         b = A @ x_true
@@ -166,7 +144,6 @@ class TestILUK:
 
     @staticmethod
     def _level_pattern(A, k):
-        """Level-of-fill pattern of ILU(k) (Saad, Alg. 10.5), dense reference."""
         n = A.shape[0]
         lev = np.where(A != 0, 0, n + k + 1)
         np.fill_diagonal(lev, 0)
@@ -180,10 +157,8 @@ class TestILUK:
         return lev <= k
 
     def test_iluk_level_of_fill_small(self):
-        """Fill from a U entry of level 1 must get level 2, not 1."""
         A = csr_matrix(np.array([[4.0, 0, 0, -1], [-1, 4, 0, 0], [0, -1, 4, 0], [0, 0, 0, 4]]))
         result = iluk(A, lfil=1)
-        # (1,3) has level 1, so (2,3) has level 2 and is dropped
         assert result.U.toarray()[1, 3] != 0
         assert result.U.toarray()[2, 3] == 0
         assert iluk(A, lfil=2).U.toarray()[2, 3] != 0
@@ -191,7 +166,6 @@ class TestILUK:
     @pytest.mark.parametrize("k", [0, 1, 2, 3])
     @pytest.mark.parametrize("seed", [0, 1, 2])
     def test_iluk_matches_level_of_fill(self, k, seed):
-        """ILU(k) pattern should match the textbook level-of-fill pattern."""
         rng = np.random.default_rng(seed)
         n = 30
         Ad = np.where(rng.random((n, n)) < 0.1, rng.standard_normal((n, n)), 0.0)
@@ -203,7 +177,6 @@ class TestILUK:
 
     @pytest.mark.parametrize("k", [1, 2])
     def test_iluk_level_of_fill_schur(self, k):
-        """With nB < n, L[:, :nB] and the U rows of B match full ILU(k)."""
         A = fd3d(5, 5, 2)
         Ad = A.toarray()
         n = A.shape[0]
@@ -218,26 +191,22 @@ class TestILUK:
         )
 
     def test_iluk_complex128(self):
-        """ILUK should work with complex128."""
         A = fd3d(5, 5, 1)
         A = A.astype(np.complex128) + 0.1j * diags(
-            [1], [0], shape=A.shape, format="csr"
+            [1.], [0], shape=A.shape, format="csr"
         )
         result = iluk(A, lfil=3)
         assert result.dtype == np.complex128
 
 
 class TestILUT:
-    """Tests for ILUT factorization."""
 
     def test_ilut_returns_ilu_result(self):
-        """ILUT should return an ILUResult object."""
         A = fd3d(5, 5, 1)
         result = ilut(A, droptol=0.01, lfil=10)
         assert isinstance(result, ILUResult)
 
     def test_ilut_tridiagonal_exact(self):
-        """ILUT on tridiagonal matrix should give exact LU."""
         A = tridiag(4, -1, -1, 10)
         result = ilut(A, droptol=0, lfil=10)
 
@@ -247,7 +216,6 @@ class TestILUT:
         np.testing.assert_allclose(LU.toarray(), A.toarray(), rtol=1e-12)
 
     def test_ilut_zero_droptol_exact(self):
-        """ILUT with droptol=0 and high lfil should give exact LU."""
         A = fd3d(5, 5, 1)
         n = A.shape[0]
         result = ilut(A, droptol=0, lfil=n)
@@ -258,7 +226,6 @@ class TestILUT:
         np.testing.assert_allclose(LU.toarray(), A.toarray(), rtol=1e-10, atol=1e-12)
 
     def test_ilut_high_droptol_sparse(self):
-        """ILUT with high droptol should produce sparser factors."""
         A = fd3d(5, 5, 1)
 
         result_sparse = ilut(A, droptol=0.5, lfil=100)
@@ -267,7 +234,6 @@ class TestILUT:
         assert result_sparse.nnz <= result_dense.nnz
 
     def test_ilut_schur_complement(self):
-        """ILUT with nB < n should return Schur complement."""
         A = fd3d(5, 5, 1)
         n = A.shape[0]
         nB = n // 2
@@ -278,7 +244,6 @@ class TestILUT:
         assert result.S is not None
 
     def test_ilut_zero_droptol_schur_exact(self):
-        """ILUT with droptol=0 should give exact Schur complement."""
         A = fd3d(5, 5, 1)
         A_dense = A.toarray()
         n = A.shape[0]
@@ -295,7 +260,6 @@ class TestILUT:
         np.testing.assert_allclose(result.S.toarray(), S_exact, rtol=1e-10)
 
     def test_ilut_solve(self):
-        """ILUT solve should give exact solution with droptol=0."""
         A = tridiag(4, -1, -1, 10)
         x_true = np.random.randn(10)
         b = A @ x_true
@@ -306,38 +270,32 @@ class TestILUT:
         np.testing.assert_allclose(x_solved, x_true, rtol=1e-10)
 
     def test_ilut_complex128(self):
-        """ILUT should work with complex128."""
         A = fd3d(5, 5, 1)
         A = A.astype(np.complex128) + 0.1j * diags(
-            [1], [0], shape=A.shape, format="csr"
+            [1.], [0], shape=A.shape, format="csr"
         )
         result = ilut(A, droptol=0.01, lfil=10)
         assert result.dtype == np.complex128
 
 
 class TestInputValidation:
-    """Tests for input validation."""
 
     def test_ilu0_non_square_raises(self):
-        """Non-square matrix should raise ValueError."""
         A = csr_matrix(np.random.randn(10, 5))
         with pytest.raises(ValueError, match="square"):
             ilu0(A)
 
     def test_iluk_non_square_raises(self):
-        """Non-square matrix should raise ValueError."""
         A = csr_matrix(np.random.randn(10, 5))
         with pytest.raises(ValueError, match="square"):
             iluk(A)
 
     def test_ilut_non_square_raises(self):
-        """Non-square matrix should raise ValueError."""
         A = csr_matrix(np.random.randn(10, 5))
         with pytest.raises(ValueError, match="square"):
             ilut(A)
 
     def test_ilu0_invalid_nB(self):
-        """Invalid nB should raise ValueError."""
         A = fd3d(5, 5, 1)
         n = A.shape[0]
 
@@ -347,31 +305,26 @@ class TestInputValidation:
             ilu0(A, nB=n + 1)
 
     def test_ilu0_1x1_matrix(self):
-        """1x1 matrix should work."""
         A = csr_matrix([[5.0]])
         result = ilu0(A)
         assert result.n == 1
         assert result.D[0] == pytest.approx(1.0 / 5.0)
 
     def test_ilu0_coo_input(self):
-        """COO format should be converted to CSR."""
         A_csr = fd3d(5, 5, 1)
         A_coo = coo_matrix(A_csr)
         result = ilu0(A_coo)
         assert result.L.shape == A_csr.shape
 
     def test_ilu0_integer_input(self):
-        """Integer matrix should be converted to float."""
         A = csr_matrix([[4, -1, 0], [-1, 4, -1], [0, -1, 4]], dtype=np.int64)
         result = ilu0(A)
         assert result.dtype in [np.float64, np.float32]
 
 
 class TestNumericalRobustness:
-    """Tests for numerical robustness."""
 
     def test_ilu0_zero_diagonal_handling(self):
-        """Zero diagonal should be replaced with small value."""
         A = fd3d(5, 5, 1).toarray()
         A[5, 5] = 0.0
         A = csr_matrix(A)
@@ -380,7 +333,6 @@ class TestNumericalRobustness:
         assert np.all(np.abs(result.D) > 1e-15)
 
     def test_iluk_zero_diagonal_handling(self):
-        """Zero diagonal should be replaced with small value."""
         A = fd3d(5, 5, 1).toarray()
         A[5, 5] = 0.0
         A = csr_matrix(A)
@@ -389,7 +341,6 @@ class TestNumericalRobustness:
         assert np.all(np.abs(result.D) > 1e-15)
 
     def test_ilut_zero_diagonal_handling(self):
-        """Zero diagonal should be replaced with small value."""
         A = fd3d(5, 5, 1).toarray()
         A[5, 5] = 0.0
         A = csr_matrix(A)
@@ -399,10 +350,8 @@ class TestNumericalRobustness:
 
 
 class TestLargerProblems:
-    """Tests with larger matrices."""
 
     def test_iluk_7x7x7_exact(self):
-        """ILUK with high lfil gives exact LU on 7x7x7 problem."""
         A = fd3d(7, 7, 7)
         n = A.shape[0]
         assert n == 343
@@ -414,7 +363,6 @@ class TestLargerProblems:
         np.testing.assert_allclose(LU.toarray(), A.toarray(), rtol=1e-10, atol=1e-12)
 
     def test_ilut_7x7x7_exact(self):
-        """ILUT with droptol=0 gives exact LU on 7x7x7 problem."""
         A = fd3d(7, 7, 7)
         n = A.shape[0]
 
@@ -425,7 +373,6 @@ class TestLargerProblems:
         np.testing.assert_allclose(LU.toarray(), A.toarray(), rtol=1e-10, atol=1e-12)
 
     def test_iluk_7x7x7_schur_exact(self):
-        """ILUK Schur complement is exact on 7x7x7 problem."""
         A = fd3d(7, 7, 7)
         A_dense = A.toarray()
         n = A.shape[0]
@@ -443,13 +390,11 @@ class TestLargerProblems:
 
 
 class TestModifiedILU:
-    """Tests for Modified ILU (MILU) functionality."""
 
     def test_ilu0_modified_row_sum(self):
-        """Modified ILU should preserve row sums."""
         from scipy.sparse import eye as speye
 
-        A = fd3d(5, 5, 5)  # 125 nodes
+        A = fd3d(5, 5, 5)
         n = A.shape[0]
 
         result = ilu0(A, modified=True)
@@ -465,7 +410,6 @@ class TestModifiedILU:
         np.testing.assert_allclose(A_row_sum, LU_row_sum, rtol=1e-10, atol=1e-12)
 
     def test_iluk_modified_row_sum(self):
-        """Modified ILUK should preserve row sums for high lfil."""
         from scipy.sparse import eye as speye
 
         A = fd3d(5, 5, 1)
@@ -484,7 +428,6 @@ class TestModifiedILU:
         np.testing.assert_allclose(A_row_sum, LU_row_sum, rtol=1e-10, atol=1e-12)
 
     def test_ilut_modified_row_sum(self):
-        """Modified ILUT should preserve row sums for zero droptol."""
         from scipy.sparse import eye as speye
 
         A = fd3d(5, 5, 1)
@@ -503,10 +446,9 @@ class TestModifiedILU:
         np.testing.assert_allclose(A_row_sum, LU_row_sum, rtol=1e-10, atol=1e-12)
 
     def test_ilu0_modified_convergence_poisson(self):
-        """Modified ILU should converge on Poisson problem."""
         from schurilu.krylov import fgmres
 
-        A = fd3d(8, 8, 8)  # 512 nodes
+        A = fd3d(8, 8, 8)
         n = A.shape[0]
         b = np.ones(n)
 
@@ -529,20 +471,15 @@ class TestModifiedILU:
         assert info0 == 0, "Standard ILU0 failed to converge"
         assert info1 == 0, "Modified ILU0 failed to converge"
 
-        # Modified often converges faster for Poisson
-        # At minimum, it should not be significantly worse
         assert iter_count_mod[0] <= iter_count_std[0] + 5
 
 
 class TestListFormParameters:
-    """Tests for list-form parameters in ILUK and ILUT."""
 
     def test_iluk_list_lfil(self):
-        """ILUK with list-form lfil should work."""
-        A = fd3d(6, 6, 1)  # 36 nodes
+        A = fd3d(6, 6, 1)
         nB = A.shape[0] // 2
 
-        # Use list form: [lfilb, lfilef, lfils]
         result = iluk(A, lfil=[2, 1, 3], nB=nB)
 
         assert result.L.shape == A.shape
@@ -553,11 +490,9 @@ class TestListFormParameters:
         assert np.isfinite(x).all()
 
     def test_iluk_list_lfil_two_elements(self):
-        """ILUK with two-element lfil list should work."""
         A = fd3d(6, 6, 1)
         nB = A.shape[0] // 2
 
-        # Two-element form: [lfilb, lfilef]
         result = iluk(A, lfil=[2, 1], nB=nB)
 
         assert result.S is not None
@@ -566,11 +501,9 @@ class TestListFormParameters:
         assert np.isfinite(x).all()
 
     def test_ilut_list_droptol(self):
-        """ILUT with list-form droptol should work."""
         A = fd3d(6, 6, 1)
         nB = A.shape[0] // 2
 
-        # List form droptol: [drolb, drolef, drols]
         result = ilut(A, droptol=[1e-3, 1e-4, 1e-3], lfil=10, nB=nB)
 
         assert result.S is not None
@@ -579,17 +512,14 @@ class TestListFormParameters:
         assert np.isfinite(x).all()
 
     def test_ilut_list_lfil(self):
-        """ILUT with list-form lfil should work."""
         A = fd3d(6, 6, 1)
         nB = A.shape[0] // 2
 
-        # List form lfil: [lfilb, lfilef, lfils]
         result = ilut(A, droptol=1e-3, lfil=[10, 5, 15], nB=nB)
 
         assert result.S is not None
 
     def test_ilut_list_both_params(self):
-        """ILUT with both list-form droptol and lfil should work."""
         A = fd3d(6, 6, 1)
         nB = A.shape[0] // 2
 
@@ -602,13 +532,11 @@ class TestListFormParameters:
 
 
 class TestComplexTypes:
-    """Additional tests for complex data types."""
 
     def test_iluk_complex_solve(self):
-        """ILUK should solve complex systems."""
         A = fd3d(5, 5, 1).astype(np.complex128)
-        A = A + 0.1j * diags([1], [0], shape=A.shape, format="csr")
-        A = A + 10 * diags([1], [0], shape=A.shape, format="csr")  # Diagonal dominant
+        A = A + 0.1j * diags([1.], [0], shape=A.shape, format="csr")
+        A = A + 10 * diags([1.], [0], shape=A.shape, format="csr")
 
         result = iluk(A, lfil=3)
 
@@ -623,10 +551,9 @@ class TestComplexTypes:
         assert residual < 1.0
 
     def test_ilut_complex_solve(self):
-        """ILUT should solve complex systems."""
         A = fd3d(5, 5, 1).astype(np.complex128)
-        A = A + 0.1j * diags([1], [0], shape=A.shape, format="csr")
-        A = A + 10 * diags([1], [0], shape=A.shape, format="csr")
+        A = A + 0.1j * diags([1.], [0], shape=A.shape, format="csr")
+        A = A + 10 * diags([1.], [0], shape=A.shape, format="csr")
 
         result = ilut(A, droptol=1e-3, lfil=10)
 
@@ -640,9 +567,8 @@ class TestComplexTypes:
         assert residual < 1.0
 
     def test_iluk_complex_schur(self):
-        """ILUK Schur complement should work with complex matrices."""
         A = fd3d(5, 5, 1).astype(np.complex128)
-        A = A + 0.1j * diags([1], [0], shape=A.shape, format="csr")
+        A = A + 0.1j * diags([1.], [0], shape=A.shape, format="csr")
         nB = A.shape[0] // 2
 
         result = iluk(A, lfil=3, nB=nB)
@@ -683,10 +609,12 @@ def test_well_scaled_scalar_pivot(factor, dtype):
 @pytest.mark.parametrize("factor", [ilu0, iluk, ilut])
 def test_tiny_pivot_preserves_phase(factor):
     A = np.array([[-1e-25j, 1.], [0., 1.]])
-    result = factor(A)
+    with pytest.warns(RuntimeWarning, match="zero or tiny pivot.*row 0"):
+        result = factor(A)
     pivot = 1 / result.D[0]
     assert pivot.real == 0 and pivot.imag < -1e-25
-    assert np.isfinite(factor(np.zeros((1, 1))).D).all()
+    with pytest.warns(RuntimeWarning, match="zero or tiny pivot.*row 0"):
+        assert np.isfinite(factor(np.zeros((1, 1))).D).all()
 
 
 @pytest.mark.parametrize("droptol,lfil", [(0., 0), (.3, 2), (.1, 2)])

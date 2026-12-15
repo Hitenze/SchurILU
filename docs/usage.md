@@ -73,6 +73,12 @@ entries. They also support partial factorization through `nB`. The default
   convention in 0.1.3, use `row_scale="l2", drop_fill=False`. The fill
   limits for the factor, coupling and Schur blocks apply independently of
   these choices, even at `droptol=0`.
+
+  The completed row filter compares lower multipliers to the threshold by
+  default. For a threshold in the original matrix units, use
+  `drop_lower="coefficient"`. This compares each lower entry before division
+  by its pivot, so uniform rescaling preserves the drop decision. The fill
+  limit still ranks the surviving multipliers by magnitude.
 - **Crout ILU** uses the pivot-based rule `drop=0` (alias `"itsol"`).
   Rule `1` uses row and column averages. Rules `2`, `3` and `4` use inverse
   norm estimates. Use `drop="matlab", lfil=None` for original row and column
@@ -83,6 +89,7 @@ entries. They also support partial factorization through `nB`. The default
   `mband=0` to disable column swaps. For `M = ilutp(A)`, the factors approximate
   `A[:, M.perm]`. The `solve` method undoes the permutation. Inspect `M.npivots`
   for column swaps and `M.nzero_pivots` for exact zero replacements.
+  These replacements also appear in `M.n_pivot_replaced` and `M.first_pivot_replaced`.
 
 ### Pivot handling
 
@@ -292,7 +299,9 @@ offer AMD and nested dissection. An explicit `perm` overrides `ordering`.
 
 Use `fgmres` for real systems, `fgmrez` for complex arithmetic and `pcg`
 for Hermitian positive definite systems with a compatible positive definite
-preconditioner. `planczos` estimates eigenvalues using preconditioned Lanczos.
+preconditioner. `planczos` requires Hermitian `A` and a fixed Hermitian
+positive definite inverse action `M`. It estimates the eigenvalues of the
+left-preconditioned operator in the corresponding weighted inner product.
 
 `fgmres`, `fgmrez` and `pcg` return `(x, info)`. Success (`info=0`) requires
 the recomputed residual to satisfy `||b - A x|| <= max(atol, tol * ||b||)`.
@@ -301,12 +310,28 @@ FGMRES uses right preconditioning. On real systems, `fgmres` takes its
 working precision from `b` and `x0`, with at least single precision. For
 tolerances below single-precision roundoff, pass a double-precision `b`.
 `maxiter` counts inner iterations across
-restarts. The callback receives an absolute residual norm or estimate at
-each iteration. Check the returned solution directly with
-`np.linalg.norm(b - A @ x) / np.linalg.norm(b)` for nonzero `b`.
+restarts. Each solver accepts a vector or single-column right-hand side
+and returns a one-dimensional solution. With a zero right-hand side only
+`atol` applies. PCG uses the declared operator and vector precisions.
+`fgmrez` uses at least complex double precision.
+
+The callback receives an absolute residual norm or estimate at each step.
+To check the result, flatten a column right-hand side before subtraction.
+Scale extreme inputs before evaluating the norms.
+
+```python
+b = np.asarray(b).reshape(-1)
+r = b - A @ x
+scale = np.max(np.abs(b), initial=0)
+error = np.linalg.norm(r / scale) / np.linalg.norm(b / scale) if scale else np.linalg.norm(r)
+```
+
 PCG returns `info=-k` for breakdown at iteration `k`. A preconditioner that
 returns NaN or Inf raises `ValueError`.
 
 ILU, ILUTP, FSAI(0) and GeMSLR accept `solve(b)` with `b.shape` equal to
 `(n,)` or `(n, 1)` and return a vector. ARMS and SuperLU also accept
-`(n, k)` arrays and preserve the shape.
+`(n, k)` arrays and preserve the shape. SuperLU returns the factor precision
+and supports complex right-hand sides with real factors. GeMSLR computes
+nonempty low-rank corrections in at least double precision. Its
+`LinearOperator` reports that precision.

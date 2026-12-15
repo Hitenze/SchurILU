@@ -1,7 +1,3 @@
-"""
-Tests for rotated 2D Laplacian (rlap2d).
-"""
-
 from decimal import Inexact, localcontext
 
 import numpy as np
@@ -24,7 +20,6 @@ class TestRLap2DStructure:
         A = rlap2d(nx, ny, epsilon=eps, theta=0.0)
         M = A.toarray()
         n = nx * ny
-        # Axis-aligned (theta=0): N,S = -epsilon; E,W = -1; diag = 2*(epsilon+1)
         diag = np.diag(M)
         np.testing.assert_array_equal(diag, 2 * (eps + 1) * np.ones(n))
         for j in range(ny):
@@ -38,7 +33,6 @@ class TestRLap2DStructure:
                     assert M[r, r - nx] == -eps
                 if j < ny - 1:
                     assert M[r, r + nx] == -eps
-        # No corner couplings at theta=0 (check around an interior point)
         if nx >= 3 and ny >= 3:
             r = 1 + 1 * nx
             assert M[r, r - nx - 1] == 0
@@ -51,9 +45,7 @@ class TestRLap2DStructure:
         A = rlap2d(nx, ny, epsilon=2.0, theta=np.pi / 4)
         M = A.toarray()
         r = 2 + 2 * nx
-        # Interior row should have 9 nonzeros
         assert np.count_nonzero(M[r, :]) == 9
-        # Corner couplings nonzero
         assert M[r, r - nx - 1] != 0
         assert M[r, r - nx + 1] != 0
         assert M[r, r + nx - 1] != 0
@@ -154,6 +146,29 @@ def test_subnormal_scale(epsilon, units):
     assert A[0, 0] == units * scale
 
 
+def test_subnormal_rotated_stencil():
+    scale = np.nextafter(0., 1.)
+    A = rlap2d(3, 3, 4., 0.7, D=scale)
+    units = [-1, -3, 1, -2, 10, -2, 1, -3, -1]
+    np.testing.assert_array_equal(A.toarray()[4], np.array(units) * scale)
+
+
+def test_tiny_rotation_with_large_scale():
+    scale = 2.**600
+    theta = np.nextafter(0., 1.)
+    A = rlap2d(3, 3, 2., theta, D=scale)
+    assert A[4, 2] == scale * theta / 2
+
+
+@pytest.mark.parametrize("real_exp, imag_exp", [(600, -600), (-600, 600)])
+def test_complex_diffusion_components_at_different_scales(real_exp, imag_exp):
+    scale = complex(2.**real_exp, 2.**imag_exp)
+    stencil = rlap2d(3, 3, 4., 0.7).toarray()[4]
+    rotated = rlap2d(3, 3, 4., 0.7, D=scale, dtype=np.complex128).toarray()[4]
+    np.testing.assert_array_equal(rotated.real / scale.real, stencil)
+    np.testing.assert_array_equal(rotated.imag / scale.imag, stencil)
+
+
 @pytest.mark.parametrize("epsilon, scale, shift, lower", [
     (1 + 2.**-23, 0.25, -2.**-60, 1.),
     (1., 2.**-152, -2.**-205, 0.),
@@ -181,3 +196,24 @@ def test_numpy_integer_grid_sizes(integer):
 def test_negative_grid_size(nx, ny):
     with pytest.raises(ValueError):
         rlap2d(nx, ny, 1., 0.)
+
+
+@pytest.mark.parametrize("units, expected", [(1, 1), (3, 2)])
+def test_rotation_at_subnormal_angle(units, expected):
+    tiny = np.nextafter(0., 1.)
+    A = rlap2d(3, 3, 2., units * tiny, D=1.5)
+    assert A[4, 2] == expected * tiny
+
+
+def test_large_integer_anisotropy():
+    A = rlap2d(3, 3, 2**100, .7)
+    np.testing.assert_array_equal(A.toarray(), rlap2d(3, 3, 2.**100, .7).toarray())
+
+
+def test_stencil_output_precision():
+    A = rlap2d(3, 3, .5, .3)
+    B = rlap2d(3, 3, .5, .3, dtype=np.int64)
+    assert B.dtype == np.float64
+    np.testing.assert_array_equal(B.toarray(), A.toarray())
+    C = rlap2d(3, 3, .5, .3, D=1+1j, shift=1j)
+    np.testing.assert_allclose(C.toarray(), (1+1j)*A.toarray() - 1j*np.eye(9), rtol=2e-15)

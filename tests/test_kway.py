@@ -1,5 +1,3 @@
-"""Balance, edge cuts and separator invariants for k-way partitioning."""
-
 import numpy as np
 import pytest
 from scipy.sparse import block_diag, csr_matrix, diags, eye, kron, random as sprandom
@@ -47,15 +45,11 @@ def check_partition(A, part, k, ub):
         assert counts.max() <= np.ceil(ub * n / k) + 1e-9, (counts, ub)
 
 
-# Small graphs with known answers
-
-
 @pytest.mark.parametrize("method", METHODS)
 def test_path_two_parts(method):
     A = path_graph(100)
     part = kway_partition(A, 2, method=method)
     check_partition(A, part, 2, 1.03)
-    # The best bisection of a path cuts exactly one edge.
     assert partition_edge_cut(A, part) == 1
 
 
@@ -80,9 +74,6 @@ def test_two_cliques_joined_by_one_edge(method):
 
 @pytest.mark.parametrize("method", METHODS)
 def test_grid_two_parts_is_a_straight_cut(method):
-    # 16 x 16 grid: a straight cut has 16 edges, nothing better exists.
-    # A single run is a heuristic (METIS misses it too on some seeds), so
-    # take the best of four runs.
     A = lap2d(16)
     part = kway_partition(A, 2, method=method, ncuts=4)
     check_partition(A, part, 2, 1.03)
@@ -91,7 +82,6 @@ def test_grid_two_parts_is_a_straight_cut(method):
 
 @pytest.mark.parametrize("method", METHODS)
 def test_disconnected_components(method):
-    # Four disjoint 5x5 grids into four parts: no edge needs to be cut.
     G = lap2d(5)
     A = block_diag([G, G, G, G]).tocsr()
     part = kway_partition(A, 4, method=method)
@@ -113,7 +103,7 @@ def test_k_one_and_k_greater_than_n(method):
     assert np.all(kway_partition(A, 1, method=method) == 0)
     part = kway_partition(A, 10, method=method)
     assert part.min() >= 0 and part.max() < 10
-    assert np.bincount(part).max() == 1  # every vertex alone
+    assert np.bincount(part).max() == 1
 
 
 def test_empty_and_single_vertex():
@@ -137,9 +127,6 @@ def test_noncanonical_pattern_keeps_input_intact():
     np.testing.assert_array_equal(A.indptr, [0, 3, 4])
     np.testing.assert_array_equal(A.indices, [0, 1, 1, 1])
     np.testing.assert_array_equal(A.data, [4., 2., 3., 5.])
-
-
-# Invariants on larger graphs
 
 
 @pytest.mark.parametrize("method", METHODS)
@@ -181,7 +168,6 @@ def test_int64_indices_and_values_ignored():
 
 
 def test_nonsymmetric_pattern_is_symmetrized():
-    # Upper triangle only: the graph is still the full path.
     A = diags([np.ones(59)], [1], shape=(60, 60), format="csr")
     part = kway_partition(A, 2)
     assert partition_edge_cut(A, part) == 1
@@ -212,9 +198,6 @@ def test_edge_cut_helper():
     assert partition_edge_cut(A, [0, 0, 0, 0, 0]) == 0
 
 
-# Multilevel ordering for GeMSLR
-
-
 def check_ordering(A, p, lev_ptr, nlev, dom_ptr=None, k=None):
     n = A.shape[0]
     assert np.array_equal(np.sort(p), np.arange(n))
@@ -234,9 +217,6 @@ def check_ordering(A, p, lev_ptr, nlev, dom_ptr=None, k=None):
                 dom[p[a:b]] = j
             assert dom_ptr[l * k] == lev_ptr[l] and dom_ptr[(l + 1) * k] == lev_ptr[l + 1]
     if dom_ptr is not None:
-        # Separator property: inside a level (other than the last) edges only
-        # join vertices of the same part, so each level's block is block
-        # diagonal. Edges to other levels are the coupling GeMSLR expects.
         rows, cols = S.nonzero()
         same = (level[rows] == level[cols]) & (level[rows] < nlev - 1)
         assert np.all(dom[rows[same]] == dom[cols[same]])
@@ -270,7 +250,6 @@ def test_multilevel_small_and_stopping():
     p, lev_ptr, nl = multilevel_partition_kway(A, nlev=5, k=4, minsep=4)
     check_ordering(A, p, lev_ptr, nl)
     assert lev_ptr[-1] == 10
-    # Nothing to split: a single level.
     p, lev_ptr, nl = multilevel_partition_kway(A, nlev=1, k=4)
     assert nl == 1 and np.array_equal(p, np.arange(10))
 
@@ -300,9 +279,6 @@ def test_gemslr_with_kway_ordering_converges():
     out = fgmres(A, b, M=M, tol=1e-8, maxiter=200)
     x = out[0]
     assert np.linalg.norm(b - A @ x) <= 1e-6 * np.linalg.norm(b)
-
-
-# Argument checking
 
 
 def test_bad_arguments():
@@ -335,9 +311,6 @@ def test_bad_arguments():
         multilevel_partition_kway(A, k=1)
 
 
-# GeMSLR default partitioner
-
-
 def test_gemslr_default_partition_is_kway():
     from schurilu import GeMSLR
 
@@ -357,3 +330,11 @@ def test_gemslr_kway_with_k_not_power_of_two():
     M = GeMSLR(A, nlev=3, k=6, rank_k=4, partition="kway")
     x, _ = fgmres(A, b, M=M, tol=1e-8, maxiter=200)
     assert np.linalg.norm(b - A @ x) <= 1e-6 * np.linalg.norm(b)
+
+
+def test_balance_at_fractional_capacity():
+    n, k = 32, 11
+    A = csr_matrix((np.ones(n - 1), (np.arange(1, n), np.zeros(n - 1, int))), shape=(n, n))
+    counts = np.bincount(kway_partition(A + A.T, k), minlength=k)
+    assert counts.min() >= 1
+    assert counts.max() <= np.ceil(1.03 * n / k)

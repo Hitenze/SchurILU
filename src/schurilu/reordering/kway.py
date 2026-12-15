@@ -1,15 +1,3 @@
-"""
-Multilevel k-way graph partitioning (METIS-style) for the GeMSLR orderings.
-
-The partitioner is written in C++ (``schurilu._core``) following Karypis and
-Kumar's multilevel scheme: heavy-edge matching to coarsen the graph,
-recursive bisection on the coarsest graph, then greedy k-way refinement on the
-way back up. It works on the pattern of ``A + A^T`` without the diagonal, with
-unit vertex and edge weights. Explicitly stored zeros count as edges.
-
-Each run uses a private random number generator initialized with ``seed``.
-"""
-
 from __future__ import annotations
 
 import warnings
@@ -29,7 +17,6 @@ _METHODS = {"kway": 0, "recursive": 1}
 
 
 def kway_available() -> bool:
-    """Return True if the compiled k-way partitioner can be used."""
     core = _backend._core
     return hasattr(core, "kway_partition") and hasattr(core, "multilevel_kway")
 
@@ -50,8 +37,6 @@ def _pattern(A: Any) -> Tuple[npt.NDArray[Any], npt.NDArray[Any], int]:
 def _method_code(method: str, k: int) -> int:
     key = str(method).strip().lower()
     if key == "auto":
-        # parGeMSLR uses recursive bisection for fewer than 8 parts and the
-        # direct k-way scheme otherwise; METIS gives the same advice.
         key = "recursive" if k < 8 else "kway"
     if key not in _METHODS:
         raise ValueError(f"method must be 'kway', 'recursive' or 'auto', got {method!r}")
@@ -79,39 +64,7 @@ def kway_partition(
     seed: int = 0,
     contig: bool = False,
 ) -> npt.NDArray[np.int64]:
-    """
-    Partition the graph of ``A`` into ``k`` parts, minimizing the edge cut.
-
-    Parameters
-    ----------
-    A : sparse matrix or array, shape (n, n)
-        Only the pattern is used, symmetrized as ``A + A^T`` without the
-        diagonal. Explicit zeros count as edges.
-    k : int
-        Number of parts (any integer >= 1; need not be a power of two).
-    method : {'auto', 'kway', 'recursive'}
-        'kway' is multilevel k-way partitioning and 'recursive' is
-        multilevel recursive bisection. 'auto' picks 'recursive' for k < 8.
-    ufactor : float
-        Allowed imbalance in thousandths: every part weighs at most
-        ``(1 + ufactor/1000) * n / k``. For 'recursive' the bound applies to
-        each bisection. Default 30, as in METIS's k-way routine.
-    niter : int
-        Refinement passes per level.
-    ncuts : int
-        Number of independent multilevel runs; the best is returned.
-    seed : int
-        Seed of the internal random number generator.
-    contig : bool
-        Try to make every part connected (k-way method only). Parts can still
-        be disconnected when the graph itself is.
-
-    Returns
-    -------
-    part : ndarray of int64, shape (n,)
-        Part of each vertex, in ``0 .. k-1``. Some parts may be empty when
-        ``k`` exceeds the number of vertices.
-    """
+    """Partition the undirected graph into k parts and return vertex labels."""
     if not kway_available():
         raise RuntimeError(
             "the k-way partitioner needs the compiled extension (schurilu._core), "
@@ -127,7 +80,7 @@ def kway_partition(
 
 
 def partition_edge_cut(A: Union[spmatrix, npt.ArrayLike], part: npt.ArrayLike) -> int:
-    """Number of edges of the graph of ``A + A^T`` (no diagonal) cut by ``part``."""
+    """Count undirected edges between distinct parts."""
     P = _square_csr(A).copy()
     P.data = np.ones_like(P.data, dtype=np.int8)
     S = (P + P.T).tocoo()
@@ -152,46 +105,7 @@ def multilevel_partition_kway(
     contig: bool = False,
     return_domains: bool = False,
 ) -> Any:
-    """
-    Multilevel domain-decomposition ordering for GeMSLR using k-way partitioning.
-
-    Drop-in alternative to :func:`schurilu.reordering.multilevel_partition`
-    with the same inputs and outputs. At each level the remaining vertices are
-    partitioned into ``k`` parts; vertices with a neighbour in another part
-    (both ends of every cut edge) go on to the next level, the others form the
-    current level, grouped part by part. The last level holds what is left.
-
-    If the extension is absent this helper warns and uses spectral
-    partitioning, unless domain pointers have been requested.
-
-    Parameters
-    ----------
-    A : sparse matrix
-        Input matrix (pattern of ``A + A^T`` without the diagonal is used).
-    nlev : int
-        Target number of levels (>= 1).
-    k : int
-        Number of parts per level (>= 2).
-    minsep : int
-        Stop when no more than ``max(minsep, k)`` vertices are left.
-    method, ufactor, niter, ncuts, seed, contig
-        Passed to the partitioner, see :func:`kway_partition`. ``seed`` is
-        varied per level internally.
-    return_domains : bool
-        Also return ``dom_ptr``: for the levels except the last, part ``j`` of
-        level ``l`` is ``p[dom_ptr[l*k + j] : dom_ptr[l*k + j + 1]]``.
-
-    Returns
-    -------
-    p : ndarray of int64
-        Permutation (new -> old), use ``A[p][:, p]``.
-    lev_ptr : ndarray of int64
-        Level ``l`` is ``p[lev_ptr[l]:lev_ptr[l+1]]``; ``lev_ptr[-1] == n``.
-    nlev : int
-        Actual number of levels.
-    dom_ptr : ndarray of int64
-        Only when ``return_domains`` is True.
-    """
+    """Return a multilevel ordering using k-way graph partitioning."""
     nlev = check_int(nlev, "nlev", 1)
     k = check_int(k, "k", 2)
     minsep = check_int(minsep, "minsep")
@@ -201,8 +115,7 @@ def multilevel_partition_kway(
         if return_domains:
             raise RuntimeError("return_domains needs the compiled k-way partitioner")
         warnings.warn(
-            "compiled k-way partitioner not available, falling back to the spectral "
-            "multilevel_partition",
+            "C++ partitioner unavailable, using spectral partitioning",
             RuntimeWarning,
             stacklevel=2,
         )

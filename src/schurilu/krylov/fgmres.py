@@ -1,21 +1,17 @@
-"""
-Flexible GMRES (real) solver.
-"""
-
 from __future__ import annotations
 
-from typing import Any, Callable, Optional, Tuple, Union
+from typing import Any, Callable, Optional, Tuple
 
 import numpy as np
 import numpy.typing as npt
 from scipy.linalg import get_lapack_funcs, lstsq, norm, solve_triangular
-from scipy.sparse import spmatrix
-from scipy.sparse.linalg import LinearOperator
 
 from schurilu import backend as _backend
 
 from ._common import (
+    Operator,
     Preconditioner,
+    add_scaled,
     initial_state,
     iterate,
     iteration_limit,
@@ -27,9 +23,9 @@ from ._common import (
 
 
 def fgmres(
-    A: Union[spmatrix, LinearOperator, Callable[[npt.NDArray[Any]], npt.NDArray[Any]]],
-    b: npt.NDArray[Any],
-    x0: Optional[npt.NDArray[Any]] = None,
+    A: Operator,
+    b: npt.ArrayLike,
+    x0: Optional[npt.ArrayLike] = None,
     M: Optional[Preconditioner] = None,
     tol: float = 1e-6,
     maxiter: int = 1000,
@@ -39,46 +35,7 @@ def fgmres(
     *,
     backend: Optional[str] = None,
 ) -> Tuple[npt.NDArray[Any], int]:
-    """
-    Flexible GMRES for solving Ax = b (real arithmetic).
-
-    FGMRES allows the preconditioner M to vary at each iteration,
-    which is useful for nonlinear preconditioners.
-
-    Parameters
-    ----------
-    A : sparse matrix or LinearOperator
-        The system matrix.
-    b : ndarray
-        Right-hand side vector.
-    x0 : ndarray, optional
-        Initial guess. Default is zero vector.
-    M : LinearOperator or callable, optional
-        Preconditioner. Can be:
-        - LinearOperator with matvec method
-        - Callable that takes a vector and returns M^{-1} * v
-        - Object with solve() method (like ILUResult)
-        Default is identity (no preconditioning).
-    tol : float, optional
-        Finite nonnegative relative tolerance. Default is 1e-6.
-    maxiter : int, optional
-        Maximum number of iterations. Default is 1000.
-    restart : int, optional
-        Number of iterations between restarts. Default is 20.
-    atol : float, optional
-        Finite nonnegative absolute tolerance (default zero).
-        Convergence requires ||b - A x|| <= max(atol, tol * ||b||).
-    callback : callable, optional
-        Receives the absolute residual norm or its estimate once per iteration.
-
-    Returns
-    -------
-    x : ndarray
-        The solution vector.
-    info : int
-        0: successful convergence
-        >0: did not converge, info = iterations used (1 for a zero budget)
-    """
+    """Solve Ax = b by restarted flexible GMRES. Return (x, info)."""
     return _fgmres(A, b, x0, M, tol, maxiter, restart, atol, callback,
                    complex_work=False, backend=backend)
 
@@ -89,7 +46,7 @@ def _fgmres(A, b, x0, M, tol, maxiter, restart, atol, callback, *, complex_work,
     b = rhs(b)
     complex_basis = complex_work or any(np.iscomplexobj(v) for v in (A, M, x0))
     dtype = np.result_type(b.dtype, np.complex128 if complex_basis else np.float32)
-    x, tolerance = initial_state(b, x0, dtype, tol, atol)
+    A, b, x, tolerance, callback = initial_state(A, b, x0, dtype, tol, atol, callback)
     if _backend._use_compiled(x.dtype, backend):
         return iterate(A, M, b, x, tolerance, maxiter, restart, callback)
     dtype = x.dtype
@@ -105,7 +62,6 @@ def _fgmres(A, b, x0, M, tol, maxiter, restart, atol, callback, *, complex_work,
 
     while used < maxiter:
         m = min(restart, maxiter - used, len(b))
-        # Basis vectors are stored as rows so that each one is contiguous.
         V = np.empty((m + 1, len(b)), dtype=dtype)
         Z = np.empty((m, len(b)), dtype=dtype)
         R = np.zeros((m + 1, m), dtype=dtype)
@@ -117,7 +73,6 @@ def _fgmres(A, b, x0, M, tol, maxiter, restart, atol, callback, *, complex_work,
 
         for j in range(m):
             Z[j] = psolve(V[j])
-            # Own copy of the product, so the updates below can run in place.
             w = matvec(Z[j]).copy()
             tmp = np.empty_like(w)
             col_norm = norm(w)
@@ -144,9 +99,13 @@ def _fgmres(A, b, x0, M, tol, maxiter, restart, atol, callback, *, complex_work,
             if breakdown or estimate <= threshold or k == m:
                 if breakdown:
                     y = lstsq(R[:k, :k], g[:k], cond=k * eps)[0]
+                elif np.iscomplexobj(R):
+                    powers = np.frexp(np.abs(R.diagonal()[:k]))[1]
+                    scaled = scale_power2(R[:k, :k], -powers)
+                    y = scale_power2(solve_triangular(scaled, g[:k]), -powers)
                 else:
                     y = solve_triangular(R[:k, :k], g[:k])
-                x = x + scale_power2((Z[:k].T @ y) * beta, exponent)
+                x = add_scaled(x, (Z[:k].T @ y) * beta, exponent)
                 r, exponent = true_residual(A, b, x)
                 threshold = tolerance(exponent)
                 beta = norm(r)

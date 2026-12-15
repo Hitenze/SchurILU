@@ -1,23 +1,10 @@
-// Multilevel k-way graph partitioning (edge-cut objective) and the
-// multilevel domain-decomposition ordering used by GeMSLR.
-//
-// Written for schurilu from the published algorithms:
 //   G. Karypis, V. Kumar, "A fast and high quality multilevel scheme for
 //   partitioning irregular graphs", SIAM J. Sci. Comput. 20(1), 1998.
 //   G. Karypis, V. Kumar, "Multilevel k-way partitioning scheme for irregular
 //   graphs", J. Parallel Distrib. Comput. 48(1), 1998.
 //   C. Fiduccia, R. Mattheyses, "A linear-time heuristic for improving network
 //   partitions", DAC 1982.
-// METIS 5 (Apache-2.0, https://github.com/KarypisLab/METIS) was read as a
-// reference for parameter choices (coarsening target, 2-hop matching
-// thresholds, balance tolerances, number of initial bisections) and for the
-// move rules of the greedy k-way refinement, which follow METIS 5.1 closely
-// because they decide the partition quality. The code itself is written
-// independently using the graph representation in order.hpp.
-//
-// Graph conventions follow order.hpp: undirected, no self loops, no
-// duplicate edges. Internally vertices and edges carry integer weights so
-// that coarse graphs keep the weights of the vertices they merge.
+// Refinement and parameter choices reference METIS 5 (Apache-2.0, https://github.com/KarypisLab/METIS).
 #pragma once
 
 #include <algorithm>
@@ -35,8 +22,6 @@ namespace part {
 
 using order::vid;
 
-// Small deterministic random number generator (splitmix64). Same sequence on
-// every platform, so a given seed always gives the same partition.
 class Rng {
   public:
     explicit Rng(std::uint64_t seed) : s_(seed ^ 0x6A09E667F3BCC909ULL) {}
@@ -46,7 +31,6 @@ class Rng {
         z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
         return z ^ (z >> 31);
     }
-    // Uniform-ish integer in [0, n).
     vid below(vid n) {
         return n <= 1 ? 0 : static_cast<vid>(next() % static_cast<std::uint64_t>(n));
     }
@@ -54,7 +38,6 @@ class Rng {
         auto n = last - first;
         for (auto i = n - 1; i > 0; --i) std::swap(first[i], first[below(i + 1)]);
     }
-    // nswaps random transpositions: a light perturbation of the given order.
     template <class It> void perturb(It first, It last, vid nswaps) {
         const vid n = static_cast<vid>(last - first);
         if (n < 2) return;
@@ -65,11 +48,10 @@ class Rng {
     std::uint64_t s_;
 };
 
-// Weighted graph.
 struct WGraph {
     vid n = 0;
     std::vector<vid> ptr{0}, adj, ew, vw;
-    vid tvw = 0;  // total vertex weight
+    vid tvw = 0;
     vid deg(vid v) const { return ptr[v + 1] - ptr[v]; }
 };
 
@@ -84,8 +66,6 @@ inline WGraph unit_weights(const order::Graph& g) {
     return w;
 }
 
-// Subgraph induced by verts (edges to vertices outside verts are dropped).
-// loc must have size g.n and be -1 everywhere; it is restored before return.
 inline WGraph induced(const WGraph& g, const std::vector<vid>& verts, std::vector<vid>& loc) {
     WGraph s;
     s.n = static_cast<vid>(verts.size());
@@ -110,7 +90,6 @@ inline WGraph induced(const WGraph& g, const std::vector<vid>& verts, std::vecto
     return s;
 }
 
-// Sum of the weights of edges whose endpoints are in different parts.
 inline vid edge_cut(const WGraph& g, const std::vector<vid>& where) {
     vid cut = 0;
     for (vid v = 0; v < g.n; ++v)
@@ -119,7 +98,6 @@ inline vid edge_cut(const WGraph& g, const std::vector<vid>& where) {
     return cut / 2;
 }
 
-// Indexed binary max-heap with integer keys (gains).
 class MaxHeap {
   public:
     explicit MaxHeap(vid n = 0) : pos_(static_cast<size_t>(n), -1) {}
@@ -201,19 +179,15 @@ class MaxHeap {
     }
 };
 
-// Options shared by the k-way and recursive-bisection drivers.
 struct Options {
-    double ufactor = 30.0;  // allowed imbalance in 1/1000: max part <= (1+uf/1000)*avg
-    vid niter = 10;         // refinement passes per level
-    vid ncuts = 1;          // independent multilevel runs, best kept
+    double ufactor = 30.0;
+    vid niter = 10;
+    vid ncuts = 1;
     std::uint64_t seed = 0;
-    bool contig = false;    // try to make every part connected (k-way only)
+    bool contig = false;
 };
 
-// Coarsening: heavy-edge matching + contraction.
 struct Hierarchy {
-    // coarse[l] is the graph obtained after l+1 contractions; cmap[l] maps the
-    // vertices of the next finer graph (the input graph for l == 0) to it.
     std::vector<WGraph> coarse;
     std::vector<std::vector<vid>> cmap;
     const WGraph& level(const WGraph& fine, size_t l) const { return l == 0 ? fine : coarse[l - 1]; }
@@ -224,8 +198,6 @@ namespace detail {
 
 constexpr vid kUnmatched = -1;
 
-// Pairs still-unmatched vertices that share a neighbour (they are not
-// adjacent themselves). Only vertices of degree < maxdeg take part.
 inline void two_hop(const WGraph& g, const std::vector<vid>& order, std::vector<vid>& match,
                     vid& nunmatched, vid maxdeg) {
     const vid n = g.n;
@@ -255,15 +227,10 @@ inline void two_hop(const WGraph& g, const std::vector<vid>& order, std::vector<
     }
 }
 
-// Computes a matching; on return match[v] == v for vertices left alone.
 inline void heavy_edge_matching(const WGraph& g, vid maxvw, Rng& rng, std::vector<vid>& match,
                                 bool random_match = false) {
     const vid n = g.n;
     match.assign(static_cast<size_t>(n), kUnmatched);
-    // Visit order: the input order lightly perturbed (n/8 random swaps), then
-    // stably bucketed by sqrt(degree), so that low degree vertices are matched
-    // first (they have the fewest choices). Keeping most of the input order
-    // gives compact aggregates on meshes numbered in a natural order.
     std::vector<vid> perm(static_cast<size_t>(n));
     std::iota(perm.begin(), perm.end(), vid(0));
     rng.perturb(perm.begin(), perm.end(), n / 8);
@@ -287,7 +254,6 @@ inline void heavy_edge_matching(const WGraph& g, vid maxvw, Rng& rng, std::vecto
         bool keep_for_2hop = false;
         if (g.vw[v] < maxvw) {
             if (g.deg(v) == 0) {
-                // Island: pair it with the next unmatched vertex in visit order.
                 last = std::max(pi, last) + 1;
                 for (; last < n; ++last)
                     if (match[order[last]] == kUnmatched) {
@@ -304,8 +270,6 @@ inline void heavy_edge_matching(const WGraph& g, vid maxvw, Rng& rng, std::vecto
                         break;
                     }
                     vid w = g.ew[e];
-                    // Heaviest edge; ties go to the lighter, then lower degree,
-                    // neighbour (keeps coarse vertex weights even).
                     if (w > bestw || (w == bestw && (g.vw[u] < g.vw[best] ||
                                                      (g.vw[u] == g.vw[best] &&
                                                       g.deg(u) < g.deg(best))))) {
@@ -325,8 +289,6 @@ inline void heavy_edge_matching(const WGraph& g, vid maxvw, Rng& rng, std::vecto
             match[v] = v;
         }
     }
-    // Many unmatched vertices (e.g. star-like or power-law parts) make the
-    // coarsening stall; pair vertices two hops apart as METIS does.
     if (nunmatched > n / 10) {
         two_hop(g, order, match, nunmatched, 2);
         if (nunmatched > 3 * n / 20) two_hop(g, order, match, nunmatched, 3);
@@ -349,7 +311,7 @@ inline WGraph contract(const WGraph& g, const std::vector<vid>& match, std::vect
     c.vw.assign(static_cast<size_t>(cn), 0);
     c.adj.reserve(g.adj.size() / 2 + 1);
     c.ew.reserve(g.adj.size() / 2 + 1);
-    std::vector<vid> slot(static_cast<size_t>(cn), -1);  // position of an edge in the current row
+    std::vector<vid> slot(static_cast<size_t>(cn), -1);
     for (vid v = 0; v < n; ++v) {
         const vid u = match[v];
         if (v > u) continue;
@@ -377,16 +339,12 @@ inline WGraph contract(const WGraph& g, const std::vector<vid>& match, std::vect
 
 }  // namespace detail
 
-// Coarsens until the graph has at most coarsen_to vertices, a contraction
-// removes less than 15% of the vertices, or the graph runs out of edges.
 inline Hierarchy coarsen(const WGraph& fine, vid coarsen_to, Rng& rng) {
     Hierarchy H;
     const vid maxvw = std::max<vid>(
         1, static_cast<vid>(1.5 * static_cast<double>(fine.tvw) / static_cast<double>(coarsen_to)));
     std::vector<vid> match;
     const WGraph* cur = &fine;
-    // As in METIS, the first level uses a random matching when all edge
-    // weights are equal (heavy-edge matching has no information there).
     bool eqew = true;
     for (size_t e = 1; e < fine.ew.size(); ++e)
         if (fine.ew[e] != fine.ew[0]) {
@@ -407,13 +365,12 @@ inline Hierarchy coarsen(const WGraph& fine, vid coarsen_to, Rng& rng) {
     return H;
 }
 
-// Two-way partitioning: graph growing, FM refinement, balancing.
 namespace detail {
 
 struct TwoWay {
-    std::vector<vid> where;     // 0 or 1
-    std::vector<vid> id, ed;    // internal / external weighted degree
-    std::vector<vid> bnd, bpos; // boundary list and position (-1 if absent)
+    std::vector<vid> where;
+    std::vector<vid> id, ed;
+    std::vector<vid> bnd, bpos;
     vid pw[2] = {0, 0};
     vid cut = 0;
 
@@ -428,8 +385,6 @@ struct TwoWay {
         bnd.pop_back();
         bpos[v] = -1;
     }
-    // A vertex is on the boundary if it has an external edge; isolated
-    // vertices are also kept there so that balancing can move them freely.
     static bool is_bnd(const WGraph& g, vid v, vid edv) { return edv > 0 || g.deg(v) == 0; }
 
     void compute(const WGraph& g) {
@@ -452,8 +407,6 @@ struct TwoWay {
         cut /= 2;
     }
 
-    // Moves v to the other side and updates degrees, boundary and (when
-    // given) the gain heaps of the neighbours.
     void move(const WGraph& g, vid v, MaxHeap* heaps, const std::vector<char>* locked) {
         const vid from = where[v], to = 1 - from;
         cut -= ed[v] - id[v];
@@ -488,8 +441,6 @@ struct TwoWay {
     }
 };
 
-// Fiduccia-Mattheyses refinement with rollback to the best cut seen.
-// tw[] are the absolute target weights of the two sides.
 inline void fm_refine(const WGraph& g, TwoWay& S, const double tw[2], vid niter, Rng& rng) {
     const vid n = g.n;
     if (n == 0) return;
@@ -523,13 +474,12 @@ inline void fm_refine(const WGraph& g, TwoWay& S, const double tw[2], vid niter,
                 mindiff = newdiff;
                 mincut_at = nswaps;
             } else if (nswaps - mincut_at > limit) {
-                break;  // v is not moved
+                break;
             }
             locked[v] = 1;
             swaps.push_back(v);
             S.move(g, v, heaps, &locked);
         }
-        // Roll back the moves made after the best point.
         for (vid i = static_cast<vid>(swaps.size()) - 1; i > mincut_at; --i)
             S.move(g, swaps[i], nullptr, nullptr);
         for (vid v : swaps) locked[v] = 0;
@@ -537,18 +487,15 @@ inline void fm_refine(const WGraph& g, TwoWay& S, const double tw[2], vid niter,
     }
 }
 
-// Moves vertices from the overweight side until it is within ub of its target.
 inline void balance_2way(const WGraph& g, TwoWay& S, const double tw[2], double ub) {
     const vid n = g.n;
     if (n == 0) return;
     if (S.pw[0] <= ub * tw[0] && S.pw[1] <= ub * tw[1]) return;
-    // Already as close as vertex granularity allows.
     const double gran = 3.0 * static_cast<double>(g.tvw) / static_cast<double>(n);
     if (std::fabs(tw[0] - static_cast<double>(S.pw[0])) < gran) return;
     const vid from = (S.pw[0] - tw[0] > S.pw[1] - tw[1]) ? 0 : 1, to = 1 - from;
     MaxHeap heaps[2] = {MaxHeap(n), MaxHeap(n)};
     std::vector<char> locked(static_cast<size_t>(n), 0);
-    // First boundary vertices (cheap moves), then any vertex of the heavy side.
     for (int round = 0; round < 2; ++round) {
         heaps[0].clear();
         heaps[1].clear();
@@ -565,15 +512,12 @@ inline void balance_2way(const WGraph& g, TwoWay& S, const double tw[2], double 
             if (static_cast<double>(S.pw[from]) <= ub * tw[from]) break;
             locked[v] = 1;
             S.move(g, v, heaps, &locked);
-            // only the heavy side's heap is used
             heaps[to].clear();
         }
         if (static_cast<double>(S.pw[from]) <= ub * tw[from]) return;
     }
 }
 
-// Grows side 0 by breadth-first search from a random vertex until side 1 is
-// down to its target weight, then balances and refines. Best of ntries.
 inline std::vector<vid> grow_bisection(const WGraph& g, const double tw[2], double ub,
                                        vid ntries, vid niter, Rng& rng, vid& bestcut) {
     const vid n = g.n;
@@ -592,7 +536,7 @@ inline std::vector<vid> grow_bisection(const WGraph& g, const double tw[2], doub
         touched[queue[0]] = 1;
         bool drain = false;
         for (;;) {
-            if (first == last) {  // disconnected: restart from an untouched vertex
+            if (first == last) {
                 if (nleft == 0 || drain) break;
                 vid k = rng.below(nleft), i = 0;
                 for (; i < n; ++i)
@@ -640,7 +584,6 @@ inline std::vector<vid> grow_bisection(const WGraph& g, const double tw[2], doub
 
 }  // namespace detail
 
-// Multilevel bisection: side 0 gets fraction frac0 of the total weight.
 inline std::vector<vid> bisect(const WGraph& g, double frac0, double ub, const Options& opt,
                                Rng& rng, vid& cut_out) {
     const double tw[2] = {frac0 * static_cast<double>(g.tvw),
@@ -680,8 +623,6 @@ inline std::vector<vid> bisect(const WGraph& g, double frac0, double ub, const O
     return best;
 }
 
-// Recursive bisection into nparts parts with target fractions tp.
-// Writes part ids first..first+nparts-1 into out[label[v]].
 namespace detail {
 
 inline void recursive_bisection(const WGraph& g, vid nparts, const double* tp,
@@ -724,8 +665,6 @@ inline void recursive_bisection(const WGraph& g, vid nparts, const double* tp,
 
 }  // namespace detail
 
-// Recursive-bisection k-way partitioning (METIS_PartGraphRecursive analogue).
-// ub is the imbalance allowed for each bisection.
 inline std::vector<vid> partition_recursive(const WGraph& g, vid k, double ub, const Options& opt,
                                             Rng& rng) {
     std::vector<vid> out(static_cast<size_t>(g.n), 0);
@@ -737,13 +676,11 @@ inline std::vector<vid> partition_recursive(const WGraph& g, vid k, double ub, c
     return out;
 }
 
-// k-way refinement and balancing.
 namespace detail {
 
 struct KWay {
     vid k = 0;
     std::vector<vid> where, pw;
-    // Scratch for neighbour-part connectivity of one vertex.
     std::vector<vid> conn, touched;
 
     void init(const WGraph& g, vid nparts) {
@@ -753,8 +690,6 @@ struct KWay {
         conn.assign(static_cast<size_t>(k), 0);
         touched.clear();
     }
-    // Fills conn[] for parts adjacent to v (including its own); returns the
-    // internal degree. touched lists the external parts.
     vid gather(const WGraph& g, vid v) {
         const vid a = where[v];
         vid id = 0;
@@ -788,17 +723,6 @@ inline double max_imbalance(const KWay& K, const std::vector<double>& tw) {
     return m;
 }
 
-// Greedy refinement (Karypis-Kumar 1998, gain-ordered as in METIS 5):
-// boundary vertices are taken from a priority queue keyed by
-// ed/sqrt(#adjacent parts) - id and each moves to the adjacent part with the
-// largest external degree, provided the move does not increase the cut and
-// the target stays below its limit plus ffactor * gain. A zero-gain move is
-// taken if it improves balance, if the source part is at its limit, or on
-// every other extraction (plateau moves; without them a perfectly balanced
-// partition freezes and interfaces cannot drift to better positions).
-// Each vertex is considered at most once per pass; neighbours of moved
-// vertices get their keys updated. ffactor > 0 is used on coarse levels
-// only, so the finest level ends within the balance bound.
 inline vid refine_key(vid id, vid ed, vid nnbrs) {
     if (nnbrs == 0) return -1024 * id;
     return static_cast<vid>(std::floor(1024.0 * (static_cast<double>(ed) /
@@ -836,7 +760,7 @@ inline void kway_refine(const WGraph& g, KWay& K, const std::vector<double>& tw,
             done[v] = 1;
             extracted.push_back(v);
             const vid a = K.where[v], w = g.vw[v];
-            if (K.pw[a] == w) continue;  // Moving this vertex would empty its part.
+            if (K.pw[a] == w) continue;
             const vid id = K.gather(g, v);
             if (K.touched.empty()) {
                 K.release();
@@ -866,8 +790,6 @@ inline void kway_refine(const WGraph& g, KWay& K, const std::vector<double>& tw,
             K.pw[best] += w;
             K.where[v] = best;
             ++nmoved;
-            // Neighbours: refresh keys, add new boundary vertices, drop
-            // vertices that are no longer on the boundary.
             for (vid e = g.ptr[v]; e < g.ptr[v + 1]; ++e) {
                 const vid u = g.adj[e];
                 if (done[u]) continue;
@@ -886,12 +808,10 @@ inline void kway_refine(const WGraph& g, KWay& K, const std::vector<double>& tw,
     }
 }
 
-// Moves vertices out of parts heavier than ub * target. Boundary vertices go
-// to the adjacent part with the best gain that has room; if that is not
-// enough, any vertex of an overweight part may go to the lightest part.
 inline void kway_balance(const WGraph& g, KWay& K, const std::vector<double>& tw, double ub,
                          vid npasses) {
-    auto over = [&](vid p) { return static_cast<double>(K.pw[p]) > ub * tw[p]; };
+    auto capacity = [&](vid p) { return std::ceil(ub * tw[p]); };
+    auto over = [&](vid p) { return static_cast<double>(K.pw[p]) > capacity(p); };
     auto any_over = [&]() {
         for (vid p = 0; p < K.k; ++p)
             if (over(p)) return true;
@@ -899,7 +819,6 @@ inline void kway_balance(const WGraph& g, KWay& K, const std::vector<double>& tw
     };
     MaxHeap heap(g.n);
     for (vid pass = 0; pass < npasses && any_over(); ++pass) {
-        // Adjacent moves, best gain first (keys refreshed lazily).
         heap.clear();
         for (vid v = 0; v < g.n; ++v) {
             if (!over(K.where[v])) continue;
@@ -918,7 +837,7 @@ inline void kway_balance(const WGraph& g, KWay& K, const std::vector<double>& tw
             const vid id = K.gather(g, v);
             vid best = -1;
             for (vid p : K.touched) {
-                if (static_cast<double>(K.pw[p] + w) > ub * tw[p]) continue;
+                if (static_cast<double>(K.pw[p] + w) > capacity(p)) continue;
                 if (best < 0 || K.conn[p] > K.conn[best] ||
                     (K.conn[p] == K.conn[best] && K.pw[p] / tw[p] < K.pw[best] / tw[best]))
                     best = p;
@@ -929,7 +848,7 @@ inline void kway_balance(const WGraph& g, KWay& K, const std::vector<double>& tw
             }
             const vid gain = K.conn[best] - id;
             K.release();
-            if (gain < key) {  // stale key: reinsert with the current gain
+            if (gain < key) {
                 heap.insert(v, gain);
                 continue;
             }
@@ -938,8 +857,6 @@ inline void kway_balance(const WGraph& g, KWay& K, const std::vector<double>& tw
             K.where[v] = best;
         }
         if (!any_over()) break;
-        // Non-adjacent moves: weakest-connected vertices of overweight parts
-        // go to the currently lightest part.
         heap.clear();
         for (vid v = 0; v < g.n; ++v) {
             if (!over(K.where[v])) continue;
@@ -954,7 +871,7 @@ inline void kway_balance(const WGraph& g, KWay& K, const std::vector<double>& tw
             vid light = 0;
             for (vid p = 1; p < K.k; ++p)
                 if (K.pw[p] / tw[p] < K.pw[light] / tw[light]) light = p;
-            if (light == a || static_cast<double>(K.pw[light] + w) > ub * tw[light]) continue;
+            if (light == a || static_cast<double>(K.pw[light] + w) > capacity(light)) continue;
             K.pw[a] -= w;
             K.pw[light] += w;
             K.where[v] = light;
@@ -962,9 +879,6 @@ inline void kway_balance(const WGraph& g, KWay& K, const std::vector<double>& tw
     }
 }
 
-// Moves every connected piece of a part, except its heaviest piece, to the
-// adjacent part it is most connected to. Pieces with no outside edges (whole
-// components of a disconnected graph) stay where they are.
 inline void eliminate_components(const WGraph& g, KWay& K) {
     const vid n = g.n;
     std::vector<vid> comp(static_cast<size_t>(n), -1), queue;
@@ -1001,7 +915,6 @@ inline void eliminate_components(const WGraph& g, KWay& K) {
         vid p = cpart[c];
         if (keep[p] < 0 || cweight[c] > cweight[keep[p]]) keep[p] = c;
     }
-    // Smaller pieces first, so they merge into established parts.
     std::vector<vid> order;
     for (vid c = 0; c < nc; ++c)
         if (keep[cpart[c]] != c) order.push_back(c);
@@ -1034,7 +947,6 @@ inline void eliminate_components(const WGraph& g, KWay& K) {
 
 }  // namespace detail
 
-// Multilevel k-way partitioning (METIS_PartGraphKway analogue).
 inline std::vector<vid> partition_kway(const WGraph& g, vid k, const Options& opt, Rng& rng) {
     const vid n = g.n;
     std::vector<vid> best(static_cast<size_t>(n), 0);
@@ -1043,8 +955,6 @@ inline std::vector<vid> partition_kway(const WGraph& g, vid k, const Options& op
     const double lg = std::max(1.0, std::floor(std::log2(static_cast<double>(k))));
     const vid coarsen_to = std::max<vid>(static_cast<vid>(static_cast<double>(n) / (40.0 * lg)), 30 * k);
     std::vector<double> tw(static_cast<size_t>(k), static_cast<double>(g.tvw) / static_cast<double>(k));
-    // Each bisection of the initial partitioning gets an equal share of the
-    // overall tolerance.
     const double ub_init = std::pow(ub, 1.0 / std::log(static_cast<double>(k)));
     Options iopt = opt;
     iopt.ncuts = coarsen_to == 30 * k ? 4 : 5;
@@ -1095,7 +1005,6 @@ enum class Method { KWay = 0, Recursive = 1 };
 
 inline std::vector<vid> partition(const WGraph& g, vid k, Method m, const Options& opt) {
     if (k < 1) throw std::invalid_argument("k must be >= 1");
-    // No need for O(k) scratch when every vertex can have its own part.
     if (k >= g.n) {
         std::vector<vid> labels(static_cast<size_t>(g.n));
         std::iota(labels.begin(), labels.end(), vid(0));
@@ -1107,16 +1016,10 @@ inline std::vector<vid> partition(const WGraph& g, vid k, Method m, const Option
     return partition_kway(g, k, opt, rng);
 }
 
-// Multilevel domain-decomposition ordering for GeMSLR.
-//
-// Level by level, the vertices still left are split into k parts; vertices
-// with a neighbour in another part (both sides of every cut edge, as in
-// parGeMSLR's edge-separator path) move on to the next level, the others form
-// the current level, ordered part by part. The last level holds what is left.
 struct MultilevelOrder {
-    std::vector<vid> perm;     // new -> old
-    std::vector<vid> lev_ptr;  // level l is perm[lev_ptr[l]:lev_ptr[l+1]]
-    std::vector<vid> dom_ptr;  // for levels but the last: part boundaries (concatenated, see below)
+    std::vector<vid> perm;
+    std::vector<vid> lev_ptr;
+    std::vector<vid> dom_ptr;
 };
 
 inline MultilevelOrder multilevel_order(const order::Graph& G, vid nlev, vid k, vid minsep, Method m,
@@ -1150,11 +1053,10 @@ inline MultilevelOrder multilevel_order(const order::Graph& G, vid nlev, vid k, 
                 ++ninterior;
             }
         }
-        if (ninterior == 0) break;  // nothing to put on this level
+        if (ninterior == 0) break;
         for (vid p = 0; p < k; ++p) cnt[p + 1] += cnt[p];
         const size_t base = out.perm.size();
         out.perm.resize(base + static_cast<size_t>(ninterior));
-        // A level with no separator is the last, which has no domain pointers.
         if (ninterior < sub.n) {
             for (vid p = 0; p < k; ++p) out.dom_ptr.push_back(static_cast<vid>(base) + cnt[p + 1]);
         }

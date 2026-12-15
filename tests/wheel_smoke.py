@@ -1,5 +1,3 @@
-"""Run with an isolated interpreter after installing the built wheel."""
-
 import sys
 from pathlib import Path
 

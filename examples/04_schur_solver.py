@@ -1,5 +1,3 @@
-"""Compare two solvers for the same approximate Schur complement."""
-
 import numpy as np
 from scipy.sparse import diags
 from scipy.sparse.linalg import splu

@@ -1,5 +1,3 @@
-"""Tests for the Crout ILU (ILUC)."""
-
 import numpy as np
 import pytest
 from scipy import sparse
@@ -12,7 +10,6 @@ BACKENDS = ["python"] + (["cpp"] if backend.compiled_available() else [])
 
 
 def _crout(A, tol, drop="matlab"):
-    """Dense Crout ILU with Octave's or ITSOL 2's drop rules."""
     A = np.array(A)
     n = A.shape[0]
     rn = np.linalg.norm(A, axis=1)
@@ -80,7 +77,7 @@ def test_no_dropping_gives_lu(be, drop):
 def test_itsol_rule_is_relative_to_pivot(be):
     A = sparse.csr_matrix(np.array([[10.0, 0.95, 0.85], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]))
     r = iluc(A, droptol=0.1, lfil=None, drop="itsol")
-    assert list(r.U.indices) == [1]  # 0.85 <= 0.9 * 0.1 * 10 < 0.95
+    assert list(r.U.indices) == [1]
 
 
 @pytest.mark.parametrize("lfil", [0, 1, 3])
@@ -136,7 +133,6 @@ def test_errors():
 
 
 def dense_lu_nopivot(A):
-    """Exact LU without pivoting: unit lower L, upper U."""
     A = np.array(A, dtype=float)
     n = A.shape[0]
     L, U = np.eye(n), A.copy()
@@ -228,7 +224,6 @@ class TestILUCExact:
         assert residual(A, r) < 0.1
 
     def test_ties_keep_smaller_index(self):
-        # all off-diagonal entries have the same size: the smallest indices are kept
         A = np.ones((6, 6)) + 6 * np.eye(6)
         r = iluc(A, droptol=0.0, lfil=2)
         assert r.U.indices[r.U.indptr[0]:r.U.indptr[1]].tolist() == [1, 2]
@@ -236,7 +231,7 @@ class TestILUCExact:
         assert Lc.indices[Lc.indptr[0]:Lc.indptr[1]].tolist() == [1, 2]
 
     def test_symmetrize_pattern(self):
-        A = diags([2.0 * np.ones(10), -np.ones(9)], [0, 1]).tocsr()   # upper bidiagonal
+        A = diags([2.0 * np.ones(10), -np.ones(9)], [0, 1]).tocsr()
         r0 = iluc(A, droptol=0.0, lfil=10)
         r1 = iluc(A, droptol=0.0, lfil=10, symmetrize_pattern=True)
         x0, x1 = r0.solve(np.ones(10)), r1.solve(np.ones(10))
@@ -247,7 +242,7 @@ class TestILUCExact:
         A = fd3d(4, 4, 1).tolil()
         A[0, 15] = 1.0
         A = csr_matrix(A)
-        A[0, 15] = 0.0  # retained in CSR, unlike assigning zero in LIL
+        A[0, 15] = 0.0
         assert 0.0 in A.data
         r = iluc(A, droptol=0.0, lfil=100)
         np.testing.assert_allclose(A @ r.solve(np.ones(16)), np.ones(16), rtol=1e-12)
@@ -264,7 +259,6 @@ class TestILUCEdgeCases:
         np.testing.assert_allclose(r.solve([6.0]), [2.0])
 
     def test_zero_pivot_replaced(self):
-        # a_00 = 0: pivot becomes (1e-4 + droptol) * mean |off-diagonal|
         A = np.array([[0.0, 2.0, 0.0], [4.0, 1.0, 0.0], [0.0, 0.0, 3.0]])
         tol = 1e-2
         r = iluc(A, droptol=tol, lfil=10)
@@ -272,7 +266,6 @@ class TestILUCEdgeCases:
         np.testing.assert_allclose(1.0 / r.D[0], (1e-4 + tol) * (2.0 + 4.0) / 2)
 
     def test_zero_pivot_isolated(self):
-        # zero diagonal and no off-diagonal entries: pivot 1 (the C code gives NaN)
         A = csr_matrix(np.diag([0.0, 2.0]))
         r = iluc(A, droptol=1e-2, lfil=10)
         np.testing.assert_allclose(r.D, [1.0, 0.5])
@@ -382,8 +375,6 @@ def test_default_fill_limit_and_unlimited(be):
 
 @pytest.mark.parametrize("drop", [0, 1, 2, 3, 4, "itsol", "matlab"])
 def test_fill_ties_prefer_smaller_index(be, drop):
-    # Row 1 starts with column 3. Elimination adds an equally large entry
-    # in column 2, so discovery order and index order give different answers.
     A = np.eye(4)
     A[1, 0] = A[0, 2] = A[1, 3] = 1.0
     upper = iluc(A, droptol=0.0, lfil=1, drop=drop).U
@@ -400,7 +391,6 @@ def test_default_rule_alias_and_symmetric_pattern_count(be):
     assert result.D[0] == 1 / ((1e-4 + 1e-2) * 2)
     for drop in (0, "itsol"):
         np.testing.assert_array_equal(iluc(A, drop=drop).D, result.D)
-    # The explicit zero added to column 0 counts towards the pivot mean.
     sym = iluc(A, symmetrize_pattern=True)
     assert sym.D[0] == 2 * result.D[0]
 

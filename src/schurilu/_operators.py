@@ -1,4 +1,4 @@
-"""Conversions shared by block preconditioners and Krylov methods."""
+from __future__ import annotations
 
 import numpy as np
 from scipy.sparse import issparse
@@ -16,13 +16,34 @@ def permutation(p, n, name="p"):
     return p.astype(np.int64)
 
 
-def vector(v, n, name="b"):
+def vector(v, n, name="b") -> np.ndarray:
     a = np.asarray(v)
     if a.shape not in ((n,), (n, 1)):
-        raise ValueError(f"{name} must have shape ({n},) or ({n}, 1), got {a.shape}")
+        raise ValueError(f"{name} must be a vector of length {n}, got shape {a.shape}")
     if a.dtype.kind not in "biufc":
         raise TypeError(f"{name} must be numeric")
     return a if a.ndim == 1 else a.reshape(-1)
+
+
+def superlu_solve(solve, dtype, b):
+    if np.iscomplexobj(b) and dtype.kind != "c":
+        return superlu_solve(solve, dtype, b.real) + 1j * superlu_solve(solve, dtype, b.imag)
+    limits = np.finfo(dtype)
+    if b.dtype.kind in "fc" and np.finfo(b.dtype).maxexp > limits.maxexp:
+        peak = np.max(np.abs(b.real), axis=0, initial=0)
+        if np.iscomplexobj(b):
+            peak = np.maximum(peak, np.max(np.abs(b.imag), axis=0, initial=0))
+        shift = np.where((peak > limits.max) | (peak < limits.tiny), np.frexp(peak)[1], 0)
+        if np.any(shift):
+            rhs = scale_power2(b, -shift)
+            return scale_power2(solve(np.ascontiguousarray(rhs, dtype=dtype)), shift)
+    return solve(np.ascontiguousarray(b, dtype=dtype))
+
+
+def scale_power2(v, exponent):
+    if np.iscomplexobj(v):
+        return np.ldexp(v.real, exponent) + 1j * np.ldexp(v.imag, exponent)
+    return np.ldexp(v, exponent)
 
 
 def action(op, inverse=True):
@@ -33,9 +54,7 @@ def action(op, inverse=True):
         dtype = owner.L.dtype
 
         def solve(x):
-            if np.iscomplexobj(x) and dtype.kind != "c":
-                return op(x.real.astype(dtype)) + 1j * op(x.imag.astype(dtype))
-            return op(x.astype(dtype, copy=False))
+            return superlu_solve(op, dtype, x)
 
         return solve
     if hasattr(op, "matvec"):
@@ -62,7 +81,9 @@ def checked(op, n, dtype, inverse=True):
     return call
 
 
-def csr(A, dtype):
+def csr(A, dtype) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    if A.format != "csr" and A.dtype != dtype:
+        A = A.astype(dtype)
     A = A.tocsr()
     return (np.ascontiguousarray(A.indptr, dtype=np.int64),
             np.ascontiguousarray(A.indices, dtype=np.int64),
@@ -70,7 +91,6 @@ def csr(A, dtype):
 
 
 def native(op, n, dtype, inverse=True):
-    """Describe one operator for the duration of a native solve."""
     if op is None and inverse:
         return ("identity",)
     if getattr(op, "shape", (n, n)) != (n, n) or getattr(op, "n", n) != n:

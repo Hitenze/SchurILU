@@ -1,5 +1,3 @@
-"""Row storage and fixed-pattern elimination for the Python ILU routines."""
-
 from itertools import chain
 
 import numpy as np
@@ -17,7 +15,6 @@ def _arrays(rows, dtype, offset=0):
 
 
 class RowFactors:
-    """Store the last rows of L and last columns of U as transformed couplings."""
 
     def __init__(self, A, nB):
         self.nB = nB
@@ -49,7 +46,6 @@ class RowFactors:
 
 
 def fixed_pattern(A, nB, modified, symbolic=None):
-    """Use the input pattern for ILU(0) or complete a symbolic row for ILU(k)."""
     factors = RowFactors(A, nB)
     zero = A.dtype.type(0)
     for i in range(A.shape[0]):

@@ -1,5 +1,3 @@
-"""Two-level solves using the transformed couplings of a partial ILU."""
-
 import numpy as np
 from scipy.sparse.linalg import LinearOperator, SuperLU
 
@@ -8,12 +6,6 @@ from schurilu._operators import action, csr, native, permutation, vector
 
 
 class TwoLevel:
-    """Apply a partial ILU and a user-supplied solver for its Schur complement.
-
-    The solver applies an approximate inverse to a vector. It may be a
-    factorization with a solve method, a LinearOperator, or a callable.
-    The factors and transformed couplings are shared across solvers.
-    """
 
     def __init__(self, factors, solver, *, p=None, q=None):
         if factors.S is None or factors.E is None or factors.F is None:
@@ -41,7 +33,6 @@ class TwoLevel:
         return ("permute", self.p, self.q, block) if self.q is not None else block
 
     def solve(self, b):
-        """Apply the block triangular solves in the original ordering."""
         b = vector(b, self.n)
         dtype = np.result_type(b.dtype, self.dtype)
         if self.backend == "cpp" and dtype in _backend._SUPPORTED:
@@ -70,5 +61,4 @@ class TwoLevel:
     __call__ = solve
 
     def to_linear_operator(self):
-        """Return the inverse action as a SciPy LinearOperator."""
         return LinearOperator((self.n, self.n), matvec=self.solve, dtype=self.dtype)

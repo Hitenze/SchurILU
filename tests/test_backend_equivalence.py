@@ -1,11 +1,4 @@
-"""
-The compiled kernels must reproduce the pure-Python reference factorizations.
-
-Each case factors the same matrix with both backends and compares the sparsity
-patterns exactly and the values to within a few rounding errors (they are
-bit-identical on IEEE hardware for real types; for complex types, division and
-NumPy's abs may differ from the C++ kernels in the last bit).
-"""
+import warnings
 
 import numpy as np
 import pytest
@@ -40,7 +33,6 @@ def _random(n, density, seed, dtype=np.float64, shift=2.0, drop_diag=0):
 
 
 def _convdiff(m, beta=0.4):
-    """Nonsymmetric 2D convection-diffusion stencil."""
     T = sparse.diags([-1 - beta, 2.0, -1 + beta], [-1, 0, 1], shape=(m, m))
     I = sparse.eye(m)
     return (sparse.kron(I, T) + sparse.kron(T, I)).tocsr()
@@ -60,10 +52,19 @@ MATRICES = {
 
 
 def _both(func, A, **kw):
-    with backend.use_backend("python"):
-        ref = func(A, **kw)
-    with backend.use_backend("cpp"):
-        out = func(A, **kw)
+    def factor(name):
+        with backend.use_backend(name), warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            result = func(A, **kw)
+        assert result.backend == name
+        return result, [(w.category, str(w.message)) for w in caught]
+
+    ref, expected = factor("python")
+    out, actual = factor("cpp")
+    assert actual == expected
+    assert (ref.n_pivot_replaced, ref.first_pivot_replaced) == (
+        out.n_pivot_replaced, out.first_pivot_replaced
+    )
     return ref, out
 
 
@@ -150,8 +151,6 @@ def test_iluc_matches(name, droptol, lfil, drop):
 @pytest.mark.parametrize("func,kw", [(iluk, {"lfil": -1}), (ilut, {"droptol": 1e-2, "lfil": -1})])
 @pytest.mark.parametrize("name", ["cpp", "python"])
 def test_negative_lfil_rejected_by_both_backends(func, kw, name):
-    # A negative fill limit used to give a Python negative slice (ILUT) or a
-    # diagonal-only factor (ILU(k)); both backends now reject it up front.
     A = MATRICES["lap2d"]()
     with backend.use_backend(name):
         with pytest.raises(ValueError, match="lfil"):
@@ -191,7 +190,6 @@ def test_backend_switching():
 def test_gemslr_matches(ilu_type):
     A = fd3d(12, 12, 1)
     b = np.ones(A.shape[0])
-    # Fix the partition so that only the ILU backend differs between runs.
     M0 = schurilu.GeMSLR(A, nlev=2, k=4, droptol=1e-2, rank_k=3)
     kw = dict(p=M0.p, lev_ptr=M0.lev_ptr, droptol=1e-2, rank_k=3, ilu_type=ilu_type)
     np.random.seed(7)

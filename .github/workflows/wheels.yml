@@ -1,11 +1,13 @@
 name: Wheels
 
-# Builds the wheels and the sdist. Runs on tags and by hand; publishing to
-# PyPI is a separate, manual step.
 on:
   workflow_dispatch:
   push:
+    branches: [schurilu-0.2]
     tags: ['v*']
+
+permissions:
+  contents: read
 
 jobs:
   compiled:
@@ -16,21 +18,22 @@ jobs:
       matrix:
         os: [ubuntu-latest, ubuntu-24.04-arm, macos-15-intel, macos-15, windows-latest, windows-11-arm]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: pypa/cibuildwheel@v3.1.4
         env:
           CIBW_ARCHS: native
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: wheels-${{ matrix.os }}
           path: wheelhouse/*.whl
+          if-no-files-found: error
 
   pure:
     name: Pure-Python wheel and sdist
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
       - name: Build
@@ -43,7 +46,14 @@ jobs:
           ls dist
           test -f dist/schurilu-*-py3-none-any.whl
           ! unzip -l dist/schurilu-*-py3-none-any.whl | grep -E '\.(so|pyd)$'
-      - uses: actions/upload-artifact@v4
+      - name: Test pure wheel and check build metadata
+        run: |
+          python -m pip install twine pytest dist/*.whl
+          python -m twine check --strict dist/*
+          python -I tests/wheel_smoke.py
+          python -I -m pytest tests -q -p no:cacheprovider
+      - uses: actions/upload-artifact@v7
         with:
           name: pure-and-sdist
           path: dist/*
+          if-no-files-found: error

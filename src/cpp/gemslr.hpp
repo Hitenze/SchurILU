@@ -32,7 +32,6 @@ template <class T> struct Correction {
         std::copy_n(x, n, omitted.data());
         for (idx_t j = 0; j < rank; ++j)
             axpy(omitted.data(), -coefficients[j], Z + j * n, n);
-        // Reproject before a potentially large shift amplifies roundoff.
         if (shift != 1) {
             for (idx_t j = 0; j < rank; ++j)
                 coefficients[j] = dot(Z + j * n, omitted.data(), n);
@@ -64,7 +63,6 @@ Action<T> gemslr_level(Action<T> B, Csr<T> E, Csr<T> F, Action<T> next, Correcti
     };
 }
 
-// I - (C - E B^{-1} F) M_C, where M_C is the next level's inverse action.
 template <class T>
 Action<T> schur_error(Action<T> B, Csr<T> E, Csr<T> F, Action<T> next, Csr<T> C) {
     return [B = std::move(B), E, F, next = std::move(next), C,

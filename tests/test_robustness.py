@@ -1,5 +1,3 @@
-"""Edge cases and a small fuzz test: kernels must give a result or a clear error, never crash."""
-
 import warnings
 
 import numpy as np
@@ -123,7 +121,7 @@ def _random_matrix(rng):
         A.data[:] = [list(rng.standard_normal(len(row))) for row in A.rows]
     if rng.random() < 0.7 and n:
         d = rng.uniform(0.5, 3, n) * rng.choice([-1, 1], n)
-        d[rng.random(n) < 0.2] = 0  # some missing diagonal entries
+        d[rng.random(n) < 0.2] = 0
         A.setdiag(d)
     A = A.tocsr()
     A.eliminate_zeros()
@@ -165,7 +163,9 @@ def test_fuzz_backends_agree(seed):
             np.testing.assert_allclose(r1.D, r2.D, rtol=0,
                                        atol=0, equal_nan=True)
             if r1.S is not None:
+                assert r1.S.shape == r2.S.shape
                 assert np.array_equal(r1.S.indptr, r2.S.indptr)
+                assert np.array_equal(r1.S.indices, r2.S.indices)
                 np.testing.assert_allclose(r1.S.data, r2.S.data, rtol=0,
                                            atol=0, equal_nan=True)
 
@@ -174,7 +174,6 @@ def test_fuzz_backends_agree(seed):
 @pytest.mark.parametrize("seed", range(10))
 @pytest.mark.parametrize("modified", [False, True])
 def test_ilu0_dense_rows_backends_agree(seed, modified):
-    # Arrow-like: a few dense rows and columns take the long-U-row search path.
     rng = np.random.default_rng(seed)
     n = 300
     A = sparse.random(n, n, density=0.01, random_state=rng, format="lil")
@@ -190,9 +189,11 @@ def test_ilu0_dense_rows_backends_agree(seed, modified):
             out.append(ilu0(A, nB=nB, modified=modified))
     r1, r2 = out
     for a, b in ((r1.L, r2.L), (r1.U, r2.U)):
+        assert a.shape == b.shape and np.array_equal(a.indptr, b.indptr)
         assert np.array_equal(a.indices, b.indices) and np.array_equal(a.data, b.data)
     assert np.array_equal(r1.D, r2.D)
     if r1.S is not None:
+        assert r1.S.shape == r2.S.shape and np.array_equal(r1.S.indptr, r2.S.indptr)
         assert np.array_equal(r1.S.indices, r2.S.indices) and np.array_equal(r1.S.data, r2.S.data)
 
 

@@ -1,5 +1,3 @@
-"""Persistence and precedence of backend choices."""
-
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
 
@@ -20,12 +18,29 @@ def test_factor_backend_and_mutation(name):
         M = si.ilu0(A)
     assert M.backend == name
     b = np.array([1., 2.])
-    M(b)
+    np.testing.assert_allclose(M(b), [.125, .625], rtol=2e-6)
     M.D[0] *= 2
     M.L.data[0] += 1
     M.U.data = M.U.data / 2
     L, U = M.to_complete()
+    np.testing.assert_allclose(M(b), [7 / 12, .25], rtol=2e-6)
     np.testing.assert_allclose(L @ (U @ M(b)), b, rtol=2e-6)
+
+
+@pytest.mark.parametrize("name", BACKENDS)
+def test_reciprocal_diagonal_shapes_in_solve_and_krylov(name):
+    A = np.array([[2., 1.], [1., 3.]])
+    b = np.array([1., 2.])
+    M = si.ilu0(A, backend=name)
+    M.D = M.D.tolist()
+    np.testing.assert_allclose(M.solve(b), [.2, .6], rtol=1e-15)
+    M.D = np.asarray(M.D)[:, None]
+    np.testing.assert_allclose(M.solve(b), [.2, .6], rtol=1e-15)
+    x, info = si.fgmres(A, b, M=M, backend=name, maxiter=1, tol=1e-13)
+    assert info == 0
+    np.testing.assert_allclose(A @ x, b, atol=1e-13, rtol=0)
+    L, U = M.to_complete()
+    np.testing.assert_allclose((L @ U).toarray(), A, rtol=1e-15)
 
 
 @pytest.mark.parametrize("name", BACKENDS)
@@ -135,9 +150,13 @@ def test_explicit_cpp_does_not_fall_back(monkeypatch, fn, args):
         fn(np.eye(2), *args, backend="bad")
 
 
-@pytest.mark.skipif(np.longdouble == np.float64, reason="no extended precision")
 def test_extended_precision_backend():
     A = np.eye(3, dtype=np.longdouble)
+    if A.dtype == np.dtype(np.float64):
+        M = si.ilu0(A, backend="auto")
+        assert M.backend == BACKENDS[-1]
+        np.testing.assert_array_equal(M.solve(np.ones(3)), np.ones(3))
+        return
     assert si.ilu0(A, backend="auto").backend == "python"
     if si.backend.compiled_available():
         with pytest.raises(TypeError, match="dtype"):

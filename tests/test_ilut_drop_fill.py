@@ -1,5 +1,3 @@
-"""Row thresholds, fill dropping and row-sum preservation in ILUT."""
-
 import warnings
 
 import numpy as np
@@ -93,8 +91,6 @@ def test_default_drops_small_fill(backend_name):
 @pytest.mark.parametrize("nB", [2, 3])
 @pytest.mark.parametrize("modified", [False, True])
 def test_small_lower_fill_can_update_a_later_diagonal(backend_name, nB, modified):
-    # Row 2 creates -1/32 at column 1. If allowed to participate, it
-    # changes the diagonal by +1/64 before the multiplier is discarded.
     A = np.array([[1., 1/8, 0.], [0., 2., 1.], [1/4, 0., 4.]])
     with backend.use_backend(backend_name):
         early = ilut(A, droptol=0.1, nB=nB, modified=modified)
@@ -102,7 +98,6 @@ def test_small_lower_fill_can_update_a_later_diagonal(backend_name, nB, modified
 
     for M, expected in [(early, 4.), (late, 4. + 1/64)]:
         if modified:
-            # Early and late dropping must both preserve the row sum.
             expected = 4. - 1/32
         if nB == 3:
             assert M.D[2] == 1 / expected
@@ -114,7 +109,6 @@ def test_small_lower_fill_can_update_a_later_diagonal(backend_name, nB, modified
 @pytest.mark.parametrize("modified", [False, True])
 @pytest.mark.parametrize("dtype, entry", [(np.complex64, 1 + 17j), (np.complex128, 1 + 5j)])
 def test_complex_replacements_use_b_tolerance(dtype, entry, modified, drop_fill):
-    # These moduli can round differently with vectorized complex abs.
     A = np.array([[(-3 + 4j) * 2.**-75, entry, 0], [0, 0, entry], [0, 0, 1]], dtype=dtype)
     mag = np.hypot(A[0, 1].real, A[0, 1].imag)
     size = (1e-4 + 0.01) * mag
@@ -134,7 +128,6 @@ def test_complex_replacements_use_b_tolerance(dtype, entry, modified, drop_fill)
 @pytest.mark.parametrize("backend_name", BACKENDS)
 @pytest.mark.parametrize("nB", [0, 2])
 def test_complex_threshold_includes_equality(backend_name, nB):
-    # A one-bit increase in the mean can incorrectly drop column 1.
     A = np.array([[1 + 5j, 1], [0, 2]])
     tol = 2 / (np.hypot(1., 5.) + 1)
     with backend.use_backend(backend_name):
@@ -143,8 +136,6 @@ def test_complex_threshold_includes_equality(backend_name, nB):
 
 
 def test_ilut_small_fill_dropped_during_elimination():
-    # Eliminating column 0 creates a 1e-6 entry at (2, 1). The row
-    # threshold is 1e-3 * (1 + 1e-3) / 2, so ILUT discards that entry.
     A = sparse.csr_matrix(np.array([
         [1.0, 1e-3, 0.0],
         [0.0, 1.0, 0.0],
@@ -167,15 +158,10 @@ def test_milu_rowsum_kept_with_elimination_drop():
     res = ilut(A, droptol=5e-2, lfil=5, modified=True)
     ones = np.ones(A.shape[0])
     x = res.solve(A @ ones)
-    # MILU preserves A * ones exactly up to rounding: dropped fill goes on
-    # the diagonal, including fill dropped during elimination.
     np.testing.assert_allclose(x, ones, rtol=1e-10)
 
 
 def _ilut_threshold_matrix(x, dtype, explicit_zero=False):
-    # Row 1 holds 10 on the diagonal and x at column 2 (plus, optionally, a
-    # stored zero at column 0). With droptol 0.1 the threshold is
-    # 0.1 * (10 + |x|) / nnz_1, far below the 2-norm threshold of about 1.
     rows, cols, vals = [0, 1, 1, 2], [0, 1, 2, 2], [1.0, 10.0, x, 1.0]
     if explicit_zero:
         rows, cols, vals = rows + [1], cols + [0], vals + [0.0]
@@ -187,9 +173,9 @@ def _ilut_threshold_matrix(x, dtype, explicit_zero=False):
 @pytest.mark.parametrize("backend_name", ["python", "cpp"])
 @pytest.mark.parametrize("dtype", [np.float64, np.float32, np.complex128])
 @pytest.mark.parametrize("x,explicit_zero,kept", [
-    (0.6, False, True),    # 0.6 >= 0.1 * 10.6 / 2 = 0.53 (2-norm rule dropped it)
-    (0.5, False, False),   # 0.5 <  0.1 * 10.5 / 2 = 0.525
-    (0.5, True, True),     # a stored zero counts: 0.5 >= 0.1 * 10.5 / 3 = 0.35
+    (0.6, False, True),
+    (0.5, False, False),
+    (0.5, True, True),
 ])
 def test_ilut_row_size_is_mean_abs(backend_name, dtype, x, explicit_zero, kept):
     if backend_name == "cpp" and not backend.compiled_available():
@@ -239,8 +225,8 @@ def test_ilut_invalid_row_scale(value):
 def test_ilut_threshold_only_on_new_fill(backend_name, nB):
     A = np.array([[1., 1/8, 0.], [0., 2., 1.], [1/4, 0., 8.]])
     M = ilut(A, droptol=0.1, nB=nB, backend=backend_name, drop_row=False)
-    assert M.L[2, 0] == 1/4  # Original entry below the completed row threshold.
-    assert M.L[2, 1] == 0    # New fill of size 1/32 was dropped.
+    assert M.L[2, 0] == 1/4
+    assert M.L[2, 1] == 0
     full = ilut(A, 0.1, 3, backend=backend_name, drop_fill=False, drop_row=False)
     np.testing.assert_allclose(A @ full.solve(np.ones(3)), np.ones(3), atol=1e-14)
     capped = ilut(A, 0.1, 0, backend=backend_name, drop_row=False)

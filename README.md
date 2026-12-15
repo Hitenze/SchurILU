@@ -14,17 +14,20 @@ Schur complement solver while reusing the interior factors and coupling blocks.
 
 ## Installation
 
-The examples below use the **0.2 development branch**.
-
 ```bash
-python -m pip install "git+https://github.com/Hitenze/SchurILU.git@schurilu-0.2"
+python -m pip install schurilu
 ```
 
-From a local checkout, run `python -m pip install .`. For the older
-[PyPI release](https://pypi.org/project/schurilu/), use `python -m pip install schurilu`.
+SchurILU requires Python 3.8+, NumPy and SciPy. Pip selects a compiled
+wheel when one matches your interpreter and platform. Python 3.8 and 3.9
+use the Python implementation. To check the active backend, run
+`python -c "import schurilu; print(schurilu.get_backend())"`.
 
-The optional C++ backend requires Python 3.10+ and a C++17 compiler for source
-builds. To skip compilation on Linux or macOS, set `SCHURILU_PURE_PYTHON=1`.
+For a local source build, run `python -m pip install .`. On Python 3.10+
+the extension requires a C++17 compiler. On macOS, install the Command Line
+Tools with `xcode-select --install`. Pip installs the build dependencies,
+including nanobind. To build without a compiler on Linux or macOS, use
+`SCHURILU_PURE_PYTHON=1 python -m pip install .`.
 
 ## Usage
 

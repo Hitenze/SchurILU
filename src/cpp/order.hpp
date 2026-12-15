@@ -1,14 +1,7 @@
-// Fill-reducing orderings: approximate minimum degree (AMD) and nested
-// dissection (ND) on the pattern of A + A^T.
-//
-// Written for schurilu from the published algorithms:
 //   P. Amestoy, T. Davis, I. Duff, "An approximate minimum degree ordering
 //   algorithm", SIAM J. Matrix Anal. Appl. 17(4), 1996.
 //   A. George, J. Liu, "An automatic nested dissection algorithm for
 //   irregular finite element problems", SIAM J. Numer. Anal. 15(5), 1978.
-//
-// All orderings return perm with perm[k] = old index of the k-th row, so the
-// reordered matrix is A[perm][:, perm].
 #pragma once
 
 #include <algorithm>
@@ -23,15 +16,12 @@ namespace order {
 
 using vid = std::int64_t;
 
-// Undirected graph in CSR form, no self loops, no duplicate edges.
 struct Graph {
     vid n = 0;
     std::vector<vid> ptr, adj;
     vid degree(vid i) const { return ptr[i + 1] - ptr[i]; }
 };
 
-// Pattern of A + A^T without the diagonal. Explicit zeros count as entries,
-// as they do in the factorizations.
 template <class I>
 Graph symmetric_pattern(vid n, const I* Ap, const I* Aj) {
     std::vector<vid> count(n + 1, 0);
@@ -71,7 +61,6 @@ Graph symmetric_pattern(vid n, const I* Ap, const I* Aj) {
     return g;
 }
 
-// George-Liu pseudo-peripheral starts, one reversal per component.
 inline std::vector<vid> rcm(const Graph& g) {
     std::vector<vid> seeds(g.n), perm, queue, level(g.n, -1);
     std::vector<unsigned char> numbered(g.n);
@@ -80,7 +69,6 @@ inline std::vector<vid> rcm(const Graph& g) {
     auto by_degree = [&](vid u, vid v) {
         return g.degree(u) == g.degree(v) ? u < v : g.degree(u) < g.degree(v);
     };
-    // A counting sort keeps index order within each degree bucket.
     std::vector<vid> offsets(g.n + 1);
     for (vid v = 0; v < g.n; ++v) ++offsets[g.degree(v) + 1];
     std::partial_sum(offsets.begin(), offsets.end(), offsets.begin());
@@ -129,10 +117,8 @@ inline std::vector<vid> rcm(const Graph& g) {
     return perm;
 }
 
-// Approximate minimum degree on a quotient graph.
 class Amd {
   public:
-    // Orders the vertices of g; returns perm (new -> old).
     static std::vector<vid> run(const Graph& g, double dense_factor = 10.0) {
         Amd a(g, dense_factor);
         return a.order();
@@ -142,20 +128,18 @@ class Amd {
     enum Status : char { VARIABLE, ELEMENT, ABSORBED, MERGED, DENSE };
 
     vid n_;
-    std::vector<std::vector<vid>> A_;  // variable neighbours (variables)
-    std::vector<std::vector<vid>> E_;  // variable neighbours (elements)
-    std::vector<std::vector<vid>> L_;  // element lists (variables)
-    std::vector<vid> nv_;              // supervariable weight (0 if merged)
-    std::vector<vid> deg_;             // approximate external degree
+    std::vector<std::vector<vid>> A_;
+    std::vector<std::vector<vid>> E_;
+    std::vector<std::vector<vid>> L_;
+    std::vector<vid> nv_;
+    std::vector<vid> deg_;
     std::vector<vid> next_member_;
     std::vector<vid> last_member_;
     std::vector<Status> status_;
-    // Degree buckets: doubly linked lists.
     std::vector<vid> head_, next_, prev_;
     vid mindeg_ = 0;
-    // Workspace.
-    std::vector<vid> w_;      // |Le \ Lp| for elements
-    std::vector<vid> wstamp_; // stamp for w_
+    std::vector<vid> w_;
+    std::vector<vid> wstamp_;
     std::vector<vid> mark_;
     vid stamp_ = 0;
     std::vector<vid> dense_;
@@ -167,7 +151,7 @@ class Amd {
           wstamp_(g.n, -1), mark_(g.n, -1) {
         vid dense_limit = static_cast<vid>(
             std::max(16.0, dense_factor * std::sqrt(static_cast<double>(g.n))));
-        if (dense_limit > g.n - 2) dense_limit = g.n;  // tiny graphs: none
+        if (dense_limit > g.n - 2) dense_limit = g.n;
         for (vid i = 0; i < n_; ++i) {
             last_member_[i] = i;
             if (g.degree(i) > dense_limit) {
@@ -211,7 +195,7 @@ class Amd {
     std::vector<vid> order() {
         std::vector<vid> perm;
         perm.reserve(n_);
-        vid remaining = 0;  // total weight of uneliminated variables
+        vid remaining = 0;
         for (vid i = 0; i < n_; ++i) remaining += nv_[i];
         std::vector<vid> Lp;
         while (remaining > 0) {
@@ -220,10 +204,8 @@ class Amd {
             remove(p);
             vid nvp = nv_[p];
             remaining -= nvp;
-            // Output p and its merged members.
             for (vid v = p; v >= 0; v = next_member_[v]) perm.push_back(v);
 
-            // Build Lp = (A_p U Le for e in E_p) \ {p}, live variables only.
             vid s = new_stamp();
             mark_[p] = s;
             Lp.clear();
@@ -246,7 +228,6 @@ class Amd {
             status_[p] = ELEMENT;
             nv_[p] = 0;
 
-            // Pass 1: w(e) = |Le \ Lp| for elements next to Lp.
             vid ws = new_stamp();
             for (vid i : Lp) {
                 remove(i);
@@ -263,7 +244,6 @@ class Amd {
                 }
             }
 
-            // Pass 2: prune lists and update degrees.
             for (vid i : Lp) {
                 auto& Ei = E_[i];
                 vid esum = 0;
@@ -271,7 +251,6 @@ class Amd {
                 for (vid e : Ei) {
                     if (status_[e] != ELEMENT) continue;
                     if (wstamp_[e] == ws && w_[e] == 0) {
-                        // Aggressive absorption: Le is inside Lp.
                         status_[e] = ABSORBED;
                         std::vector<vid>().swap(L_[e]);
                         continue;
@@ -295,10 +274,8 @@ class Amd {
                 deg_[i] = std::max<vid>(d, 0);
             }
 
-            // Supervariable detection among Lp.
             detect_supervariables(Lp);
 
-            // Re-insert, store element list.
             std::vector<vid> kept;
             kept.reserve(Lp.size());
             for (vid i : Lp) {
@@ -336,7 +313,6 @@ class Amd {
                     vid j = keys[y].second;
                     if (nv_[j] == 0) continue;
                     if (!same_lists(i, j)) continue;
-                    // Merge j into i.
                     nv_[i] += nv_[j];
                     deg_[i] -= nv_[j];
                     if (deg_[i] < 0) deg_[i] = 0;
@@ -366,7 +342,6 @@ class Amd {
     }
 };
 
-// Nested dissection by level structures, AMD on the small pieces.
 class NestedDissection {
   public:
     static std::vector<vid> run(const Graph& g, vid leaf_size = 256) {
@@ -377,18 +352,16 @@ class NestedDissection {
   private:
     const Graph& g_;
     vid leaf_;
-    std::vector<vid> where_;  // current piece id of each vertex, -1 when ordered
+    std::vector<vid> where_;
     std::vector<vid> level_;
     std::vector<vid> queue_;
-    std::vector<vid> local_;  // global -> local index for leaf ordering
+    std::vector<vid> local_;
     vid piece_counter_ = 0;
 
     NestedDissection(const Graph& g, vid leaf)
         : g_(g), leaf_(std::max<vid>(leaf, 8)), where_(g.n, 0), level_(g.n, -1),
           queue_(g.n), local_(g.n, -1) {}
 
-    // BFS inside piece `id` from root; returns number of levels.
-    // Visited vertices are stored in queue_[0..count).
     vid bfs(vid root, vid id, vid& count) {
         count = 0;
         queue_[count++] = root;
@@ -416,9 +389,6 @@ class NestedDissection {
     }
 
     std::vector<vid> order() {
-        // Depth-first: a piece is replaced on the stack by its separator (to
-        // be emitted after both parts) and its two parts, so the final order
-        // is part 1, part 2, separator at every level.
         struct Entry {
             bool emit;
             std::vector<vid> verts;
@@ -457,12 +427,9 @@ class NestedDissection {
         return perm;
     }
 
-    // Splits a piece into two parts and a vertex separator. A piece that is
-    // not connected is split along its components instead (no separator).
     bool split(const std::vector<vid>& verts, vid id, std::vector<std::vector<vid>>& parts,
                std::vector<vid>& sep) {
         vid size = static_cast<vid>(verts.size());
-        // Pseudo-peripheral root: start from a vertex of minimum degree.
         vid root = verts[0];
         vid best = piece_degree(root, id);
         for (vid v : verts) {
@@ -472,7 +439,6 @@ class NestedDissection {
         vid count = 0;
         vid nlev = bfs(root, id, count);
         for (int iter = 0; iter < 8; ++iter) {
-            // Candidate: vertex of minimum degree in the last level.
             vid cand = -1, cd = 0;
             for (vid k = count - 1; k >= 0 && level_[queue_[k]] == nlev - 1; --k) {
                 vid d = piece_degree(queue_[k], id);
@@ -493,7 +459,6 @@ class NestedDissection {
             break;
         }
         if (count < size) {
-            // Not connected: each component becomes its own piece.
             clear_levels(count);
             for (vid v : verts) {
                 if (level_[v] >= 0) continue;
@@ -509,7 +474,6 @@ class NestedDissection {
             clear_levels(count);
             return false;
         }
-        // Middle level: first level where the cumulative count reaches half.
         std::vector<vid> lev_count(nlev, 0);
         for (vid k = 0; k < count; ++k) ++lev_count[level_[queue_[k]]];
         vid cum = 0, mid = 1;
@@ -518,7 +482,6 @@ class NestedDissection {
             if (2 * cum >= size) { mid = l; break; }
         }
         mid = std::min(std::max<vid>(mid, 1), nlev - 2);
-        // Separator: vertices in level mid that touch level mid + 1.
         parts.resize(2);
         auto& part1 = parts[0];
         auto& part2 = parts[1];

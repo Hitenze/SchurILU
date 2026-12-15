@@ -1,5 +1,3 @@
-"""GeMSLR construction, low-rank correction and Krylov convergence."""
-
 import numpy as np
 import pytest
 from scipy.sparse import csr_matrix, diags
@@ -9,10 +7,8 @@ from tests.conftest import fd3d
 
 
 class TestGeMSLRConstruction:
-    """Tests for GeMSLR preconditioner construction."""
 
     def test_gemslr_creates_preconditioner(self):
-        """GeMSLR should create a valid preconditioner."""
         A = fd3d(8, 8, 1)
         pre = GeMSLR(A, nlev=2, k=4, droptol=1e-2, rank_k=3)
 
@@ -20,7 +16,6 @@ class TestGeMSLRConstruction:
         assert pre.nlev >= 1
 
     def test_gemslr_with_user_permutation(self):
-        """GeMSLR should accept user-provided permutation."""
         A = fd3d(8, 8, 1)
         n = A.shape[0]
 
@@ -89,7 +84,6 @@ class TestGeMSLRConstruction:
         np.testing.assert_array_equal(py.lev_ptr, cpp.lev_ptr)
         np.testing.assert_allclose(py.solve(b), cpp.solve(b), rtol=2e-12, atol=2e-12)
         for a, c in zip(py.levels[:-1], cpp.levels[:-1]):
-            # Schur bases can differ by signs, phases and block rotations.
             z, w = a["Z"], c["Z"]
             assert z.dtype == w.dtype and z.shape == w.shape
             np.testing.assert_allclose(z @ z.conj().T, w @ w.conj().T, atol=2e-12, rtol=2e-12)
@@ -97,14 +91,12 @@ class TestGeMSLRConstruction:
                                        atol=2e-12, rtol=2e-12)
 
     def test_gemslr_3d_problem(self):
-        """GeMSLR should work for 3D problems."""
-        A = fd3d(6, 6, 6)  # 216 unknowns
+        A = fd3d(6, 6, 6)
         pre = GeMSLR(A, nlev=2, k=4, droptol=1e-2, rank_k=5)
 
         assert pre.n == 216
 
     def test_gemslr_no_lowrank(self):
-        """GeMSLR with rank_k=0 should work without low-rank correction."""
         A = fd3d(8, 8, 1)
         pre = GeMSLR(A, nlev=2, k=4, droptol=1e-2, rank_k=0)
 
@@ -112,10 +104,8 @@ class TestGeMSLRConstruction:
 
 
 class TestGeMSLRSolve:
-    """Tests for GeMSLR preconditioner solve."""
 
     def test_gemslr_solve_reduces_residual(self):
-        """GeMSLR solve should reduce residual."""
         A = fd3d(8, 8, 1)
         n = A.shape[0]
 
@@ -132,7 +122,6 @@ class TestGeMSLRSolve:
         assert np.linalg.norm(r1) < np.linalg.norm(r)
 
     def test_gemslr_callable(self):
-        """GeMSLR should be callable."""
         A = fd3d(8, 8, 1)
         pre = GeMSLR(A, nlev=2, k=4, droptol=1e-2, rank_k=3)
 
@@ -146,11 +135,9 @@ class TestGeMSLRSolve:
 
 
 class TestGeMSLRWithFGMRES:
-    """Tests for GeMSLR preconditioner with FGMRES solver."""
 
     def test_gemslr_fgmres_converges_spd(self):
-        """GeMSLR+FGMRES should converge on SPD problem."""
-        A = fd3d(8, 8, 8)  # 512 unknowns, SPD
+        A = fd3d(8, 8, 8)
         n = A.shape[0]
 
         x_true = np.ones(n)
@@ -164,7 +151,6 @@ class TestGeMSLRWithFGMRES:
         assert residual < 1e-7
 
     def test_gemslr_fgmres_converges_shifted_3d(self):
-        """Check FGMRES convergence on a shifted 3D Laplacian."""
         A = fd3d(8, 8, 8, shift=0.05)
         n = A.shape[0]
 
@@ -179,8 +165,7 @@ class TestGeMSLRWithFGMRES:
         assert residual < 1e-7
 
     def test_gemslr_reduces_iterations(self):
-        """GeMSLR should help FGMRES converge efficiently."""
-        A = fd3d(6, 6, 6)  # 216 unknowns
+        A = fd3d(6, 6, 6)
         n = A.shape[0]
 
         x_true = np.ones(n)
@@ -199,10 +184,8 @@ class TestGeMSLRWithFGMRES:
 
 
 class TestGeMSLRLowRank:
-    """Tests for low-rank correction effectiveness."""
 
     def test_lowrank_improves_convergence(self):
-        """FGMRES should converge with and without low-rank correction."""
         A = fd3d(6, 6, 6)
         n = A.shape[0]
 
@@ -223,11 +206,9 @@ class TestGeMSLRLowRank:
 
 
 class TestGeMSLROneStep:
-    """Tests for one-step convergence with exact factorization."""
 
     def test_one_step_convergence_spd(self):
-        """With exact ILU and enough rank, should converge quickly for SPD."""
-        A = fd3d(6, 6, 1)  # 36 unknowns
+        A = fd3d(6, 6, 1)
         n = A.shape[0]
 
         x_true = np.ones(n)
@@ -247,7 +228,6 @@ class TestGeMSLROneStep:
         assert iterations[0] <= 15, f"Expected <=15 iterations, got {iterations[0]}"
 
     def test_high_rank_convergence_shifted_2d(self):
-        """Check high-rank correction on a shifted 2D Laplacian."""
         A = fd3d(6, 6, 1, shift=0.05)
         n = A.shape[0]
 
@@ -268,8 +248,7 @@ class TestGeMSLROneStep:
         assert iterations[0] <= 10, f"Expected <=10 iterations, got {iterations[0]}"
 
     def test_one_step_convergence_3d_small(self):
-        """With exact ILU and enough rank, 3D small problem should converge quickly."""
-        A = fd3d(4, 4, 4)  # 64 unknowns
+        A = fd3d(4, 4, 4)
         n = A.shape[0]
 
         x_true = np.ones(n)
@@ -286,15 +265,12 @@ class TestGeMSLROneStep:
         residual = np.linalg.norm(b - A @ x) / np.linalg.norm(b)
 
         assert residual < 1e-8
-        # 3D has more complex structure, allow more iterations
         assert iterations[0] <= 15, f"Expected <=15 iterations, got {iterations[0]}"
 
 
 class TestGeMSLRProperties:
-    """Tests for GeMSLR properties and diagnostics."""
 
     def test_fill_factor(self):
-        """Fill factor should be computed correctly."""
         A = fd3d(8, 8, 1)
         pre = GeMSLR(A, nlev=2, k=4, droptol=1e-2, rank_k=5)
 
@@ -303,7 +279,6 @@ class TestGeMSLRProperties:
         assert np.isfinite(ff)
 
     def test_nnz_properties(self):
-        """NNZ properties should be consistent."""
         A = fd3d(8, 8, 1)
         pre = GeMSLR(A, nlev=2, k=4, droptol=1e-2, rank_k=5)
 
@@ -311,7 +286,6 @@ class TestGeMSLRProperties:
         assert pre.nnz_ilu > 0
 
     def test_repr(self):
-        """Repr should return informative string."""
         A = fd3d(6, 6, 1)
         pre = GeMSLR(A, nlev=2, k=4, droptol=1e-2, rank_k=3)
 
@@ -321,10 +295,8 @@ class TestGeMSLRProperties:
 
 
 class TestGeMSLRWithILUK:
-    """Tests for GeMSLR preconditioner with ILUK factorization."""
 
     def test_gemslr_iluk_creates_preconditioner(self):
-        """GeMSLR with ILUK should create a valid preconditioner."""
         A = fd3d(8, 8, 1)
         pre = GeMSLR(A, nlev=2, k=4, ilu_type='iluk', level_k=1, rank_k=3)
 
@@ -333,7 +305,6 @@ class TestGeMSLRWithILUK:
         assert pre.ilu_type == 'iluk'
 
     def test_gemslr_iluk_solve_reduces_residual(self):
-        """GeMSLR with ILUK solve should reduce residual."""
         A = fd3d(8, 8, 1)
         n = A.shape[0]
 
@@ -350,8 +321,7 @@ class TestGeMSLRWithILUK:
         assert np.linalg.norm(r1) < np.linalg.norm(r)
 
     def test_gemslr_iluk_fgmres_converges(self):
-        """GeMSLR with ILUK + FGMRES should converge."""
-        A = fd3d(8, 8, 8)  # 512 unknowns
+        A = fd3d(8, 8, 8)
         n = A.shape[0]
 
         x_true = np.ones(n)
@@ -365,30 +335,25 @@ class TestGeMSLRWithILUK:
         assert residual < 1e-7
 
     def test_gemslr_iluk_no_lowrank(self):
-        """GeMSLR with ILUK and rank_k=0 should work."""
         A = fd3d(8, 8, 1)
         pre = GeMSLR(A, nlev=2, k=4, ilu_type='iluk', level_k=1, rank_k=0)
 
         assert pre.nnz_lowrank == 0
 
-        # Should still be able to solve
         b = np.ones(A.shape[0])
         x = pre.solve(b)
         assert x.shape == b.shape
 
 
 class TestGeMSLRILUKOneStep:
-    """Tests for fast convergence with exact ILUK factorization."""
 
     def test_iluk_one_step_convergence_spd(self):
-        """With high level_k (exact ILUK) and enough rank, should converge quickly."""
-        A = fd3d(6, 6, 1)  # 36 unknowns
+        A = fd3d(6, 6, 1)
         n = A.shape[0]
 
         x_true = np.ones(n)
         b = A @ x_true
 
-        # High level_k for near-exact ILUK, high rank
         pre = GeMSLR(A, nlev=2, k=4, ilu_type='iluk', level_k=n, rank_k=20,
                      arnoldi_tol=1e-14, arnoldi_maxiter=100)
 
@@ -404,14 +369,12 @@ class TestGeMSLRILUKOneStep:
         assert iterations[0] <= 15, f"Expected <=15 iterations, got {iterations[0]}"
 
     def test_iluk_one_step_convergence_3d(self):
-        """With high level_k for 3D problem, should converge quickly."""
-        A = fd3d(4, 4, 4)  # 64 unknowns
+        A = fd3d(4, 4, 4)
         n = A.shape[0]
 
         x_true = np.ones(n)
         b = A @ x_true
 
-        # High level_k for near-exact ILUK
         pre = GeMSLR(A, nlev=2, k=4, ilu_type='iluk', level_k=n, rank_k=30,
                      arnoldi_tol=1e-14, arnoldi_maxiter=100)
 
@@ -462,7 +425,6 @@ def test_singular_projected_solve_uses_shift_baseline():
 
 
 def test_shift_changes_only_omitted_mode(monkeypatch):
-    # Retain the first coordinate so the shift acts only on the second.
     import schurilu.preconditioners.gemslr as gemslr_module
     real_arnoldi = gemslr_module.arnoldi
     monkeypatch.setattr(gemslr_module, "arnoldi",
@@ -476,7 +438,6 @@ def test_shift_changes_only_omitted_mode(monkeypatch):
 
 
 def test_shift_on_noncoordinate_retained_mode():
-    # The all-ones start vector retains a mode spanning both coordinates.
     A = np.array([[1., .5, .5], [.5, 1., 0.], [.5, 0., 1.]])
     pre = GeMSLR(A, p=[0, 1, 2], lev_ptr=[0, 1, 3], rank_k=1,
                  theta=np.nextafter(1., 0.), arnoldi_rand_init=False)
@@ -484,9 +445,6 @@ def test_shift_on_noncoordinate_retained_mode():
 
 
 def test_complex_full_rank_low_rank_correction_is_exact():
-    # Dense couplings let Arnoldi span the full interface. With exact
-    # block solves and the conjugate transpose of Z, the correction
-    # recovers the inverse Schur complement.
     n = 24
     rng = np.random.default_rng(1)
     A = rng.standard_normal((n, n)) + 1j * rng.standard_normal((n, n))
@@ -503,7 +461,6 @@ def test_complex_full_rank_low_rank_correction_is_exact():
 
 
 def test_complex_gemslr_converges_like_real_equivalent():
-    # A real matrix stored as complex must give the real preconditioner.
     A = fd3d(16, 16, 1)
     b = np.ones(A.shape[0])
     pr = GeMSLR(A, nlev=2, k=4, rank_k=4)
@@ -536,8 +493,21 @@ def test_gemslr_reproducible_and_leaves_global_rng_alone():
     np.testing.assert_array_equal(x1, x2)
 
 
-def test_gemslr_seed_changes_start_vector():
-    A = fd3d(24, 24, 1)
-    pre0 = GeMSLR(A, nlev=2, k=4, rank_k=5, arnoldi_seed=0)
-    pre1 = GeMSLR(A, nlev=2, k=4, rank_k=5, arnoldi_seed=7)
-    assert pre0.levels[0]["Z"].shape == pre1.levels[0]["Z"].shape
+def test_gemslr_seed_changes_start_vector(monkeypatch):
+    from schurilu.krylov import _arnoldi
+
+    start = _arnoldi._start_vector
+    starts = []
+
+    def capture(*args, **kwargs):
+        v = start(*args, **kwargs)
+        starts.append(v.copy())
+        return v
+
+    monkeypatch.setattr(_arnoldi, "_start_vector", capture)
+    A = fd3d(12, 12)
+    for seed in (0, 7, 0):
+        GeMSLR(A, p=np.arange(144), lev_ptr=[0, 132, 144], rank_k=5, arnoldi_seed=seed)
+    assert len(starts) == 3
+    np.testing.assert_array_equal(starts[0], starts[2])
+    assert not np.allclose(starts[0], starts[1])

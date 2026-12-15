@@ -62,7 +62,6 @@ Action<T> permuted(idx_t n, const idx_t *p, const idx_t *q, Action<T> inner) {
     };
 }
 
-// ITSOL stores untransformed E and F, so each needs one extra triangular solve.
 template <class T>
 Action<T> arms_level(Triangles<T> f, Csr<T> E, Csr<T> F, Action<T> inner) {
     return [f, E, F, inner = std::move(inner), rhs = std::vector<T>(E.rows),

@@ -6,7 +6,6 @@
 
 namespace schurilu {
 
-// For each prescribed pattern P, solve g C = e_last^T with A[P,P] = C C^H.
 template <class T>
 CsrBuilder<T> fsai0(idx_t n, const idx_t *p, const idx_t *col, const T *a) {
     using R = real_t<T>;

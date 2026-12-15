@@ -1,4 +1,3 @@
-// Crout ILU (Li, Saad, Chow 2003). Same steps and rounding as iluc.py.
 #pragma once
 
 #include "ilu.hpp"
@@ -6,9 +5,6 @@
 
 namespace schurilu {
 
-// ITSOL rules 2-4 use estimates for inv(L) and inv(U)^T. The sign choices
-// use the entire candidate row/column. Only retained entries update later
-// estimates. Keep the order of accumulation identical to iluc.py.
 template <class T> class IlucEstimator {
     using R = real_t<T>;
     int rule;
@@ -19,11 +15,11 @@ template <class T> class IlucEstimator {
         if (rule == 2) return e;
         const T x = T(1) - e, y = T(-1) - e;
         if (rule == 3) return absval(x) > absval(y) ? x : y;
-        const T tx = mul(x, inv), ty = mul(y, inv);
+        const T tx = scalar_mul(x, inv), ty = scalar_mul(y, inv);
         R sx = 0, sy = 0;
         for (idx_t i : pat) {
-            sx += absval(est[i] + mul(w[i], tx));
-            sy += absval(est[i] + mul(w[i], ty));
+            sx += absval(est[i] + scalar_mul(w[i], tx));
+            sy += absval(est[i] + scalar_mul(w[i], ty));
         }
         return sx > sy ? x : y;
     }
@@ -36,7 +32,7 @@ template <class T> class IlucEstimator {
                            const std::vector<idx_t> &lpat, const std::vector<T> &wl,
                            const std::vector<idx_t> &upat, const std::vector<T> &wu) {
         eL[k] = choose(eL[k], inv, lpat, wl, eL);
-        eU[k] = mul(choose(eU[k], inv, upat, wu, eU), inv);
+        eU[k] = scalar_mul(choose(eU[k], inv, upat, wu, eU), inv);
         return {std::max(R(1), absval(eL[k])), std::max(R(1), absval(eU[k]))};
     }
 
@@ -44,9 +40,9 @@ template <class T> class IlucEstimator {
                 const std::vector<KeepEntry<T>> &lkeep, const std::vector<T> &wl,
                 const std::vector<KeepEntry<T>> &ukeep, const std::vector<T> &wu) {
         const T sign = T(rule == 2 ? -1 : 1);
-        const T tl = mul(mul(sign, eL[k]), inv), tu = mul(sign, eU[k]);
-        for (const auto &e : lkeep) eL[e.col] += mul(wl[e.col], tl);
-        for (const auto &e : ukeep) eU[e.col] += mul(wu[e.col], tu);
+        const T tl = scalar_mul(scalar_mul(sign, eL[k]), inv), tu = scalar_mul(sign, eU[k]);
+        for (const auto &e : lkeep) eL[e.col] += scalar_mul(wl[e.col], tl);
+        for (const auto &e : ukeep) eU[e.col] += scalar_mul(wu[e.col], tu);
     }
 };
 
@@ -57,11 +53,9 @@ Factor<T> iluc(idx_t n, const I *Ap, const I *Aj, const T *Aa, double droptol,
     const idx_t nnz = idx_t(Ap[n]);
 
     Factor<T> F(n, n, std::max<idx_t>(nnz, 1));
-    // D holds the running diagonal until a pivot is inverted.
     auto &D = F.D;
     IlucEstimator<T> estimator(n, drop);
 
-    // A by columns, rows sorted.
     std::vector<idx_t> Cp(n + 1, 0), Ci(nnz);
     std::vector<T> Ca(nnz);
     for (idx_t p = 0; p < nnz; ++p) ++Cp[idx_t(Aj[p]) + 1];
@@ -77,7 +71,6 @@ Factor<T> iluc(idx_t n, const I *Ap, const I *Aj, const T *Aa, double droptol,
             }
     }
 
-    // U by rows, L by columns (L transposed at the end).
     CsrBuilder<T> &U = F.U;
     CsrBuilder<T> Lt(n, std::max<idx_t>(nnz, 1));
 
@@ -112,7 +105,6 @@ Factor<T> iluc(idx_t n, const I *Ap, const I *Aj, const T *Aa, double droptol,
             }
         }
 
-        // ITSOL traverses the active lists in reverse insertion order.
         auto active = [drop](std::vector<idx_t> entries) {
             if (drop < 0) std::sort(entries.begin(), entries.end());
             else std::reverse(entries.begin(), entries.end());
@@ -123,8 +115,8 @@ Factor<T> iluc(idx_t n, const I *Ap, const I *Aj, const T *Aa, double droptol,
             const T lki = Lt.val[Lt.ptr[i] + Lnext[i]];
             for (idx_t q = Unext[i]; q < U.ptr[i + 1] - U.ptr[i]; ++q) {
                 const idx_t j = U.idx[U.ptr[i] + q];
-                if (j == k) continue;  // diagonal already updated
-                const T prod = mul(lki, U.val[U.ptr[i] + q]);
+                if (j == k) continue;
+                const T prod = scalar_mul(lki, U.val[U.ptr[i] + q]);
                 if (mu[j]) {
                     wu[j] -= prod;
                 } else {
@@ -143,7 +135,7 @@ Factor<T> iluc(idx_t n, const I *Ap, const I *Aj, const T *Aa, double droptol,
             if (q < len && Lt.idx[Lt.ptr[i] + q] == k) ++q;
             for (; q < len; ++q) {
                 const idx_t r = Lt.idx[Lt.ptr[i] + q];
-                const T prod = mul(Lt.val[Lt.ptr[i] + q], uik);
+                const T prod = scalar_mul(Lt.val[Lt.ptr[i] + q], uik);
                 if (ml[r]) {
                     wl[r] -= prod;
                 } else {
@@ -156,8 +148,6 @@ Factor<T> iluc(idx_t n, const I *Ap, const I *Aj, const T *Aa, double droptol,
 
         T pivot = D[k];
         if (pivot == T(0)) {
-            // Use the original off-diagonals for the numerator, but count
-            // every entry in the candidate patterns, including fill.
             R upper = 0, lower = 0;
             for (idx_t p = rs; p < re; ++p)
                 if (idx_t(Aj[p]) > k) upper += absval(Aa[p]);
@@ -168,21 +158,27 @@ Factor<T> iluc(idx_t n, const I *Ap, const I *Aj, const T *Aa, double droptol,
             if (pivot == T(0)) pivot = T(1);
             F.note_pivot(true, k);
         }
-        D[k] = div(T(1), pivot);
+        D[k] = reciprocal(pivot);
         const T dk = D[k];
 
         const R tol = R(droptol);
         R thr_l, thr_u;
         if (drop == -1) {
-            thr_l = tol * (ce > cs ? row_norm2(Ca.data() + cs, ce - cs) : R(0));
-            thr_u = tol * (re > rs ? row_norm2(Aa + rs, re - rs) : R(0));
+            thr_l = ce > cs ? row_norm2(Ca.data() + cs, ce - cs, tol) : R(0);
+            thr_u = re > rs ? row_norm2(Aa + rs, re - rs, tol) : R(0);
         } else if (drop == 0) {
             thr_l = thr_u = R(0.9) * absval(pivot * tol);
         } else if (drop == 1) {
             auto average = [&](const std::vector<idx_t> &pat, const std::vector<T> &w) {
                 R sum = absval(pivot);
                 for (idx_t j : pat) sum += absval(w[j]);
-                return R(0.9) * (sum / R(1 + pat.size()) * tol);
+                R scale = R(1);
+                if (std::isinf(sum)) {
+                    scale = std::numeric_limits<R>::min();
+                    sum = absval(pivot * scale);
+                    for (idx_t j : pat) sum += absval(w[j] * scale);
+                }
+                return R(0.9) * (sum / R(1 + pat.size()) * tol) / scale;
             };
             thr_l = average(lpat, wl);
             thr_u = average(upat, wu);
@@ -193,8 +189,6 @@ Factor<T> iluc(idx_t n, const I *Ap, const I *Aj, const T *Aa, double droptol,
             thr_u = base + R(0.9) * (tol / su);
         }
 
-        // keep_entries breaks magnitude ties by position. Put smaller
-        // indices first whenever the fill limit can affect the choice.
         auto select = [&](std::vector<idx_t> &pat, const std::vector<T> &w, R threshold,
                           std::vector<KeepEntry<T>> &out) {
             if (idx_t(pat.size()) > lfil) std::sort(pat.begin(), pat.end());
@@ -204,18 +198,17 @@ Factor<T> iluc(idx_t n, const I *Ap, const I *Aj, const T *Aa, double droptol,
         select(lpat, wl, thr_l, lkeep);
         if (drop >= 2) estimator.update(k, dk, lkeep, wl, ukeep, wu);
 
-        // Update only the intersection of the kept patterns. Multiplying
-        // the two unscaled entries first reproduces ITSOL's rounding.
         auto col = ukeep.begin();
         for (const auto &e : lkeep) {
+            const T mult = scalar_mul(wl[e.col], dk);
+            Lt.push(e.col, mult);
             while (col != ukeep.end() && col->col < e.col) ++col;
-            if (col == ukeep.end()) break;
-            if (col->col == e.col) D[e.col] -= mul(mul(wl[e.col], wu[e.col]), dk);
+            if (col != ukeep.end() && col->col == e.col)
+                D[e.col] -= scalar_mul(mult, wu[e.col]);
         }
 
         for (const auto &e : ukeep) U.push(e.col, wu[e.col]);
         U.ptr[k + 1] = idx_t(U.idx.size());
-        for (const auto &e : lkeep) Lt.push(e.col, mul(wl[e.col], dk));
         Lt.ptr[k + 1] = idx_t(Lt.idx.size());
 
         for (idx_t j : upat) mu[j] = 0;
@@ -233,7 +226,6 @@ Factor<T> iluc(idx_t n, const I *Ap, const I *Aj, const T *Aa, double droptol,
         if (U.ptr[k + 1] > U.ptr[k]) Uwait[U.idx[U.ptr[k]]].push_back(k);
     }
 
-    // L = Lt^T, rows sorted by column.
     auto &L = F.L;
     const idx_t lnz = Lt.ptr[n];
     std::fill(L.ptr.begin(), L.ptr.end(), 0);

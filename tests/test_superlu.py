@@ -1,5 +1,3 @@
-"""Tests for the SuperLU preconditioner path."""
-
 import numpy as np
 import pytest
 import scipy.sparse as sp
@@ -29,8 +27,8 @@ ORDERINGS = ["natural", "rcm", "amd", "nd"]
 def test_exact_factorization_solves(A, ordering):
     M = schurilu.superlu(A, droptol=None, ordering=ordering)
     b = np.random.default_rng(0).standard_normal(A.shape[0])
-    assert np.allclose(A @ M.solve(b), b, atol=1e-10)
-    assert np.allclose(M @ b, M.solve(b))
+    np.testing.assert_allclose(A @ M.solve(b), b, atol=1e-10, rtol=0)
+    np.testing.assert_array_equal(M @ b, M.solve(b))
 
 
 @pytest.mark.parametrize("ordering", ORDERINGS)
@@ -40,7 +38,8 @@ def test_incomplete_preconditions_fgmres(ordering):
     M = schurilu.superlu(A, droptol=1e-4, ordering=ordering)
     x, info = schurilu.fgmres(A, b, M=M, tol=1e-10, maxiter=100)
     assert info == 0
-    assert np.allclose(x, 1.0, atol=1e-7)
+    np.testing.assert_allclose(x, 1., atol=1e-7, rtol=0)
+    assert np.linalg.norm(b - A @ x) <= 1e-10 * np.linalg.norm(b)
     assert M.nnz > 0
 
 
@@ -49,12 +48,11 @@ def test_complex_and_float32():
     Az = (A + 0.5j * sp.eye(A.shape[0])).tocsr()
     M = schurilu.superlu(Az, droptol=None)
     b = np.arange(A.shape[0]) + 1j
-    assert np.allclose(Az @ M.solve(b), b)
+    np.testing.assert_allclose(Az @ M.solve(b), b, rtol=1e-13, atol=1e-12)
     M32 = schurilu.superlu(A.astype(np.float32), droptol=None)
     assert M32.solve(np.ones(A.shape[0])).dtype == np.float32
-    # Complex right-hand side on a real factorization.
     Mr = schurilu.superlu(A, droptol=None)
-    assert np.allclose(A @ Mr.solve(b), b)
+    np.testing.assert_allclose(A @ Mr.solve(b), b, rtol=1e-13, atol=1e-12)
 
 
 def test_given_perm_and_errors():
@@ -63,7 +61,7 @@ def test_given_perm_and_errors():
     M = schurilu.superlu(A, droptol=None, perm=p)
     assert np.array_equal(M.perm, p)
     b = np.ones(A.shape[0])
-    assert np.allclose(A @ M.solve(b), b)
+    np.testing.assert_allclose(A @ M.solve(b), b, rtol=1e-13, atol=1e-12)
     with pytest.raises(ValueError):
         schurilu.superlu(A, perm=[0, 1])
     with pytest.raises(ValueError):

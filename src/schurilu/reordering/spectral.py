@@ -1,10 +1,3 @@
-"""
-Spectral graph partitioning for multilevel domain decomposition.
-
-This module provides Fiedler vector-based spectral partitioning for
-creating multilevel orderings suitable for GeMSLR preconditioners.
-"""
-
 from __future__ import annotations
 
 import warnings
@@ -14,7 +7,6 @@ import numpy as np
 import numpy.typing as npt
 from scipy.sparse import csr_matrix, diags, issparse, spmatrix
 from scipy.sparse.csgraph import breadth_first_order
-from scipy.sparse.csgraph import connected_components as _cc_labels
 from scipy.sparse.linalg import ArpackError, ArpackNoConvergence, eigsh
 
 from schurilu._params import check_int
@@ -31,28 +23,7 @@ def _square_csr(A):
 def unweighted_laplacian(
     A: Union[spmatrix, npt.ArrayLike]
 ) -> Tuple[csr_matrix, csr_matrix, csr_matrix]:
-    """
-    Create unweighted graph Laplacian from sparse matrix.
-
-    Constructs L = D - W where W is the unweighted adjacency matrix
-    derived from |A| + |A^T| with diagonal removed.
-
-    Parameters
-    ----------
-    A : sparse matrix
-        Input matrix (pattern used to define graph).
-
-    Returns
-    -------
-    L : csr_matrix
-        Graph Laplacian matrix.
-    W : csr_matrix
-        Unweighted adjacency matrix (symmetric, no self-loops).
-    D : csr_matrix
-        Degree matrix (diagonal).
-    """
-    # Build the symmetric pattern directly. This avoids cancellations,
-    # overflow and complex arithmetic, even for oppositely signed edges.
+    """Return the graph Laplacian, adjacency matrix and degree matrix."""
     pattern = _square_csr(A) != 0
     sym = pattern.maximum(pattern.T).tocoo()
     off = sym.row != sym.col
@@ -68,19 +39,7 @@ def unweighted_laplacian(
 
 
 def connected_components(A: Union[spmatrix, npt.ArrayLike]) -> List[List[int]]:
-    """
-    Find connected components in the graph defined by matrix A.
-
-    Parameters
-    ----------
-    A : sparse matrix
-        Input matrix (pattern defines graph connectivity).
-
-    Returns
-    -------
-    components : list of lists
-        Each element is a list of node indices in that component.
-    """
+    """Return components in breadth-first order, starting at the smallest unused vertex."""
     pattern = _square_csr(A) != 0
     n = pattern.shape[0]
     A_csr = pattern.maximum(pattern.T).tocsr()
@@ -88,21 +47,26 @@ def connected_components(A: Union[spmatrix, npt.ArrayLike]) -> List[List[int]]:
     if n == 0:
         return []
 
-    # Start each breadth-first traversal at the smallest vertex in the component.
-    ncomp, labels = _cc_labels(A_csr, directed=False)
-    sizes = np.bincount(labels, minlength=ncomp)
-    starts = np.full(ncomp, n, dtype=np.int64)
-    np.minimum.at(starts, labels, np.arange(n))
-    order = np.argsort(starts, kind="stable")
+    seen = np.zeros(n, dtype=bool)
     components = []
-    for c in order:
-        start = int(starts[c])
-        if sizes[c] == 1:
-            components.append([start])
-        else:
-            nodes = breadth_first_order(A_csr, start, directed=False,
-                                        return_predecessors=False)
+    for start in range(n):
+        if seen[start]:
+            continue
+        if start == 0:
+            nodes = breadth_first_order(A_csr, start, directed=True, return_predecessors=False)
+            if len(nodes) == n:
+                return [nodes.tolist()]
+            seen[nodes] = True
             components.append(nodes.tolist())
+            continue
+        seen[start] = True
+        queue = [start]
+        for i in queue:
+            for j in A_csr.indices[A_csr.indptr[i]:A_csr.indptr[i + 1]]:
+                if not seen[j]:
+                    seen[j] = True
+                    queue.append(int(j))
+        components.append(queue)
     return components
 
 
@@ -110,21 +74,6 @@ _PLAIN_LANCZOS_RESTARTS = 30
 
 
 def _fiedler_vector(L: spmatrix, n: int) -> npt.NDArray[Any]:
-    """
-    Compute Fiedler vector (eigenvector of 2nd smallest eigenvalue).
-
-    Parameters
-    ----------
-    L : sparse matrix
-        Graph Laplacian.
-    n : int
-        Size of matrix.
-
-    Returns
-    -------
-    v : ndarray
-        Fiedler vector.
-    """
     if n <= 1:
         return np.ones(n)
 
@@ -134,16 +83,13 @@ def _fiedler_vector(L: spmatrix, n: int) -> npt.NDArray[Any]:
         idx = np.argsort(eigenvalues)[1]
         v = eigenvectors[:, idx]
     else:
-        # Use the same start vector on repeated partitions.
         v0 = np.random.default_rng(0).random(n)
         k = min(2, n - 1)
         ncv = min(max(2 * k + 1, 20), n)
         try:
-            # Limit restarts on graphs with a small spectral gap.
             eigenvalues, eigenvectors = eigsh(L, k=k, which="SM", ncv=ncv, v0=v0,
                                               maxiter=_PLAIN_LANCZOS_RESTARTS)
         except ArpackNoConvergence:
-            # A negative shift separates the low modes without factoring a singular Laplacian.
             Lf = csr_matrix(L, dtype=np.float64)
             sigma = -1e-6 * (float(abs(Lf.diagonal()).max()) or 1.0)
             try:
@@ -174,23 +120,6 @@ def _fiedler_vector(L: spmatrix, n: int) -> npt.NDArray[Any]:
 def _spectral_bisection(
     W: spmatrix, nodes: Optional[npt.ArrayLike] = None, parts: int = 2
 ) -> Tuple[List[int], List[int]]:
-    """
-    Perform spectral bisection on a graph.
-
-    Parameters
-    ----------
-    W : sparse matrix
-        Adjacency matrix.
-    nodes : array-like, optional
-        Node indices (if working on subgraph).
-    parts : int
-        Allocate the left subtree enough vertices for ``parts // 2`` leaves.
-
-    Returns
-    -------
-    part0, part1 : lists
-        Node indices in each partition.
-    """
     if nodes is None:
         nodes = np.arange(W.shape[0])
 
@@ -205,12 +134,9 @@ def _spectral_bisection(
 
     comps = connected_components(W_sub)
 
-    part0_local = []
+    part0_local: List[int] = []
     part1_local = []
 
-    # Divide in proportion to the number of final parts on each side.
-    # Round cumulative counts so disconnected components, including
-    # isolated vertices, do not accumulate rounding errors.
     left_parts = parts // 2
     seen = 0
     for comp in comps:
@@ -227,8 +153,6 @@ def _spectral_bisection(
         L_comp = L_sub[comp_arr, :][:, comp_arr]
         v = _fiedler_vector(L_comp, len(comp))
 
-        # A stable rank split preserves the traversal order at tied
-        # Fiedler entries and gives an exact number of vertices per side.
         upper = np.zeros(len(comp), dtype=bool)
         upper[np.argsort(-v, kind="stable")[:count]] = True
         part0_local.extend(comp_arr[upper].tolist())
@@ -241,21 +165,7 @@ def _spectral_bisection(
 
 
 def spectral_kway(A: Union[spmatrix, npt.ArrayLike], k: int) -> npt.NDArray[np.int32]:
-    """
-    Partition graph into k parts using recursive spectral bisection.
-
-    Parameters
-    ----------
-    A : sparse matrix
-        Input matrix (pattern defines graph).
-    k : int
-        Number of parts (any positive integer).
-
-    Returns
-    -------
-    partition : ndarray
-        Array of length n with partition labels (0 to k-1).
-    """
+    """Partition the graph by recursive spectral bisection."""
     k = check_int(k, "k", minimum=1)
     A = _square_csr(A)
     n = A.shape[0]
@@ -286,35 +196,7 @@ def multilevel_partition(
     k: int = 4,
     minsep: int = 16,
 ) -> Tuple[npt.NDArray[np.int64], npt.NDArray[np.int64], int]:
-    """
-    Create multilevel domain decomposition ordering.
-
-    At each level:
-    1. Partition the remaining nodes into k parts
-    2. Identify interior nodes (no edges to other partitions)
-    3. Identify separator nodes (have edges to other partitions)
-    4. Interior nodes go to current level, separator forms next level
-
-    Parameters
-    ----------
-    A : sparse matrix
-        Input matrix.
-    nlev : int, optional
-        Target number of levels. Default is 2.
-    k : int, optional
-        Number of partitions per level (any integer >= 2). Default is 4.
-    minsep : int, optional
-        Minimum separator size to continue partitioning. Default is 16.
-
-    Returns
-    -------
-    p : ndarray
-        Permutation array.
-    lev_ptr : ndarray
-        Level pointers. lev_ptr[i] is start of level i, lev_ptr[nlev] = n.
-    nlev : int
-        Actual number of levels (may be less than requested).
-    """
+    """Return the permutation, level boundaries and number of levels."""
     nlev = check_int(nlev, "nlev", minimum=1)
     k = check_int(k, "k", minimum=2)
     minsep = max(check_int(minsep, "minsep"), k)
@@ -328,8 +210,6 @@ def multilevel_partition(
         B = A[remaining, :][:, remaining]
         partition = spectral_kway(B, k)
 
-        # Both endpoints of a cut edge belong to the separator, including
-        # when the original matrix stores just one direction of the edge.
         rows, cols = B.nonzero()
         cut = partition[rows] != partition[cols]
         is_separator = np.zeros(len(remaining), dtype=bool)

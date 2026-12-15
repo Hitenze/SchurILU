@@ -1,15 +1,3 @@
-"""
-ILUTP: ILUT with column pivoting.
-
-Row-wise (IKJ) incomplete LU with dual threshold dropping and threshold
-column pivoting, following the algorithm of Saad's ILUTP (SPARSKIT, and the
-C version ``ilutpC`` in ITSOL 2).  The factorization satisfies
-
-    A[:, perm] ~= (I + L) * (U + diag(1/D))
-
-where ``perm`` maps a pivot position to a column of ``A``.
-"""
-
 from __future__ import annotations
 
 import heapq
@@ -22,49 +10,31 @@ from scipy.sparse import csr_matrix, spmatrix
 
 from schurilu import backend as _backend
 from schurilu._operators import csr
-from schurilu.preconditioners._base import ILUResult, _factor_input, _magnitudes, _subtract_scaled
+from schurilu.preconditioners._base import (
+    ILUResult, _factor_input, _magnitudes, _reciprocal, _subtract_scaled,
+)
 
 __all__ = ["ilutp", "ILUTPResult"]
 
 
 class ILUTPResult(ILUResult):
-    """
-    Result of :func:`ilutp`.
 
-    ``L``, ``D`` and ``U`` are the factors of the column-permuted matrix
-    ``A[:, perm]`` in the same storage convention as :class:`ILUResult`
-    (``L`` strictly lower with implicit unit diagonal, ``U`` strictly upper,
-    ``D`` the inverses of the pivots).
+    _nonfinite_message = "ilutp: factors contain NaN or Inf"
 
-    Attributes
-    ----------
-    perm : ndarray of int
-        ``perm[k]`` is the column of ``A`` that ended up in position ``k``.
-    iperm : ndarray of int
-        Inverse of ``perm``: ``iperm[perm[k]] == k``.
-    npivots : int
-        Number of column interchanges that were made.
-    nzero_pivots : int
-        Number of zero pivots that were replaced (see :func:`ilutp`).
-    """
-
-    _nonfinite_message = ("ilutp: the factors contain Inf or NaN (the factorization broke down; "
-                          "try a smaller droptol, a larger lfil or a larger permtol)")
-
-    def __init__(self, L, D, U, perm, npivots=0, nzero_pivots=0, *, backend=None):
+    def __init__(self, L, D, U, perm, npivots=0, nzero_pivots=0, *, backend=None, first_zero=-1):
         super().__init__(L, D, U, backend=backend)
         self.perm = perm
         iperm = np.empty_like(perm)
         iperm[perm] = np.arange(perm.size, dtype=perm.dtype)
         self.iperm = iperm
         self.npivots = int(npivots)
-        self.nzero_pivots = int(nzero_pivots)
+        self.nzero_pivots = self.n_pivot_replaced = int(nzero_pivots)
+        self.first_pivot_replaced = int(first_zero)
 
     def _native(self, dtype):
         return ("permute", None, self.perm, super()._native(dtype))
 
     def solve(self, b: npt.ArrayLike) -> npt.NDArray[Any]:
-        """Solve in pivot order and scatter the result to the original columns."""
         z = super().solve(b)
         x = np.empty_like(z)
         x[self.perm] = z
@@ -103,28 +73,26 @@ def _pair(name: str, value: Any, conv) -> Tuple[Any, Any]:
 
 
 def _row_means(A: csr_matrix) -> npt.NDArray[np.float64]:
-    """Mean modulus of the stored entries of each row, summed left to right."""
-    # Sorting by length groups all rows with a k-th entry into one prefix.
     n = A.shape[0]
     counts = np.diff(A.indptr)
     out = np.zeros(n, dtype=np.float64)
     if not A.nnz:
         return out
-    absd = _magnitudes(A.data).astype(np.float64)
     order = np.argsort(-counts, kind="stable")
     neg_sorted = -counts[order]
     starts = A.indptr[:-1][order]
     acc = np.zeros(n, dtype=np.float64)
-    for k in range(int(counts.max())):
-        m = int(np.searchsorted(neg_sorted, -k, side="left"))
-        acc[:m] += absd[starts[:m] + k]
+    with np.errstate(over="ignore"):
+        absd = _magnitudes(A.data).astype(np.float64)
+        for k in range(int(counts.max())):
+            m = int(np.searchsorted(neg_sorted, -k, side="left"))
+            acc[:m] += absd[starts[:m] + k]
     nonempty = counts[order] > 0
     out[order[nonempty]] = acc[nonempty] / counts[order][nonempty]
     return out
 
 
 def _largest(idx: npt.NDArray[np.int64], val: npt.NDArray[Any], k: int):
-    """Keep the k entries of largest modulus; ties go to the smaller index."""
     if idx.size <= k:
         return idx, val
     order = np.lexsort((idx, -_magnitudes(val)))[:k]
@@ -141,44 +109,7 @@ def ilutp(
     *,
     backend: Optional[str] = None,
 ) -> ILUTPResult:
-    """
-    ILUT with threshold column pivoting (ILUTP).
-
-    Parameters
-    ----------
-    A : sparse matrix or array_like, shape (n, n)
-    droptol : float or (float, float)
-        Drop tolerances ``(tol_L, tol_U)``; a scalar is used for both.
-        A multiplier ``l_ij`` is dropped (before it is used) when
-        ``|l_ij| <= tol_L``.  An off-diagonal ``u_ij`` is dropped when
-        ``|u_ij| <= tol_U * t_i``, with ``t_i`` the mean modulus of the
-        stored entries of row ``i`` of ``A``.  These are the rules of
-        SPARSKIT/ITSOL ILUTP.
-    lfil : int or (int, int)
-        Maximum number of off-diagonal entries kept in each row of ``L`` and
-        of ``U`` (largest modulus first, ties to the smaller column).  ITSOL's
-        ``lfil[6]`` counts the diagonal of ``U``, so ``lfil_U = lfil[6] - 1``.
-    permtol : float
-        Column ``j`` is swapped with the diagonal at step ``i`` when its
-        entry is the largest kept one in row ``i`` of ``U`` and
-        ``|u_ij| * permtol > |u_ii|`` (and ``|u_ij| > |u_ii|``).
-        0 means no pivoting; 1 means partial pivoting.
-    mband : int or None
-        Only columns at positions ``i <= j < i + mband`` are pivot
-        candidates. ``None`` means the whole row; 0 means no pivoting.
-    dtype : dtype, optional
-        Working dtype (default from ``A``; integer input becomes float64).
-
-    Returns
-    -------
-    ILUTPResult
-        Factors of ``A[:, result.perm]``.
-
-    Notes
-    -----
-    A zero pivot is replaced by ``(1e-4 + tol_U) * t_i`` as in ITSOL; when
-    row ``i`` of ``A`` is empty (``t_i = 0``) it is replaced by 1 instead.
-    """
+    """Factor A[:, perm] using threshold dropping and column pivoting."""
     tol_L, tol_U = _pair("droptol", droptol, _real_nonneg)
     lfil_L, lfil_U = _pair("lfil", lfil, _int_nonneg)
     permtol = _real_nonneg("permtol", permtol)
@@ -189,31 +120,31 @@ def ilutp(
     n = A.shape[0]
     band = n if mband is None else mband
     if _backend._use_compiled(dtype, backend):
-        lp, lj, la, up, uj, ua, d, perm, swaps, zeros = _backend._core.ilutp(
+        lp, lj, la, up, uj, ua, d, perm, swaps, zeros, first = _backend._core.ilutp(
             *csr(A, dtype), n, tol_L, tol_U, min(n, lfil_L), min(n, lfil_U),
             permtol, min(n, band),
         )
         L = csr_matrix((la, lj, lp), shape=A.shape)
         U = csr_matrix((ua, uj, up), shape=A.shape)
-        return ILUTPResult(L, d, U, perm, swaps, zeros, backend="cpp")
+        return ILUTPResult(L, d, U, perm, swaps, zeros, backend="cpp", first_zero=first)
     pivoting = permtol > 0 and band > 0
 
     indptr, indices, data = A.indptr, A.indices, A.data
     tnorm = _row_means(A)
 
-    w = np.zeros(n, dtype=dtype)          # work row, indexed by position
-    mark = np.zeros(n, dtype=bool)        # position is in the work row
-    col = np.arange(n, dtype=np.int64)    # position -> column of A
-    pos = np.arange(n, dtype=np.int64)    # column of A -> position
+    w = np.zeros(n, dtype=dtype)
+    mark = np.zeros(n, dtype=bool)
+    col = np.arange(n, dtype=np.int64)
+    pos = np.arange(n, dtype=np.int64)
     dinv = np.zeros(n, dtype=dtype)
 
     L_cols: List[npt.NDArray[np.int64]] = []
     L_vals: List[npt.NDArray[Any]] = []
-    U_cols: List[npt.NDArray[np.int64]] = []   # columns of A, mapped at the end
+    U_cols: List[npt.NDArray[np.int64]] = []
     U_vals: List[npt.NDArray[Any]] = []
 
     with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
-        npiv, nzero = _factor(n, indptr, indices, data, tnorm, w, mark, col, pos, dinv,
+        npiv, nzero, first = _factor(n, indptr, indices, data, tnorm, w, mark, col, pos, dinv,
                               L_cols, L_vals, U_cols, U_vals, tol_L, tol_U, lfil_L, lfil_U,
                               permtol, band, pivoting, dtype)
 
@@ -224,16 +155,16 @@ def ilutp(
             o = np.argsort(U_pos[r])
             U_pos[r], U_vals[r] = U_pos[r][o], U_vals[r][o]
     U = _pack(U_pos, U_vals, n, dtype)
-    return ILUTPResult(L, dinv, U, col, npiv, nzero, backend="python")
+    return ILUTPResult(L, dinv, U, col, npiv, nzero, backend="python", first_zero=first)
 
 
 def _factor(n, indptr, indices, data, tnorm, w, mark, col, pos, dinv,
             L_cols, L_vals, U_cols, U_vals, tol_L, tol_U, lfil_L, lfil_U,
             permtol, band, pivoting, dtype):
-    """Main IKJ loop; fills the row lists and returns (npivots, nzero)."""
     zero = dtype.type(0)
     npiv = 0
     nzero = 0
+    first = -1
     for i in range(n):
         s, e = indptr[i], indptr[i + 1]
         p = pos[indices[s:e]]
@@ -283,21 +214,31 @@ def _factor(n, indptr, indices, data, tnorm, w, mark, col, pos, dinv,
         w[i] = zero
         ua = np.asarray(upper, dtype=np.int64)
         uv = w[ua]
+        mean, divisor = tnorm[i], 1.
+        half = dtype.kind == "c" and mean >= np.finfo(dtype).max / max(1, e - s)
+        if np.isinf(mean):
+            divisor = np.finfo(dtype).tiny
+            scaled = _magnitudes(data[s:e] * divisor)
+            mean = np.cumsum(scaled, dtype=np.float64)[-1] / (e - s)
         if ua.size:
             mark[ua] = False
             w[ua] = zero
-            keep = _magnitudes(uv) > tol_U * tnorm[i]
+            magnitudes = _magnitudes(uv * .5 if half else uv)
+            threshold = tol_U * (mean * .5 if half else mean) / divisor
+            keep = (uv != 0) if half and threshold == 0 else (magnitudes > threshold)
             ua, uv = ua[keep], uv[keep]
         if ua.size:
-            order = np.lexsort((ua, -_magnitudes(uv)))[:lfil_U]
+            order = np.lexsort((ua, -magnitudes[keep]))[:lfil_U]
             ua, uv = ua[order], uv[order]
 
         if pivoting and ua.size:
             cand = np.flatnonzero(ua - i < band)
             if cand.size:
-                k = int(cand[0])  # largest modulus, smallest position on ties
+                k = int(cand[0])
                 big = abs(uv[k])
                 small = abs(diag)
+                if np.isinf(big):
+                    big, small = abs(uv[k] * .5), abs(diag * .5)
                 if big > small and big * permtol > small:
                     jpos = int(ua[k])
                     uv[k], diag = diag, uv[k]
@@ -307,14 +248,16 @@ def _factor(n, indptr, indices, data, tnorm, w, mark, col, pos, dinv,
                     npiv += 1
 
         if diag == 0:
-            diag = dtype.type((1e-4 + tol_U) * tnorm[i])
+            diag = dtype.type((1e-4 + tol_U) * mean / divisor)
             if diag == 0:
                 diag = dtype.type(1.0)
+            if nzero == 0:
+                first = i
             nzero += 1
-        dinv[i] = 1.0 / diag
+        dinv[i] = _reciprocal(diag)
         U_cols.append(col[ua])
         U_vals.append(uv)
-    return npiv, nzero
+    return npiv, nzero, first
 
 
 def _pack(cols, vals, n, dtype) -> csr_matrix:

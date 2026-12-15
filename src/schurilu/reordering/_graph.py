@@ -1,12 +1,9 @@
-"""Quotient-graph AMD and level-set nested dissection."""
-
 from math import sqrt
 
 import numpy as np
 
 
 def graph(A):
-    """Sorted adjacency lists of the undirected structural graph."""
     S = A.copy()
     S.data = np.ones(S.nnz, dtype=bool)
     S = (S + S.T).tocsr()
@@ -28,10 +25,10 @@ def minimum_degree(adj, dense=10.):
 
     neighbors = [[v for v in row if weight[v]] for row in adj]
     degree = [len(row) for row in neighbors]
-    buckets = [{} for _ in range(n + 1)]
+    buckets: list[dict[int, None]] = [{} for _ in range(n + 1)]
     members = [[v] for v in range(n)]
-    incident = [[] for _ in range(n)]
-    elements = {}
+    incident: list[list[int]] = [[] for _ in range(n)]
+    elements: dict[int, list[int]] = {}
     for v in range(n):
         if weight[v]:
             buckets[degree[v]][v] = None
@@ -47,7 +44,6 @@ def minimum_degree(adj, dense=10.):
         remaining -= weight[p]
         weight[p] = 0
 
-        # Absorb elements incident on p into the new element.
         front = {}
         for e in incident[p]:
             front.update(dict.fromkeys(v for v in elements.pop(e, ()) if weight[v]))
@@ -74,8 +70,7 @@ def minimum_degree(adj, dense=10.):
             incident[v] = edges + [p]
             neighbors[v] = row
 
-        # Variables with identical quotient-graph adjacency form one supervariable.
-        representatives = {}
+        representatives: dict[tuple[frozenset[int], frozenset[int]], int] = {}
         for v in sorted(front):
             key = frozenset(incident[v]), frozenset(neighbors[v])
             u = representatives.setdefault(key, v)
@@ -139,7 +134,7 @@ def _split(adj, nodes):
     left = [v for layer in levels[:mid] for v in layer]
     right = [v for layer in levels[mid + 1:] for v in layer]
     boundary = set(levels[mid + 1])
-    separator = []
+    separator: list[int] = []
     for v in levels[mid]:
         (separator if not boundary.isdisjoint(adj[v]) else left).append(v)
     return [left, right], separator

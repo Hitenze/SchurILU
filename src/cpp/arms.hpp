@@ -51,13 +51,20 @@ auto prepare(Csr<T> A, const Options &opt, bool last) {
         for (idx_t i = 0; i < n; ++i) {
             double sum = 0;
             for (idx_t j = A.ptr[i]; j < A.ptr[i + 1]; ++j) sum += absval(A.val[j]);
-            order.d1[i] = sum ? 1 / sum : 1;
+            double scale = 1;
+            if (std::isinf(sum)) {
+                scale = std::numeric_limits<real_t<T>>::min();
+                sum = 0;
+                for (idx_t j = A.ptr[i]; j < A.ptr[i + 1]; ++j)
+                    sum += absval(A.val[j] * real_t<T>(scale));
+            }
+            order.d1[i] = sum ? std::min(scale / sum, std::numeric_limits<double>::max()) : 1;
             for (idx_t j = A.ptr[i]; j < A.ptr[i + 1]; ++j) {
                 values[j] *= order.d1[i];
                 order.d2[A.col[j]] += absval(values[j]);
             }
         }
-        for (auto &d : order.d2) d = d ? 1 / d : 1;
+        for (auto &d : order.d2) d = d ? std::min(1 / d, std::numeric_limits<double>::max()) : 1;
         for (idx_t j = 0; j < A.ptr[n]; ++j) values[j] *= order.d2[A.col[j]];
     }
     idx_t k = 0;
@@ -69,8 +76,17 @@ auto prepare(Csr<T> A, const Options &opt, bool last) {
             bool nonzero = false;
             for (idx_t j = A.ptr[i]; j < A.ptr[i + 1]; ++j) {
                 if (!finite(values[j])) throw std::invalid_argument("matrix contains NaN or Inf");
-                mag[j] = opt.scale ? absval(values[j]) : absval(A.val[j]);
+                mag[j] = absval(values[j]);
                 nonzero |= mag[j] > 0;
+            }
+            if (!opt.scale && nonzero) {
+                const double bound = std::numeric_limits<double>::max() / (2. * n);
+                for (idx_t j = A.ptr[i]; j < A.ptr[i + 1]; ++j) {
+                    if (mag[j] <= bound) continue;
+                    for (idx_t m = A.ptr[i]; m < A.ptr[i + 1]; ++m)
+                        mag[m] = absval(values[m] * std::numeric_limits<double>::min());
+                    break;
+                }
             }
             if (!nonzero) throw std::invalid_argument("ddpq_ordering: matrix has a zero row");
         }
@@ -101,7 +117,6 @@ CsrBuilder<Scaled<T>> ordered(Csr<T> A, const std::vector<Scaled<T>> &values, co
     }
     return P;
 }
-
 
 template <class T>
 CsrBuilder<T> reduce(const CsrBuilder<Scaled<T>> &A, Level<T> &level, const Options &opt) {
@@ -160,7 +175,7 @@ CsrBuilder<T> reduce(const CsrBuilder<Scaled<T>> &A, Level<T> &level, const Opti
         while (!lower.empty()) {
             idx_t j = lower.top();
             lower.pop();
-            T a = mul(w[j], f.D[j]);
+            T a = scalar_mul(w[j], f.D[j]);
             R mag = absval(a);
             if (!(mag > R(drop[interior ? 0 : 3]))) continue;
             subtract(U, j, a, 0);
@@ -179,7 +194,7 @@ CsrBuilder<T> reduce(const CsrBuilder<Scaled<T>> &A, Level<T> &level, const Opti
             store(U, i, fill[1] - 1);
             if (pivot == T(0)) pivot = T(R(1e-4 + drop[1]));
             f.pivots[i] = pivot;
-            f.D[i] = div(T(1), pivot);
+            f.D[i] = reciprocal(pivot);
             for (idx_t c : border) {
                 R mag = absval(w[c]);
                 if (mag > R(drop[2]) * size) row.push_back({c - k, w[c], mag});
@@ -188,24 +203,31 @@ CsrBuilder<T> reduce(const CsrBuilder<Scaled<T>> &A, Level<T> &level, const Opti
             continue;
         }
 
-        // Here row holds E U^{-1}. Apply the fill cap before updating S.
         level.E.ptr[i - k + 1] = idx_t(level.E.idx.size());
         keep_largest(row, fill[3]);
         for (const auto &e : row) subtract(W, e.col, e.value, k);
         row.clear();
         std::sort(border.begin(), border.end());
-        R sum = 0, peak = 0;
-        for (idx_t c : border) {
-            R mag = absval(w[c]);
-            sum += mag;
-            peak = std::max(peak, mag);
+        R sum = 0, peak = 0, weight = 1;
+        auto measure = [&]() {
+            sum = peak = 0;
+            for (idx_t c : border) {
+                const R mag = absval(w[c] * weight);
+                sum += mag;
+                peak = std::max(peak, mag);
+            }
+        };
+        measure();
+        if (std::isinf(sum)) {
+            weight = std::numeric_limits<R>::min();
+            measure();
         }
         if (sum == 0) {
             row.push_back({i - k, T(1), R(1)});
         } else {
-            R threshold = R(drop[4] * peak * peak / (double(sum) * border.size()));
+            R threshold = R(drop[4] * (double(peak) / sum) * peak / border.size());
             for (idx_t c : border) {
-                R mag = absval(w[c]);
+                R mag = absval(w[c] * weight);
                 if (mag > threshold) row.push_back({c - k, w[c], mag});
             }
         }

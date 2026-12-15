@@ -14,12 +14,18 @@ template <class T> inline T scale(T x, int e) {
         return std::ldexp(x, e);
 }
 
+template <class T> inline T add_scaled(T x, T step, int exponent, real_t<T> factor) {
+    const T delta = std::isnormal(factor) ? step * factor : scale(step, exponent);
+    if (!finite(delta) && finite(step))
+        return scale(scale(x, -exponent) + step, exponent);
+    return x + delta;
+}
+
 template <class T> inline void check(const T *x, idx_t n, const char *message) {
     for (idx_t i = 0; i < n; ++i)
         if (!finite(x[i])) throw std::invalid_argument(message);
 }
 
-// Independent accumulators shorten the reduction chain without fast-math.
 template <class W, class Term> inline W sum_terms(idx_t n, Term term) {
     W sums[4] = {};
     idx_t i = 0;
@@ -78,8 +84,6 @@ template <class T> struct System {
         if (callback) callback(std::ldexp(norm, exponent));
     }
 
-    // Scale by an exact power of two before computing the norm. A float
-    // matrix is multiplied in double precision for the convergence check.
     double residual(const T *x, T *r, int &exponent) const {
         std::vector<W> work(n);
         if constexpr (std::is_same_v<T, W>) {
@@ -92,9 +96,18 @@ template <class T> struct System {
             std::copy_n(r, n, work.data());
         }
         double largest = 0;
+        bool halved = false;
         for (idx_t i = 0; i < n; ++i) {
-            W v = work[i] = W(b[i]) - work[i];
-            if (!finite(v)) throw std::invalid_argument("residual contains NaN or Inf");
+            W v = halved ? W(b[i]) * 0.5 - work[i] * 0.5 : W(b[i]) - work[i];
+            if (!finite(v)) {
+                if (!finite(b[i]) || !finite(work[i]))
+                    throw std::invalid_argument("residual contains NaN or Inf");
+                halved = true;
+                largest *= 0.5;
+                for (idx_t j = 0; j < i; ++j) work[j] *= 0.5;
+                v = W(b[i]) * 0.5 - work[i] * 0.5;
+            }
+            work[i] = v;
             largest = std::max({largest, std::abs(std::real(v)), std::abs(std::imag(v))});
         }
         std::frexp(largest, &exponent);
@@ -102,6 +115,7 @@ template <class T> struct System {
             work[i] = scale(work[i], -exponent);
             r[i] = T(work[i]);
         }
+        if (halved) ++exponent;
         return length(work.data(), n);
     }
 };
@@ -117,8 +131,6 @@ idx_t pcg(const System<T> &sys, T *x, idx_t limit) {
     int shift = 0;
     for (idx_t k = 1; k <= limit; ++k) {
         precondition(sys.M, r.data(), z.data(), n);
-        // A constant positive scaling of M cancels from PCG. Protect p*Ap
-        // from overflow or underflow when the inverse has extreme magnitude.
         if (prev == T(0)) {
             real_t<T> largest = 0;
             for (T v : z)
@@ -143,16 +155,9 @@ idx_t pcg(const System<T> &sys, T *x, idx_t limit) {
         }
         T alpha = div(rho, curvature);
         real_t<T> factor = std::ldexp(real_t<T>(1), e);
-        if (std::isnormal(factor)) {
-            for (idx_t i = 0; i < n; ++i) {
-                x[i] += mul(alpha, p[i]) * factor;
-                r[i] -= mul(alpha, Ap[i]);
-            }
-        } else {
-            for (idx_t i = 0; i < n; ++i) {
-                x[i] += scale(mul(alpha, p[i]), e);
-                r[i] -= mul(alpha, Ap[i]);
-            }
+        for (idx_t i = 0; i < n; ++i) {
+            x[i] = add_scaled(x[i], mul(alpha, p[i]), e, factor);
+            r[i] -= mul(alpha, Ap[i]);
         }
         prev = rho;
         double norm = length(r.data(), n);
@@ -165,7 +170,6 @@ idx_t pcg(const System<T> &sys, T *x, idx_t limit) {
     }
     return std::max<idx_t>(1, limit);
 }
-
 
 template <class T> struct Rotation {
     using R = real_t<T>;
@@ -203,8 +207,6 @@ void coefficients(const T *R, idx_t ld, T *g, idx_t k, bool breakdown) {
             largest = std::max(largest, absval(R[j * ld + j]));
         const T *last = R + (k - 1) * ld;
         if (absval(last[k - 1]) <= k * std::numeric_limits<real_t<T>>::epsilon() * largest) {
-            // At rank loss the final column is dependent. Project the basic
-            // solution off the null vector [-R11^{-1} r12; 1].
             std::vector<T> u(last, last + k - 1);
             solve(u.data(), k - 1);
             solve(g, k - 1);
@@ -257,7 +259,8 @@ idx_t fgmres(const System<T> &sys, T *x, idx_t restart, idx_t limit) {
                 coefficients(H.data(), m, g.data(), k, breakdown);
                 std::fill(dx.begin(), dx.end(), T(0));
                 for (idx_t i = 0; i < k; ++i) axpy(dx.data(), g[i], Z.data() + i * n, n);
-                for (idx_t i = 0; i < n; ++i) x[i] += scale(dx[i] * R(beta), e);
+                const R factor = std::ldexp(R(1), e);
+                for (idx_t i = 0; i < n; ++i) x[i] = add_scaled(x[i], dx[i] * R(beta), e, factor);
                 beta = sys.residual(x, r.data(), e);
                 sys.report(beta, e);
                 if (beta <= sys.tolerance(e)) return 0;
@@ -270,40 +273,60 @@ idx_t fgmres(const System<T> &sys, T *x, idx_t restart, idx_t limit) {
     return used;
 }
 
+template <class T> int normalize_exponent(T *x, idx_t n) {
+    real_t<T> largest = 0;
+    for (idx_t i = 0; i < n; ++i)
+        largest = std::max({largest, std::abs(std::real(x[i])), std::abs(std::imag(x[i]))});
+    int exponent;
+    std::frexp(largest, &exponent);
+    for (idx_t i = 0; i < n; ++i) x[i] = scale(x[i], -exponent);
+    return exponent;
+}
+
+template <class T>
+real_t<T> weighted_direction(T *q, T *z, const Action<T> &M, idx_t n) {
+    using R = real_t<T>;
+    const int qe = normalize_exponent(q, n);
+    const R magnitude = R(length(q, n));
+    if (magnitude == 0) return 0;
+    for (idx_t i = 0; i < n; ++i) q[i] /= magnitude;
+    precondition(M, q, z, n);
+    const int ze = normalize_exponent(z, n);
+    const R metric = std::real(dot(q, z, n));
+    if (!(metric > 0)) throw std::invalid_argument("M must apply a positive definite inverse");
+    const int half = ze >= 0 ? ze / 2 : (ze - 1) / 2;
+    const R norm = std::sqrt(std::ldexp(metric, ze - 2 * half));
+    for (idx_t i = 0; i < n; ++i) {
+        q[i] = scale(q[i] / norm, -half);
+        z[i] = scale(z[i] / norm, ze - half);
+    }
+    return std::ldexp(magnitude * norm, qe + half);
+}
+
 template <class T>
 auto planczos(const Action<T> &A, const Action<T> &M, const T *v, idx_t n, idx_t m) {
     using R = real_t<T>;
-    std::vector<T> Q(n * m), Z(n * m), w(n);
+    std::vector<T> Q(n * m), Z(n * m), scratch(n);
     std::vector<R> d, off;
-    R norm = R(length(v, n));
-    if (norm == 0) throw std::invalid_argument("v0 must be nonzero");
-    for (idx_t i = 0; i < n; ++i) Q[i] = v[i] / norm;
-    precondition(M, Q.data(), Z.data(), n);
-    R metric = std::real(dot(Q.data(), Z.data(), n));
+    std::copy_n(v, n, Q.data());
+    if (weighted_direction(Q.data(), Z.data(), M, n) == 0)
+        throw std::invalid_argument("v0 must be nonzero");
+    const R eps = std::numeric_limits<R>::epsilon();
     for (idx_t j = 0; j < m; ++j) {
         T *q = Q.data() + j * n, *z = Z.data() + j * n;
-        if (!(metric > 0)) throw std::invalid_argument("M must apply a positive definite inverse");
-        R beta = std::sqrt(metric);
-        for (idx_t i = 0; i < n; ++i) {
-            q[i] /= beta;
-            z[i] /= beta;
-        }
-        A(z, w.data());
-        check(w.data(), n, "operator returned NaN or Inf");
-        if (j) axpy(w.data(), T(-beta), q - n, n);
-        R alpha = std::real(dot(z, w.data(), n));
+        T *w = j + 1 < m ? q + n : scratch.data();
+        A(z, w);
+        check(w, n, "operator returned NaN or Inf");
+        if (j) axpy(w, T(-off.back()), q - n, n);
+        R alpha = std::real(dot(z, w, n));
         d.push_back(alpha);
         if (j + 1 == m) break;
-        axpy(w.data(), T(-alpha), q, n);
+        axpy(w, T(-alpha), q, n);
         for (idx_t i = 0; i <= j; ++i)
-            axpy(w.data(), -dot(Z.data() + i * n, w.data(), n), Q.data() + i * n, n);
-        precondition(M, w.data(), z + n, n);
-        metric = std::real(dot(w.data(), z + n, n));
-        if (metric < 0) throw std::invalid_argument("M must apply a positive definite inverse");
-        R next = std::sqrt(metric);
-        if (next <= std::numeric_limits<R>::epsilon() * (std::abs(alpha) + (j ? beta : 0))) break;
+            axpy(w, -dot(Z.data() + i * n, w, n), Q.data() + i * n, n);
+        R next = weighted_direction(w, z + n, M, n);
+        if (next <= eps * std::abs(alpha) + (j ? eps * off.back() : 0)) break;
         off.push_back(next);
-        std::copy(w.begin(), w.end(), q + n);
     }
     return std::make_pair(std::move(d), std::move(off));
 }

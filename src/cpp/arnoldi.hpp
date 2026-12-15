@@ -82,8 +82,6 @@ ArnoldiResult<T> arnoldi(const Action<T> &A, const T *start, idx_t n, idx_t targ
         }
         if (m == n || cycle == max_cycles) return finish(m);
 
-        // Keep whole real Schur blocks. The trailing Arnoldi vector becomes
-        // the first new vector and couples to the retained basis through b.
         auto s = schur(m, std::min((m + target) / 2, m - 2));
         carried = s.rank;
         if (!carried || carried >= m) return finish(m);

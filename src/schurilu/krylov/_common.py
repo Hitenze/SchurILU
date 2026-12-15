@@ -1,18 +1,22 @@
-"""Operator dispatch and stopping rules shared by the Krylov solvers."""
-
 from math import frexp, isfinite
-from typing import Any, Callable, NamedTuple, Union
+from typing import Callable, NamedTuple, Protocol, Union
 
 import numpy as np
 from scipy.linalg import norm
-from scipy.sparse import issparse
+from scipy.sparse import issparse, spmatrix
 from scipy.sparse.linalg import LinearOperator
 
 from schurilu import backend
-from schurilu._operators import checked, native, vector
+from schurilu._operators import checked, native, scale_power2, vector
 from schurilu._params import check_int
 
-Preconditioner = Union[LinearOperator, Callable[[np.ndarray], np.ndarray], Any]
+
+class _Solver(Protocol):
+    def solve(self, b: np.ndarray, /) -> np.ndarray: ...
+
+
+Operator = Union[np.ndarray, spmatrix, LinearOperator, Callable[[np.ndarray], np.ndarray]]
+Preconditioner = Union[Operator, _Solver]
 
 
 def operators(A, M, n, dtype):
@@ -27,15 +31,8 @@ def iteration_limit(value, name, minimum):
 
 
 def working_dtype(A, b, M):
-    """Use the precision of all declared operators, including the inverse."""
     return np.result_type(b.dtype, getattr(A, "dtype", b.dtype),
                           getattr(M, "dtype", b.dtype), np.float32)
-
-
-def scale_power2(v, exponent):
-    if np.iscomplexobj(v):
-        return np.ldexp(v.real, exponent) + 1j * np.ldexp(v.imag, exponent)
-    return np.ldexp(v, exponent)
 
 
 def vector_exponent(v):
@@ -56,13 +53,12 @@ class Tolerance(NamedTuple):
     exponent: int
 
     def __call__(self, exponent):
-        """Stopping threshold in units of 2**exponent."""
         with np.errstate(over="ignore", under="ignore"):
             return max(np.ldexp(self.absolute, -exponent),
                        np.ldexp(self.relative, self.exponent - exponent))
 
 
-def rhs(b):
+def rhs(b) -> np.ndarray:
     b = np.asarray(b)
     if not b.ndim:
         raise ValueError("expected a right-hand side vector")
@@ -72,7 +68,53 @@ def rhs(b):
     return b
 
 
-def initial_state(b, x0, dtype, tol, atol):
+def lift_matrix(A, dtype, b_exp=0, *, tiny_rhs=False, x=None):
+    if not (isinstance(A, np.ndarray) or issparse(A)):
+        return A, 0
+    matrix = A.tocsr() if issparse(A) and A.format in ("lil", "dok") else A
+    values = matrix.data if issparse(matrix) else matrix
+    limits = np.finfo(dtype)
+    if not values.size or values.dtype.kind not in "fc":
+        return A, 0
+    first = values.flat[0]
+    half = limits.minexp // 2
+    if not tiny_rhs and max(abs(first.real), abs(first.imag)) >= np.ldexp(1., half):
+        return A, 0
+
+    a_exp = vector_exponent(values)
+    if a_exp <= half:
+        exponent = half
+    elif tiny_rhs:
+        exponent = -limits.nmant - 2
+    else:
+        return A, 0
+    x_exp = max(0, vector_exponent(x)) if x is not None else 0
+    headroom = int(matrix.shape[1]).bit_length() + 2
+    exponent = max(exponent, b_exp + limits.minexp,
+                   a_exp + x_exp + headroom - limits.maxexp)
+    if exponent >= 0:
+        return A, 0
+    values = scale_power2(values.astype(np.result_type(values.dtype, dtype), copy=False), -exponent)
+    if issparse(matrix):
+        matrix = matrix.copy()
+        matrix.data = values
+    else:
+        matrix = values
+    return matrix, exponent
+
+
+def add_scaled(x, step, exponent):
+    with np.errstate(over="ignore", invalid="ignore"):
+        delta = scale_power2(step, exponent)
+        result = x + delta
+    overflow = ~np.isfinite(delta) & np.isfinite(step)
+    if np.any(overflow):
+        result[overflow] = scale_power2(scale_power2(x[overflow], -exponent)
+                                        + step[overflow], exponent)
+    return result
+
+
+def initial_state(A, b, x0, dtype, tol, atol, callback):
     tol = float(tol)
     absolute = 0. if atol is None else float(atol)
     if not isfinite(tol) or tol < 0:
@@ -90,19 +132,32 @@ def initial_state(b, x0, dtype, tol, atol):
     wide = np.result_type(x.dtype, np.float64)
     scaled_b, b_exp = scaled_vector(b.astype(wide, copy=False))
     tol_fraction, tol_exp = frexp(tol)
-    relative = tol_fraction * norm(scaled_b)
-    relative_exp = tol_exp + b_exp
+    b_norm = norm(scaled_b)
+    tiny_rhs = b_norm == 0 or b_exp <= np.finfo(x.dtype).minexp
+    A, shift = lift_matrix(A, x.dtype, b_exp, tiny_rhs=tiny_rhs, x=x)
+    report = callback
+    if shift:
+        b = scale_power2(b.astype(x.dtype, copy=False), -shift)
+        with np.errstate(over="ignore"):
+            absolute = np.ldexp(absolute, -shift)
+        if callback is not None:
+            def report(value):
+                callback(np.ldexp(value, shift))
+    tolerance = Tolerance(absolute, tol_fraction * b_norm, tol_exp + b_exp - shift)
+    return A, b, x, tolerance, report
 
-    return x, Tolerance(absolute, relative, relative_exp)
 
-
-def iterate(A, M, b, x, tolerance, maxiter, restart, callback):
+def iterate(A, M, b, x, tolerance: Tolerance, maxiter, restart, callback):
     n, dtype = len(b), x.dtype
     matvec = native(A, n, dtype, inverse=False)
     wide = np.result_type(dtype, np.float64)
     verify = None
-    if dtype != wide and (isinstance(A, np.ndarray) or issparse(A)):
-        verify = native(A, n, wide, inverse=False)
+    if dtype != wide:
+        if matvec[0] == "callback":
+            apply = checked(A, n, wide, inverse=False)
+            verify = ("callback", lambda v: apply(v.astype(dtype)))
+        else:
+            verify = native(A, n, wide, inverse=False)
     return backend._core.iterate(
         matvec, native(M, n, dtype), verify, np.ascontiguousarray(b, dtype=dtype),
         x, maxiter, restart, *tolerance, callback,
@@ -113,5 +168,10 @@ def true_residual(A, b, x):
     wide = np.result_type(x.dtype, np.float64)
     v = x.astype(wide, copy=False) if isinstance(A, np.ndarray) or issparse(A) else x
     product = checked(A, len(b), wide, inverse=False)(v)
-    r = b.astype(wide, copy=False) - product
+    b = b.astype(wide, copy=False)
+    with np.errstate(over="ignore"):
+        r = b - product
+    if not np.isfinite(r).all():
+        scaled, exponent = scaled_vector(0.5 * b - 0.5 * product)
+        return scaled, exponent + 1
     return scaled_vector(r)

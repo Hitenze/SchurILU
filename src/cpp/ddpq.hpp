@@ -1,4 +1,3 @@
-// ddPQ ordering. Same steps as reordering/ddpq.py (PQ.m of Saad's ARMS code).
 #pragma once
 
 #include <algorithm>
@@ -10,8 +9,6 @@
 
 namespace schurilu {
 
-// mag holds |a_ij| of a CSR matrix with sorted rows and no stored zeros.
-// Returns old-to-new row and column positions and the size of the B block.
 inline std::tuple<std::vector<idx_t>, std::vector<idx_t>, idx_t>
 ddpq(idx_t n, const idx_t *Ap, const idx_t *Aj, const double *mag, double tol, bool scan_c = false) {
     std::vector<double> weight(n, 0.0);
@@ -43,7 +40,6 @@ ddpq(idx_t n, const idx_t *Ap, const idx_t *Aj, const double *mag, double tol, b
     }
     std::vector<idx_t> order(cand.size());
     std::iota(order.begin(), order.end(), idx_t(0));
-    // np.argsort(-score, kind="stable")
     std::stable_sort(order.begin(), order.end(),
                      [&](idx_t a, idx_t b) { return -score[a] < -score[b]; });
 

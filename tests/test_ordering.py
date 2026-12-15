@@ -1,5 +1,3 @@
-"""Tests for the fill-reducing orderings (RCM, AMD, nested dissection)."""
-
 import numpy as np
 import pytest
 import scipy.sparse as sp
@@ -30,7 +28,6 @@ def random_nonsym(n, density, seed):
 
 
 def cholesky_fill(A, perm):
-    """nnz(L) + nnz(U) of an LU of the SPD matrix |A| + |A|^T + n I without pivoting."""
     n = A.shape[0]
     S = abs(A) + abs(A).T + n * sp.eye(n)
     B = S.tocsr()[perm][:, perm].tocsc()
@@ -55,7 +52,6 @@ MATRICES = {
 }
 
 
-
 @pytest.mark.parametrize("name", list(MATRICES))
 @pytest.mark.parametrize("method", ["rcm", "amd", "nd"])
 def test_returns_permutation(name, method):
@@ -72,16 +68,14 @@ def test_index_dtypes_and_unsorted_input(method):
     A64.indptr = A64.indptr.astype(np.int64)
     A64.indices = A64.indices.astype(np.int64)
     assert np.array_equal(reorder(A64, method), p32)
-    # Unsorted columns and duplicate entries give the same pattern.
     coo = A.tocoo()
-    order = np.random.default_rng(0).permutation(coo.nnz)
-    dup = sp.coo_matrix(
-        (np.r_[coo.data[order], coo.data[:10]], (np.r_[coo.row[order], coo.row[:10]], np.r_[coo.col[order], coo.col[:10]])),
-        shape=A.shape,
-    )
-    B = sp.csr_matrix((dup.data, (dup.row, dup.col)), shape=A.shape)
-    B.has_sorted_indices = False
-    assert is_perm(reorder(B, method), A.shape[0])
+    order = np.lexsort((-coo.col, coo.row))
+    cols = np.repeat(coo.col[order], 2)
+    values = np.repeat(.5 * coo.data[order], 2)
+    B = sp.csr_matrix((values, cols, 2 * A.indptr), shape=A.shape)
+    assert not B.has_sorted_indices and not B.has_canonical_format
+    np.testing.assert_array_equal(reorder(B, method), p32)
+    assert not B.has_sorted_indices and B.nnz == 2 * A.nnz
 
 
 def test_dense_input_and_values_ignored():

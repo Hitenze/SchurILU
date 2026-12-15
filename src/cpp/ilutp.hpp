@@ -10,7 +10,7 @@ template <class T> struct PivotedLU {
     CsrBuilder<T> L, U;
     std::vector<T> D, pivots;
     std::vector<idx_t> perm;
-    idx_t swaps = 0, zeros = 0;
+    idx_t swaps = 0, zeros = 0, first_zero = -1;
 
     explicit PivotedLU(idx_t n, bool save_pivots = false)
         : L(n), U(n), D(n), pivots(save_pivots ? n : 0), perm(n) {
@@ -72,14 +72,22 @@ PivotedLU<T> ilutp(idx_t n, const I *p, const I *a, const T *v,
             w[j] = v[k];
             if (!arms_means) mean += absval(v[k]);
         }
+        double divisor = 1;
         if (arms_means) mean = arms_means[i];
-        else if (p[i + 1] > p[i]) mean /= double(p[i + 1] - p[i]);
+        if ((!arms_means || std::isinf(mean)) && p[i + 1] > p[i]) {
+            if (std::isinf(mean)) {
+                divisor = std::numeric_limits<R>::min();
+                mean = 0;
+                for (idx_t k = p[i]; k < p[i + 1]; ++k) mean += absval(v[k] * R(divisor));
+            }
+            mean /= double(p[i + 1] - p[i]);
+        }
 
         row.clear();
         while (!lower.empty()) {
             idx_t j = lower.top();
             lower.pop();
-            T mult = mul(w[j], f.D[j]);
+            T mult = scalar_mul(w[j], f.D[j]);
             R mag = absval(mult);
             if (mag <= R(tol_l)) continue;
             for (idx_t k = U.ptr[j]; k < U.ptr[j + 1]; ++k) {
@@ -94,10 +102,14 @@ PivotedLU<T> ilutp(idx_t n, const I *p, const I *a, const T *v,
         L.ptr[i + 1] = idx_t(L.idx.size());
 
         row.clear();
-        double threshold = arms_means && !permtol ? R(tol_u) * absval(w[i]) : tol_u * mean;
+        const R weight = divisor == 1 ? drop_weight<T>(R(mean), p[i + 1] - p[i])
+                                      : (is_complex<T>::value ? R(.5) : R(1));
+        const double threshold = arms_means && !permtol ? R(tol_u) * absval(w[i] * weight)
+                                                        : tol_u * (mean * weight) / divisor;
         for (idx_t j : upper) {
-            R mag = absval(w[j]);
-            if (mag > threshold) row.push_back({j, w[j], mag});
+            R mag = absval(w[j] * weight);
+            if (mag > threshold || (weight < 1 && threshold == 0 && mag == 0 && w[j] != T(0)))
+                row.push_back({j, w[j], mag});
         }
         idx_t keep = std::min(max_u, idx_t(row.size()));
         std::partial_sort(row.begin(), row.begin() + keep, row.end(), Entry::by_size);
@@ -106,7 +118,12 @@ PivotedLU<T> ilutp(idx_t n, const I *p, const I *a, const T *v,
         if (permtol > 0 && band > 0) {
             for (auto &e : row) {
                 if (e.col - i >= band) continue;
-                if (e.magnitude > absval(d) && e.magnitude * R(permtol) > absval(d)) {
+                R big = e.magnitude, small = absval(d * weight);
+                if (std::isinf(big)) {
+                    big = absval(e.value * R(.5));
+                    small = absval(d * R(.5));
+                }
+                if (big > small && big * R(permtol) > small) {
                     std::swap(e.value, d);
                     std::swap(f.perm[i], f.perm[e.col]);
                     pos[f.perm[i]] = i;
@@ -117,13 +134,13 @@ PivotedLU<T> ilutp(idx_t n, const I *p, const I *a, const T *v,
             }
         }
         if (d == T(0)) {
-            d = T(R((1e-4 + tol_u) * mean));
+            d = T(R((1e-4 + tol_u) * mean / divisor));
             if (d == T(0)) d = T(1);
+            if (f.zeros == 0) f.first_zero = i;
             ++f.zeros;
         }
         if (arms_means) f.pivots[i] = d;
-        f.D[i] = div(T(1), d);
-        // U uses original column numbers until the last pivot is known.
+        f.D[i] = reciprocal(d);
         for (const auto &e : row) U.push(f.perm[e.col], e.value);
         U.ptr[i + 1] = idx_t(U.idx.size());
     }

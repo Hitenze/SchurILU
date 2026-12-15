@@ -1,5 +1,3 @@
-"""Compare level-based and threshold-based fill on the same Poisson grid."""
-
 import matplotlib.pyplot as plt
 from scipy.sparse import eye
 

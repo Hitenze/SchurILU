@@ -1,5 +1,3 @@
-"""Zero-fill incomplete LU with optional partial elimination."""
-
 from __future__ import annotations
 
 from typing import Optional, Union
@@ -26,50 +24,7 @@ def ilu0(
     *,
     backend: Optional[str] = None,
 ) -> ILUResult:
-    """
-    Compute ILU(0) on the original sparsity pattern of A.
-
-    For ``nB < n``, factor the leading ``nB`` rows and columns and return
-    the approximate Schur complement of that block.
-
-    Parameters
-    ----------
-    A : sparse matrix or array_like
-        Square matrix to factor.
-    nB : int, optional
-        Size of the B block, an integer with 0 <= nB <= n.
-        Default is n (full factorization).
-    modified : bool, optional
-        If True, add dropped entries to the diagonal and raise zero or
-        tiny pivots to the numerical floor ``max(tiny, eps * max_j |a_ij|)``
-        to preserve row sums as closely as possible. Default is False.
-    dtype : numpy dtype, optional
-        Data type for computation. Default is A's dtype.
-
-    Returns
-    -------
-    result : ILUResult
-        Triangular factors and reciprocal pivots. For a partial factorization,
-        the result also includes the transformed couplings and Schur complement.
-
-    Notes
-    -----
-    By default, a zero or tiny pivot is replaced using
-    ``1e-4 * mean_j |a_ij|`` over the stored entries of the original row.
-    The replacement keeps the pivot's sign or complex phase and is
-    positive real for exact zeros. The result reports ``n_pivot_replaced``
-    and ``first_pivot_replaced`` (zero-based, -1 if none). A single warning
-    is issued if any pivots were replaced.
-
-    Examples
-    --------
-    >>> from schurilu import ilu0
-    >>> import scipy.sparse as sp
-    >>>     >>> A = sp.diags([-1.0, 2.0, -1.0], [-1, 0, 1], shape=(100, 100))
-    >>> result = ilu0(A)
-    >>> b = np.ones(100)
-    >>> x = result.solve(b)
-    """
+    """Compute a full or partial ILU(0) factorization."""
     A, dtype = _factor_input(A, dtype)
     n = A.shape[0]
     nB = check_nB(nB, n)
@@ -80,5 +35,5 @@ def ilu0(
         result = _result_from_arrays(arrays, n, nB, dtype)
     else:
         result = fixed_pattern(A, nB, modified)
-    _warn_replaced_pivots(result.n_pivot_replaced, result.first_pivot_replaced, "ilu0", modified)
+    _warn_replaced_pivots(result.n_pivot_replaced, result.first_pivot_replaced, "ilu0")
     return result

@@ -1,5 +1,3 @@
-"""ARMS reduction, ddPQ ordering and last-level solver selection."""
-
 import warnings
 
 import numpy as np
@@ -72,18 +70,12 @@ class TestExact:
         assert np.linalg.norm(b - A @ M.solve(b)) <= 1e-10 * np.linalg.norm(b)
 
     def test_hand_example(self):
-        # Worked by hand. Row ratios max|a|/sum|a|: 4/7, 3/4, 5/7, 6/9 with
-        # columns 0, 2, 1, 3; keys ratio/nnz order the rows 1, 2, 3, 0, and
-        # the greedy pass accepts all four, so nB = n and the level is
-        # abandoned. With tol_dd = 0.8 row 0 (4/7 < 0.8 * 3/4) is left out.
         A = sparse.csr_matrix(np.array([[4.0, -1, 0, 2], [1, 0, 3, 0], [0, 5, 1, -1], [2, 0, -1, 6]]))
         p, q, nB = ddpq_ordering(A, 0.7, "matlab")
         assert nB == 4
         np.testing.assert_array_equal(p, [3, 0, 1, 2])
         np.testing.assert_array_equal(q, [3, 1, 0, 2])
         assert arms(A, bsize=0, pq_scan="matlab", **EXACT).nlev == 0
-        # the "c" scan visits row 1 as columns 2, 0 and row 3 as 3, 2, 0;
-        # the decisions are the same here
         for scan in ("matlab", "c"):
             p2, q2, nB2 = ddpq_ordering(A, 0.7, scan)
             assert nB2 == 4
@@ -103,7 +95,6 @@ class TestOrdering:
             p, q, nB = ddpq_ordering(A, tol)
             assert sorted(p) == list(range(300)) and sorted(q) == list(range(300))
             assert 0 <= nB <= 300
-            # every selected pivot is the largest entry of its row
             Ap = abs(A).tocsr()
             rows = np.argsort(p)[:nB]
             cols = np.argsort(q)[:nB]
@@ -153,14 +144,12 @@ class TestOrdering:
 
 class TestFixes:
     def test_zero_pivot_in_unpivoted_last_level_is_finite(self):
-        # ITSOL ilutD divides by zero here (pivot replaced by a multiple of |0|)
         A = sparse.csr_matrix(np.array([[0.0, 2.0], [1.0, 1.0]]))
         M = arms(A, nlev=0, last_ordering=False, last_pivot=False, **EXACT)
         x = M.solve(np.ones(2))
         assert np.all(np.isfinite(x))
 
     def test_ilutp_keeps_largest_entries(self):
-        # row with exactly lfil off-diagonals: the smallest must be dropped
         A = sparse.csr_matrix(
             np.array([[10.0, 1.0, 3.0, 2.0], [0, 10.0, 0, 0], [0, 0, 10.0, 0], [0, 0, 0, 10.0]])
         )
@@ -169,8 +158,12 @@ class TestFixes:
         assert set(np.flatnonzero(U[0])) == {2, 3}
 
     def test_abandoned_level_keeps_unscaled_matrix(self):
-        # tol_dd = 1 and a matrix where only one row qualifies: the level with
-        # nC == 0 or nB == 0 is abandoned; the result must stay exact
+        A = sparse.diags([2., 8., 32.], format="csr")
+        M = arms(A, tol_dd=0., bsize=0, **EXACT)
+        assert M.nlev == 0
+        np.testing.assert_array_equal(M.solve(A.diagonal()), np.ones(3))
+
+    def test_exact_at_ordering_thresholds(self):
         A = _rand(60, 0.1, 9, 0.2)
         for tol in (0.0, 1.0):
             M = arms(A, tol_dd=tol, bsize=0, **EXACT)
@@ -332,14 +325,12 @@ BACKENDS = ["python"] + (["cpp"] if backend.compiled_available() else [])
 
 
 def _weak(n=80, seed=0):
-    # Weak diagonal: ddPQ finds small B blocks and the last Schur complement needs pivoting.
     rng = np.random.default_rng(seed)
     A = sparse.random(n, n, density=0.06, random_state=rng) + sparse.diags(rng.uniform(0.2, 1.0, n))
     return A.tocsr()
 
 
 def _cd(m=12):
-    # Convection-diffusion: nonsymmetric, several levels.
     T = sparse.diags([-1.3, 2.0, -0.7], [-1, 0, 1], shape=(m, m))
     I = sparse.identity(m)
     return (sparse.kron(I, T) + sparse.kron(T, I)).tocsr()
@@ -497,7 +488,6 @@ def test_armsc_bad_parameters(options):
 
 
 def test_armsc_complex_export_and_multiple_rhs():
-    # Nontrivial row pivots and complex off-diagonal entries.
     A = np.array([[1, 2j, 3], [0, 1, 1 + 1j], [5j, 2, 3]])
     X = np.array([[1, -1j], [3, 2j], [2 + 4j, 7]])
     M = arms(A, variant="armsc", nlev=0, droptol_last=0.0)
@@ -512,8 +502,6 @@ def test_armsc_complex_export_and_multiple_rhs():
 def test_complex_superlu_native_exit_is_catchable(monkeypatch, tmp_path):
     from schurilu.preconditioners import _arms_superlu
 
-    # Simulate the native exit in a real subprocess, independent of the
-    # installed SciPy version or ordering and without risking the test runner.
     worker = tmp_path / "exit_worker.py"
     worker.write_text(
         "import os\nos.write(2, b'z_div.c: division by zero')\nos._exit(255)\n",
@@ -622,3 +610,22 @@ def test_arms_strided_rhs(options, width):
     for j in range(width):
         np.testing.assert_allclose(X[:, j], M.solve(B[:, j]))
     np.testing.assert_array_equal(B, original)
+
+
+def test_large_row_scaling():
+    A = np.array([[1.5, 1.2], [0., 1.5]]) * 1e308
+    for options in ({}, {"scale": False, "last_ordering": False}):
+        with np.errstate(over="raise", invalid="raise"):
+            M = arms(A, nlev=0, droptol=0, lfil=2, **options)
+        np.testing.assert_allclose(M.solve(A[:, 1]), [0., 1.], rtol=1e-15, atol=1e-15)
+
+
+def test_schur_threshold_range():
+    A = 2.**600 * np.array([[8., 3., 0.], [3., 6., 0.], [0., 0., 1.]])
+    M = arms(A, bsize=0, scale=False, droptol=[0, 0, 0, 0, .01, 0, 0])
+    np.testing.assert_allclose(M.solve(A[:, 1]), [0., 1., 0.], atol=1e-15)
+
+
+def test_reject_complex_to_real():
+    with pytest.raises(ValueError, match="complex"):
+        arms([[1 + 1j]], dtype=float)

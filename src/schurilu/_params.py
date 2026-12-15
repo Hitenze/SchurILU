@@ -1,9 +1,3 @@
-"""Parameter checks shared by orderings, factorizations and Krylov solvers.
-
-Fill levels, row limits, drop tolerances and block sizes follow the
-conventions of parGeMSLR's IluClass.
-"""
-
 from __future__ import annotations
 
 import math
@@ -19,7 +13,6 @@ def _is_bool(value: Any) -> bool:
 
 
 def check_int(value: Any, name: str, minimum: int = 0) -> int:
-    """Return ``value`` as an int, refusing bools, floats and values < minimum."""
     if _is_bool(value):
         raise TypeError(f"{name} must be an integer, got {value!r}")
     try:
@@ -32,7 +25,6 @@ def check_int(value: Any, name: str, minimum: int = 0) -> int:
 
 
 def check_real(value: Any, name: str, minimum: float = 0.0) -> float:
-    """Return ``value`` as a finite float >= minimum."""
     if _is_bool(value) or not isinstance(value, (numbers.Real, np.floating, np.integer)):
         raise TypeError(f"{name} must be a real number, got {value!r}")
     result = float(value)
@@ -44,7 +36,6 @@ def check_real(value: Any, name: str, minimum: float = 0.0) -> float:
 
 
 def check_nB(nB: Any, n: int) -> int:
-    """Size of the B block: an integer with 0 <= nB <= n (None means n)."""
     if nB is None:
         return n
     value = check_int(nB, "nB", minimum=-(2**62))
@@ -54,12 +45,6 @@ def check_nB(nB: Any, n: int) -> int:
 
 
 def split_three(value: Any, name: str) -> Tuple[Any, Any, Any]:
-    """
-    Expand a per-part parameter into its (B, E/F, S) values.
-
-    A scalar applies to all three parts. A sequence gives
-    ``[b]``, ``[b, ef]`` (S takes the B value) or ``[b, ef, s]``.
-    """
     if isinstance(value, np.ndarray):
         if value.ndim > 1:
             raise ValueError(f"{name} must be a scalar or a sequence of length 1 to 3")
@@ -78,26 +63,22 @@ def split_three(value: Any, name: str) -> Tuple[Any, Any, Any]:
 
 
 def check_levels(lfil: Any) -> Tuple[int, int, int]:
-    """Levels of fill for ILU(k): non-negative integers for B, E/F and S."""
     b, ef, s = split_three(lfil, "lfil")
     return (check_int(b, "lfil (B part)"), check_int(ef, "lfil (E/F part)"),
             check_int(s, "lfil (S part)"))
 
 
 def check_fill_limits(lfil: Any) -> Tuple[int, int, int]:
-    """Per-row fill limits for ILUT: non-negative integers for B, E/F and S."""
     return check_levels(lfil)
 
 
 def check_droptols(droptol: Any) -> Tuple[float, float, float]:
-    """Drop tolerances for ILUT: finite non-negative reals for B, E/F and S."""
     b, ef, s = split_three(droptol, "droptol")
     return (check_real(b, "droptol (B part)"), check_real(ef, "droptol (E/F part)"),
             check_real(s, "droptol (S part)"))
 
 
 def check_finite_matrix(A: Any, name: str = "A") -> None:
-    """Refuse a matrix with NaN or Inf entries (sparse or dense input)."""
     data = A.data if hasattr(A, "data") and hasattr(A, "nnz") else np.asarray(A)
     if data.dtype.kind in "fc" and data.size and not np.all(np.isfinite(data)):
         raise ValueError(f"{name} contains NaN or Inf entries")

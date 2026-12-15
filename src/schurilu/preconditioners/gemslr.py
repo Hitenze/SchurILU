@@ -1,5 +1,3 @@
-"""Multilevel ILU with low-rank corrections to the Schur complement (GeMSLR)."""
-
 from __future__ import annotations
 
 import warnings
@@ -29,7 +27,6 @@ from schurilu.utils._helpers import ensure_csr
 
 
 def _check_partition(p, lev_ptr, n):
-    """Validate a user-supplied permutation and level pointer."""
     p = permutation(p, n)
     lev_ptr = np.asarray(lev_ptr)
     if lev_ptr.ndim != 1 or lev_ptr.shape[0] < 2:
@@ -45,7 +42,6 @@ def _check_partition(p, lev_ptr, n):
 
 
 class _SchurError:
-    """Matrix-free action of I - (C - E B^{-1} F) M_C."""
 
     def __init__(self, parent, index):
         self.parent = parent
@@ -64,83 +60,7 @@ class _SchurError:
 
 
 class GeMSLR:
-    """
-    GeMSLR - General Multilevel Schur Low-Rank Preconditioner.
-
-    Combines multilevel domain decomposition, ILU factorization,
-    and low-rank correction for the Schur complement.
-
-    Parameters
-    ----------
-    A : sparse matrix
-        Input matrix.
-    p : ndarray, optional
-        User-provided permutation. If None, the ordering is computed with
-        the partitioner chosen by ``partition``.
-    lev_ptr : ndarray, optional
-        Level pointers (required if p is provided).
-    nlev : int, optional
-        Number of levels (used if p is None). Default is 2.
-    k : int, optional
-        Number of partitions per level (used if p is None). Default is 4.
-        Both partitioners accept any integer >= 2.
-    minsep : int, optional
-        Minimum separator size (used if p is None). Default is 16.
-    ilu_type : str, optional
-        ILU type: 'ilut' or 'iluk'. Default is 'ilut'.
-    droptol : float, optional
-        Drop tolerance for ILU. Default is 1e-2.
-    lfil : int, optional
-        Fill limit for ILU. Default is 100.
-    level_k : int, optional
-        Level of fill for ILUK. Default is 1.
-    rank_k : int, optional
-        Target rank for low-rank correction. Default is 5.
-    theta : float, optional
-        Shift on the unrepresented subspace, scaled by 1 / (1 - theta).
-        Must differ from 1. Default is 0.0.
-    arnoldi_tol : float, optional
-        Tolerance for Arnoldi eigenvalue computation. Default is 1e-12.
-    arnoldi_maxiter : int, optional
-        Maximum Arnoldi matrix-vector products per level. Default is 600.
-    arnoldi_maxits : int, optional
-        Maximum thick-restart Arnoldi cycles per level, like parGeMSLR's
-        ``lr_maxits`` (default 3 there and here).
-    arnoldi_rand_init : bool, optional
-        Start Arnoldi from a random vector (seeded, see ``arnoldi_seed``)
-        or, when False, from the vector of ones, like parGeMSLR's
-        ``lr_rand_init``. Default True.
-    arnoldi_seed : int, optional
-        Seed of the random start vector, re-applied for every level as in
-        parGeMSLR. Default 0.
-    partition : {'auto', 'kway', 'spectral'}, optional
-        Partitioner used when ``p`` is None. 'kway' is the METIS-style
-        multilevel k-way partitioner (:func:`multilevel_partition_kway`,
-        compiled extension), 'spectral' the spectral partitioner
-        (:func:`multilevel_partition`). 'auto' (default) uses 'kway' when the
-        compiled extension is available and 'spectral' otherwise. An explicit
-        'kway' request requires the extension.
-
-    Raises
-    ------
-    ValueError
-        If A is not square, a parameter is out of range, or a user-supplied
-        p / lev_ptr is not a permutation / valid level partition.
-
-    Attributes
-    ----------
-    n : int
-        Matrix dimension.
-    nlev : int
-        Number of levels.
-    p : ndarray
-        Permutation array.
-    lev_ptr : ndarray
-        Level pointers.
-    partition : str
-        Actual ordering method, 'kway', 'spectral' or 'custom' when the
-        caller supplied the permutation and level pointers.
-    """
+    """Multilevel ILU with low-rank Schur complement corrections."""
 
     def __init__(
         self,
@@ -180,7 +100,6 @@ class GeMSLR:
         if ilu_key not in ("ilut", "iluk"):
             raise ValueError(f"ilu_type must be 'ilut' or 'iluk', got {ilu_type!r}")
         self.ilu_type = ilu_key
-        # Validate before constructing a potentially expensive partition.
         check_droptols(droptol)
         check_fill_limits(lfil)
         check_levels(level_k)
@@ -232,6 +151,8 @@ class GeMSLR:
         blocks = _blocks(self.A_orig, self.p, self.p, self.lev_ptr, self.backend)
         self.A = next(blocks)
         self._setup(blocks)
+        if any(level["Z"].shape[1] for level in self.levels[:-1]):
+            self.dtype = np.result_type(self.dtype, np.float64)
 
     def _factor_block(self, block):
         if self.ilu_type == "iluk":
@@ -239,7 +160,6 @@ class GeMSLR:
         return ilut(block, droptol=self.droptol, lfil=self.lfil, backend=self.backend)
 
     def _setup(self, blocks) -> None:
-        """Build the multilevel ILU and low-rank corrections."""
         n = self.n
         nlev = self.nlev
         lev_ptr = self.lev_ptr
@@ -274,12 +194,10 @@ class GeMSLR:
         level_last["ilu_C"] = self._factor_block(C_last)
         self.levels.append(level_last)
 
-        # The correction on each level uses the solver from the next level.
         for levi in range(nlev - 2, -1, -1):
             self._build_low_rank(levi)
 
     def _build_low_rank(self, levi: int) -> None:
-        """Build low-rank correction for level levi."""
         level = self.levels[levi]
         nC = level["nC"]
 
@@ -293,8 +211,6 @@ class GeMSLR:
         schur_error = _SchurError(self, levi)
         work_dtype = np.result_type(self.dtype, np.float64)
         if rank_k == nC and self.arnoldi_maxiter >= nC:
-            # A single Arnoldi start can stop on a proper invariant subspace.
-            # A full correction uses all nC coordinate directions instead.
             m = nC
             V = np.eye(nC, dtype=work_dtype)
             if self.backend == "cpp":
@@ -303,7 +219,7 @@ class GeMSLR:
             else:
                 H = np.column_stack([schur_error(v) for v in V])
             if not np.isfinite(H).all():
-                warnings.warn("Nonfinite Schur correction; using zero correction.",
+                warnings.warn("GeMSLR: skipping non-finite Schur correction",
                               RuntimeWarning, stacklevel=2)
                 m = 0
         else:
@@ -330,16 +246,15 @@ class GeMSLR:
             G = np.linalg.inv(np.eye(m) - H)
         except np.linalg.LinAlgError:
             warnings.warn(
-                "Low-rank correction matrix (I - H) is singular; "
-                "falling back to zero correction.",
+                "GeMSLR: singular I - H, skipping correction",
                 RuntimeWarning,
                 stacklevel=2,
             )
             V = V[:, :0]
             G = H[:0, :0]
 
-        level["Z"] = V  # Ritz vectors
-        level["G"] = G  # Low-rank coefficient matrix
+        level["Z"] = V
+        level["G"] = G
 
     def _native_level(self, index, dtype, error=False):
         level = self.levels[index]
@@ -360,7 +275,6 @@ class GeMSLR:
         return ("permute", self.p, self.p, self._native_level(0, dtype))
 
     def _solve_level(self, x: npt.NDArray[Any], levi: int) -> npt.NDArray[Any]:
-        """Eliminate the interior, correct the interface solve, then back-substitute."""
         if levi >= self.nlev:
             return x
 
@@ -379,7 +293,6 @@ class GeMSLR:
 
         Z = level["Z"]
         if Z.shape[1]:
-            # Apply G on span(Z) and the scalar shift on its orthogonal complement.
             ZH = Z.conj().T
             coefficients = ZH @ zC
             corrected = Z @ (level["G"] @ coefficients)
@@ -397,35 +310,18 @@ class GeMSLR:
         return np.concatenate([yB, yC])
 
     def solve(self, b: npt.ArrayLike) -> npt.NDArray[Any]:
-        """
-        Apply preconditioner: y = M^{-1} * b.
-
-        Parameters
-        ----------
-        b : ndarray
-            Input vector.
-
-        Returns
-        -------
-        y : ndarray
-            Preconditioned vector.
-        """
-        b = vector(b, self.n)
-        dtype = np.result_type(self.dtype, b.dtype)
-        if any(level["Z"].shape[1] for level in self.levels[:-1]):
-            dtype = np.result_type(dtype, np.float64)
-        b = np.ascontiguousarray(b, dtype=dtype)
+        rhs = vector(b, self.n)
+        dtype = np.result_type(self.dtype, rhs.dtype)
+        b = np.ascontiguousarray(rhs, dtype=dtype)
         if self.backend == "cpp" and dtype in _backend._SUPPORTED:
             return _backend._core.apply(self._native(dtype), b)
         y_perm = self._solve_level(b[self.p], 0)
         return y_perm[self.p_inv]
 
     def __call__(self, b: npt.ArrayLike) -> npt.NDArray[Any]:
-        """Make preconditioner callable for FGMRES compatibility."""
         return self.solve(b)
 
     def to_linear_operator(self) -> LinearOperator:
-        """Convert to scipy LinearOperator."""
         return LinearOperator(
             shape=(self.n, self.n),
             matvec=self.solve,
@@ -434,7 +330,6 @@ class GeMSLR:
 
     @property
     def nnz_ilu(self) -> int:
-        """Total nonzeros in ILU factors."""
         total = 0
         for levi in range(self.nlev - 1):
             level = self.levels[levi]
@@ -444,7 +339,6 @@ class GeMSLR:
 
     @property
     def nnz_lowrank(self) -> int:
-        """Total nonzeros in low-rank corrections."""
         total = 0
         for levi in range(self.nlev - 1):
             level = self.levels[levi]
@@ -454,11 +348,9 @@ class GeMSLR:
 
     @property
     def nnz(self) -> int:
-        """Strict triangular entries and dense correction storage."""
         return self.nnz_ilu + self.nnz_lowrank
 
     def fill_factor(self) -> float:
-        """Count pivots, couplings and low-rank storage relative to nnz(A)."""
         from ._storage import factor_nnz
 
         count = factor_nnz(self)

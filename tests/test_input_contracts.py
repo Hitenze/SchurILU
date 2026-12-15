@@ -1,5 +1,3 @@
-"""Argument validation, right-hand side shapes and Krylov solver status codes."""
-
 import numpy as np
 import pytest
 import scipy.sparse as sp
@@ -99,13 +97,13 @@ def test_gemslr_bad_scalars_rejected(kwargs):
 
 
 @pytest.mark.parametrize("p, lev_ptr", [
-    ([0, 1, 1, 3], [0, 2, 4]),          # not a permutation
-    ([0, 1, 2], [0, 2, 4]),             # wrong length
-    ([0, 1, 2, 3], [0, 3, 2, 4]),       # decreasing
-    ([0, 1, 2, 3], [1, 2, 4]),          # does not start at 0
-    ([0, 1, 2, 3], [0, 2, 3]),          # does not end at n
-    ([0, 1, 2, 3], [0, 4]),             # valid single level
-    ([0.0, 1.0, 2.0, 3.0], [0, 2, 4]),  # not integer
+    ([0, 1, 1, 3], [0, 2, 4]),
+    ([0, 1, 2], [0, 2, 4]),
+    ([0, 1, 2, 3], [0, 3, 2, 4]),
+    ([0, 1, 2, 3], [1, 2, 4]),
+    ([0, 1, 2, 3], [0, 2, 3]),
+    ([0, 1, 2, 3], [0, 4]),
+    ([0.0, 1.0, 2.0, 3.0], [0, 2, 4]),
 ])
 def test_gemslr_partition_checked(p, lev_ptr):
     A = fd3d(4, 1, 1)
@@ -125,7 +123,7 @@ def test_fgmres_complex_operator_in_real_solver_raises():
 
 
 def test_pcg_breakdown_has_negative_info():
-    A = sp.diags([1.0, -1.0, 2.0, -3.0]).tocsr()   # indefinite
+    A = sp.diags([1.0, -1.0, 2.0, -3.0]).tocsr()
     x, info = pcg(A, np.array([1.0, 1.0, 0.0, 0.0]), tol=1e-12, maxiter=50)
     assert info < 0
 
@@ -174,7 +172,6 @@ def test_superlu_structurally_singular():
 def test_structural_rank_before_superlu(monkeypatch, dtype, droptol):
     import importlib
     module = importlib.import_module("schurilu.preconditioners.superlu")
-    # No empty rows or columns, yet the first two rows share a single column.
     matrix = sp.csc_matrix([[1, 0, 0], [2, 0, 0], [0, 1, 1]], dtype=dtype)
     for name in ("spilu", "splu"):
         monkeypatch.setattr(module, name, lambda *a, **k: pytest.fail("native call"))

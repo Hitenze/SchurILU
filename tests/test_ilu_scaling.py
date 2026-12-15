@@ -1,0 +1,154 @@
+import numpy as np
+import pytest
+
+from schurilu import backend, ilu0, iluc, iluk, ilut, ilutp
+
+
+BACKENDS = ["python"] + (["cpp"] if backend.compiled_available() else [])
+
+
+@pytest.mark.parametrize("name", BACKENDS)
+@pytest.mark.parametrize("factor, options", [(ilut, {}), (ilutp, {}), (ilut, {"row_scale": "l2"})])
+@pytest.mark.parametrize("tol", [0., .5])
+def test_large_row_keeps_upper_entry(name, factor, options, tol):
+    A = 1.5e308 * np.array([[1., .9], [0., 1.]])
+    with np.errstate(over="raise", invalid="raise"):
+        M = factor(A, droptol=tol, lfil=2, backend=name, **options)
+    assert M.U[0, 1] == A[0, 1]
+    np.testing.assert_allclose(M.solve(A[:, 1]), [0., 1.], atol=1e-15)
+
+
+@pytest.mark.parametrize("name", BACKENDS)
+@pytest.mark.parametrize("factor", [ilu0, iluk, ilut, ilutp, iluc])
+@pytest.mark.parametrize("dtype, scale", [(np.complex64, 2e38), (np.complex128, 1e308)])
+def test_large_complex_pivot(name, factor, dtype, scale):
+    b = np.array([complex(scale, -scale)], dtype=dtype)
+    with np.errstate(over="raise", invalid="raise"):
+        M = factor(b[:, None], backend=name)
+        x = M.solve(b)
+    np.testing.assert_allclose(x, [1.], rtol=4 * np.finfo(dtype).eps)
+
+
+@pytest.mark.parametrize("name", BACKENDS)
+@pytest.mark.parametrize("factor", [ilu0, iluk, ilut])
+def test_complex_row_with_unrepresentable_modulus(name, factor):
+    A = 1.4e308 * np.array([[1., 1. + 1j], [0., 1.]])
+    with np.errstate(over="raise", invalid="raise"):
+        M = factor(A, backend=name)
+        x = M.solve(A[:, 1])
+    assert M.n_pivot_replaced == 0
+    np.testing.assert_allclose(x, [0., 1.], atol=1e-15)
+
+
+@pytest.mark.parametrize("name", BACKENDS)
+@pytest.mark.parametrize("tol", [0., .4])
+def test_ilutp_unrepresentable_row_mean(name, tol):
+    A = 1.4e308 * np.array([[1. + 1j, 1. + 1j], [0., 1.]])
+    with np.errstate(over="raise", invalid="raise"):
+        M = ilutp(A, droptol=tol, backend=name)
+        x = M.solve(A[:, 1])
+    np.testing.assert_allclose(x, [0., 1.], atol=1e-15)
+
+
+@pytest.mark.parametrize("name", BACKENDS)
+@pytest.mark.parametrize("nB", [1, 2])
+@pytest.mark.parametrize("scale", [2.**10, 2.**-10])
+@pytest.mark.parametrize("row_scale", ["mean", "l2"])
+def test_lower_threshold_in_original_units(name, nB, scale, row_scale):
+    A = scale * np.array([[4., 1.], [1., 4.]])
+    options = dict(nB=nB, droptol=.1, row_scale=row_scale, backend=name)
+    M = ilut(A, drop_lower="coefficient", **options)
+    assert M.L[1, 0] == .25
+    A[1, 0] = scale * .1
+    M = ilut(A, drop_lower="coefficient", **options)
+    assert M.L[1, 0] == 0
+
+
+@pytest.mark.parametrize("name", BACKENDS)
+def test_lower_fill_ranks_surviving_multipliers(name):
+    A = np.array([[10., 0., 0.], [0., 1., 0.], [3., 2., 1.]])
+    M = ilut(A, droptol=.2, lfil=1, drop_lower="coefficient", backend=name)
+    np.testing.assert_array_equal(M.L.toarray()[2], [0., 2., 0.])
+
+
+def test_invalid_lower_threshold():
+    with pytest.raises(ValueError, match="drop_lower"):
+        ilut(np.eye(1), drop_lower="bad")
+
+
+@pytest.mark.parametrize("name", BACKENDS)
+@pytest.mark.parametrize("factor, tol, kept", [(ilutp, .95, True), (ilut, 1.05, False)])
+@pytest.mark.parametrize("dtype, scale", [(np.complex64, 2.8e38), (np.complex128, 1.4e308)])
+def test_threshold_above_largest_real(name, factor, tol, kept, dtype, scale):
+    A = scale * np.array([[1. + 1j, 1. + 1j], [0., 1.]], dtype=dtype)
+    with np.errstate(over="raise", invalid="raise"):
+        M = factor(A, droptol=tol, backend=name)
+    assert M.U[0, 1] == (A[0, 1] if kept else 0.)
+
+
+@pytest.mark.parametrize("name", BACKENDS)
+@pytest.mark.parametrize("factor, options", [(ilut, {}), (ilutp, {"permtol": 0})])
+def test_rank_unrepresentable_moduli(name, factor, options):
+    A = 1e308 * np.array([[.9, 1.3 + 1.3j, 1.6 + 1.6j], [0., 1., 0.], [0., 0., 1.]])
+    M = factor(A, droptol=0., lfil=1, backend=name, **options)
+    assert M.U[0, 1] == 0.
+    assert M.U[0, 2] == A[0, 2]
+
+
+@pytest.mark.parametrize("name", BACKENDS)
+def test_ilutp_keeps_smallest_nonzero_with_zero_threshold(name):
+    A = np.array([[1e308 + 1e308j, np.nextafter(0., 1.)], [0., 1.]])
+    M = ilutp(A, droptol=0., backend=name)
+    assert M.U[0, 1] == A[0, 1]
+
+
+@pytest.mark.parametrize("name", BACKENDS)
+@pytest.mark.parametrize("dtype", [np.float64, np.complex128])
+@pytest.mark.parametrize("exponent", [-600, 600])
+def test_iluc_diagonal_update(name, dtype, exponent):
+    A = np.array([[2., 1.], [1., 2.]], dtype=dtype) * 2.**exponent
+    z = np.ones(2, dtype=dtype)
+    with np.errstate(over="raise", invalid="raise"):
+        M = iluc(A, droptol=0, lfil=2, backend=name)
+    assert M.n_pivot_replaced == 0
+    np.testing.assert_allclose(M.solve(A @ z), z, rtol=1e-15)
+
+
+@pytest.mark.parametrize("name", BACKENDS)
+@pytest.mark.parametrize("drop", [1, "matlab"])
+@pytest.mark.parametrize("tol", [0., .01])
+def test_iluc_scaled_threshold(name, drop, tol):
+    A = np.array([[1.5, 1.2], [0., 1.5]]) * 1e308
+    with np.errstate(over="raise", invalid="raise"):
+        M = iluc(A, droptol=tol, lfil=2, drop=drop, backend=name)
+    assert M.U[0, 1] == A[0, 1]
+    np.testing.assert_allclose(M.solve(A[:, 1]), [0., 1.], atol=1e-15)
+
+
+@pytest.mark.parametrize("name", BACKENDS)
+def test_ilutp_near_complex_drop_threshold(name):
+    z = 2.75e38 + 2.75e38j
+    A = np.array([[z, 1.9543154e36], [0., z]], np.complex64)
+    assert abs(complex(A[0, 1])) > .01 * sum(map(abs, map(complex, A[0]))) / 2
+    M = ilutp(A, droptol=.01, lfil=2, backend=name)
+    assert M.U.dtype == np.complex64
+    assert M.U[0, 1] == A[0, 1]
+    np.testing.assert_allclose(M.solve(A[:, 1]), [0., 1.], rtol=2e-7, atol=2e-7)
+
+
+@pytest.mark.parametrize("name", BACKENDS)
+@pytest.mark.parametrize("dtype", [np.float32, np.float64, np.complex64, np.complex128])
+def test_upper_diagonal_at_dtype_limit(name, dtype):
+    A = np.array([[np.finfo(dtype).max]], dtype=dtype)
+    with np.errstate(over="raise", invalid="raise"):
+        M = ilu0(A, backend=name)
+        L, U = M.to_complete()
+    assert U.dtype == dtype
+    np.testing.assert_array_equal((L @ U).toarray(), A)
+
+
+@pytest.mark.parametrize("name", BACKENDS)
+def test_ilutp_pivot_diagnostics(name):
+    result = ilutp(np.diag([2., 0., 0.]), backend=name)
+    assert result.n_pivot_replaced == result.nzero_pivots == 2
+    assert result.first_pivot_replaced == 1

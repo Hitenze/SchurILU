@@ -1,5 +1,3 @@
-"""Edge cases for factorization, pivot replacement and Arnoldi breakdown."""
-
 import base64
 import warnings
 
@@ -69,10 +67,8 @@ METHODS = {
     "gemslr": lambda A: S.GeMSLR(A),
     "superlu": lambda A: S.superlu(A),
 }
-# Well-posed inputs: every method must factor them and give a finite result.
 WELL_POSED = ["0x0", "1x1", "dense_row", "complex", "nonsym", "int", "float32",
               "dense_ndarray", "coo", "csc", "csr_array", "unsorted_dup"]
-# Expected errors for singular inputs.
 REFUSALS = {
     ("arms", "1x1_zero"): ValueError, ("arms", "1x1_empty"): ValueError,
     ("arms", "zero_row"): ValueError,
@@ -138,10 +134,6 @@ def test_no_pivot_warning_on_regular_matrix(method):
         METHODS[method](_lap(20))
 
 
-# A 15x15 Hessenberg matrix captured from GeMSLR on a 2000x2000 lower
-# triangular test matrix. scipy.linalg.schur(sort=...) refuses it with
-# "Leading eigenvalues do not satisfy sort condition" because several
-# eigenvalues share the boundary modulus up to rounding.
 _H_SORT_FAIL = (
     "pjSU+Cf+Uj8M00b4bN8EvxRYVmBJ9e0+fgXiUeqp7T7L2wO7LrQIv2JDA3FmyAo/dO9gQsJ3"
     "8z5oWny++OX7vnzRy3NW1N6+4CA9KLX3CL/O2/p42ozqPhEncPC6UQG/JvQ3gIBe4j7kOH+G"
@@ -185,12 +177,13 @@ def _h_sort_fail():
     return H.reshape(15, 15).copy()
 
 
-def _check_dominant_subspace(H, T, Q, target, rtol=1e-8):
+def _check_dominant_subspace(H, T, Q, target, rtol=1e-8, radii=None):
     keep = T.shape[0]
     assert keep >= target
     np.testing.assert_allclose(Q.conj().T @ Q, np.eye(keep), atol=1e-10)
     np.testing.assert_allclose(H @ Q, Q @ T, atol=1e-8 * np.linalg.norm(H))
-    radii = np.sort(abs(np.linalg.eigvals(H)))[::-1]
+    if radii is None:
+        radii = np.sort(abs(np.linalg.eigvals(H)))[::-1]
     got = np.sort(abs(np.linalg.eigvals(T)))[::-1]
     np.testing.assert_allclose(got[:target], radii[:target], rtol=rtol)
 
@@ -198,9 +191,9 @@ def _check_dominant_subspace(H, T, Q, target, rtol=1e-8):
 def test_dominant_schur_survives_scipy_sort_failure():
     H = _h_sort_fail()
     T, Q = G._dominant_schur(H, 5)
-    # The eigenvalues here are clustered and ill-conditioned, so only check
-    # them to the accuracy the matrix allows.
-    _check_dominant_subspace(H, T, Q, 5, rtol=1e-2)
+    radii = [4.002019321219209e-8, 4.002019321219209e-8, 3.676483895094992e-8,
+             3.442414535238706e-8, 3.442414535238706e-8]
+    _check_dominant_subspace(H, T, Q, 5, rtol=1e-2, radii=radii)
 
 
 @pytest.mark.parametrize("complex_form", [False, True])
@@ -235,12 +228,12 @@ def test_dominant_schur_pair_before_larger_mode(dtype, legacy, monkeypatch):
     H = np.array([[0., -.5, 0.], [.5, 0., 0.], [0., 0., .9]], dtype=dtype)
     T, Q = G._dominant_schur(H, 2)
     assert T.shape == (3, 3)
+    np.testing.assert_allclose(Q.T @ Q, np.eye(3), rtol=0, atol=8 * np.finfo(dtype).eps)
     np.testing.assert_allclose(H @ Q, Q @ T)
     np.testing.assert_allclose(np.sort(abs(np.linalg.eigvals(T))), [.5, .5, .9])
 
 
 def test_arnoldi_handles_huge_but_finite_operator():
-    # Entries near 1e300 overflow a plain 2-norm; the basis must stay finite.
     n = 30
     D = np.linspace(1.0, 2.0, n) * 1e300
 
@@ -269,18 +262,12 @@ def test_arnoldi_stops_cleanly_on_nan_operator():
 
 
 def test_gemslr_with_zero_diagonal_blocks_does_not_crash():
-    # Structurally zero diagonal: inner ILU pivots blow up. GeMSLR must warn,
-    # not raise from inside scipy.
     n = 40
     P = sp.csr_matrix((np.ones(n), (np.arange(n), (np.arange(n) + 1) % n)), shape=(n, n))
     A = (P + 0.1 * sp.diags(np.r_[np.zeros(n // 2), np.ones(n - n // 2)])).tocsr()
     with pytest.warns(RuntimeWarning):
         M = S.GeMSLR(A)
     M.solve(np.ones(n))
-
-
-# A zero or tiny pivot is replaced as in ITSOL by (1e-4 + droptol) * mean|a_ij|
-# of the original row, keeping the pivot's sign or phase.
 
 
 def _perm3():
@@ -290,11 +277,10 @@ def _perm3():
 @pytest.mark.parametrize("method,droptol", [("ilu0", 0.0), ("iluk", 0.0), ("ilut", 1e-3)])
 def test_zero_pivot_replacement_size(method, droptol):
     A = _perm3()
-    with pytest.warns(RuntimeWarning, match=r"1e-4 \+ droptol"):
+    with pytest.warns(RuntimeWarning, match="zero or tiny pivot.*first in row 0"):
         M = METHODS[method](A)
     assert M.n_pivot_replaced >= 1 and M.first_pivot_replaced == 0
-    # Row 0 holds one entry of size 1, so the new pivot is 1e-4 + droptol.
-    assert M.D[0] == 1.0 / (1e-4 + droptol)  # METHODS["ilut"] uses droptol=1e-3
+    assert M.D[0] == 1.0 / (1e-4 + droptol)
 
 
 def test_zero_pivot_replacement_uses_row_mean():
@@ -302,7 +288,7 @@ def test_zero_pivot_replacement_uses_row_mean():
     with pytest.warns(RuntimeWarning):
         M = S.ilu0(A)
     assert M.n_pivot_replaced == 1 and M.first_pivot_replaced == 0
-    mean = (3.0 + 6.0) / 2  # mean over the stored entries of row 0
+    mean = (3.0 + 6.0) / 2
     assert M.D[0] == 1.0 / (1e-4 * mean)
 
 
@@ -322,7 +308,8 @@ def test_complex_tiny_pivot_keeps_phase():
 def test_complex_zero_pivot_is_positive_real():
     Ad = np.diag(np.full(4, 4.0 + 1j)) + np.diag(np.full(3, -1.0 + 0.5j), 1)
     Ad[0, 0] = 0
-    M = S.ilu0(sp.csr_matrix(Ad))
+    with pytest.warns(RuntimeWarning, match="zero or tiny pivot.*row 0"):
+        M = S.ilu0(sp.csr_matrix(Ad))
     pivot = 1.0 / M.D[0]
     assert pivot.imag == 0 and pivot.real > 0
 
@@ -350,11 +337,6 @@ def test_pivot_replacement_same_on_both_backends(method, case):
     assert out[0][1:] == out[1][1:]
 
 
-# Modified ILU(0) only raises a zero or tiny pivot to max(tiny, eps * max|a_ij|):
-# MILU keeps row sums, so a matrix with zero row sums gives a zero last pivot
-# on purpose, and keeping it tiny (as Octave's milu does) keeps A's null space.
-
-
 def _path_laplacian(n):
     d = np.full(n, 2.0)
     d[0] = d[-1] = 1.0
@@ -369,10 +351,9 @@ def _grid_laplacian(m):
 
 def test_milu0_keeps_tiny_pivot_floor():
     A = _path_laplacian(8)
-    with pytest.warns(RuntimeWarning, match="raised to max"):
+    with pytest.warns(RuntimeWarning, match="replaced 1 zero or tiny pivot.*first in row 7"):
         M = S.ilu0(A, modified=True)
     assert M.n_pivot_replaced == 1 and M.first_pivot_replaced == 7
-    # Last row is [-1, 1]: the floor is eps * 1.
     assert abs(1.0 / M.D[-1]) == np.finfo(np.float64).eps
 
 
@@ -382,10 +363,10 @@ def test_milu0_keeps_tiny_pivot_floor():
     lambda A: S.ilut(A, droptol=0.0, lfil=10, modified=True),
 ])
 def test_other_ilu_keep_itsol_size_on_zero_row_sum(method):
-    with pytest.warns(RuntimeWarning, match=r"1e-4 \+ droptol"):
+    with pytest.warns(RuntimeWarning, match="replaced 1 zero or tiny pivot.*first in row 7"):
         M = method(_path_laplacian(8))
     assert M.n_pivot_replaced == 1
-    assert abs(1.0 / M.D[-1]) == 1e-4  # mean of |-1|, |1|
+    assert abs(1.0 / M.D[-1]) == 1e-4
 
 
 def test_milu0_converges_on_singular_graph_laplacian():
@@ -421,10 +402,6 @@ def test_milu0_floor_same_on_both_backends(case):
 
 
 def test_iluc_complex_overflow_warns_instead_of_raising():
-    # Finite complex entries whose modulus exceeds the float range made
-    # Python's complex abs raise OverflowError inside iluc (seen on the
-    # SuiteSparse QCD matrices).  Now the factors overflow to Inf and one
-    # RuntimeWarning says so.
     c = 1.5e308 * (1 + 1j)
     for a00 in (0, 1e-300):
         A = sp.csr_matrix(np.array([[a00, c], [c, 1]], dtype=complex))

@@ -1,5 +1,3 @@
-"""Factor entries include each pivot once and exclude data used only at setup."""
-
 import numpy as np
 import pytest
 from scipy.sparse.linalg import splu
@@ -32,7 +30,8 @@ def test_partial_storage():
 def test_gemslr_counts_pivots_and_couplings():
     A = fd3d(4, 4, 1)
     M = si.GeMSLR(A, p=np.arange(16), lev_ptr=[0, 12, 16], ilu_type="iluk", level_k=0, rank_k=2)
-    assert si.factor_nnz(M) == A.nnz + M.nnz_lowrank
+    assert M.nnz_lowrank == 4 * 2 + 2 * 2
+    assert si.factor_nnz(M) == A.nnz + 12
     assert M.fill_factor() == si.factor_nnz(M) / A.nnz
 
 

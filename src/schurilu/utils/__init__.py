@@ -1,5 +1,3 @@
-"""Sparse matrix conversions and finite difference test problems."""
-
 from schurilu.utils._helpers import (
     ensure_csr,
     fd3d,

@@ -1,5 +1,3 @@
-"""Shared pivot handling, storage and triangular solves for incomplete LU."""
-
 from __future__ import annotations
 
 import warnings
@@ -13,12 +11,11 @@ from scipy.sparse.linalg import LinearOperator
 
 from schurilu import backend as _backend
 from schurilu._operators import csr, vector
-from schurilu.utils._helpers import ensure_csr, get_dtype
+from schurilu.utils._helpers import _canonical_csr, get_dtype
 
 
-def _factor_input(A, dtype, *, double_work=False):
-    """Normalize the input and reject lossy complex-to-real casts."""
-    A = ensure_csr(A)
+def _factor_input(A, dtype, *, double_work=False) -> Tuple[csr_matrix, np.dtype]:
+    A = _canonical_csr(A, dtype)
     if A.ndim != 2 or A.shape[0] != A.shape[1]:
         raise ValueError(f"Matrix A must be square, got shape {A.shape}")
     dtype = get_dtype(A, dtype)
@@ -36,14 +33,12 @@ def _factor_input(A, dtype, *, double_work=False):
 
 
 def _magnitudes(entries):
-    """Use hypot to match std::abs across NumPy SIMD implementations."""
     if np.iscomplexobj(entries):
         return np.hypot(entries.real, entries.imag)
     return np.abs(entries)
 
 
 def _subtract_scaled(w, columns, multiplier, row):
-    """Evaluate complex products in the same order as the scalar C++ kernel."""
     if w.dtype.kind == "c":
         a = w.dtype.type(multiplier)
         w.real[columns] -= a.real * row.real - a.imag * row.imag
@@ -54,21 +49,27 @@ def _subtract_scaled(w, columns, multiplier, row):
 
 def _pivot_floor(entries):
     precision = np.finfo(entries.dtype)
-    mags = _magnitudes(entries)
-    scale = np.max(mags, initial=0)
+    with np.errstate(over="ignore"):
+        scale = np.max(_magnitudes(entries), initial=0)
+    if np.isinf(scale):
+        return np.max(_magnitudes(entries * precision.eps))
     return max(precision.tiny, precision.eps * (scale or 1))
 
 
 def _row_mean_abs(row):
-    """Sequential mean of the original stored row, including explicit zeros."""
-    real = np.finfo(row.dtype).dtype.type
+    info = np.finfo(row.dtype)
+    real = info.dtype.type
     if not row.size:
         return real(0)
-    return np.cumsum(_magnitudes(row))[-1] / real(row.size)
+    with np.errstate(over="ignore"):
+        total = np.cumsum(_magnitudes(row))[-1]
+        if np.isinf(total):
+            total = np.cumsum(_magnitudes(row * info.tiny))[-1]
+            return (total / real(row.size)) / info.tiny
+    return total / real(row.size)
 
 
-def _row_norm2(values):
-    """Scaled sum of squares in the same order as common.hpp::row_norm2."""
+def _row_norm2(values, factor=1):
     real = np.finfo(values.dtype).dtype.type
     scale, ssq = real(0), real(1)
     for x in np.ascontiguousarray(values).view(real):
@@ -80,16 +81,13 @@ def _row_norm2(values):
         elif ax:
             r = ax / scale
             ssq += r * r
-    return scale * np.sqrt(ssq)
+    with np.errstate(over="ignore"):
+        root = np.sqrt(ssq)
+        length = scale * root
+        return (scale * factor) * root if np.isinf(length) else factor * length
 
 
 def _replacement_pivot_size(row, droptol):
-    """Choose an ITSOL-style replacement on the scale of the original row.
-
-    Compute (1e-4 + droptol) times the mean magnitude of the stored entries
-    in the same order as the compiled kernel. Use one for zero or nonfinite
-    results before applying the numerical floor.
-    """
     real = np.finfo(row.dtype).dtype.type
     floor = _pivot_floor(row)
     if row.size:
@@ -104,17 +102,21 @@ def _replacement_pivot_size(row, droptol):
     return size
 
 
-def _inverse_pivot(pivot, row, droptol=0.0, floor_only=False):
-    """Return the reciprocal pivot and whether it required replacement.
+def _reciprocal(pivot):
+    if pivot.dtype.kind == "c":
+        if max(abs(pivot.real), abs(pivot.imag)) > np.finfo(pivot.dtype).max / 2:
+            return pivot.dtype.type(.5) / (pivot * .5)
+    return pivot.dtype.type(1) / pivot
 
-    Replace magnitudes below max(tiny, eps * row_max). Keep the original
-    sign or phase, taking an exact zero to a positive real value.
-    MILU(0) raises the magnitude only to the numerical floor.
-    For matrices with zero row sums this preserves the near-null mode
-    associated with the small final pivot, as in Octave's row MILU.
-    """
+
+def _inverse_pivot(pivot, row, droptol=0.0, floor_only=False):
     floor = _pivot_floor(row)
-    magnitude = np.hypot(pivot.real, pivot.imag) if np.iscomplexobj(pivot) else abs(pivot)
+    if np.iscomplexobj(pivot):
+        if max(abs(pivot.real), abs(pivot.imag)) >= floor:
+            return _reciprocal(row.dtype.type(pivot)), False
+        magnitude = np.hypot(pivot.real, pivot.imag)
+    else:
+        magnitude = abs(pivot)
     replaced = False
     if magnitude < floor:
         replaced = True
@@ -129,18 +131,13 @@ def _inverse_pivot(pivot, row, droptol=0.0, floor_only=False):
             if np.iscomplexobj(pivot):
                 phase += 1j * (pivot.imag / magnitude)
             pivot = phase * size
-    return row.dtype.type(1) / pivot, replaced
+    return _reciprocal(row.dtype.type(pivot)), replaced
 
 
-def _warn_replaced_pivots(count: int, first: int, name: str, floor_only: bool = False) -> None:
-    """One warning per factorization when pivots were replaced."""
+def _warn_replaced_pivots(count: int, first: int, name: str) -> None:
     if count:
-        how = ("raised to max(tiny, eps * max|a_ij|) of their row (modified ILU "
-               "keeps them tiny, as Octave's milu does)" if floor_only else
-               "replaced by (1e-4 + droptol) * mean|a_ij| of their row, as in ITSOL")
         warnings.warn(
-            f"{name}: {count} zero or tiny pivot(s) (first in row {first}) were "
-            f"{how}; A may be singular or need pivoting or a reordering (see ilutp)",
+            f"{name}: replaced {count} zero or tiny pivot(s), first in row {first}",
             RuntimeWarning,
             stacklevel=3,
         )
@@ -150,7 +147,6 @@ _INT32_MAX = np.iinfo(np.int32).max
 
 
 def _factor_csr(ptr, cols, values, n, dtype):
-    # For internally generated factors, n and nnz bound every index and offset.
     if max(n, cols.size) <= _INT32_MAX:
         ptr = ptr.astype(np.int32, copy=False)
         cols = cols.astype(np.int32, copy=False)
@@ -158,7 +154,6 @@ def _factor_csr(ptr, cols, values, n, dtype):
 
 
 def _result_from_arrays(arrays, n: int, nB: int, dtype, *, backend="cpp") -> "ILUResult":
-    """Build an ILUResult from CSR arrays and reciprocal pivots."""
     Lp, Lj, La, Up, Uj, Ua, Sp, Sj, Sa, D, npiv, first = arrays
     L = _factor_csr(Lp, Lj, La, n, dtype)
     U = _factor_csr(Up, Uj, Ua, n, dtype)
@@ -175,35 +170,9 @@ def _result_from_arrays(arrays, n: int, nB: int, dtype, *, backend="cpp") -> "IL
 
 
 class ILUResult:
-    """Incomplete LU factors and optional Schur complement.
+    """Unit lower L, reciprocal pivots D, strict upper U and optional Schur blocks."""
 
-    For a partial factorization of ``A = [[B, F], [E, C]]``, let
-    ``L_B, U_B = result.to_complete()`` be the triangular factors of B.
-    The transformed couplings approximate ``E U_B^{-1}`` and ``L_B^{-1} F``.
-
-    Attributes
-    ----------
-    L, U : csr_matrix
-        Strict triangular entries. The last rows of L and last columns of U
-        also store the transformed couplings for a partial factorization.
-    D : ndarray
-        ``D[:nB]`` contains the reciprocal pivots of ``U_B``.
-    E, F : csr_matrix or None
-        Transformed lower and upper coupling blocks for ``nB < n``.
-    S : csr_matrix or None
-        Approximate Schur complement for ``nB < n``.
-    n, nB : int
-        Matrix dimension and size of the leading block.
-    dtype : numpy dtype
-        Factor data type.
-    n_pivot_replaced : int
-        Number of replaced pivots.
-    first_pivot_replaced : int
-        Zero-based index of the first replacement, or -1 if none.
-    """
-
-    _nonfinite_message = ("ILU factors contain NaN or Inf (zero or tiny pivots); "
-                          "a reordering such as ddpq may help")
+    _nonfinite_message = "ILU factors contain NaN or Inf"
 
     def __init__(
         self,
@@ -218,7 +187,6 @@ class ILUResult:
         *,
         backend: Optional[str] = None,
     ) -> None:
-        """Infer n from L and default to a full factorization when nB is omitted."""
         self.L = L
         self.D = D
         self.U = U
@@ -234,19 +202,22 @@ class ILUResult:
             nB = n
         self.nB = nB
 
-        self.dtype = L.dtype
         self.backend = _backend._resolve(backend, self.dtype)
         self.n_pivot_replaced = 0
         self.first_pivot_replaced = -1
         if not (np.isfinite(D).all() and np.isfinite(L.data).all() and np.isfinite(U.data).all()):
             warnings.warn(self._nonfinite_message, RuntimeWarning, stacklevel=3)
 
-    def to_complete(self) -> Tuple[csr_matrix, csr_matrix]:
-        """Return the ``nB``-by-``nB`` triangular factors with their diagonals.
+    @property
+    def dtype(self):
+        return np.result_type(self.L.dtype, self.U.dtype, np.asarray(self.D).dtype)
 
-        The lower factor has unit diagonal. The upper diagonal is
-        ``1 / D[:nB]``.
-        """
+    def _diagonal(self):
+        d = np.asarray(self.D)
+        return d if d.ndim == 1 else d.reshape(-1)
+
+    def to_complete(self) -> Tuple[csr_matrix, csr_matrix]:
+        """Return the two triangular factors of the leading block, including diagonals."""
         nB = self.nB
 
         L_B = self.L[:nB, :nB]
@@ -254,77 +225,58 @@ class ILUResult:
 
         L_complete = L_B + sparse.eye(nB, format='csr', dtype=self.dtype)
 
-        D_diag = diags(1.0 / self.D[:nB], 0, format='csr', dtype=self.dtype)
+        inv = self._diagonal()[:nB]
+        with np.errstate(over="ignore", invalid="ignore"):
+            pivots = 1.0 / inv
+        limits = np.finfo(pivots.dtype)
+        edge = np.ldexp(limits.dtype.type(1), -limits.maxexp)
+        mask = (np.abs(inv.real) == edge) & (inv.imag == 0)
+        pivots[mask] = np.copysign(limits.max, inv.real[mask])
+        if np.iscomplexobj(inv):
+            mask = (np.abs(inv.imag) == edge) & (inv.real == 0)
+            pivots[mask] = -1j * np.copysign(limits.max, inv.imag[mask])
+        D_diag = diags(pivots, 0, format="csr", dtype=self.dtype)
         U_complete = U_B + D_diag
 
         return L_complete, U_complete
 
     def solve(self, b: npt.ArrayLike) -> npt.NDArray[Any]:
-        """
-        Apply the inverse of the incomplete triangular factorization.
-
-        Solve ``L_B U_B x[:nB] = b[:nB]`` using the leading factors from
-        ``to_complete()``. For a partial factorization, pass ``b[nB:]``
-        through unchanged.
-
-        Parameters
-        ----------
-        b : ndarray
-            Right-hand side vector of length n, shape (n,) or (n, 1).
-
-        Returns
-        -------
-        x : ndarray
-            Solution vector of shape (n,).
-
-        Raises
-        ------
-        ValueError
-            If b does not hold exactly one vector of length n.
-        """
-        b = vector(b, self.n)
+        rhs = vector(b, self.n)
         dtype = self.dtype
-        if b.dtype != dtype or not dtype.isnative:
-            dtype = np.result_type(dtype, b.dtype)
+        if rhs.dtype != dtype or not dtype.isnative:
+            dtype = np.result_type(dtype, rhs.dtype)
         if self.backend == "cpp" and dtype in _backend._SUPPORTED:
-            return self._solve_compiled(np.ascontiguousarray(b, dtype=dtype))
+            return self._solve_compiled(np.ascontiguousarray(rhs, dtype=dtype))
 
-        x = b.astype(dtype, copy=True)
+        x = rhs.astype(dtype, copy=True)
         self._forward(x)
         self._backward(x)
         return x
 
     def with_schur_solver(self, solver, *, p=None, q=None):
-        """Complete a partial factorization with an inverse action on S.
-
-        For a factorization of A[p][:, q], supply the new-to-old row and
-        column permutations. If only p is given, use it for both axes.
-        """
+        """Combine the leading factors with a solver for S and optional permutations."""
         from ._schur import TwoLevel
 
         return TwoLevel(self, solver, p=p, q=q)
 
     def _native(self, dtype):
         return ("ilu", self.nB, csr(self.L, dtype), csr(self.U, dtype),
-                np.ascontiguousarray(self.D, dtype=dtype))
+                np.ascontiguousarray(self._diagonal(), dtype=dtype))
 
     def _compiled_factors(self, dtype: np.dtype):
-        """Read the current factors, including edits to the public arrays."""
         L, U = self.L.tocsr(), self.U.tocsr()
         Lp, Lj = L.indptr, L.indices
         Up, Uj = U.indptr, U.indices
         index = np.int32 if Lp.dtype == Lj.dtype == Up.dtype == Uj.dtype == np.int32 else np.int64
-        D = np.ascontiguousarray(self.D, dtype)
         return (
             np.ascontiguousarray(Lp, index), np.ascontiguousarray(Lj, index),
             np.ascontiguousarray(L.data, dtype),
             np.ascontiguousarray(Up, index), np.ascontiguousarray(Uj, index),
             np.ascontiguousarray(U.data, dtype),
-            D if D.ndim == 1 else D.reshape(-1),
+            np.ascontiguousarray(self._diagonal(), dtype),
         )
 
     def _solve_compiled(self, b: npt.NDArray[Any]) -> npt.NDArray[Any]:
-        """Triangular solves with the compiled kernels."""
         Lp, Lj, La, Up, Uj, Ua, D = self._compiled_factors(b.dtype)
         return _backend._core.lu_solve(
             Lp, Lj, La, Up, Uj, Ua, D, b,
@@ -332,27 +284,26 @@ class ILUResult:
         )
 
     def _forward(self, x):
-        """Solve with the unit lower factor of the leading block in place."""
-        ptr, col, data = self.L.indptr, self.L.indices, self.L.data
+        L = self.L.tocsr()
+        ptr, col, data = L.indptr, L.indices, L.data
         for i in range(self.nB):
             for j in range(ptr[i], ptr[i + 1]):
                 x[i] -= data[j] * x[col[j]]
 
     def _backward(self, x):
-        """Exclude the transformed coupling from the upper solve."""
-        ptr, col, data = self.U.indptr, self.U.indices, self.U.data
+        U = self.U.tocsr()
+        ptr, col, data = U.indptr, U.indices, U.data
+        diagonal = self._diagonal()
         for i in range(self.nB - 1, -1, -1):
             for j in range(ptr[i], ptr[i + 1]):
                 if col[j] < self.nB:
                     x[i] -= data[j] * x[col[j]]
-            x[i] *= self.D[i]
+            x[i] *= diagonal[i]
 
     def __call__(self, b: npt.ArrayLike) -> npt.NDArray[Any]:
-        """Apply the preconditioner to a single right-hand side."""
         return self.solve(b)
 
     def to_linear_operator(self) -> LinearOperator:
-        """Return a SciPy LinearOperator that applies ``solve``."""
         n = self.n
         dtype = self.dtype
 
@@ -364,7 +315,6 @@ class ILUResult:
 
     @property
     def nnz(self) -> int:
-        """Stored entries in L, U and S. The reciprocal diagonal D is separate."""
         total = self.L.nnz + self.U.nnz
         if self.S is not None:
             total += self.S.nnz

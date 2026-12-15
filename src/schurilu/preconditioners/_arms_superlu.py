@@ -1,10 +1,3 @@
-"""Isolate complex SuperLU last-level factors from native exits in z_div.c.
-
-SciPy's SuperLU object cannot be serialized. The worker exports its sparse
-factors and permutations, so no worker or native SuperLU calls are needed
-during Krylov iterations.
-"""
-
 from __future__ import annotations
 
 import subprocess
@@ -17,7 +10,6 @@ from scipy import sparse
 
 
 def _worker():
-    # This file is executed as a script, including for source-tree installs.
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
     from schurilu.preconditioners.superlu import superlu
 
@@ -30,7 +22,6 @@ def _worker():
 
 
 class ExportedLU:
-    """Apply exported SuperLU factors with the package's triangular solves."""
 
     def __init__(self, L, U, rows, cols):
         from schurilu.preconditioners._base import ILUResult
@@ -58,7 +49,6 @@ class ExportedLU:
 
 
 def isolated_superlu(S, droptol):
-    """Report a native exit as a normal, catchable factorization failure."""
     with TemporaryDirectory() as tmp:
         directory = Path(tmp)
         sparse.save_npz(directory / "schur.npz", S, compressed=False)

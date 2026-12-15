@@ -1,5 +1,3 @@
-"""Graph partitioning, fill-reducing permutations and ddPQ ordering."""
-
 from schurilu.reordering.ddpq import ddpq
 from schurilu.reordering.kway import (
     kway_partition,

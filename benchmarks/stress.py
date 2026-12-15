@@ -1,13 +1,3 @@
-"""Opt-in stress run: every kernel at many sizes, both backends.
-
-Each case runs in its own process with a time limit, so a crash, hang or
-memory blowup shows up as a failed case instead of stopping the run.
-
-    python benchmarks/stress.py                 # default size ladder
-    python benchmarks/stress.py --max-n 1e5     # smaller run
-    python benchmarks/stress.py --mtx DIR       # also every .mtx in DIR
-"""
-
 import argparse
 import glob
 import json
@@ -34,7 +24,7 @@ def build(spec):
     if kind == "lap3d":
         return fd3d(n, n, n)
     if kind == "helmholtz2d":
-        return fd3d(n, n, shift=-(1.0 + 0.05j) * 8 / n, dtype=np.complex128)
+        return fd3d(n, n, shift=(1.0 + 0.05j) * 8 / n, dtype=np.complex128)
     if kind == "rlap2d":
         return rlap2d(n, n, 1e-3, np.pi / 6)
     if kind == "mtx":
@@ -45,10 +35,8 @@ def build(spec):
 
 
 def run_case(spec, kernel, backend_name):
-    import warnings
     import numpy as np
     import schurilu as s
-    warnings.simplefilter("ignore")
     A = build(spec)
     n = A.shape[0]
     t0 = time.perf_counter()
@@ -87,6 +75,7 @@ def run_case(spec, kernel, backend_name):
     setup = time.perf_counter() - t0
     its, solve = None, 0.0
     info, residual = None, None
+    status, message = "ok", ""
     if M is not None and n > 0:
         b = np.ones(n, dtype=np.result_type(A.dtype, np.float64))
         count = [0]
@@ -99,15 +88,17 @@ def run_case(spec, kernel, backend_name):
             residual = float(np.linalg.norm(b - A @ x) / np.linalg.norm(b))
             if info == 0 and not residual <= 1e-8:
                 raise AssertionError(f"false convergence: relative residual {residual}")
-            its = count[0]
-        except ValueError as e:
-            its = f"error: {e}"
+            if info:
+                status = "unconverged" if info > 0 else "breakdown"
+        except ValueError as exc:
+            status, message = "error", str(exc)
+        its = count[0]
         solve = time.perf_counter() - t0
     peak = 0.
     if os.name == "posix":
         import resource
         peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / (2**20 if sys.platform == "darwin" else 1024)
-    return dict(n=n, nnz=int(A.nnz), setup=setup, solve=solve, its=its, peak_mib=peak,
+    return dict(status=status, message=message, n=n, nnz=int(A.nnz), setup=setup, solve=solve, its=its, peak_mib=peak,
                 info=info, relative_residual=residual, last_solver=getattr(M, "last_solver", None))
 
 
@@ -171,6 +162,8 @@ def main():
                 if kernel in ("gemslr", "fsai0", "ilutp", "arms") and _size(spec) > a.slow_max_n:
                     continue
                 for b in backends:
+                    if b == "python" and _size(spec) > a.python_max_n:
+                        continue
                     t0 = time.perf_counter()
                     try:
                         proc = subprocess.run([sys.executable, __file__, "--case", json.dumps([spec, kernel, b])],
@@ -185,14 +178,13 @@ def main():
                     except subprocess.TimeoutExpired:
                         rec = dict(status="timeout")
                     rec.update(case=label, kernel=kernel, backend=b, wall=time.perf_counter() - t0)
-                    rec.setdefault("status", "ok")
                     out.write(json.dumps(rec) + "\n")
                     out.flush()
                     print(f"{label:22s} {kernel:11s} {b:6s} {rec['status']:8s} "
                           f"setup {rec.get('setup', 0):8.3f}s its {str(rec.get('its')):>5s} "
                           f"peak {rec.get('peak_mib', 0):7.0f} MiB {rec.get('message', '')}", flush=True)
-                    if b == "cpp" and (_size(spec) > a.python_max_n or rec["status"] == "timeout"):
-                        break  # skip the Python backend: too large, or C++ already timed out
+                    if rec["status"] == "timeout":
+                        break
 
 
 if __name__ == "__main__":

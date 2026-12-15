@@ -1,5 +1,3 @@
-"""Incomplete factorizations and multilevel preconditioners."""
-
 from schurilu.preconditioners._base import ILUResult
 from schurilu.preconditioners._schur import TwoLevel
 from schurilu.preconditioners._storage import factor_nnz

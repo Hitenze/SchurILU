@@ -1,5 +1,3 @@
-"""Tests for the ddPQ ordering."""
-
 import numpy as np
 import pytest
 from scipy import sparse
@@ -54,17 +52,15 @@ def test_permuted_diagonally_dominant_matrix_is_all_b(be):
 
 
 def test_tol_one_keeps_only_the_best_rows(be):
-    A = fd3d(8, 8, 1)  # interior rows have the smallest max/sum ratio
+    A = fd3d(8, 8, 1)
     _, _, nB = ddpq(A, 1.0)
-    assert nB == 4  # the four corners
+    assert nB == 4
 
 
 def test_zero_rows_and_empty(be):
-    A = sparse.lil_matrix((6, 6))
-    A[0, 1] = 2.0
-    A[2, 2] = 1.0
-    A[3, 3] = 0.0
-    p, q, nB = ddpq(A.tocsr())
+    A = sparse.csr_matrix(([2., 1., 0.], ([0, 2, 3], [1, 2, 3])), shape=(6, 6))
+    p, q, nB = ddpq(A)
+    assert A.nnz == 3
     assert nB == 2
     _check(A, p, q, nB)
     p, q, nB = ddpq(sparse.csr_matrix((0, 0)))

@@ -39,16 +39,31 @@ inline float mul(float a, float b) { return a * b; }
 inline double mul(double a, double b) { return a * b; }
 template <class R>
 inline std::complex<R> mul(const std::complex<R> &a, const std::complex<R> &b) {
-    // NumPy: (ar*br - ai*bi) + (ar*bi + ai*br)j, no NaN recovery path.
     return std::complex<R>(a.real() * b.real() - a.imag() * b.imag(),
                            a.real() * b.imag() + a.imag() * b.real());
+}
+
+enum class Contraction { none, first, second };
+template <class R> inline Contraction scalar_fma = Contraction::none;
+
+template <class T> inline T scalar_mul(T a, T b) {
+    if constexpr (is_complex<T>::value) {
+        const auto mode = scalar_fma<real_t<T>>;
+        if (mode == Contraction::first)
+            return {std::fma(a.real(), b.real(), -a.imag() * b.imag()),
+                    std::fma(a.real(), b.imag(), a.imag() * b.real())};
+        if (mode == Contraction::second)
+            return {std::fma(-a.imag(), b.imag(), a.real() * b.real()),
+                    std::fma(a.imag(), b.real(), a.real() * b.imag())};
+    }
+    return mul(a, b);
 }
 
 inline float div(float a, float b) { return a / b; }
 inline double div(double a, double b) { return a / b; }
 template <class R>
-inline std::complex<R> div(const std::complex<R> &a, const std::complex<R> &b) {
-    // Same algorithm as NumPy's complex true_divide (Smith's method).
+inline std::complex<R> div(const std::complex<R> &a, const std::complex<R> &b,
+                           bool fused = false) {
     const R ar = a.real(), ai = a.imag(), br = b.real(), bi = b.imag();
     const R abs_br = std::fabs(br), abs_bi = std::fabs(bi);
     if (abs_br >= abs_bi) {
@@ -56,42 +71,67 @@ inline std::complex<R> div(const std::complex<R> &a, const std::complex<R> &b) {
             return std::complex<R>(ar / abs_br, ai / abs_br);
         }
         const R rat = bi / br;
-        const R scl = R(1) / (br + bi * rat);
+        const R scl = R(1) / (fused ? std::fma(bi, rat, br) : br + bi * rat);
         return std::complex<R>((ar + ai * rat) * scl, (ai - ar * rat) * scl);
     }
     const R rat = br / bi;
-    const R scl = R(1) / (bi + br * rat);
+    const R scl = R(1) / (fused ? std::fma(br, rat, bi) : bi + br * rat);
     return std::complex<R>((ar * rat + ai) * scl, (ai * rat - ar) * scl);
 }
 
-// Mirrors schurilu.preconditioners._base._pivot_floor.
+template <class T> inline T reciprocal(T pivot) {
+    if constexpr (is_complex<T>::value) {
+        using R = real_t<T>;
+        const bool fused = scalar_fma<R> != Contraction::none;
+        if (std::max(std::abs(pivot.real()), std::abs(pivot.imag())) >
+            std::numeric_limits<R>::max() / 2)
+            return div(T(.5), pivot * R(.5), fused);
+        return div(T(1), pivot, fused);
+    }
+    return T(1) / pivot;
+}
+
 template <class T>
 inline real_t<T> pivot_floor(const T *row, idx_t len) {
     using R = real_t<T>;
     R scale = R(0);
     for (idx_t k = 0; k < len; ++k) {
         const R a = absval(row[k]);
-        // np.max propagates NaN.
         if (a > scale || std::isnan(a)) scale = a;
         if (std::isnan(scale)) break;
     }
     const R tiny = std::numeric_limits<R>::min();
     const R eps = std::numeric_limits<R>::epsilon();
-    // Python: max(tiny, eps * (scale or 1)); `scale or 1` keeps NaN.
+    if (std::isinf(scale)) {
+        R floor = tiny;
+        for (idx_t k = 0; k < len; ++k) floor = std::max(floor, absval(row[k] * eps));
+        return floor;
+    }
     const R scaled = eps * ((scale != R(0)) ? scale : R(1));
     return (scaled > tiny) ? scaled : tiny;
 }
 
-// Original CSR row, including explicit zeros. Match the Python cumsum order.
+template <class T> inline real_t<T> drop_weight(real_t<T> mean, idx_t count) {
+    using R = real_t<T>;
+    if constexpr (is_complex<T>::value) {
+        if (count && mean >= std::numeric_limits<R>::max() / R(count)) return R(.5);
+    }
+    return R(1);
+}
+
 template <class T> inline real_t<T> row_mean_abs(const T *row, idx_t len) {
     using R = real_t<T>;
     R sum = R(0);
     for (idx_t k = 0; k < len; ++k) sum += absval(row[k]);
+    if (std::isinf(sum)) {
+        const R tiny = std::numeric_limits<R>::min();
+        sum = R(0);
+        for (idx_t k = 0; k < len; ++k) sum += absval(row[k] * tiny);
+        return (sum / R(len)) / tiny;
+    }
     return len ? sum / R(len) : R(0);
 }
 
-// Mirror _base._inverse_pivot. MILU(0) uses only the numerical floor to
-// preserve compensated row sums. Other levels use the ITSOL row scale.
 template <class T>
 inline T inverse_pivot(T pivot, const T *row, idx_t len, double droptol,
                        bool &replaced, bool floor_only = false) {
@@ -103,7 +143,6 @@ inline T inverse_pivot(T pivot, const T *row, idx_t len, double droptol,
         R size = floor;
         if (!floor_only) {
             size = R(1e-4 + droptol) * row_mean_abs(row, len);
-            // Empty/zero row or overflow in the sum.
             if (!(size > R(0) && std::isfinite(size))) size = R(1);
             if (size < floor) size = floor;
         }
@@ -116,13 +155,11 @@ inline T inverse_pivot(T pivot, const T *row, idx_t len, double droptol,
             pivot = (pivot / magnitude) * size;
         }
     }
-    return div(T(1), pivot);
+    return reciprocal(pivot);
 }
 
-// Euclidean norm of a row (stands in for scipy.linalg.norm on a 1-D array).
-template <class T> inline real_t<T> row_norm2(const T *a, idx_t len) {
+template <class T> inline real_t<T> row_norm2(const T *a, idx_t len, real_t<T> factor = 1) {
     using R = real_t<T>;
-    // Scaled accumulation as in the reference BLAS nrm2, to avoid overflow.
     R scale = R(0), ssq = R(1);
     for (idx_t k = 0; k < len; ++k) {
         R parts[2];
@@ -148,16 +185,15 @@ template <class T> inline real_t<T> row_norm2(const T *a, idx_t len) {
             }
         }
     }
-    return scale * std::sqrt(ssq);
+    const R root = std::sqrt(ssq), length = scale * root;
+    return std::isinf(length) ? (scale * factor) * root : factor * length;
 }
 
-// Python slice semantics for entries[:limit].
 inline idx_t slice_len(idx_t size, idx_t limit) {
     if (limit >= 0) return std::min(size, limit);
     return std::max<idx_t>(0, size + limit);
 }
 
-// Growable CSR row storage.
 template <class T> struct CsrBuilder {
     std::vector<idx_t> ptr;
     std::vector<idx_t> idx;
@@ -174,7 +210,6 @@ template <class T> struct CsrBuilder {
     }
 };
 
-// Result of an ILU factorization, in the layout ILUResult expects.
 template <class T> struct Factor {
     CsrBuilder<T> L, U, S;
     std::vector<T> D;

@@ -1,5 +1,3 @@
-"""Level-of-fill incomplete LU with optional partial elimination."""
-
 from __future__ import annotations
 
 import heapq
@@ -28,49 +26,12 @@ def iluk(
     *,
     backend: Optional[str] = None,
 ) -> ILUResult:
-    """
-    Compute ILU(k) with an optional Schur complement.
-
-    Original entries have level zero. An update from entries at levels
-    ``i`` and ``j`` creates fill at level ``i + j + 1``. Each position
-    retains the lowest level reached by any update.
-
-    Parameters
-    ----------
-    A : sparse matrix or array_like
-        Square matrix to factor.
-    lfil : int or list, optional
-        Maximum fill level (default 1). A scalar applies to all blocks.
-        Three values set the levels for B, E/F and S. With two values,
-        S uses the level for B.
-    nB : int, optional
-        Size of the B block, an integer with 0 <= nB <= n.
-        Default is n (full factorization).
-    modified : bool, optional
-        If True, use modified ILU (dropped entries added to diagonal).
-        Default is False.
-    dtype : numpy dtype, optional
-        Data type for computation. Default is A's dtype.
-
-    Returns
-    -------
-    result : ILUResult
-        Triangular factors and reciprocal pivots. For a partial factorization,
-        the result also includes the transformed couplings and Schur complement.
-
-    Notes
-    -----
-    Even with ``modified=True``, a zero or tiny pivot is replaced using
-    ``1e-4 * mean_j |a_ij|`` over the stored entries of the original row.
-    The replacement keeps the pivot's sign or complex phase and is
-    positive real for exact zeros. The result reports ``n_pivot_replaced``
-    and ``first_pivot_replaced`` (zero-based, -1 if none). A single warning
-    is issued if any pivots were replaced.
-    """
+    """Compute level-of-fill ILU, eliminating the first nB rows."""
     A, dtype = _factor_input(A, dtype)
     n = A.shape[0]
     nB = check_nB(nB, n)
-    levels = tuple(min(n, level) for level in check_levels(lfil))
+    b, ef, s = check_levels(lfil)
+    levels = min(n, b), min(n, ef), min(n, s)
 
     if _backend._use_compiled(dtype, backend):
         indptr, indices, data = _backend._csr_args(A)
@@ -87,7 +48,7 @@ def iluk(
 
 
 def _symbolic_rows(nB, block, coupling, schur, zero):
-    upper_levels = []
+    upper_levels: list[dict[int, int]] = []
 
     def expand(i, row):
         split = min(i, nB)
@@ -107,8 +68,6 @@ def _symbolic_rows(nB, block, coupling, schur, zero):
                         heapq.heappush(pending, col)
                 elif candidate >= level[col]:
                     continue
-                # Every path to col goes through a smaller pivot, so its
-                # minimum level is final when col reaches the heap front.
                 level[col] = candidate
         if i < nB:
             upper_levels.append({j: level[j] for j in sorted(row) if j > i})

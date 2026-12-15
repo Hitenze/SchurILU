@@ -1,5 +1,3 @@
-"""Pivot replacement in ILU(0), modified ILU(0) and level-based ILU."""
-
 import warnings
 
 import numpy as np
@@ -19,8 +17,6 @@ LEVELS = [
 
 @pytest.mark.parametrize("factor, modified", LEVELS)
 def test_cancelled_pivot_uses_original_row(factor, modified):
-    # Elimination cancels row 1's diagonal. Its stored zero still contributes
-    # to the original row length. Row 2 is empty, and row 3 belongs to S.
     A = csr_matrix(([2., 4., 1., 2., 0., 5.], [0, 1, 0, 1, 2, 3], [0, 2, 6, 6, 6]),
                    shape=(4, 4))
     with pytest.warns(RuntimeWarning, match="zero or tiny pivot") as caught:
@@ -53,7 +49,6 @@ def test_pivot_threshold_is_strict_and_preserves_sign(factor, modified):
 @pytest.mark.parametrize("factor, modified", LEVELS)
 @pytest.mark.parametrize("dtype, entry", [(np.complex64, 1 + 17j), (np.complex128, 1 + 5j)])
 def test_complex_pivots_use_hypot_and_keep_phase(factor, modified, dtype, entry):
-    # For these entries vectorized complex abs can differ by one bit from hypot.
     A = np.array([[(-3 + 4j) * 2.**-75, entry, 0], [0, 0, entry], [0, 0, 1]], dtype=dtype)
     eps = np.finfo(dtype).eps
     mag = np.hypot(A[0, 1].real, A[0, 1].imag)
@@ -73,7 +68,6 @@ def test_complex_pivots_use_hypot_and_keep_phase(factor, modified, dtype, entry)
 
 
 def test_ilu0_long_upper_row_search_and_schur_block():
-    # The C++ search path updates one matching diagonal per row of B and S.
     n, nB = 32, 12
     A = np.diag(np.arange(1., n + 1))
     A[0, :] = np.arange(1., n + 1)

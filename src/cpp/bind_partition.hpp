@@ -1,5 +1,3 @@
-// nanobind bindings for the k-way partitioner (partition.hpp).
-// Included by bindings.cpp after In1, to_numpy and check_csr are defined.
 #pragma once
 
 #include <cstdint>
