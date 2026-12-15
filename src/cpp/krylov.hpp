@@ -79,6 +79,7 @@ template <class T> struct System {
     Action<W> wide_A;
     Tolerance tolerance;
     std::function<void(double)> callback;
+    int matrix_shift;
 
     void report(double norm, int exponent) const {
         if (callback) callback(std::ldexp(norm, exponent));
@@ -87,7 +88,7 @@ template <class T> struct System {
     double residual(const T *x, T *r, int &exponent) const {
         std::vector<W> work(n);
         if constexpr (std::is_same_v<T, W>) {
-            A(x, work.data());
+            (wide_A ? wide_A : A)(x, work.data());
         } else if (wide_A) {
             std::vector<W> wx(x, x + n);
             wide_A(wx.data(), work.data());
@@ -154,9 +155,10 @@ idx_t pcg(const System<T> &sys, T *x, idx_t limit) {
             return -k;
         }
         T alpha = div(rho, curvature);
-        real_t<T> factor = std::ldexp(real_t<T>(1), e);
+        const int step_exp = e - sys.matrix_shift;
+        real_t<T> factor = std::ldexp(real_t<T>(1), step_exp);
         for (idx_t i = 0; i < n; ++i) {
-            x[i] = add_scaled(x[i], mul(alpha, p[i]), e, factor);
+            x[i] = add_scaled(x[i], mul(alpha, p[i]), step_exp, factor);
             r[i] -= mul(alpha, Ap[i]);
         }
         prev = rho;
@@ -259,8 +261,9 @@ idx_t fgmres(const System<T> &sys, T *x, idx_t restart, idx_t limit) {
                 coefficients(H.data(), m, g.data(), k, breakdown);
                 std::fill(dx.begin(), dx.end(), T(0));
                 for (idx_t i = 0; i < k; ++i) axpy(dx.data(), g[i], Z.data() + i * n, n);
-                const R factor = std::ldexp(R(1), e);
-                for (idx_t i = 0; i < n; ++i) x[i] = add_scaled(x[i], dx[i] * R(beta), e, factor);
+                const int step_exp = e - sys.matrix_shift;
+                const R factor = std::ldexp(R(1), step_exp);
+                for (idx_t i = 0; i < n; ++i) x[i] = add_scaled(x[i], dx[i] * R(beta), step_exp, factor);
                 beta = sys.residual(x, r.data(), e);
                 sys.report(beta, e);
                 if (beta <= sys.tolerance(e)) return 0;

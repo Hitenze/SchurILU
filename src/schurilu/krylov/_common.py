@@ -94,13 +94,35 @@ def lift_matrix(A, dtype, b_exp=0, *, tiny_rhs=False, x=None):
                    a_exp + x_exp + headroom - limits.maxexp)
     if exponent >= 0:
         return A, 0
-    values = scale_power2(values.astype(np.result_type(values.dtype, dtype), copy=False), -exponent)
-    if issparse(matrix):
-        matrix = matrix.copy()
-        matrix.data = values
-    else:
-        matrix = values
-    return matrix, exponent
+    return _scaled_matrix(matrix, dtype, exponent), exponent
+
+
+def _scaled_matrix(A, dtype, exponent):
+    data = A.data if issparse(A) else A
+    data = data.astype(np.result_type(data.dtype, dtype), copy=False)
+    values = scale_power2(data, -exponent)
+    if not issparse(A):
+        return values
+    scaled = A.copy()
+    scaled.data = values
+    return scaled
+
+
+def iteration_matrix(A, dtype):
+    if not (isinstance(A, np.ndarray) or issparse(A)) or A.ndim != 2:
+        return A, 0
+    matrix = A.tocsr() if issparse(A) and A.format in ("lil", "dok") else A
+    values = matrix.data if issparse(matrix) else matrix
+    if not values.size or values.dtype.kind not in "fc":
+        return A, 0
+    peak = max(abs(values.real.min()), abs(values.real.max()))
+    if np.iscomplexobj(values):
+        peak = max(peak, abs(values.imag.min()), abs(values.imag.max()))
+    headroom = 2 * int(matrix.shape[0]).bit_length() + 2
+    shift = int(np.frexp(peak)[1]) + headroom - np.finfo(dtype).maxexp
+    if shift <= 0:
+        return A, 0
+    return _scaled_matrix(matrix, dtype, shift), shift
 
 
 def add_scaled(x, step, exponent):
@@ -149,10 +171,11 @@ def initial_state(A, b, x0, dtype, tol, atol, callback):
 
 def iterate(A, M, b, x, tolerance: Tolerance, maxiter, restart, callback):
     n, dtype = len(b), x.dtype
-    matvec = native(A, n, dtype, inverse=False)
+    A_work, shift = iteration_matrix(A, dtype)
+    matvec = native(A_work, n, dtype, inverse=False)
     wide = np.result_type(dtype, np.float64)
     verify = None
-    if dtype != wide:
+    if dtype != wide or shift:
         if matvec[0] == "callback":
             apply = checked(A, n, wide, inverse=False)
             verify = ("callback", lambda v: apply(v.astype(dtype)))
@@ -160,7 +183,7 @@ def iterate(A, M, b, x, tolerance: Tolerance, maxiter, restart, callback):
             verify = native(A, n, wide, inverse=False)
     return backend._core.iterate(
         matvec, native(M, n, dtype), verify, np.ascontiguousarray(b, dtype=dtype),
-        x, maxiter, restart, *tolerance, callback,
+        x, maxiter, restart, *tolerance, callback, shift,
     )
 
 

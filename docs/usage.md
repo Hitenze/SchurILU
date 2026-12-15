@@ -315,15 +315,22 @@ and returns a one-dimensional solution. With a zero right-hand side only
 `atol` applies. PCG uses the declared operator and vector precisions.
 `fgmrez` uses at least complex double precision.
 
-The callback receives an absolute residual norm or estimate at each step.
-To check the result, flatten a column right-hand side before subtraction.
-Scale extreme inputs before evaluating the norms.
+Callbacks report an absolute residual norm or estimate at each step.
+Flatten a column right-hand side before subtraction. For a zero right-hand
+side, use the absolute residual.
 
 ```python
-b = np.asarray(b).reshape(-1)
-r = b - A @ x
-scale = np.max(np.abs(b), initial=0)
-error = np.linalg.norm(r / scale) / np.linalg.norm(b / scale) if scale else np.linalg.norm(r)
+import numpy as np
+from scipy.linalg import norm
+from schurilu import fgmres
+from schurilu.utils import fd3d
+
+A = fd3d(8, 8)
+b = np.ones((A.shape[0], 1))
+x, info = fgmres(A, b)
+rhs = b.ravel()
+error = norm(rhs - A @ x)
+print(info, error / norm(rhs) if rhs.any() else error)
 ```
 
 PCG returns `info=-k` for breakdown at iteration `k`. A preconditioner that

@@ -52,7 +52,7 @@ def fd3d(
     nx: int,
     ny: int = 1,
     nz: int = 1,
-    shift: Union[float, complex] = 0.0,
+    shift: Union[float, complex, np.number] = 0.0,
     dtype: npt.DTypeLike = np.float64,
 ) -> csr_matrix:
     """Construct a Dirichlet finite difference Laplacian minus shift times the identity."""
@@ -116,11 +116,11 @@ def _shifted_diagonal(scale, epsilon, shift, real_dtype):
 def rlap2d(
     nx: int,
     ny: int,
-    epsilon: float,
-    theta: float,
-    shift: Union[float, complex] = 0.0,
+    epsilon: Union[float, np.floating, np.integer],
+    theta: Union[float, np.floating, np.integer],
+    shift: Union[float, complex, np.number] = 0.0,
     dtype: npt.DTypeLike = np.float64,
-    D: Union[float, complex] = 1.0,
+    D: Union[float, complex, np.number] = 1.0,
 ) -> csr_matrix:
     """Construct the rotated anisotropic 2D Dirichlet stencil with diffusion scale D."""
     nx, ny = index(nx), index(ny)

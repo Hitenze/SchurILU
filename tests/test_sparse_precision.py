@@ -108,3 +108,27 @@ def test_explicit_factor_precision(implementation, factor, fmt):
     assert M.dtype == np.float64
     np.testing.assert_array_equal(M.solve([2.]), [1.])
     np.testing.assert_array_equal(A.data, values)
+
+
+@pytest.mark.parametrize("solver", [si.pcg, si.fgmres, si.fgmrez])
+@pytest.mark.parametrize("dtype, scale", [(np.float32, 1e38), (np.float64, 1e308)])
+@pytest.mark.parametrize("sparse", [False, True])
+def test_large_matrix_products(implementation, solver, dtype, scale, sparse):
+    A = np.array([[1.5, 1.], [1., 1.5]], dtype=dtype) * dtype(scale)
+    b = np.full(2, .875, dtype=dtype)
+    history = []
+    tol = 8 * np.finfo(dtype).eps
+    x, info = solver(csr_matrix(A) if sparse else A, b, tol=tol, atol=0.,
+                     maxiter=1, callback=history.append)
+    assert info == 0 and len(history) == 1
+    reference = A.astype(np.float64) @ x
+    np.testing.assert_allclose(reference, b, rtol=tol, atol=0.)
+    assert history[0] <= tol * np.linalg.norm(b)
+
+
+@pytest.mark.parametrize("solver", [si.pcg, si.fgmres, si.fgmrez])
+def test_large_matrix_initial_residual(implementation, solver):
+    A = np.diag([1e308, 1.])
+    x0 = [0., np.nextafter(0., 1.)]
+    _, info = solver(A, np.zeros(2), x0=x0, maxiter=0, atol=0.)
+    assert info > 0

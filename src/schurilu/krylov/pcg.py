@@ -15,6 +15,7 @@ from ._common import (
     initial_state,
     iterate,
     iteration_limit,
+    iteration_matrix,
     operators,
     rhs,
     scale_power2,
@@ -43,7 +44,8 @@ def pcg(
     A, right, x, tolerance, callback = initial_state(A, right, x0, dtype, tol, atol, callback)
     if _backend._use_compiled(x.dtype, backend):
         return iterate(A, M, right, x, tolerance, maxiter, 0, callback)
-    matvec, psolve = operators(A, M, len(right), x.dtype)
+    A_work, matrix_shift = iteration_matrix(A, x.dtype)
+    matvec, psolve = operators(A_work, M, len(right), x.dtype)
     r, exponent = true_residual(A, right, x)
     threshold = tolerance(exponent)
     if norm(r) <= threshold:
@@ -72,7 +74,7 @@ def pcg(
                 callback(np.ldexp(norm(verified), verified_exp))
             return x, -k
         alpha = rho / curvature
-        x = add_scaled(x, alpha * p, exponent)
+        x = add_scaled(x, alpha * p, exponent - matrix_shift)
         r = r - alpha * Ap
         rnorm = norm(r)
         rho_prev = rho

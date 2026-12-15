@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 import warnings
-from typing import Optional
+from typing import Any, Optional, Union
 
 import numpy as np
+import numpy.typing as npt
 from scipy.linalg import LinAlgError, cholesky, cholesky_banded, eigvalsh, solve_triangular
-from scipy.sparse import csr_matrix
+from scipy.sparse import csr_matrix, spmatrix
 from scipy.sparse.csgraph import connected_components
 from scipy.sparse.linalg import ArpackError, LinearOperator, eigsh
 
@@ -25,7 +26,7 @@ class FSAI0Result:
     def _native(self, dtype):
         return ("fsai", csr(self.L, dtype))
 
-    def solve(self, b: np.ndarray) -> np.ndarray:
+    def solve(self, b: npt.ArrayLike) -> npt.NDArray[Any]:
         x = vector(b, self.n)
         dtype = np.result_type(self.dtype, x.dtype)
         if self.backend == "cpp" and dtype in _backend._SUPPORTED:
@@ -34,7 +35,7 @@ class FSAI0Result:
         z = self.L.conjugate(copy=False).T @ y
         return np.asarray(z)
 
-    def __call__(self, b: np.ndarray) -> np.ndarray:
+    def __call__(self, b: npt.ArrayLike) -> npt.NDArray[Any]:
         return self.solve(b)
 
     def to_linear_operator(self) -> LinearOperator:
@@ -151,7 +152,8 @@ def _factor(A, backend=None):
     return FSAI0Result(L, backend=backend)
 
 
-def fsai0(A: csr_matrix, *, repair: bool = False, backend: Optional[str] = None) -> FSAI0Result:
+def fsai0(A: Union[spmatrix, npt.ArrayLike], *, repair: bool = False,
+          backend: Optional[str] = None) -> FSAI0Result:
     """Build an FSAI(0) inverse for a Hermitian positive definite matrix."""
     if not isinstance(repair, (bool, np.bool_)):
         raise TypeError("repair must be a boolean")

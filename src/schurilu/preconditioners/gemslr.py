@@ -66,8 +66,8 @@ class GeMSLR:
     def __init__(
         self,
         A: Union[spmatrix, npt.ArrayLike],
-        p: Optional[npt.NDArray[np.int64]] = None,
-        lev_ptr: Optional[npt.NDArray[np.int64]] = None,
+        p: Optional[npt.ArrayLike] = None,
+        lev_ptr: Optional[npt.ArrayLike] = None,
         nlev: int = 2,
         k: int = 4,
         minsep: int = 16,

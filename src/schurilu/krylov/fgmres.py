@@ -15,6 +15,7 @@ from ._common import (
     initial_state,
     iterate,
     iteration_limit,
+    iteration_matrix,
     operators,
     rhs,
     scale_power2,
@@ -50,7 +51,8 @@ def _fgmres(A, b, x0, M, tol, maxiter, restart, atol, callback, *, complex_work,
     if _backend._use_compiled(x.dtype, backend):
         return iterate(A, M, b, x, tolerance, maxiter, restart, callback)
     dtype = x.dtype
-    matvec, psolve = operators(A, M, len(b), dtype)
+    A_work, matrix_shift = iteration_matrix(A, dtype)
+    matvec, psolve = operators(A_work, M, len(b), dtype)
     eps = np.finfo(dtype).eps
     lartg = get_lapack_funcs("lartg", (x,))
     used = 0
@@ -105,7 +107,7 @@ def _fgmres(A, b, x0, M, tol, maxiter, restart, atol, callback, *, complex_work,
                     y = scale_power2(solve_triangular(scaled, g[:k]), -powers)
                 else:
                     y = solve_triangular(R[:k, :k], g[:k])
-                x = add_scaled(x, (Z[:k].T @ y) * beta, exponent)
+                x = add_scaled(x, (Z[:k].T @ y) * beta, exponent - matrix_shift)
                 r, exponent = true_residual(A, b, x)
                 threshold = tolerance(exponent)
                 beta = norm(r)

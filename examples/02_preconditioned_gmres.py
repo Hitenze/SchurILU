@@ -18,7 +18,7 @@ def main():
     fig, ax = plt.subplots(figsize=(8, 5), constrained_layout=True)
     print("Method               Fill    Steps   Relative residual    Info")
     for name, M in methods:
-        history = []
+        history: list[float] = []
         x, info = si.fgmres(A, b, M=M, tol=1e-10, maxiter=200, restart=30, callback=history.append)
         rho = np.linalg.norm(b - A @ x) / bnorm
         fill = si.factor_nnz(M) / A.nnz if M is not None else 0.

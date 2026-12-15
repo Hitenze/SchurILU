@@ -1,4 +1,9 @@
+from __future__ import annotations
+
+from typing import Any
+
 import numpy as np
+import numpy.typing as npt
 from scipy.sparse.linalg import LinearOperator, SuperLU
 
 from schurilu import backend as _backend
@@ -32,7 +37,7 @@ class TwoLevel:
         block = ("schur", f._native(dtype), csr(f.E, dtype), csr(f.F, dtype), inner)
         return ("permute", self.p, self.q, block) if self.q is not None else block
 
-    def solve(self, b):
+    def solve(self, b: npt.ArrayLike) -> npt.NDArray[Any]:
         b = vector(b, self.n)
         dtype = np.result_type(b.dtype, self.dtype)
         if self.backend == "cpp" and dtype in _backend._SUPPORTED:
@@ -60,5 +65,5 @@ class TwoLevel:
 
     __call__ = solve
 
-    def to_linear_operator(self):
+    def to_linear_operator(self) -> LinearOperator:
         return LinearOperator((self.n, self.n), matvec=self.solve, dtype=self.dtype)

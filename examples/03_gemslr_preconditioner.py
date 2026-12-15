@@ -22,7 +22,7 @@ def main():
     fig, (curve, pattern) = plt.subplots(1, 2, figsize=(11, 5), constrained_layout=True)
     print("Method              Entries    Fill    Steps   Relative residual    Info")
     for name, M in methods:
-        history = []
+        history: list[float] = []
         x, info = si.fgmres(A, b, M=M, tol=1e-10, maxiter=300, restart=30, callback=history.append)
         rho = np.linalg.norm(b - A @ x) / bnorm
         count = si.factor_nnz(M)

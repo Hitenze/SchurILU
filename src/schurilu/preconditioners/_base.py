@@ -13,6 +13,8 @@ from schurilu import backend as _backend
 from schurilu._operators import csr, vector
 from schurilu.utils._helpers import _canonical_csr, get_dtype
 
+from ._schur import TwoLevel
+
 
 def _factor_input(A, dtype, *, double_work=False) -> Tuple[csr_matrix, np.dtype]:
     A = _canonical_csr(A, dtype)
@@ -253,10 +255,8 @@ class ILUResult:
         self._backward(x)
         return x
 
-    def with_schur_solver(self, solver, *, p=None, q=None):
+    def with_schur_solver(self, solver, *, p=None, q=None) -> TwoLevel:
         """Combine the leading factors with a solver for S and optional permutations."""
-        from ._schur import TwoLevel
-
         return TwoLevel(self, solver, p=p, q=q)
 
     def _native(self, dtype):
