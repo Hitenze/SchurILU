@@ -19,18 +19,27 @@ template <class T> inline void check(const T *x, idx_t n, const char *message) {
         if (!finite(x[i])) throw std::invalid_argument(message);
 }
 
+// Independent accumulators shorten the reduction chain without fast-math.
+template <class W, class Term> inline W sum_terms(idx_t n, Term term) {
+    W sums[4] = {};
+    idx_t i = 0;
+    for (; i + 3 < n; i += 4)
+        for (int j = 0; j < 4; ++j) sums[j] += term(i + j);
+    W sum = (sums[0] + sums[2]) + (sums[1] + sums[3]);
+    for (; i < n; ++i) sum += term(i);
+    return sum;
+}
+
 template <class T> inline T dot(const T *x, const T *y, idx_t n) {
-    Wide<T> sum = 0;
-    for (idx_t i = 0; i < n; ++i) sum += mul(conjv(Wide<T>(x[i])), Wide<T>(y[i]));
-    return T(sum);
+    using W = Wide<T>;
+    return T(sum_terms<W>(n, [&](idx_t i) { return mul(conjv(W(x[i])), W(y[i])); }));
 }
 
 template <class T> inline double length(const T *x, idx_t n) {
-    double sum = 0;
-    for (idx_t i = 0; i < n; ++i) {
+    double sum = sum_terms<double>(n, [&](idx_t i) {
         double a = std::real(x[i]), b = std::imag(x[i]);
-        sum += a * a + b * b;
-    }
+        return a * a + b * b;
+    });
     if (std::isnan(sum)) return sum;
     if (sum >= std::numeric_limits<double>::min() && std::isfinite(sum))
         return std::sqrt(sum);

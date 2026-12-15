@@ -206,21 +206,32 @@ def test_dominant_schur_survives_scipy_sort_failure():
 
 
 @pytest.mark.parametrize("complex_form", [False, True])
-def test_dominant_schur_trsen_fallback(monkeypatch, complex_form):
+def test_dominant_schur_fixed_selection(monkeypatch, complex_form):
     rng = np.random.default_rng(3)
     H = np.triu(rng.standard_normal((12, 12)), -1)
     if complex_form:
         H = H + 1j * np.triu(rng.standard_normal((12, 12)), -1)
     real_schur = G.schur
 
-    def refusing_schur(*args, **kwargs):
-        if kwargs.get("sort") is not None:
-            raise np.linalg.LinAlgError("Leading eigenvalues do not satisfy sort condition.")
+    calls = []
+
+    def counted_schur(*args, **kwargs):
+        calls.append(kwargs.get("sort"))
         return real_schur(*args, **kwargs)
 
-    monkeypatch.setattr(G, "schur", refusing_schur)
+    monkeypatch.setattr(G, "schur", counted_schur)
     T, Q = G._dominant_schur(H, 4)
+    assert calls == [None]
     _check_dominant_subspace(H, T, Q, 4)
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_dominant_schur_pair_before_larger_mode(dtype):
+    H = np.array([[0., -.5, 0.], [.5, 0., 0.], [0., 0., .9]], dtype=dtype)
+    T, Q = G._dominant_schur(H, 2)
+    assert T.shape == (3, 3)
+    np.testing.assert_allclose(H @ Q, Q @ T)
+    np.testing.assert_allclose(np.sort(abs(np.linalg.eigvals(T))), [.5, .5, .9])
 
 
 def test_arnoldi_handles_huge_but_finite_operator():

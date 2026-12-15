@@ -7,7 +7,7 @@ from typing import Any, Callable, Optional, Tuple
 
 import numpy as np
 import numpy.typing as npt
-from scipy.linalg import eigvals, lapack, schur
+from scipy.linalg import get_lapack_funcs, schur
 from scipy.sparse import issparse
 
 from schurilu import backend as _backend
@@ -22,101 +22,37 @@ def _moduli(z):
 
 
 def _block_moduli(T):
-    """Eigenvalue modulus at each diagonal position of a (quasi-)triangular T."""
-    n = len(T)
-    radii = _moduli(np.diag(T)).astype(float)
-    if np.iscomplexobj(T):
-        return radii
-    i = 0
-    while i < n - 1:
-        if T[i + 1, i] != 0:
-            r = _moduli(eigvals(T[i:i + 2, i:i + 2])[0])
-            radii[i] = radii[i + 1] = r
-            i += 2
-        else:
-            i += 1
+    """Moduli of the eigenvalues in a real or complex Schur form."""
+    radii = _moduli(np.diag(T))
+    if not np.iscomplexobj(T):
+        # A real 2-by-2 Schur block has equal diagonals and b*c < 0.
+        i = np.flatnonzero(np.diag(T, -1))
+        if i.size:
+            imag = np.sqrt(abs(T[i, i + 1])) * np.sqrt(abs(T[i + 1, i]))
+            radii[i] = radii[i + 1] = np.hypot(T[i, i], imag)
     return radii
 
 
-def _reorder_schur(T, Q, select):
-    """
-    Move the eigenvalues marked in ``select`` to the top of the Schur form.
-
-    Used when ``scipy.linalg.schur(..., sort=...)`` refuses a reordering
-    ("Leading eigenvalues do not satisfy sort condition"): its gees driver
-    re-evaluates the sort condition after reordering, and rounding near the
-    selection boundary can flip it. LAPACK's trsen takes the selection as
-    given. If trsen itself cannot swap two nearly equal eigenvalues it
-    returns a partly reordered but still valid Schur form, which is used.
-    """
-    select = np.asarray(select, dtype=np.int32)
-    trsen = lapack.ztrsen if np.iscomplexobj(T) else lapack.dtrsen
-    out = trsen(select, T, Q, job="N")
-    T2, Q2, info = out[0], out[1], out[-1]
-    if info < 0:
-        raise np.linalg.LinAlgError(f"trsen failed with info={info}")
-    return T2, Q2
-
-
-def _sorted_schur(T, Q, select_fn):
-    """Reorder (T, Q) so the eigenvalues picked by ``select_fn(modulus)`` lead."""
-    complex_form = np.iscomplexobj(T)
-    try:
-        if complex_form:
-            T2, rotation, count = schur(T, output="complex", sort=lambda z: select_fn(_moduli(z)))
-        else:
-            T2, rotation, count = schur(
-                T, output="real", sort=lambda re, im: select_fn(np.hypot(re, im))
-            )
-        return T2, Q @ rotation, count
-    except np.linalg.LinAlgError:
-        select = select_fn(_block_moduli(T))
-        T2, Q2 = _reorder_schur(T, Q, select)
-        return T2, Q2, int(np.count_nonzero(select))
-
-
-def _dominant_real_schur(H, target):
-    """Real Schur subspace for the largest-magnitude eigenvalues."""
-    T, Q = schur(H, output="real")
+def _dominant_schur(H, target):
+    """Reorder one Schur decomposition, keeping conjugate pairs together."""
+    output = "complex" if np.iscomplexobj(H) else "real"
+    T, Q = schur(H, output=output)
     keep = min(target, len(T))
     if 0 < keep < len(T):
-        radii = np.sort(_moduli(eigvals(T)))[::-1]
-        boundary = radii[keep - 1]
-        slack = 8 * np.finfo(T.dtype).eps * boundary
-
-        T, Q, count = _sorted_schur(T, Q, lambda r: r >= boundary - slack)
-        if count > keep and radii[0] > boundary + slack:
-            T, Q, _ = _sorted_schur(T, Q, lambda r: r > boundary + slack)
-        if T[keep, keep - 1] != 0:
+        radii = _block_moduli(T)
+        selected = np.zeros(len(T), dtype=np.int32)
+        selected[np.argsort(-radii, kind="stable")[:keep]] = 1
+        if not selected[:keep].all():
+            # TRSEN takes a fixed selection. Re-testing a threshold after
+            # reordering can reject a valid subspace for clustered spectra.
+            trsen = get_lapack_funcs("trsen", (T,))
+            result = trsen(selected, T, Q, job="N")
+            T, Q, keep, info = result[0], result[1], result[-4], result[-1]
+            if info < 0:
+                raise np.linalg.LinAlgError(f"trsen failed with info={info}")
+        if keep < len(T) and T[keep, keep - 1] != 0:
             keep += 1
     return T[:keep, :keep], Q[:, :keep]
-
-
-def _dominant_complex_schur(H, target):
-    """
-    Complex Schur subspace for the largest-magnitude eigenvalues.
-
-    Follows parGeMSLR's complex ``OrdLowRank``: a complex Schur form of the
-    Hessenberg matrix, reordered so the ``target`` eigenvalues of largest
-    modulus lead (no conjugate pairs to keep together in complex arithmetic).
-    """
-    T, Q = schur(H, output="complex")
-    keep = min(target, len(T))
-    if 0 < keep < len(T):
-        radii = np.sort(_moduli(np.diag(T)))[::-1]
-        boundary = radii[keep - 1]
-        slack = 8 * np.finfo(T.dtype).eps * boundary
-
-        T, Q, count = _sorted_schur(T, Q, lambda r: r >= boundary - slack)
-        if count > keep and radii[0] > boundary + slack:
-            T, Q, _ = _sorted_schur(T, Q, lambda r: r > boundary + slack)
-    return T[:keep, :keep], Q[:, :keep]
-
-
-def _dominant_schur(H, target):
-    if np.iscomplexobj(H):
-        return _dominant_complex_schur(H, target)
-    return _dominant_real_schur(H, target)
 
 
 def _start_vector(n, dtype, v0, seed):

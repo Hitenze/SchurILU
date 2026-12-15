@@ -74,14 +74,17 @@ Graph symmetric_pattern(vid n, const I* Ap, const I* Aj) {
 // George-Liu pseudo-peripheral starts, one reversal per component.
 inline std::vector<vid> rcm(const Graph& g) {
     std::vector<vid> seeds(g.n), perm, queue, level(g.n, -1);
-    std::vector<bool> numbered(g.n);
+    std::vector<unsigned char> numbered(g.n);
     perm.reserve(g.n);
     queue.reserve(g.n);
     auto by_degree = [&](vid u, vid v) {
         return g.degree(u) == g.degree(v) ? u < v : g.degree(u) < g.degree(v);
     };
-    std::iota(seeds.begin(), seeds.end(), 0);
-    std::sort(seeds.begin(), seeds.end(), by_degree);
+    // A counting sort keeps index order within each degree bucket.
+    std::vector<vid> offsets(g.n + 1);
+    for (vid v = 0; v < g.n; ++v) ++offsets[g.degree(v) + 1];
+    std::partial_sum(offsets.begin(), offsets.end(), offsets.begin());
+    for (vid v = 0; v < g.n; ++v) seeds[offsets[g.degree(v)]++] = v;
     for (vid root : seeds) {
         if (numbered[root]) continue;
         vid previous = -1;
