@@ -20,7 +20,7 @@ import numpy.typing as npt
 from scipy.sparse import spmatrix
 
 from schurilu import backend as _backend
-from schurilu.preconditioners._params import check_int, check_real
+from schurilu._params import check_int, check_real
 from schurilu.utils._helpers import ensure_csr
 
 __all__ = ["kway_partition", "multilevel_partition_kway", "partition_edge_cut", "kway_available"]

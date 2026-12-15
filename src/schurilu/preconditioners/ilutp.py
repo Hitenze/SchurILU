@@ -22,9 +22,7 @@ from scipy.sparse import csr_matrix, spmatrix
 
 from schurilu import backend as _backend
 from schurilu._operators import csr
-from schurilu.preconditioners._base import ILUResult, _magnitudes, _subtract_scaled
-from schurilu.utils._helpers import ensure_csr, get_dtype
-
+from schurilu.preconditioners._base import ILUResult, _factor_input, _magnitudes, _subtract_scaled
 
 __all__ = ["ilutp", "ILUTPResult"]
 
@@ -187,19 +185,7 @@ def ilutp(
     if mband is not None:
         mband = _int_nonneg("mband", mband)
 
-    A = ensure_csr(A)
-    if A.ndim != 2 or A.shape[0] != A.shape[1]:
-        raise ValueError(f"Matrix A must be square, got shape {A.shape}")
-    dtype = get_dtype(A, dtype)
-    if dtype.kind not in "fc":
-        raise TypeError(f"dtype must be a floating or complex type, got {dtype}")
-    if A.dtype.kind == "c" and dtype.kind != "c":
-        raise ValueError(f"A is complex but dtype {dtype} is real")
-    if A.nnz and not np.all(np.isfinite(A.data)):
-        raise ValueError("Matrix A contains NaN or Inf entries")
-    A = A.astype(dtype, copy=False)
-    A.sort_indices()
-
+    A, dtype = _factor_input(A, dtype)
     n = A.shape[0]
     band = n if mband is None else mband
     if _backend._use_compiled(dtype, backend):

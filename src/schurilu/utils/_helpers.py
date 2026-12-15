@@ -7,10 +7,11 @@ from __future__ import annotations
 from fractions import Fraction
 from operator import index
 from typing import Optional, Union
+
 import numpy as np
 import numpy.typing as npt
 from scipy import sparse
-from scipy.sparse import csr_matrix, spmatrix, diags, eye, kron
+from scipy.sparse import csr_matrix, diags, eye, kron, spmatrix
 
 
 def ensure_csr(A: Union[spmatrix, npt.ArrayLike], finite: bool = False) -> csr_matrix:

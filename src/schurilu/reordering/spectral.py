@@ -8,8 +8,8 @@ creating multilevel orderings suitable for GeMSLR preconditioners.
 from __future__ import annotations
 
 import warnings
+from typing import Any, List, Optional, Tuple, Union
 
-from typing import List, Tuple, Optional, Union, Any
 import numpy as np
 import numpy.typing as npt
 from scipy.sparse import csr_matrix, diags, issparse, spmatrix
@@ -17,7 +17,7 @@ from scipy.sparse.csgraph import breadth_first_order
 from scipy.sparse.csgraph import connected_components as _cc_labels
 from scipy.sparse.linalg import ArpackError, ArpackNoConvergence, eigsh
 
-from schurilu.preconditioners._params import check_int
+from schurilu._params import check_int
 from schurilu.utils._helpers import ensure_csr
 
 

@@ -2,9 +2,9 @@
 
 from schurilu.utils._helpers import (
     ensure_csr,
+    fd3d,
     get_dtype,
     is_complex_dtype,
-    fd3d,
     rlap2d,
 )
 

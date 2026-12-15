@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from typing import Any, Callable, Optional, Tuple
 import warnings
+from typing import Any, Callable, Optional, Tuple
 
 import numpy as np
 import numpy.typing as npt
@@ -12,8 +12,8 @@ from scipy.sparse import issparse
 
 from schurilu import backend as _backend
 from schurilu._operators import action, native
+from schurilu._params import check_int, check_real
 from schurilu.krylov._common import scaled_vector
-from schurilu.preconditioners._params import check_int, check_real
 
 
 def _moduli(z):

@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 import scipy.sparse as sp
 
-from schurilu import GeMSLR, fgmres, fsai0, ilu0, iluk, ilut, pcg, superlu
+from schurilu import GeMSLR, fgmres, fsai0, ilu0, iluc, iluk, ilut, ilutp, pcg, superlu
 from schurilu.utils import fd3d, rlap2d
 
 
@@ -180,3 +180,15 @@ def test_structural_rank_before_superlu(monkeypatch, dtype, droptol):
         monkeypatch.setattr(module, name, lambda *a, **k: pytest.fail("native call"))
     with pytest.raises(RuntimeError, match="structural rank"):
         superlu(matrix, ordering="natural", droptol=droptol)
+
+
+@pytest.mark.parametrize("factor", [ilu0, iluk, ilut, iluc, ilutp])
+def test_ilu_rejects_complex_to_real_cast(factor):
+    with pytest.raises(ValueError, match="complex"):
+        factor(np.array([[2. + 1j]]), dtype=np.float64)
+
+
+@pytest.mark.parametrize("factor", [ilu0, iluk, ilut, ilutp])
+def test_ilu_checks_values_after_cast(factor):
+    with pytest.raises(ValueError, match="Inf"):
+        factor([[1e100]], dtype=np.float32)

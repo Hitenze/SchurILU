@@ -4,7 +4,8 @@ Flexible GMRES (real) solver.
 
 from __future__ import annotations
 
-from typing import Optional, Union, Callable, Tuple, Any
+from typing import Any, Callable, Optional, Tuple, Union
+
 import numpy as np
 import numpy.typing as npt
 from scipy.linalg import get_lapack_funcs, lstsq, norm, solve_triangular
@@ -14,7 +15,14 @@ from scipy.sparse.linalg import LinearOperator
 from schurilu import backend as _backend
 
 from ._common import (
-    Preconditioner, initial_state, iterate, iteration_limit, operators, rhs, scale_power2, true_residual,
+    Preconditioner,
+    initial_state,
+    iterate,
+    iteration_limit,
+    operators,
+    rhs,
+    scale_power2,
+    true_residual,
 )
 
 

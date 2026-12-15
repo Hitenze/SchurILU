@@ -2,14 +2,15 @@
 
 from schurilu import backend
 from schurilu.backend import get_backend, set_backend, use_backend
+from schurilu.krylov import fgmres, fgmrez, pcg, planczos
 from schurilu.preconditioners import (
     ARMSResult,
     FSAI0Result,
     GeMSLR,
     ILUResult,
-    TwoLevel,
     ILUTPResult,
     SuperLUResult,
+    TwoLevel,
     arms,
     arnoldi,
     factor_nnz,
@@ -21,18 +22,17 @@ from schurilu.preconditioners import (
     ilutp,
     superlu,
 )
-from schurilu.krylov import fgmres, fgmrez, pcg, planczos
 from schurilu.reordering import (
+    amd,
+    connected_components,
+    ddpq,
     multilevel_partition,
+    nested_dissection,
+    permute,
+    rcm,
+    reorder,
     spectral_kway,
     unweighted_laplacian,
-    connected_components,
-    rcm,
-    amd,
-    nested_dissection,
-    reorder,
-    permute,
-    ddpq,
 )
 
 __version__ = "0.2.0"

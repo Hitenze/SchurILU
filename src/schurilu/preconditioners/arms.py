@@ -26,8 +26,8 @@ from scipy.sparse.linalg import LinearOperator
 
 from schurilu import backend as _backend
 from schurilu._operators import csr
+from schurilu._params import check_int, check_real
 from schurilu.preconditioners._base import _magnitudes, _subtract_scaled
-from schurilu.preconditioners._params import check_int, check_real
 from schurilu.reordering.ddpq import ddpq
 from schurilu.utils._helpers import ensure_csr, get_dtype
 

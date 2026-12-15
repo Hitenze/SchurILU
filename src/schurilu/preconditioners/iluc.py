@@ -34,9 +34,8 @@ from scipy import sparse
 from scipy.sparse import csr_matrix, spmatrix
 
 from schurilu import backend as _backend
-from schurilu.preconditioners._base import ILUResult, _result_from_arrays
-from schurilu.preconditioners._params import check_int, check_real
-from schurilu.utils._helpers import ensure_csr, get_dtype
+from schurilu._params import check_int, check_real
+from schurilu.preconditioners._base import ILUResult, _factor_input, _result_from_arrays
 
 # Weight of the diagonal-based threshold in the blended threshold
 # ``BLEND * diag_tol + (1 - BLEND) * tol`` (ITSOL uses 0.1).
@@ -232,16 +231,9 @@ def iluc(
     if not isinstance(symmetrize_pattern, (bool, np.bool_)):
         raise TypeError("symmetrize_pattern must be a boolean")
 
-    A = ensure_csr(A, finite=True)
-    if A.ndim != 2 or A.shape[0] != A.shape[1]:
-        raise ValueError(f"Matrix A must be square, got shape {A.shape}")
+    A, dtype = _factor_input(A, dtype, double_work=True)
     n = A.shape[0]
     limit = n if lfil is None else min(n, check_int(lfil, "lfil"))
-    dtype = get_dtype(A, dtype)
-    if np.iscomplexobj(A.data) and dtype.kind != "c":
-        raise ValueError(f"A is complex but dtype {dtype} is real")
-    work_dtype = np.complex128 if dtype.kind == "c" else np.float64
-    A = A.astype(work_dtype, copy=False)
     if symmetrize_pattern:
         A = _symmetrize_pattern(A)
 

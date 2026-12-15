@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from typing import Optional, Tuple, Any
 import warnings
+from typing import Any, Optional, Tuple
 
 import numpy as np
 import numpy.typing as npt
@@ -13,6 +13,25 @@ from scipy.sparse.linalg import LinearOperator
 
 from schurilu import backend as _backend
 from schurilu._operators import csr, vector
+from schurilu.utils._helpers import ensure_csr, get_dtype
+
+
+def _factor_input(A, dtype, *, double_work=False):
+    """Normalize the input and reject lossy complex-to-real casts."""
+    A = ensure_csr(A)
+    if A.ndim != 2 or A.shape[0] != A.shape[1]:
+        raise ValueError(f"Matrix A must be square, got shape {A.shape}")
+    dtype = get_dtype(A, dtype)
+    if dtype.kind not in "fc":
+        raise TypeError(f"dtype must be a floating or complex type, got {dtype}")
+    if A.dtype.kind == "c" and dtype.kind != "c":
+        raise ValueError(f"A is complex but dtype {dtype} is real")
+    work = (np.complex128 if dtype.kind == "c" else np.float64) if double_work else dtype
+    with np.errstate(over="ignore"):
+        A = A.astype(work, copy=False)
+    if not np.isfinite(A.data).all():
+        raise ValueError("Matrix A contains NaN or Inf entries in the working precision")
+    return A, dtype
 
 
 def _magnitudes(entries):

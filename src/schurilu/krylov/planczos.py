@@ -4,7 +4,8 @@ Preconditioned Lanczos for eigenvalue estimation.
 
 from __future__ import annotations
 
-from typing import Optional, Union, Callable, Any
+from typing import Any, Callable, Optional, Union
+
 import numpy as np
 import numpy.typing as npt
 from scipy.linalg import eigh_tridiagonal, norm

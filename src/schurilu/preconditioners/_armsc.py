@@ -8,9 +8,9 @@ import numpy as np
 from scipy.sparse import csr_matrix
 
 from schurilu._operators import csr, native
+from schurilu._params import check_int, check_real
 from schurilu.preconditioners._arms_superlu import ExportedLU
 from schurilu.preconditioners._base import ILUResult
-from schurilu.preconditioners._params import check_int, check_real
 from schurilu.preconditioners.arms import ARMSResult
 from schurilu.preconditioners.ilut import ilut
 from schurilu.reordering.ddpq import ddpq

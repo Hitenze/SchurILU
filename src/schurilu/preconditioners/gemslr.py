@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from typing import Optional, List, Any, Dict, Union
 import warnings
+from typing import Any, Dict, List, Optional, Union
+
 import numpy as np
 import numpy.typing as npt
 from scipy.sparse import spmatrix
@@ -11,16 +12,19 @@ from scipy.sparse.linalg import LinearOperator
 
 from schurilu import backend as _backend
 from schurilu._operators import csr, native, permutation, vector
-from schurilu.krylov import arnoldi
-from schurilu.preconditioners.ilut import ilut
-from schurilu.preconditioners.iluk import iluk
-from schurilu.preconditioners._params import (
-    check_droptols, check_fill_limits, check_int, check_levels,
+from schurilu._params import (
+    check_droptols,
+    check_fill_limits,
+    check_int,
+    check_levels,
     check_real,
 )
+from schurilu.krylov import arnoldi
+from schurilu.preconditioners.iluk import iluk
+from schurilu.preconditioners.ilut import ilut
 from schurilu.reordering import multilevel_partition
-from schurilu.reordering.ordering import _blocks
 from schurilu.reordering.kway import kway_available, multilevel_partition_kway
+from schurilu.reordering.ordering import _blocks
 from schurilu.utils._helpers import ensure_csr
 
 

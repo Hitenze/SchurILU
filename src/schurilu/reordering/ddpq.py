@@ -10,7 +10,7 @@ from typing import Optional, Tuple, Union
 
 import numpy as np
 import numpy.typing as npt
-from scipy.sparse import issparse, csr_matrix, spmatrix
+from scipy.sparse import csr_matrix, issparse, spmatrix
 
 from schurilu import backend as _backend
 

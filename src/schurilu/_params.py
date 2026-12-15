@@ -1,4 +1,4 @@
-"""Parameter checks for incomplete factorizations and GeMSLR.
+"""Parameter checks shared by orderings, factorizations and Krylov solvers.
 
 Fill levels, row limits, drop tolerances and block sizes follow the
 conventions of parGeMSLR's IluClass.

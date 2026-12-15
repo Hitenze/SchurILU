@@ -2,19 +2,23 @@
 
 from __future__ import annotations
 
-from typing import Optional, Union, List, Tuple
+import heapq
+from typing import List, Optional, Tuple, Union
+
 import numpy as np
 import numpy.typing as npt
 from scipy.sparse import spmatrix
-import heapq
 
 from schurilu import backend as _backend
+from schurilu._params import check_droptols, check_fill_limits, check_nB
 from schurilu.preconditioners._base import (
-    ILUResult, _result_from_arrays, _row_mean_abs, _warn_replaced_pivots,
+    ILUResult,
+    _factor_input,
+    _result_from_arrays,
+    _row_mean_abs,
+    _warn_replaced_pivots,
 )
-from schurilu.preconditioners._params import check_droptols, check_fill_limits, check_nB
 from schurilu.preconditioners._rows import RowFactors
-from schurilu.utils._helpers import ensure_csr, get_dtype
 
 
 def ilut(
@@ -74,19 +78,11 @@ def ilut(
     replaced. The result reports ``n_pivot_replaced`` and the zero-based
     ``first_pivot_replaced`` (-1 if none).
     """
-    A = ensure_csr(A, finite=True)
+    A, dtype = _factor_input(A, dtype)
     n = A.shape[0]
-
-    if A.shape[0] != A.shape[1]:
-        raise ValueError("Matrix A must be square")
-
     nB = check_nB(nB, n)
     tolerances = check_droptols(droptol)
     limits = tuple(min(n, cap) for cap in check_fill_limits(lfil))
-
-    dtype = get_dtype(A, dtype)
-    if A.dtype != dtype:
-        A = A.astype(dtype)
 
     if _backend._use_compiled(dtype, backend):
         indptr, indices, data = _backend._csr_args(A)

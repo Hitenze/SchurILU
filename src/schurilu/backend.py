@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import contextlib
-from contextvars import ContextVar
 import os
+from contextvars import ContextVar
 from typing import Iterator, Optional
 
 import numpy as np

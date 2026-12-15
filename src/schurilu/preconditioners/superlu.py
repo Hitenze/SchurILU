@@ -16,11 +16,11 @@ from typing import Any, Optional, Union
 import numpy as np
 import numpy.typing as npt
 from scipy.sparse import csc_matrix, issparse, spmatrix
-from scipy.sparse.linalg import splu, spilu
 from scipy.sparse.csgraph import structural_rank
+from scipy.sparse.linalg import spilu, splu
 
 from schurilu._operators import permutation
-from schurilu.preconditioners._params import check_finite_matrix, check_real
+from schurilu._params import check_finite_matrix, check_real
 from schurilu.reordering import ordering as _ordering
 
 
