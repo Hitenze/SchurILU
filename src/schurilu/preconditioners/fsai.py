@@ -51,7 +51,7 @@ def _row_block(A: csr_matrix, row: int) -> tuple[np.ndarray, np.ndarray, float]:
 
 
 def fsai0(A: csr_matrix) -> FSAI0Result:
-    A = ensure_csr(A)
+    A = ensure_csr(A, finite=True)
     A = A.astype(get_dtype(A), copy=False)
     n = A.shape[0]
     dtype = A.dtype

@@ -81,7 +81,7 @@ def iluk(
     - S: Schur complement (when nB < n)
     """
     # Convert to CSR and get dimensions
-    A = ensure_csr(A)
+    A = ensure_csr(A, finite=True)
     n = A.shape[0]
 
     if A.shape[0] != A.shape[1]:

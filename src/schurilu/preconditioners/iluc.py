@@ -61,7 +61,7 @@ def iluc(
     result : ILUResult
         L, D and U factors (full factorization, nB = n).
     """
-    A = ensure_csr(A)
+    A = ensure_csr(A, finite=True)
     n = A.shape[0]
     if A.shape[0] != A.shape[1]:
         raise ValueError("Matrix A must be square")

@@ -5,6 +5,8 @@ Base class for ILU factorization results.
 from __future__ import annotations
 
 from typing import Optional, Tuple, Union, Any
+import warnings
+
 import numpy as np
 import numpy.typing as npt
 from scipy import sparse
@@ -16,7 +18,9 @@ from schurilu import backend as _backend
 
 def _pivot_floor(entries):
     precision = np.finfo(entries.dtype)
-    scale = np.max(np.abs(entries), initial=0)
+    # hypot: NumPy's complex array abs depends on the CPU's SIMD path.
+    mags = np.hypot(entries.real, entries.imag) if np.iscomplexobj(entries) else np.abs(entries)
+    scale = np.max(mags, initial=0)
     return max(precision.tiny, precision.eps * (scale or 1))
 
 
@@ -139,6 +143,9 @@ class ILUResult:
         self.nB = nB
 
         self.dtype = L.dtype
+        if not (np.isfinite(D).all() and np.isfinite(L.data).all() and np.isfinite(U.data).all()):
+            warnings.warn("ILU factors contain NaN or Inf (zero or tiny pivots); "
+                          "a reordering such as ddpq may help", RuntimeWarning, stacklevel=3)
 
     def to_complete(self) -> Tuple[csr_matrix, csr_matrix]:
         """

@@ -52,6 +52,10 @@ def ddpq(
     A.sum_duplicates()
     A.eliminate_zeros()
     A.sort_indices()
+    if A.dtype.kind in "fc" and not np.isfinite(A.data).all():
+        raise ValueError("Matrix A contains NaN or Inf entries")
+    if not np.isfinite(tol):
+        raise ValueError("tol must be finite")
     indptr = A.indptr.astype(np.int64)
     indices = A.indices.astype(np.int64)
     if np.iscomplexobj(A.data):

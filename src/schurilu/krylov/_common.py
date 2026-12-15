@@ -21,10 +21,19 @@ def operators(A, M):
     if M is None:
         return matvec, np.copy
     if hasattr(M, "solve"):
-        return matvec, M.solve
+        return matvec, _checked(M.solve)
     if hasattr(M, "matvec"):
-        return matvec, M.matvec
-    return matvec, M if callable(M) else getattr(M, "__matmul__", np.copy)
+        return matvec, _checked(M.matvec)
+    return matvec, _checked(M if callable(M) else getattr(M, "__matmul__", np.copy))
+
+
+def _checked(psolve):
+    def apply(v):
+        z = psolve(v)
+        if not np.isfinite(z).all():
+            raise ValueError("preconditioner returned NaN or Inf (zero or tiny pivots?)")
+        return z
+    return apply
 
 
 def iteration_limit(value, name, minimum):

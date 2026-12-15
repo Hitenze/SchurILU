@@ -13,7 +13,7 @@ from scipy import sparse
 from scipy.sparse import csr_matrix, spmatrix, diags, eye, kron
 
 
-def ensure_csr(A: Union[spmatrix, npt.ArrayLike]) -> csr_matrix:
+def ensure_csr(A: Union[spmatrix, npt.ArrayLike], finite: bool = False) -> csr_matrix:
     """
     Ensure the input matrix is in CSR format.
 
@@ -21,6 +21,8 @@ def ensure_csr(A: Union[spmatrix, npt.ArrayLike]) -> csr_matrix:
     ----------
     A : sparse matrix or array-like
         Input matrix.
+    finite : bool, optional
+        Raise ValueError if A has NaN or Inf entries.
 
     Returns
     -------
@@ -31,6 +33,8 @@ def ensure_csr(A: Union[spmatrix, npt.ArrayLike]) -> csr_matrix:
     if not A.has_canonical_format:
         A = A.copy()
         A.sum_duplicates()
+    if finite and A.dtype.kind in "fc" and not np.isfinite(A.data).all():
+        raise ValueError("Matrix A contains NaN or Inf entries")
     return A
 
 
