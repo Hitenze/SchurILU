@@ -19,6 +19,7 @@ from schurilu.preconditioners._params import (
     check_real,
 )
 from schurilu.reordering import multilevel_partition
+from schurilu.reordering.ordering import _blocks
 from schurilu.reordering.kway import kway_available, multilevel_partition_kway
 from schurilu.utils._helpers import ensure_csr
 
@@ -222,34 +223,28 @@ class GeMSLR:
         self.p_inv = np.zeros(self.n, dtype=np.int64)
         self.p_inv[self.p] = np.arange(self.n)
 
-        self.A = self.A_orig[self.p, :][:, self.p].tocsr()
-
-        self._setup()
+        blocks = _blocks(self.A_orig, self.p, self.p, self.lev_ptr)
+        self.A = next(blocks)
+        self._setup(blocks)
 
     def _factor_block(self, block):
         if self.ilu_type == "iluk":
             return iluk(block, lfil=self.level_k)
         return ilut(block, droptol=self.droptol, lfil=self.lfil)
 
-    def _setup(self) -> None:
+    def _setup(self, blocks) -> None:
         """Build the multilevel ILU and low-rank corrections."""
         n = self.n
         nlev = self.nlev
         lev_ptr = self.lev_ptr
-        A = self.A
 
         self.levels: List[Dict[str, Any]] = []
 
-        for levi in range(nlev - 1):
+        for levi, (B, F, E, C) in enumerate(blocks):
             n_s = lev_ptr[levi]
             n_e = lev_ptr[levi + 1]
 
             level = {}
-            B = A[n_s:n_e, n_s:n_e]
-            F = A[n_s:n_e, n_e:n]
-            E = A[n_e:n, n_s:n_e]
-            C = A[n_e:n, n_e:n]
-
             level["B"] = B.tocsr()
             level["F"] = F.tocsr()
             level["E"] = E.tocsr()
@@ -263,7 +258,7 @@ class GeMSLR:
             self.levels.append(level)
 
         n_s = lev_ptr[nlev - 1]
-        C_last = A[n_s:n, n_s:n]
+        C_last = self.levels[-1]["C"] if self.levels else self.A
 
         level_last = {}
         level_last["C"] = C_last.tocsr()

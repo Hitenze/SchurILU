@@ -2,6 +2,7 @@
 #include "ilu.hpp"
 #include "iluc.hpp"
 #include "order.hpp"
+#include "reorder.hpp"
 #include "ddpq.hpp"
 
 template <class T, class I> static void bind_type(nb::module_ &m) {
@@ -102,6 +103,30 @@ template <class T, class I> static void bind_type(nb::module_ &m) {
 }
 
 template <class I> static void bind_order(nb::module_ &m) {
+    m.def("reorder_blocks", [](In1<I> ptr, In1<I> col, In1<idx_t> p, In1<idx_t> q,
+                               In1<idx_t> levels) {
+        idx_t n = p.shape(0);
+        if (p.shape(0) != q.shape(0)) throw nb::value_error("permutation lengths differ");
+        check_csr(n, 0, ptr, col, col.shape(0));
+        auto blocks = [&] {
+            nb::gil_scoped_release release;
+            return reorder_blocks(n, ptr.data(), col.data(), p.data(), q.data(),
+                                  levels.data(), levels.shape(0));
+        }();
+        nb::list result;
+        for (auto &b : blocks)
+            result.append(nb::make_tuple(to_numpy(std::move(b.ptr)), to_numpy(std::move(b.idx)),
+                                         to_numpy(std::move(b.val))));
+        return result;
+    });
+    m.def("order_rcm", [](In1<I> p, In1<I> j, idx_t n) {
+        check_csr(n, 0, p, j, j.shape(0));
+        auto perm = [&] {
+            nb::gil_scoped_release release;
+            return order::rcm(order::symmetric_pattern(n, p.data(), j.data()));
+        }();
+        return to_numpy(std::move(perm));
+    });
     m.def(
         "order_amd",
         [](In1<I> Ap, In1<I> Aj, idx_t n, double dense) {

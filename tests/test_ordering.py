@@ -57,14 +57,13 @@ MATRICES = {
 
 
 @pytest.mark.parametrize("name", list(MATRICES))
-@pytest.mark.parametrize("method", ["rcm", pytest.param("amd", marks=compiled), pytest.param("nd", marks=compiled)])
+@pytest.mark.parametrize("method", ["rcm", "amd", "nd"])
 def test_returns_permutation(name, method):
     A = MATRICES[name]()
     p = reorder(A, method)
     assert is_perm(p, A.shape[0])
 
 
-@compiled
 @pytest.mark.parametrize("method", ["amd", "nd"])
 def test_index_dtypes_and_unsorted_input(method):
     A = random_nonsym(200, 0.02, 5)
@@ -85,7 +84,6 @@ def test_index_dtypes_and_unsorted_input(method):
     assert is_perm(reorder(B, method), A.shape[0])
 
 
-@compiled
 def test_dense_input_and_values_ignored():
     A = lap2d(8)
     assert np.array_equal(amd(A.toarray()), amd(A))
@@ -95,7 +93,6 @@ def test_dense_input_and_values_ignored():
     assert np.array_equal(nested_dissection(B), nested_dissection(A))
 
 
-@compiled
 @pytest.mark.parametrize(
     "A,ratio_amd,ratio_nd",
     [(lap2d(40), 0.35, 0.40), (lap3d(14), 0.40, 0.35)],
@@ -109,7 +106,6 @@ def test_orderings_reduce_fill(A, ratio_amd, ratio_nd):
     assert cholesky_fill(A, rcm(A)) < natural
 
 
-@compiled
 def test_amd_close_to_superlu_mmd():
     A = lap2d(40)
     n = A.shape[0]
@@ -118,7 +114,6 @@ def test_amd_close_to_superlu_mmd():
     assert cholesky_fill(A, amd(A)) < 1.15 * (lu.L.nnz + lu.U.nnz)
 
 
-@compiled
 def test_nd_leaf_size_and_errors():
     A = lap2d(30)
     for leaf in (8, 50, 10_000):
@@ -150,8 +145,30 @@ def test_permute_and_ilu_on_reordered_matrix():
     assert np.allclose(y, 1.0, atol=1e-7)
 
 
-def test_missing_extension_message(monkeypatch):
+def test_without_extension(monkeypatch):
     monkeypatch.setattr(backend, "_core", None)
-    with pytest.raises(ImportError, match="compiled extension"):
-        amd(lap2d(3))
-    assert is_perm(rcm(lap2d(3)), 9)
+    for method in ("rcm", "amd", "nd"):
+        assert is_perm(reorder(lap2d(3), method), 9)
+
+
+@compiled
+@pytest.mark.parametrize("name", MATRICES)
+def test_graph_backends(name):
+    A = MATRICES[name]()
+    for method in (amd, lambda a: nested_dissection(a, leaf_size=20)):
+        with backend.use_backend("python"):
+            expected = method(A)
+        with backend.use_backend("cpp"):
+            np.testing.assert_array_equal(method(A), expected)
+
+
+@pytest.mark.parametrize("name", MATRICES)
+def test_row_and_column_ordering(name):
+    A = MATRICES[name]()
+    rng = np.random.default_rng(288)
+    p, q = rng.permutation(A.shape[0]), rng.permutation(A.shape[0])
+    B = permute(A, p, q)
+    assert B.dtype == A.dtype
+    np.testing.assert_array_equal(B.toarray(), A.toarray()[np.ix_(p, q)])
+    with pytest.raises(ValueError):
+        permute(A, p, np.ones(len(q) + 1))

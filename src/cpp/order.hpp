@@ -71,6 +71,61 @@ Graph symmetric_pattern(vid n, const I* Ap, const I* Aj) {
     return g;
 }
 
+// George-Liu pseudo-peripheral starts, one reversal per component.
+inline std::vector<vid> rcm(const Graph& g) {
+    std::vector<vid> seeds(g.n), perm, queue, level(g.n, -1);
+    std::vector<bool> numbered(g.n);
+    perm.reserve(g.n);
+    queue.reserve(g.n);
+    auto by_degree = [&](vid u, vid v) {
+        return g.degree(u) == g.degree(v) ? u < v : g.degree(u) < g.degree(v);
+    };
+    std::iota(seeds.begin(), seeds.end(), 0);
+    std::sort(seeds.begin(), seeds.end(), by_degree);
+    for (vid root : seeds) {
+        if (numbered[root]) continue;
+        vid previous = -1;
+        while (true) {
+            queue.clear();
+            queue.push_back(root);
+            level[root] = 0;
+            for (size_t head = 0; head < queue.size(); ++head) {
+                vid u = queue[head];
+                for (vid k = g.ptr[u]; k < g.ptr[u + 1]; ++k) {
+                    vid v = g.adj[k];
+                    if (level[v] >= 0) continue;
+                    level[v] = level[u] + 1;
+                    queue.push_back(v);
+                }
+            }
+            vid last = level[queue.back()], next = queue.back();
+            for (auto i = queue.rbegin(); i != queue.rend() && level[*i] == last; ++i)
+                if (by_degree(*i, next)) next = *i;
+            for (vid v : queue) level[v] = -1;
+            if (last <= previous || last == 0) break;
+            root = next;
+            previous = last;
+        }
+
+        size_t first = perm.size();
+        numbered[root] = true;
+        perm.push_back(root);
+        for (size_t head = first; head < perm.size(); ++head) {
+            vid u = perm[head];
+            size_t begin = perm.size();
+            for (vid k = g.ptr[u]; k < g.ptr[u + 1]; ++k) {
+                vid v = g.adj[k];
+                if (numbered[v]) continue;
+                numbered[v] = true;
+                perm.push_back(v);
+            }
+            std::sort(perm.begin() + begin, perm.end(), by_degree);
+        }
+        std::reverse(perm.begin() + first, perm.end());
+    }
+    return perm;
+}
+
 // Approximate minimum degree on a quotient graph.
 class Amd {
   public:
@@ -89,7 +144,6 @@ class Amd {
     std::vector<std::vector<vid>> L_;  // element lists (variables)
     std::vector<vid> nv_;              // supervariable weight (0 if merged)
     std::vector<vid> deg_;             // approximate external degree
-    std::vector<vid> members_;         // linked list of merged variables
     std::vector<vid> next_member_;
     std::vector<vid> last_member_;
     std::vector<Status> status_;
@@ -239,7 +293,7 @@ class Amd {
             }
 
             // Supervariable detection among Lp.
-            detect_supervariables(Lp, lp_weight);
+            detect_supervariables(Lp);
 
             // Re-insert, store element list.
             std::vector<vid> kept;
@@ -256,7 +310,7 @@ class Amd {
         return perm;
     }
 
-    void detect_supervariables(const std::vector<vid>& Lp, vid& lp_weight) {
+    void detect_supervariables(const std::vector<vid>& Lp) {
         if (Lp.size() < 2) return;
         std::vector<std::pair<std::uint64_t, vid>> keys;
         keys.reserve(Lp.size());
@@ -293,7 +347,6 @@ class Amd {
             }
             a = b;
         }
-        (void)lp_weight;
     }
 
     bool same_lists(vid i, vid j) {
@@ -326,12 +379,10 @@ class NestedDissection {
     std::vector<vid> queue_;
     std::vector<vid> local_;  // global -> local index for leaf ordering
     vid piece_counter_ = 0;
-    std::vector<vid> perm_;
-    vid out_front_ = 0;
 
     NestedDissection(const Graph& g, vid leaf)
         : g_(g), leaf_(std::max<vid>(leaf, 8)), where_(g.n, 0), level_(g.n, -1),
-          queue_(g.n), local_(g.n, -1), perm_(g.n, -1) {}
+          queue_(g.n), local_(g.n, -1) {}
 
     // BFS inside piece `id` from root; returns number of levels.
     // Visited vertices are stored in queue_[0..count).
@@ -360,11 +411,6 @@ class NestedDissection {
         for (vid k = g_.ptr[v]; k < g_.ptr[v + 1]; ++k) d += where_[g_.adj[k]] == id;
         return d;
     }
-
-    struct Task {
-        std::vector<vid> verts;
-        vid id;
-    };
 
     std::vector<vid> order() {
         // Depth-first: a piece is replaced on the stack by its separator (to
