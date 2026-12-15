@@ -47,8 +47,8 @@ MATRICES = _matrices()
 KERNELS = {
     "iluk": lambda A: iluk(A, lfil=A.shape[0]),
     "ilut": lambda A: ilut(A, droptol=0.0, lfil=A.shape[0]),
-    "iluc": lambda A: iluc(A, droptol=0.0),
-    "iluc_itsol": lambda A: iluc(A, droptol=0.0, drop="itsol"),
+    "iluc": lambda A: iluc(A, droptol=0.0, drop="matlab", lfil=None),
+    "iluc_itsol": lambda A: iluc(A, droptol=0.0, drop="itsol", lfil=None),
 }
 
 

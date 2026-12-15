@@ -118,13 +118,6 @@ inline T inverse_pivot(T pivot, const T *row, idx_t len, double droptol,
     return div(T(1), pivot);
 }
 
-// Keep the floor-only interface for kernels with their own pivot policy.
-template <class T>
-inline T inverse_pivot(T pivot, const T *row, idx_t len) {
-    bool replaced;
-    return inverse_pivot(pivot, row, len, 0.0, replaced, true);
-}
-
 // Euclidean norm of a row (stands in for scipy.linalg.norm on a 1-D array).
 template <class T> inline real_t<T> row_norm2(const T *a, idx_t len) {
     using R = real_t<T>;

@@ -33,8 +33,8 @@ MATRICES = {
 EXACT = {
     "iluk": lambda A: iluk(A, lfil=A.shape[0]),
     "ilut": lambda A: ilut(A, droptol=0.0, lfil=A.shape[0]),
-    "iluc": lambda A: iluc(A, droptol=0.0),
-    "iluc_itsol": lambda A: iluc(A, droptol=0.0, drop="itsol"),
+    "iluc": lambda A: iluc(A, droptol=0.0, drop="matlab", lfil=None),
+    "iluc_itsol": lambda A: iluc(A, droptol=0.0, drop="itsol", lfil=None),
     "superlu": lambda A: superlu(A, droptol=None),
 }
 
@@ -101,4 +101,4 @@ def test_suitesparse_exact_one_step(backend_name, name):
     A = sparse.csr_matrix(mmread(path))
     with backend.use_backend(backend_name):
         reference = _iterations(A, superlu(A, droptol=None), require=False)
-        assert _iterations(A, iluc(A, droptol=0.0), require=False) <= max(reference, 1)
+        assert _iterations(A, iluc(A, droptol=0.0, drop="matlab", lfil=None), require=False) <= max(reference, 1)

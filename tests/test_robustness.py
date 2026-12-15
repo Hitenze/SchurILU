@@ -14,7 +14,7 @@ KERNELS = {
     "ilu0": lambda A, nB=None: ilu0(A, nB=nB),
     "iluk": lambda A, nB=None: iluk(A, lfil=2, nB=nB),
     "ilut": lambda A, nB=None: ilut(A, droptol=1e-2, lfil=10, nB=nB),
-    "iluc": lambda A, nB=None: iluc(A, droptol=1e-2),
+    "iluc": lambda A, nB=None: iluc(A, droptol=1e-2, drop="matlab", lfil=None),
     "iluc_itsol": lambda A, nB=None: iluc(A, droptol=1e-2, drop="itsol"),
 }
 
