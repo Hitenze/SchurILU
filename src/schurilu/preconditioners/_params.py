@@ -1,12 +1,7 @@
-"""
-Argument checks shared by the factorizations and GeMSLR.
+"""Parameter checks for incomplete factorizations and GeMSLR.
 
-The parameters keep the meanings they have in parGeMSLR's IluClass
-(``SetLevelOfFill``, ``SetMaxNnzPerRow``, ``SetDropTolerance``, ``SetNB``):
-a level of fill and a per-row fill limit are non-negative integers, a drop
-tolerance is a non-negative real, and the B block has 0 <= nB <= n rows.
-parGeMSLR itself stores these values unchecked; here a bad value is refused
-with a clear error instead of producing an empty or silently wrong factor.
+Fill levels, row limits, drop tolerances and block sizes follow the
+conventions of parGeMSLR's IluClass.
 """
 
 from __future__ import annotations

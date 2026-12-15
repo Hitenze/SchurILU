@@ -78,6 +78,7 @@ def pcg(
 
     r = r.astype(x.dtype)
     p = None
+    rho_prev = None
     for k in range(1, maxiter + 1):
         z = psolve(r)
         rho = np.vdot(r, z)
@@ -88,8 +89,6 @@ def pcg(
             if callback is not None:
                 verified, verified_exp = true_residual(A, b, x)
                 callback(np.ldexp(norm(verified), verified_exp))
-            # Negative, so a breakdown is not mistaken for running out of
-            # iterations (scipy uses info < 0 for breakdown as well).
             return x, -k
         alpha = rho / curvature
         x = x + scale_power2(alpha * p, exponent)

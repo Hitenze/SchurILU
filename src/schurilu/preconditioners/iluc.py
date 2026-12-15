@@ -297,7 +297,7 @@ def _factor(A: csr_matrix, tol: float, lfil: int, drop: int, dtype) -> ILUResult
     blend_keep = 1.0 - _BLEND
 
     for k in range(n):
-        # -- row k of U: A(k, k+1:) - sum_j L(k, j) U(j, k+1:)
+        # Row k of U: A(k, k+1:) - sum_j L(k, j) U(j, k+1:)
         row = slice(A.indptr[k], A.indptr[k + 1])
         cols, vals = A.indices[row], A.data[row]
         wu = {int(j): v for j, v in zip(cols, vals) if j > k}
@@ -310,7 +310,7 @@ def _factor(A: csr_matrix, tol: float, lfil: int, drop: int, dtype) -> ILUResult
                 else:
                     wu[c] = -(lkj * val[p])
 
-        # -- column k of L (not scaled yet): A(k+1:, k) - sum_j L(k+1:, j) U(j, k)
+        # Unscaled column k of L: A(k+1:, k) - sum_j L(k+1:, j) U(j, k)
         col = slice(C.indptr[k], C.indptr[k + 1])
         rows, entries = C.indices[col], C.data[col]
         wl = {int(i): v for i, v in zip(rows, entries) if i > k}
@@ -323,7 +323,6 @@ def _factor(A: csr_matrix, tol: float, lfil: int, drop: int, dtype) -> ILUResult
                 else:
                     wl[r] = -(val[p] * ujk)
 
-        # -- pivot
         pivot = piv[k]
         if pivot == 0:
             count = len(wl) + len(wu)
@@ -340,7 +339,6 @@ def _factor(A: csr_matrix, tol: float, lfil: int, drop: int, dtype) -> ILUResult
         inv = 1.0 / pivot
         inv_piv[k] = inv
 
-        # -- thresholds
         if drop == _DROP_MATLAB:
             thr_l = tol * _norm2(entries)
             thr_u = tol * _norm2(vals)
@@ -359,7 +357,6 @@ def _factor(A: csr_matrix, tol: float, lfil: int, drop: int, dtype) -> ILUResult
         if estimator is not None:
             estimator.update(k, inv, wl, l_keep, wu, u_keep)
 
-        # -- store, and record transposed access for later steps
         u_vals = [wu[c] for c in u_keep]
         l_vals = [wl[r] * inv for r in l_keep]
         U_idx[k], U_val[k] = u_keep, u_vals
@@ -369,7 +366,7 @@ def _factor(A: csr_matrix, tol: float, lfil: int, drop: int, dtype) -> ILUResult
         for r, v in zip(l_keep, l_vals):
             l_row[r].append((k, v))
 
-        # -- delayed diagonal update from the kept entries: u_mm -= l_mk u_km
+        # Only retained entries contribute to the update u_mm -= l_mk u_km.
         if len(l_keep) < len(u_keep):
             short, other = l_keep, set(u_keep)
         else:
@@ -393,7 +390,6 @@ def _to_result(n, L_idx, L_val, U_idx, U_val, inv_piv, dtype) -> ILUResult:
         return dat, ind, ptr
 
     U = csr_matrix(stack(U_idx, U_val), shape=(n, n), dtype=dtype)
-    # L is built by columns
     L = sparse.csc_matrix(stack(L_idx, L_val), shape=(n, n), dtype=dtype).tocsr()
     L.sort_indices()
     return ILUResult(L, np.array(inv_piv, dtype=dtype), U, n=n, nB=n)

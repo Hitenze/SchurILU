@@ -1,6 +1,4 @@
-"""
-Utility functions module.
-"""
+"""Sparse matrix conversions and finite difference test problems."""
 
 from schurilu.utils._helpers import (
     ensure_csr,

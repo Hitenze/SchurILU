@@ -1,13 +1,10 @@
-"""
-ILU(k) factorization with level-based fill-in and Schur complement support.
-"""
+"""Level-of-fill incomplete LU with optional partial elimination."""
 
 from __future__ import annotations
 
 from typing import Optional, Union, List, Tuple
 import numpy as np
 import numpy.typing as npt
-from scipy import sparse
 from scipy.sparse import csr_matrix, spmatrix
 import heapq
 
@@ -27,21 +24,20 @@ def iluk(
     dtype: Optional[npt.DTypeLike] = None,
 ) -> ILUResult:
     """
-    Compute the ILU(k) factorization with optional Schur complement.
+    Compute ILU(k) with an optional Schur complement.
 
-    ILU(k) computes an incomplete LU factorization using level-based fill-in.
-    Level 0 entries are those in the original pattern of A. Level k entries
-    are created when multiplying level i and level j entries where i+j+1 = k.
+    Original entries have level zero. An update from entries at levels
+    ``i`` and ``j`` creates fill at level ``i + j + 1``. Each position
+    retains the lowest level reached by any update.
 
     Parameters
     ----------
-    A : sparse matrix
-        Input matrix (will be converted to CSR format).
+    A : sparse matrix or array_like
+        Square matrix to factor.
     lfil : int or list, optional
-        Level of fill, a non-negative integer. Can be:
-        - int: Same level for all parts (default 1)
-        - [lfilb, lfilef, lfils]: Different levels for B, E/F, and S parts
-        - [lfilb, lfilef]: The S part uses lfilb
+        Maximum fill level (default 1). A scalar applies to all blocks.
+        Three values set the levels for B, E/F and S. With two values,
+        S uses the level for B.
     nB : int, optional
         Size of the B block, an integer with 0 <= nB <= n.
         Default is n (full factorization).
@@ -54,7 +50,8 @@ def iluk(
     Returns
     -------
     result : ILUResult
-        Object containing L, D, U factors and optionally E, F, S.
+        Triangular factors and reciprocal pivots. For a partial factorization,
+        the result also includes the transformed couplings and Schur complement.
 
     Notes
     -----
@@ -64,16 +61,7 @@ def iluk(
     positive real for exact zeros. The result reports ``n_pivot_replaced``
     and ``first_pivot_replaced`` (zero-based, -1 if none). A single warning
     is issued if any pivots were replaced.
-
-    The factorization is stored as:
-    - L: Lower triangular without diagonal (unit diagonal implied)
-    - D: Inverse of diagonal of U (1/d_ii)
-    - U: Upper triangular without diagonal
-    - E: E * U^{-1} block (when nB < n)
-    - F: L^{-1} * F block (when nB < n)
-    - S: Schur complement (when nB < n)
     """
-    # Convert to CSR and get dimensions
     A = ensure_csr(A, finite=True)
     n = A.shape[0]
 
@@ -81,14 +69,9 @@ def iluk(
         raise ValueError("Matrix A must be square")
 
     nB = check_nB(nB, n)
-
-    # Levels of fill for the B, E/F and S parts (non-negative integers)
     lfilb, lfilef, lfils = check_levels(lfil)
 
-    # Determine dtype
     dtype = get_dtype(A, dtype)
-
-    # Convert A to the desired dtype
     if A.dtype != dtype:
         A = A.astype(dtype)
 
@@ -104,12 +87,10 @@ def iluk(
 
     nS = n - nB
 
-    # Get CSR data
     A_indptr = A.indptr
     A_indices = A.indices
     A_data = A.data
 
-    # Estimate sizes
     nnz = A.nnz
     expand_fact = 1.25
 
@@ -117,29 +98,24 @@ def iluk(
     U_size = L_size
     S_size = max(nS + nnz * nS // n, 1) if nS > 0 else 1
 
-    # Allocate arrays for L
     L_indptr = np.zeros(n + 1, dtype=np.int64)
     L_indices = np.zeros(L_size, dtype=np.int64)
     L_data = np.zeros(L_size, dtype=dtype)
 
-    # Allocate arrays for U
     U_indptr = np.zeros(n + 1, dtype=np.int64)
     U_indices = np.zeros(U_size, dtype=np.int64)
     U_data = np.zeros(U_size, dtype=dtype)
 
-    # Allocate arrays for S
     S_indptr = np.zeros(nS + 1, dtype=np.int64)
     S_indices = np.zeros(S_size, dtype=np.int64)
     S_data = np.zeros(S_size, dtype=dtype)
 
-    # Diagonal (stored as inverse)
     D = np.zeros(n, dtype=dtype)
 
-    # Level arrays
+    # Fill levels are indexed by column, independently of the order in the row workspace.
     levl = np.full(n, -1, dtype=np.int32)
     levu = np.full(n, -1, dtype=np.int32)
 
-    # Working arrays
     iw = -np.ones(n, dtype=np.int64)
     iL = np.zeros(n, dtype=np.int64)
     wL = np.zeros(n, dtype=dtype)
@@ -147,15 +123,15 @@ def iluk(
     wU = np.zeros(n, dtype=dtype)
     lU = np.zeros(n, dtype=np.int32)
 
-    # Store U levels and data for symbolic access
-    U_levels = [[] for _ in range(n)]  # U_levels[i] = [(col, level), ...]
-    U_values = [{} for _ in range(n)]  # U_values[i] = {col: value, ...}
+    # Keep levels for symbolic elimination and values for numeric updates.
+    U_levels = [[] for _ in range(n)]
+    U_values = [{} for _ in range(n)]
 
     L_ptr = 0
     U_ptr = 0
     S_ptr = 0
 
-    # ===== B part factorization (rows 0 to nB-1) =====
+    # Factor B and update the upper coupling block F.
     n_pivot_replaced, first_pivot_replaced = 0, -1
     for i in range(nB):
         row_start = A_indptr[i]
@@ -167,7 +143,6 @@ def iluk(
         lenu = 0
         iw[i] = i
 
-        # Copy row entries to working arrays
         for k in range(row_start, row_end):
             col = A_indices[k]
             val = A_data[k]
@@ -187,8 +162,8 @@ def iluk(
             else:
                 dd = val
 
-        # Process L entries with heap for level-based fill
-        # Build heap of (col, level) pairs
+        # Process pivots in column order. When several paths reach the same column,
+        # the smallest level must propagate to later fill.
         l_heap = [(iL[j], 0) for j in range(lenl)]
         heapq.heapify(l_heap)
         processed = set()
@@ -202,15 +177,12 @@ def iluk(
                 continue
             processed.add(jpiv)
 
-            # Look at U[jpiv, :] to create fill-in
             for ucol, ulev in U_levels[jpiv]:
                 new_lev = lev_jpiv + ulev + 1
 
                 if ucol < i:
-                    # Fill in L
                     if new_lev <= lfilb:
                         if iw[ucol] < 0:
-                            # New fill-in
                             iw[ucol] = lenl
                             levl[ucol] = new_lev
                             iL[lenl] = ucol
@@ -221,7 +193,6 @@ def iluk(
                             levl[ucol] = new_lev
                             heapq.heappush(l_heap, (ucol, new_lev))
                 elif ucol > i:
-                    # Fill in U
                     lfil_check = lfilb if ucol < nB else lfilef
                     if new_lev <= lfil_check:
                         if iw[ucol] < 0:
@@ -233,7 +204,6 @@ def iluk(
                         elif levu[ucol] > new_lev:
                             levu[ucol] = new_lev
 
-        # Sort L entries by column index
         if lenl > 0:
             order = np.argsort(iL[:lenl])
             iL[:lenl] = iL[:lenl][order]
@@ -243,7 +213,7 @@ def iluk(
                 iw[iL[j]] = j
                 levl[iL[j]] = levl_temp[j]
 
-        # Elimination: for each L entry, update using U row
+        # The symbolic pass fixes the pattern before any numerical updates.
         for j in range(lenl):
             jpiv = iL[j]
             if levl[jpiv] < 0 or levl[jpiv] > lfilb:
@@ -251,12 +221,10 @@ def iluk(
             dpiv = wL[j] * D[jpiv]
             wL[j] = dpiv
 
-            # Loop through U[jpiv, :]
             for ucol, uval in U_values[jpiv].items():
                 jpos = iw[ucol]
 
                 if jpos < 0:
-                    # Entry not in pattern - dropped
                     drop = drop - uval * dpiv
                     continue
 
@@ -269,10 +237,8 @@ def iluk(
                 else:
                     dd = dd + lxu
 
-        # Reset iw for cols we won't keep
         iw[i] = -1
 
-        # Filter and store L entries
         final_lenl = 0
         for j in range(lenl):
             col = iL[j]
@@ -284,7 +250,6 @@ def iluk(
             levl[col] = -1
         lenl = final_lenl
 
-        # Filter and store U entries
         final_lenu = 0
         for j in range(lenu):
             col = iU[j]
@@ -298,7 +263,6 @@ def iluk(
             levu[col] = -1
         lenu = final_lenu
 
-        # Store L entries
         if lenl > 0:
             if L_ptr + lenl > L_size:
                 while L_ptr + lenl > L_size:
@@ -306,14 +270,12 @@ def iluk(
                 L_indices = np.resize(L_indices, L_size)
                 L_data = np.resize(L_data, L_size)
 
-            # Sort by column before storing
             order = np.argsort(iL[:lenl])
             L_indices[L_ptr : L_ptr + lenl] = iL[:lenl][order]
             L_data[L_ptr : L_ptr + lenl] = wL[:lenl][order]
         L_ptr += lenl
         L_indptr[i + 1] = L_ptr
 
-        # Apply MILU
         if modified:
             dd = dd + drop
 
@@ -323,7 +285,6 @@ def iluk(
                 first_pivot_replaced = i
             n_pivot_replaced += 1
 
-        # Store U entries
         if lenu > 0:
             if U_ptr + lenu > U_size:
                 while U_ptr + lenu > U_size:
@@ -331,7 +292,6 @@ def iluk(
                 U_indices = np.resize(U_indices, U_size)
                 U_data = np.resize(U_data, U_size)
 
-            # Sort by column before storing
             order = np.argsort(iU[:lenu])
             sorted_cols = iU[:lenu][order]
             sorted_vals = wU[:lenu][order]
@@ -339,7 +299,6 @@ def iluk(
             U_indices[U_ptr : U_ptr + lenu] = sorted_cols
             U_data[U_ptr : U_ptr + lenu] = sorted_vals
 
-            # Store levels and values for symbolic access
             for j in range(lenu):
                 col = sorted_cols[j]
                 U_levels[i].append((col, int(sorted_levs[j])))
@@ -348,42 +307,38 @@ def iluk(
         U_ptr += lenu
         U_indptr[i + 1] = U_ptr
 
-    # ===== S part factorization (rows nB to n-1) =====
+    # Eliminate only columns of B. The remaining columns form the Schur complement.
     for i in range(nB, n):
         row_start = A_indptr[i]
         row_end = A_indptr[i + 1]
 
         drop = np.zeros(1, dtype=dtype)[0]
         dd = np.zeros(1, dtype=dtype)[0]
-        lenl = 0  # E part (cols < nB)
-        lenu = 0  # S part off-diagonals (cols != i, cols >= nB)
+        lenl = 0
+        lenu = 0
 
-        iw[i] = nB  # Marker
+        iw[i] = nB
 
-        # Copy row entries to working arrays
         for k in range(row_start, row_end):
             col = A_indices[k]
             val = A_data[k]
 
             if col < nB:
-                # E part (goes into L)
                 iw[col] = lenl
                 levl[col] = 0
                 iL[lenl] = col
                 wL[lenl] = val
                 lenl += 1
             elif col != i:
-                # S part (off-diagonal)
                 iw[col] = lenu
                 levu[col] = 0
                 iU[lenu] = col
                 wU[lenu] = val
                 lenu += 1
             else:
-                # Diagonal of S
                 dd = val
 
-        # Process L entries with heap for level-based fill
+        # Use the coupling limit for pivots in E and the Schur limit for fill in S.
         l_heap = [(iL[j], 0) for j in range(lenl)]
         heapq.heapify(l_heap)
         processed = set()
@@ -397,12 +352,10 @@ def iluk(
                 continue
             processed.add(jpiv)
 
-            # Look at U[jpiv, :] to create fill-in
             for ucol, ulev in U_levels[jpiv]:
                 new_lev = lev_jpiv + ulev + 1
 
                 if ucol < nB:
-                    # Fill in E part
                     if new_lev <= lfilef:
                         if iw[ucol] < 0:
                             iw[ucol] = lenl
@@ -415,7 +368,6 @@ def iluk(
                             levl[ucol] = new_lev
                             heapq.heappush(l_heap, (ucol, new_lev))
                 elif ucol != i:
-                    # Fill in S part (off-diagonal)
                     if new_lev <= lfils:
                         if iw[ucol] < 0:
                             iw[ucol] = lenu
@@ -426,7 +378,6 @@ def iluk(
                         elif levu[ucol] > new_lev:
                             levu[ucol] = new_lev
 
-        # Sort L entries by column index
         if lenl > 0:
             order = np.argsort(iL[:lenl])
             iL[:lenl] = iL[:lenl][order]
@@ -436,7 +387,6 @@ def iluk(
                 iw[iL[j]] = j
                 levl[iL[j]] = levl_temp[j]
 
-        # Elimination
         for j in range(lenl):
             jpiv = iL[j]
             if levl[jpiv] < 0 or levl[jpiv] > lfilef:
@@ -463,10 +413,8 @@ def iluk(
         if modified:
             dd = dd + drop
 
-        # Reset iw
         iw[i] = -1
 
-        # Filter and store L entries
         final_lenl = 0
         for j in range(lenl):
             col = iL[j]
@@ -478,7 +426,6 @@ def iluk(
             levl[col] = -1
         lenl = final_lenl
 
-        # Filter S entries
         final_lenu = 0
         for j in range(lenu):
             col = iU[j]
@@ -490,7 +437,7 @@ def iluk(
             levu[col] = -1
         lenu = final_lenu
 
-        # Store L entries (E * U^{-1} part)
+        # Store the transformed coupling E U_B^{-1} in the last rows of L.
         if lenl > 0:
             if L_ptr + lenl > L_size:
                 while L_ptr + lenl > L_size:
@@ -504,22 +451,18 @@ def iluk(
         L_ptr += lenl
         L_indptr[i + 1] = L_ptr
 
-        # Store S entries (diagonal + off-diagonal)
-        si = i - nB  # S index
+        si = i - nB
 
-        # Need space for diagonal + off-diagonal
         if S_ptr + lenu + 1 > S_size:
             while S_ptr + lenu + 1 > S_size:
                 S_size = int(S_size * expand_fact + 1)
             S_indices = np.resize(S_indices, S_size)
             S_data = np.resize(S_data, S_size)
 
-        # Store diagonal of S
         S_indices[S_ptr] = si
         S_data[S_ptr] = dd
         S_ptr += 1
 
-        # Store off-diagonal of S
         if lenu > 0:
             S_indices[S_ptr : S_ptr + lenu] = iU[:lenu] - nB
             S_data[S_ptr : S_ptr + lenu] = wU[:lenu]
@@ -527,11 +470,9 @@ def iluk(
 
         S_indptr[si + 1] = S_ptr
 
-    # Set U_indptr for S part rows (no U entries for rows >= nB)
     if nB < n:
         U_indptr[nB + 1 :] = U_ptr
 
-    # Trim arrays
     L_indices = L_indices[:L_ptr]
     L_data = L_data[:L_ptr]
     U_indices = U_indices[:U_ptr]
@@ -539,18 +480,12 @@ def iluk(
     S_indices = S_indices[:S_ptr]
     S_data = S_data[:S_ptr]
 
-    # Create sparse matrices
     L = csr_matrix((L_data, L_indices, L_indptr), shape=(n, n), dtype=dtype)
     U = csr_matrix((U_data, U_indices, U_indptr), shape=(n, n), dtype=dtype)
 
-    # Create E, F, S if partial factorization
     if nB < n:
         S = csr_matrix((S_data, S_indices, S_indptr), shape=(nS, nS), dtype=dtype)
-
-        # E is the lower-left part of L (rows nB:n, cols 0:nB)
         E = L[nB:, :nB].tocsr()
-
-        # F is the upper-right part of U (rows 0:nB, cols nB:n)
         F = U[:nB, nB:].tocsr()
     else:
         E = None

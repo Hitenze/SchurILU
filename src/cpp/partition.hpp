@@ -35,10 +35,8 @@ namespace part {
 
 using order::vid;
 
-// ---------------------------------------------------------------------------
 // Small deterministic random number generator (splitmix64). Same sequence on
 // every platform, so a given seed always gives the same partition.
-// ---------------------------------------------------------------------------
 class Rng {
   public:
     explicit Rng(std::uint64_t seed) : s_(seed ^ 0x6A09E667F3BCC909ULL) {}
@@ -67,9 +65,7 @@ class Rng {
     std::uint64_t s_;
 };
 
-// ---------------------------------------------------------------------------
 // Weighted graph.
-// ---------------------------------------------------------------------------
 struct WGraph {
     vid n = 0;
     std::vector<vid> ptr{0}, adj, ew, vw;
@@ -123,9 +119,7 @@ inline vid edge_cut(const WGraph& g, const std::vector<vid>& where) {
     return cut / 2;
 }
 
-// ---------------------------------------------------------------------------
 // Indexed binary max-heap with integer keys (gains).
-// ---------------------------------------------------------------------------
 class MaxHeap {
   public:
     explicit MaxHeap(vid n = 0) : pos_(static_cast<size_t>(n), -1) {}
@@ -207,9 +201,7 @@ class MaxHeap {
     }
 };
 
-// ---------------------------------------------------------------------------
 // Options shared by the k-way and recursive-bisection drivers.
-// ---------------------------------------------------------------------------
 struct Options {
     double ufactor = 30.0;  // allowed imbalance in 1/1000: max part <= (1+uf/1000)*avg
     vid niter = 10;         // refinement passes per level
@@ -218,9 +210,7 @@ struct Options {
     bool contig = false;    // try to make every part connected (k-way only)
 };
 
-// ---------------------------------------------------------------------------
 // Coarsening: heavy-edge matching + contraction.
-// ---------------------------------------------------------------------------
 struct Hierarchy {
     // coarse[l] is the graph obtained after l+1 contractions; cmap[l] maps the
     // vertices of the next finer graph (the input graph for l == 0) to it.
@@ -417,9 +407,7 @@ inline Hierarchy coarsen(const WGraph& fine, vid coarsen_to, Rng& rng) {
     return H;
 }
 
-// ---------------------------------------------------------------------------
 // Two-way partitioning: graph growing, FM refinement, balancing.
-// ---------------------------------------------------------------------------
 namespace detail {
 
 struct TwoWay {
@@ -692,10 +680,8 @@ inline std::vector<vid> bisect(const WGraph& g, double frac0, double ub, const O
     return best;
 }
 
-// ---------------------------------------------------------------------------
 // Recursive bisection into nparts parts with target fractions tp.
 // Writes part ids first..first+nparts-1 into out[label[v]].
-// ---------------------------------------------------------------------------
 namespace detail {
 
 inline void recursive_bisection(const WGraph& g, vid nparts, const double* tp,
@@ -751,9 +737,7 @@ inline std::vector<vid> partition_recursive(const WGraph& g, vid k, double ub, c
     return out;
 }
 
-// ---------------------------------------------------------------------------
 // k-way refinement and balancing.
-// ---------------------------------------------------------------------------
 namespace detail {
 
 struct KWay {
@@ -1123,14 +1107,12 @@ inline std::vector<vid> partition(const WGraph& g, vid k, Method m, const Option
     return partition_kway(g, k, opt, rng);
 }
 
-// ---------------------------------------------------------------------------
 // Multilevel domain-decomposition ordering for GeMSLR.
 //
 // Level by level, the vertices still left are split into k parts; vertices
 // with a neighbour in another part (both sides of every cut edge, as in
 // parGeMSLR's edge-separator path) move on to the next level, the others form
 // the current level, ordered part by part. The last level holds what is left.
-// ---------------------------------------------------------------------------
 struct MultilevelOrder {
     std::vector<vid> perm;     // new -> old
     std::vector<vid> lev_ptr;  // level l is perm[lev_ptr[l]:lev_ptr[l+1]]

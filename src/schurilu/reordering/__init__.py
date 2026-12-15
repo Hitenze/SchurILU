@@ -1,10 +1,4 @@
-"""
-Reordering module for matrix permutations and graph partitioning.
-
-This module provides k-way and spectral graph partitioning methods for creating
-multilevel domain decomposition orderings, and fill-reducing orderings
-(RCM, AMD, nested dissection) and the ddPQ ordering.
-"""
+"""Graph partitioning, fill-reducing permutations and ddPQ ordering."""
 
 from schurilu.reordering.ordering import (
     rcm,

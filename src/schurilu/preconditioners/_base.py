@@ -1,10 +1,8 @@
-"""
-Base class for ILU factorization results.
-"""
+"""Shared pivot handling, storage and triangular solves for incomplete LU."""
 
 from __future__ import annotations
 
-from typing import Optional, Tuple, Union, Any
+from typing import Optional, Tuple, Any
 import warnings
 
 import numpy as np
@@ -17,7 +15,7 @@ from schurilu import backend as _backend
 
 
 def _magnitudes(entries):
-    """Use hypot for complex data, matching std::abs in compiled kernels."""
+    """Use hypot to match std::abs across NumPy SIMD implementations."""
     if np.iscomplexobj(entries):
         return np.hypot(entries.real, entries.imag)
     return np.abs(entries)
@@ -25,7 +23,6 @@ def _magnitudes(entries):
 
 def _pivot_floor(entries):
     precision = np.finfo(entries.dtype)
-    # hypot: NumPy's complex array abs depends on the CPU's SIMD path.
     mags = _magnitudes(entries)
     scale = np.max(mags, initial=0)
     return max(precision.tiny, precision.eps * (scale or 1))
@@ -40,15 +37,11 @@ def _row_mean_abs(row):
 
 
 def _replacement_pivot_size(row, droptol):
-    """
-    Size of the pivot that replaces a zero or tiny one, as in ITSOL.
+    """Choose an ITSOL-style replacement on the scale of the original row.
 
-    ITSOL (ilutpC, ilutc) uses ``(1e-4 + droptol) * mean_j |a_ij|``: a value
-    on the scale of the row, so ``1/pivot`` stays moderate. The mean is the
-    left-to-right sum of the stored entries' moduli over their count (the
-    compiled kernels sum the same way). A zero or empty row, or a sum that
-    overflows, falls back to 1, and the size is never below the detection
-    floor.
+    Compute (1e-4 + droptol) times the mean magnitude of the stored entries
+    in the same order as the compiled kernel. Use one for zero or nonfinite
+    results before applying the numerical floor.
     """
     real = np.finfo(row.dtype).dtype.type
     floor = _pivot_floor(row)
@@ -65,19 +58,13 @@ def _replacement_pivot_size(row, droptol):
 
 
 def _inverse_pivot(pivot, row, droptol=0.0, floor_only=False):
-    """
-    Return ``(1 / pivot, replaced)``.
+    """Return the reciprocal pivot and whether it required replacement.
 
-    A pivot with ``|pivot| < max(tiny, eps * max_j |a_ij|)`` is numerically
-    zero. It is replaced by ``_replacement_pivot_size(row, droptol)`` with the
-    pivot's own sign (phase for complex data; positive for an exact zero),
-    and ``replaced`` is True.
-
-    With ``floor_only`` (modified ILU(0)) the pivot is only raised to that
-    floor and stays tiny. MILU keeps row sums, so a matrix with zero row sums
-    gives a (near-)zero last pivot on purpose; a tiny pivot keeps A's near
-    null space in the preconditioner, as Octave's ``ilu(..., 'milu', 'row')``
-    does, while a row-sized one (ITSOL) breaks the compensation.
+    Replace magnitudes below max(tiny, eps * row_max). Keep the original
+    sign or phase, taking an exact zero to a positive real value.
+    MILU(0) raises the magnitude only to the numerical floor.
+    For matrices with zero row sums this preserves the near-null mode
+    associated with the small final pivot, as in Octave's row MILU.
     """
     floor = _pivot_floor(row)
     magnitude = np.hypot(pivot.real, pivot.imag) if np.iscomplexobj(pivot) else abs(pivot)
@@ -131,44 +118,31 @@ def _result_from_arrays(arrays, n: int, nB: int, dtype) -> "ILUResult":
 
 
 class ILUResult:
-    """
-    Result of an ILU factorization.
+    """Incomplete LU factors and optional Schur complement.
 
-    This class stores the L, D, U factors from ILU factorization, along with
-    optional Schur complement parts (E, F, S) when partial factorization is used.
-
-    The factorization is stored as:
-        - L: Lower triangular, unit diagonal (diagonal NOT stored, implicit 1s)
-        - D: Diagonal of U stored as inverse (1/d_ii)
-        - U: Upper triangular, no diagonal (diagonal stored in D)
-        - E: Lower-left block (E * U^{-1}) when nB < n
-        - F: Upper-right block (L^{-1} * F) when nB < n
-        - S: Schur complement when nB < n
-
-    For the block structure:
-        A = [B  F]    L = [LB      0  ]    U = [UB   L^{-1}F]
-            [E  C]        [EU^{-1} 0  ]        [0    0      ]
+    For a partial factorization of ``A = [[B, F], [E, C]]``, let
+    ``L_B, U_B = result.to_complete()`` be the triangular factors of B.
+    The transformed couplings approximate ``E U_B^{-1}`` and ``L_B^{-1} F``.
 
     Attributes
     ----------
-    L : csr_matrix
-        Lower triangular factor (without diagonal).
+    L, U : csr_matrix
+        Strict triangular entries. The last rows of L and last columns of U
+        also store the transformed couplings for a partial factorization.
     D : ndarray
-        Diagonal of U as inverse values (1/d_ii).
-    U : csr_matrix
-        Upper triangular factor (without diagonal).
-    E : csr_matrix or None
-        Lower-left block E * U^{-1} (None if nB == n).
-    F : csr_matrix or None
-        Upper-right block L^{-1} * F (None if nB == n).
+        ``D[:nB]`` contains the reciprocal pivots of ``U_B``.
+    E, F : csr_matrix or None
+        Transformed lower and upper coupling blocks for ``nB < n``.
     S : csr_matrix or None
-        Schur complement (None if nB == n).
-    n : int
-        Matrix dimension.
-    nB : int
-        Size of the B block (nB == n means full factorization).
+        Approximate Schur complement for ``nB < n``.
+    n, nB : int
+        Matrix dimension and size of the leading block.
     dtype : numpy dtype
-        Data type of the factorization.
+        Factor data type.
+    n_pivot_replaced : int
+        Number of replaced pivots.
+    first_pivot_replaced : int
+        Zero-based index of the first replacement, or -1 if none.
     """
 
     def __init__(
@@ -182,28 +156,7 @@ class ILUResult:
         n: Optional[int] = None,
         nB: Optional[int] = None,
     ) -> None:
-        """
-        Initialize ILUResult.
-
-        Parameters
-        ----------
-        L : csr_matrix
-            Lower triangular factor (without diagonal).
-        D : ndarray
-            Diagonal of U as inverse values (1/d_ii).
-        U : csr_matrix
-            Upper triangular factor (without diagonal).
-        E : csr_matrix, optional
-            Lower-left block.
-        F : csr_matrix, optional
-            Upper-right block.
-        S : csr_matrix, optional
-            Schur complement.
-        n : int, optional
-            Matrix dimension (inferred from L if not provided).
-        nB : int, optional
-            Size of B block (n if not provided).
-        """
+        """Infer n from L and default to a full factorization when nB is omitted."""
         self.L = L
         self.D = D
         self.U = U
@@ -227,29 +180,18 @@ class ILUResult:
                           "a reordering such as ddpq may help", RuntimeWarning, stacklevel=3)
 
     def to_complete(self) -> Tuple[csr_matrix, csr_matrix]:
-        """
-        Convert to complete L and U matrices with diagonals.
+        """Return the ``nB``-by-``nB`` triangular factors with their diagonals.
 
-        Returns complete L (with unit diagonal) and U (with diagonal from D).
-        Only returns the B block factors (first nB rows/cols).
-
-        Returns
-        -------
-        L_complete : csr_matrix
-            Complete lower triangular matrix (nB x nB) with unit diagonal.
-        U_complete : csr_matrix
-            Complete upper triangular matrix (nB x nB) with diagonal.
+        The lower factor has unit diagonal. The upper diagonal is
+        ``1 / D[:nB]``.
         """
         nB = self.nB
 
-        # Extract B block of L (first nB rows, first nB cols)
         L_B = self.L[:nB, :nB]
         U_B = self.U[:nB, :nB]
 
-        # Add unit diagonal to L
         L_complete = L_B + sparse.eye(nB, format='csr', dtype=self.dtype)
 
-        # Add diagonal to U (D stores inverse: use 1/D)
         D_diag = diags(1.0 / self.D[:nB], 0, format='csr', dtype=self.dtype)
         U_complete = U_B + D_diag
 
@@ -257,12 +199,11 @@ class ILUResult:
 
     def solve(self, b: npt.ArrayLike) -> npt.NDArray[Any]:
         """
-        Solve the preconditioner system: M * x = b, where M ~ L * D^{-1} * U.
+        Apply the inverse of the incomplete triangular factorization.
 
-        This solves: L * D^{-1} * U * x = b
-        Which is: x = U^{-1} * D * L^{-1} * b
-
-        For partial factorization (nB < n), only solves the B block.
+        Solve ``L_B U_B x[:nB] = b[:nB]`` using the leading factors from
+        ``to_complete()``. For a partial factorization, pass ``b[nB:]``
+        through unchanged.
 
         Parameters
         ----------
@@ -291,10 +232,8 @@ class ILUResult:
             return self._solve_compiled(b_arr)
 
         if self.nB == self.n:
-            # Full factorization: solve L * y = b, then U * x = D * y
             return self._solve_full(b_arr)
         else:
-            # Partial factorization: only solve B block
             return self._solve_partial(b_arr)
 
     def _compiled_factors(self, dtype: np.dtype):
@@ -329,15 +268,7 @@ class ILUResult:
 
     def _solve_full(self, b: npt.NDArray[Any]) -> npt.NDArray[Any]:
         """Solve with full factorization."""
-        n = self.n
-
-        # Forward solve: L * z = b (L has unit diagonal)
-        z = self._forward_solve(b)
-
-        # Backward solve: U_complete * x = z (includes diagonal from D)
-        x = self._backward_solve(z)
-
-        return x
+        return self._backward_solve(self._forward_solve(b))
 
     def _solve_partial(self, b: npt.NDArray[Any]) -> npt.NDArray[Any]:
         """Solve with partial factorization (B block only)."""
@@ -345,25 +276,15 @@ class ILUResult:
         nB = self.nB
         x = np.empty(n, dtype=b.dtype)
 
-        # Only solve the B block part
         b_B = b[:nB]
-
-        # Forward solve: L_B * z = b_B
         z = self._forward_solve_block(b_B, nB)
-
-        # Backward solve: U_B_complete * x_B = z (includes diagonal from D)
         x[:nB] = self._backward_solve_block(z, nB)
-
-        # For the C block, just copy (no factorization there)
         x[nB:] = b[nB:]
 
         return x
 
     def _forward_solve(self, b: npt.NDArray[Any]) -> npt.NDArray[Any]:
-        """
-        Forward solve: L * y = b where L has unit diagonal.
-        L is stored without diagonal.
-        """
+        """Solve with the implicit unit diagonal of L."""
         n = self.n
         y = b.copy()
 
@@ -372,21 +293,16 @@ class ILUResult:
         L_data = self.L.data
 
         for i in range(n):
-            # y[i] = b[i] - sum(L[i,j] * y[j] for j < i)
             start = L_indptr[i]
             end = L_indptr[i + 1]
             for k in range(start, end):
                 j = L_indices[k]
                 y[i] -= L_data[k] * y[j]
-            # Unit diagonal, so no division needed
 
         return y
 
     def _backward_solve(self, z: npt.NDArray[Any]) -> npt.NDArray[Any]:
-        """
-        Backward solve: U_complete * x = z where U_complete = U + diag(1/D).
-        D stores inverse of diagonal, so diagonal of U_complete is 1/D[i].
-        """
+        """Solve with U using the reciprocal pivots in D."""
         n = self.n
         x = z.copy()
 
@@ -395,8 +311,6 @@ class ILUResult:
         U_data = self.U.data
 
         for i in range(n - 1, -1, -1):
-            # x[i] = (z[i] - sum(U[i,j] * x[j] for j > i)) / (1/D[i])
-            #      = (z[i] - sum(U[i,j] * x[j] for j > i)) * D[i]
             start = U_indptr[i]
             end = U_indptr[i + 1]
             for k in range(start, end):
@@ -444,30 +358,11 @@ class ILUResult:
         return x
 
     def __call__(self, b: npt.ArrayLike) -> npt.NDArray[Any]:
-        """
-        Make the ILUResult callable for use as a preconditioner.
-
-        Parameters
-        ----------
-        b : ndarray
-            Right-hand side vector.
-
-        Returns
-        -------
-        x : ndarray
-            Solution to preconditioner system.
-        """
+        """Apply the preconditioner to a single right-hand side."""
         return self.solve(b)
 
     def to_linear_operator(self) -> LinearOperator:
-        """
-        Convert to a scipy LinearOperator for the preconditioner solve.
-
-        Returns
-        -------
-        M : LinearOperator
-            Linear operator that applies the preconditioner solve.
-        """
+        """Return a SciPy LinearOperator that applies ``solve``."""
         n = self.n
         dtype = self.dtype
 

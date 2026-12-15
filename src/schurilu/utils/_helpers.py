@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from fractions import Fraction
 from operator import index
-from typing import Optional, Union, Any
+from typing import Optional, Union
 import numpy as np
 import numpy.typing as npt
 from scipy import sparse
@@ -165,7 +165,6 @@ def fd3d(
     """
     dtype = np.dtype(dtype)
 
-    # 1D Laplacian
     def tridiag_1d(n: int) -> csr_matrix:
         return diags(
             [-np.ones(n - 1, dtype=dtype),
@@ -179,15 +178,12 @@ def fd3d(
     Ix = eye(nx, format="csr", dtype=dtype)
 
     if ny == 1 and nz == 1:
-        # 1D problem
         A = tx
     elif nz == 1:
-        # 2D problem
         ty = tridiag_1d(ny)
         Iy = eye(ny, format="csr", dtype=dtype)
         A = kron(Iy, tx) + kron(ty, Ix)
     else:
-        # 3D problem
         if ny == 1:
             raise ValueError("ny must be > 1 for 3D problems (nz > 1).")
         ty = tridiag_1d(ny)
@@ -197,7 +193,6 @@ def fd3d(
         Ixy = eye(nx * ny, format="csr", dtype=dtype)
         A = kron(Iz, kron(Iy, tx)) + kron(Iz, kron(ty, Ix)) + kron(tz, Ixy)
 
-    # Apply diagonal shift
     if shift != 0.0:
         n = nx * ny * nz
         A = A - shift * eye(n, format="csr", dtype=dtype)
@@ -318,25 +313,43 @@ def rlap2d(
         base = j * nx
         for i in range(nx):
             r = base + i
-            rows.append(r); cols.append(r); data.append(c_c)
+            rows.append(r)
+            cols.append(r)
+            data.append(c_c)
 
             if i > 0:
-                rows.append(r); cols.append(r - 1); data.append(c_w)
+                rows.append(r)
+                cols.append(r - 1)
+                data.append(c_w)
             if i + 1 < nx:
-                rows.append(r); cols.append(r + 1); data.append(c_e)
+                rows.append(r)
+                cols.append(r + 1)
+                data.append(c_e)
             if j > 0:
-                rows.append(r); cols.append(r - nx); data.append(c_n)
+                rows.append(r)
+                cols.append(r - nx)
+                data.append(c_n)
             if j + 1 < ny:
-                rows.append(r); cols.append(r + nx); data.append(c_s)
+                rows.append(r)
+                cols.append(r + nx)
+                data.append(c_s)
 
             if i + 1 < nx and j > 0:
-                rows.append(r); cols.append(r - nx + 1); data.append(c_ne)
+                rows.append(r)
+                cols.append(r - nx + 1)
+                data.append(c_ne)
             if i > 0 and j > 0:
-                rows.append(r); cols.append(r - nx - 1); data.append(c_nw)
+                rows.append(r)
+                cols.append(r - nx - 1)
+                data.append(c_nw)
             if i > 0 and j + 1 < ny:
-                rows.append(r); cols.append(r + nx - 1); data.append(c_sw)
+                rows.append(r)
+                cols.append(r + nx - 1)
+                data.append(c_sw)
             if i + 1 < nx and j + 1 < ny:
-                rows.append(r); cols.append(r + nx + 1); data.append(c_se)
+                rows.append(r)
+                cols.append(r + nx + 1)
+                data.append(c_se)
 
     A = sparse.csr_matrix((np.asarray(data, dtype=dtype), (np.asarray(rows), np.asarray(cols))), shape=(n, n))
 

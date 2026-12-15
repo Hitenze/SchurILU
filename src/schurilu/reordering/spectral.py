@@ -59,11 +59,9 @@ def unweighted_laplacian(
     W = csr_matrix((np.ones(np.count_nonzero(off)), (sym.row[off], sym.col[off])),
                    shape=sym.shape)
 
-    # Degree matrix
     degrees = np.array(W.sum(axis=1)).flatten()
     D = diags(degrees, 0, format="csr")
 
-    # Laplacian
     L = D - W
 
     return L, W, D
@@ -90,9 +88,7 @@ def connected_components(A: Union[spmatrix, npt.ArrayLike]) -> List[List[int]]:
     if n == 0:
         return []
 
-    # Components in the order of their smallest node, each listed in the
-    # breadth-first order of the former pure-Python loop (FIFO from the
-    # smallest node, neighbours in column order). scipy does both in C.
+    # Start each breadth-first traversal at the smallest vertex in the component.
     ncomp, labels = _cc_labels(A_csr, directed=False)
     sizes = np.bincount(labels, minlength=ncomp)
     starts = np.full(ncomp, n, dtype=np.int64)
@@ -110,8 +106,6 @@ def connected_components(A: Union[spmatrix, npt.ArrayLike]) -> List[List[int]]:
     return components
 
 
-# Restarts allowed to plain Lanczos before switching to shift-invert. About
-# 18 matrix-vector products each, so at most about 540 in all.
 _PLAIN_LANCZOS_RESTARTS = 30
 
 
@@ -135,42 +129,27 @@ def _fiedler_vector(L: spmatrix, n: int) -> npt.NDArray[Any]:
         return np.ones(n)
 
     if n <= 32:
-        # Small matrix: use dense eigenvalue solver
         L_dense = L.toarray() if issparse(L) else L
         eigenvalues, eigenvectors = np.linalg.eigh(L_dense)
-        # Second smallest eigenvalue (first is ~0 for connected graph)
         idx = np.argsort(eigenvalues)[1]
         v = eigenvectors[:, idx]
     else:
-        # Large matrix: sparse Lanczos. A fixed start vector (re-seeded,
-        # uniform in [0, 1), as parGeMSLR draws its start vectors) keeps the
-        # result reproducible.
+        # Use the same start vector on repeated partitions.
         v0 = np.random.default_rng(0).random(n)
         k = min(2, n - 1)
         ncv = min(max(2 * k + 1, 20), n)
         try:
-            # First the former call, plain Lanczos for the smallest
-            # eigenvalues, but with a capped number of restarts. It is quick
-            # on graphs with a large spectral gap, and when it converges the
-            # vector (and so the partition) is exactly what it was before.
+            # Limit restarts on graphs with a small spectral gap.
             eigenvalues, eigenvectors = eigsh(L, k=k, which="SM", ncv=ncv, v0=v0,
                                               maxiter=_PLAIN_LANCZOS_RESTARTS)
         except ArpackNoConvergence:
-            # On meshes the gap is tiny and plain Lanczos stalled (on a
-            # 128x128 grid it ran into ARPACK's limit of 10n restarts and fell
-            # back to a random split). Shift-invert about a small negative
-            # shift makes 0 and the Fiedler value the largest eigenvalues of
-            # (L - sigma I)^{-1}; it converges in a few steps for the price
-            # of one sparse LU of L.
+            # A negative shift separates the low modes without factoring a singular Laplacian.
             Lf = csr_matrix(L, dtype=np.float64)
             sigma = -1e-6 * (float(abs(Lf.diagonal()).max()) or 1.0)
             try:
                 eigenvalues, eigenvectors = eigsh(Lf, k=k, sigma=sigma, which="LM",
                                                   ncv=ncv, v0=v0)
             except (ArpackNoConvergence, ArpackError, RuntimeError) as exc:
-                # RuntimeError covers a failed sparse factorization. Fall
-                # back to the (seeded) start vector, so the split stays
-                # reproducible, and say so instead of hiding the failure.
                 warnings.warn(
                     f"Fiedler vector did not converge ({exc}); using a seeded "
                     "random split vector instead",
@@ -186,7 +165,6 @@ def _fiedler_vector(L: spmatrix, n: int) -> npt.NDArray[Any]:
                 stacklevel=2,
             )
             return v0 - v0.mean()
-        # Get eigenvector for 2nd smallest
         idx = np.argsort(eigenvalues)
         v = eigenvectors[:, idx[1]] if len(idx) >= 2 else eigenvectors[:, idx[0]]
 
@@ -221,13 +199,10 @@ def _spectral_bisection(
     if n <= 1:
         return list(nodes_arr), []
 
-    # Extract subgraph
     W_sub = W[nodes_arr, :][:, nodes_arr]
 
-    # Build Laplacian for subgraph
     L_sub, _, _ = unweighted_laplacian(W_sub)
 
-    # Handle disconnected components
     comps = connected_components(W_sub)
 
     part0_local = []
@@ -259,7 +234,6 @@ def _spectral_bisection(
         part0_local.extend(comp_arr[upper].tolist())
         part1_local.extend(comp_arr[~upper].tolist())
 
-    # Map back to original node indices
     part0 = nodes_arr[np.asarray(part0_local, dtype=np.int64)].tolist()
     part1 = nodes_arr[np.asarray(part1_local, dtype=np.int64)].tolist()
 

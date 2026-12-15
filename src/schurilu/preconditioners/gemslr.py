@@ -1,11 +1,4 @@
-"""
-GeMSLR - General Multilevel Schur Low-Rank Preconditioner.
-
-This module implements the GeMSLR preconditioner which combines:
-1. Multilevel domain decomposition
-2. ILU factorization on interior blocks
-3. Low-rank correction for Schur complement approximation
-"""
+"""Multilevel ILU with low-rank corrections to the Schur complement (GeMSLR)."""
 
 from __future__ import annotations
 
@@ -275,21 +268,21 @@ def arnoldi(
     V[0] = _start_vector(n, dtype, v0, seed)
 
     alpha = 1.0 / np.sqrt(2.0)  # Re-orthogonalization threshold
-    tits = 0
+    matvec_count = 0
     cycles = 1
     check_interval = 10
     k = 0  # Schur vectors carried over by the last restart
 
     def result(j):
         T, Q = _dominant_schur(H[:j, :j], neig_keep)
-        return V[:j].T @ Q, T, len(T), tits
+        return V[:j].T @ Q, T, len(T), matvec_count
 
     while True:
         j = k
         for i in range(k, m):
-            if tits >= maxiter:
+            if matvec_count >= maxiter:
                 break
-            tits += 1
+            matvec_count += 1
 
             w = np.asarray(matvec(V[i]))
             if np.iscomplexobj(w) and not is_complex:
@@ -306,7 +299,7 @@ def arnoldi(
                 # basis built so far (columns < i of H are complete).
                 H[:, i:] = 0
                 _warn_arnoldi_stop(i)
-                return result(i) if i > 0 else (V[:0].T, H[:0, :0], 0, tits)
+                return result(i) if i > 0 else (V[:0].T, H[:0, :0], 0, matvec_count)
 
             # Modified Gram-Schmidt (conjugated inner products)
             for jj in range(i + 1):
@@ -327,7 +320,7 @@ def arnoldi(
             if not (np.isfinite(t) and np.all(np.isfinite(H[: i + 1, i]))):
                 H[:, i:] = 0
                 _warn_arnoldi_stop(i)
-                return result(i) if i > 0 else (V[:0].T, H[:0, :0], 0, tits)
+                return result(i) if i > 0 else (V[:0].T, H[:0, :0], 0, matvec_count)
 
             H[i + 1, i] = t
             j = i + 1
@@ -343,9 +336,9 @@ def arnoldi(
                 if np.linalg.norm(H[j, :j] @ Q) <= tol:
                     return result(j)
 
-        out_of_budget = tits >= maxiter or (maxits is not None and cycles >= maxits)
+        out_of_budget = matvec_count >= maxiter or (maxits is not None and cycles >= maxits)
         if j < m or out_of_budget or m == n:
-            return result(j) if j > 0 else (V[:0].T, H[:0, :0], 0, tits)
+            return result(j) if j > 0 else (V[:0].T, H[:0, :0], 0, matvec_count)
 
         # Thick restart: keep the dominant Schur vectors of the full basis.
         keep = min(max(neig, (m + neig) // 2), m - 2)
@@ -491,20 +484,16 @@ class GeMSLR:
             raise ValueError(f"Matrix A must be square, got shape {A.shape}")
 
         if A.dtype.kind not in "fc":
-            # Integer or boolean input: compute in floating point, as the
-            # ILU factorizations do.
             A = A.astype(np.result_type(A.dtype, np.float64))
         self.A_orig = A
         self.n = A.shape[0]
         self.dtype = A.dtype
 
-        # Store parameters
         ilu_key = str(ilu_type).strip().lower() if isinstance(ilu_type, str) else ilu_type
         if ilu_key not in ("ilut", "iluk"):
             raise ValueError(f"ilu_type must be 'ilut' or 'iluk', got {ilu_type!r}")
         self.ilu_type = ilu_key
-        # The factorization parameters are checked by ilut / iluk; check them
-        # here as well so a bad value fails before any work is done.
+        # Validate before constructing a potentially expensive partition.
         check_droptols(droptol)
         check_fill_limits(lfil)
         check_levels(level_k)
@@ -533,7 +522,6 @@ class GeMSLR:
             raise ValueError(
                 f"partition must be 'auto', 'kway' or 'spectral', got {partition!r}"
             )
-        # Get or compute permutation
         if p is not None:
             if lev_ptr is None:
                 raise ValueError("lev_ptr must be provided when p is given")
@@ -551,15 +539,17 @@ class GeMSLR:
             order = multilevel_partition_kway if part_key == "kway" else multilevel_partition
             self.p, self.lev_ptr, self.nlev = order(A, nlev=nlev, k=k, minsep=minsep)
 
-        # Inverse permutation
         self.p_inv = np.zeros(self.n, dtype=np.int64)
         self.p_inv[self.p] = np.arange(self.n)
 
-        # Permuted matrix
         self.A = self.A_orig[self.p, :][:, self.p].tocsr()
 
-        # Build preconditioner
         self._setup()
+
+    def _factor_block(self, block):
+        if self.ilu_type == "iluk":
+            return iluk(block, lfil=self.level_k)
+        return ilut(block, droptol=self.droptol, lfil=self.lfil)
 
     def _setup(self) -> None:
         """Build the multilevel ILU and low-rank corrections."""
@@ -568,22 +558,17 @@ class GeMSLR:
         lev_ptr = self.lev_ptr
         A = self.A
 
-        # Store level data
         self.levels: List[Dict[str, Any]] = []
 
-        # Phase 1: ILU factorization on each level
         for levi in range(nlev - 1):
             n_s = lev_ptr[levi]
             n_e = lev_ptr[levi + 1]
 
             level = {}
-
-            # Extract blocks
-            # A_level = A[n_s:n, n_s:n]  # Full remaining matrix
-            B = A[n_s:n_e, n_s:n_e]  # Interior block
-            F = A[n_s:n_e, n_e:n]  # Upper-right coupling
-            E = A[n_e:n, n_s:n_e]  # Lower-left coupling
-            C = A[n_e:n, n_e:n]  # Schur complement region
+            B = A[n_s:n_e, n_s:n_e]
+            F = A[n_s:n_e, n_e:n]
+            E = A[n_e:n, n_s:n_e]
+            C = A[n_e:n, n_e:n]
 
             level["B"] = B.tocsr()
             level["F"] = F.tocsr()
@@ -594,15 +579,9 @@ class GeMSLR:
             level["nB"] = n_e - n_s
             level["nC"] = n - n_e
 
-            # ILU of B
-            if self.ilu_type == "iluk":
-                level["ilu_B"] = iluk(B, lfil=self.level_k)
-            else:
-                level["ilu_B"] = ilut(B, droptol=self.droptol, lfil=self.lfil)
-
+            level["ilu_B"] = self._factor_block(B)
             self.levels.append(level)
 
-        # Last level: ILU of remaining block
         n_s = lev_ptr[nlev - 1]
         C_last = A[n_s:n, n_s:n]
 
@@ -611,24 +590,12 @@ class GeMSLR:
         level_last["n_s"] = n_s
         level_last["nC"] = n - n_s
 
-        if self.ilu_type == "iluk":
-            level_last["ilu_C"] = iluk(C_last, lfil=self.level_k)
-        else:
-            level_last["ilu_C"] = ilut(C_last, droptol=self.droptol, lfil=self.lfil)
-
+        level_last["ilu_C"] = self._factor_block(C_last)
         self.levels.append(level_last)
 
-        # Phase 2: Build low-rank corrections (bottom-up)
-        if self.rank_k > 0:
-            for levi in range(nlev - 2, -1, -1):
-                self._build_low_rank(levi)
-        else:
-            # No low-rank correction
-            for levi in range(nlev - 1):
-                level = self.levels[levi]
-                nC = level["nC"]
-                level["Z"] = np.zeros((nC, 0))
-                level["G"] = np.zeros((0, 0))
+        # The correction on each level uses the solver from the next level.
+        for levi in range(nlev - 2, -1, -1):
+            self._build_low_rank(levi)
 
     def _build_low_rank(self, levi: int) -> None:
         """Build low-rank correction for level levi."""
@@ -642,34 +609,17 @@ class GeMSLR:
 
         rank_k = min(self.rank_k, nC)
 
-        # Define the SCinv operator: x -> (I - S*C^{-1}) * x
-        # Where S = C - E * B^{-1} * F is the exact Schur complement
-        def SCinv(x):
-            # y = x
-            y = x.copy()
+        def schur_error(x):
+            # Apply I - S C^{-1} without forming S = C - E B^{-1} F.
+            # The next level approximates C^{-1}, and block ILU approximates B^{-1}.
+            cx = self._solve_level(x, levi + 1)
+            residual = x - level["C"] @ cx
+            interior = level["ilu_B"].solve(level["F"] @ cx)
+            return residual + level["E"] @ interior
 
-            # y1 = C^{-1} * x (solve with C using recursive solve)
-            y1 = self._solve_C(x, levi + 1)
-
-            # y = y - C * y1
-            y = y - level["C"] @ y1
-
-            # y1 = F * y1
-            y1 = level["F"] @ y1
-
-            # y1 = B^{-1} * y1
-            y1 = level["ilu_B"].solve(y1)
-
-            # y = y + E * y1
-            y = y + level["E"] @ y1
-
-            return y
-
-        # Run Arnoldi to find eigenvalues of SCinv, in complex arithmetic
-        # for a complex matrix (parGeMSLR's complex GeMSLR path).
         work_dtype = np.result_type(self.dtype, np.float64)
-        V, H, m, tits = arnoldi(
-            SCinv,
+        V, H, m, _ = arnoldi(
+            schur_error,
             nC,
             neig=rank_k,
             neig_keep=rank_k,
@@ -701,63 +651,27 @@ class GeMSLR:
         level["Z"] = V  # Ritz vectors
         level["G"] = G  # Low-rank coefficient matrix
 
-    def _solve_C(self, x: npt.NDArray[Any], levi: int) -> npt.NDArray[Any]:
-        """
-        Solve with C block at level levi (recursive).
-
-        This is used during low-rank construction to approximate C^{-1}.
-        """
-        if levi >= self.nlev:
-            return x
-
-        level = self.levels[levi]
-
-        if levi == self.nlev - 1:
-            # Last level: direct ILU solve
-            return level["ilu_C"].solve(x)
-        else:
-            # Recursive solve
-            return self._solve_level(x, levi)
-
     def _solve_level(self, x: npt.NDArray[Any], levi: int) -> npt.NDArray[Any]:
-        """
-        Apply preconditioner solve at level levi.
-
-        Implements the recursive GeMSLR solve:
-        1. Split x into (xB, xC)
-        2. zB = ILU(B)^{-1} * xB
-        3. zC = xC - E * zB
-        4. Apply the projected inverse on Z and the shift on its complement
-        5. yC = solve_level(zC, levi+1)  (recursive)
-        6. yB = zB - ILU(B)^{-1} * F * yC
-        7. return (yB, yC)
-        """
+        """Eliminate the interior, correct the interface solve, then back-substitute."""
         if levi >= self.nlev:
             return x
 
         level = self.levels[levi]
 
         if levi == self.nlev - 1:
-            # Last level: direct ILU solve
             return level["ilu_C"].solve(x)
 
         nB = level["nB"]
 
-        # Split input
         xB = x[:nB]
         xC = x[nB:]
 
-        # Solve with B
         zB = level["ilu_B"].solve(xB)
-
-        # Update C part
         zC = xC - level["E"] @ zB
 
-        # Apply low-rank correction
         Z = level["Z"]
         if Z.shape[1]:
-            # Z has orthonormal columns; its projector is Z Z^H (conjugate
-            # transpose for complex data).
+            # Apply G on span(Z) and the scalar shift on its orthogonal complement.
             ZH = Z.conj().T
             coefficients = ZH @ zC
             corrected = Z @ (level["G"] @ coefficients)
@@ -769,10 +683,7 @@ class GeMSLR:
         else:
             corrected = self._schur_scale * zC
 
-        # Recursive solve with C
         yC = self._solve_level(corrected, levi + 1)
-
-        # Back-substitute
         yB = zB - level["ilu_B"].solve(level["F"] @ yC)
 
         return np.concatenate([yB, yC])
@@ -798,16 +709,8 @@ class GeMSLR:
             )
         b = b.reshape(-1)
 
-        # Apply permutation
-        b_perm = b[self.p]
-
-        # Solve in permuted space
-        y_perm = self._solve_level(b_perm, 0)
-
-        # Apply inverse permutation
-        y = y_perm[self.p_inv]
-
-        return y
+        y_perm = self._solve_level(b[self.p], 0)
+        return y_perm[self.p_inv]
 
     def __call__(self, b: npt.ArrayLike) -> npt.NDArray[Any]:
         """Make preconditioner callable for FGMRES compatibility."""
@@ -828,7 +731,6 @@ class GeMSLR:
         for levi in range(self.nlev - 1):
             level = self.levels[levi]
             total += level["ilu_B"].nnz
-        # Last level
         total += self.levels[-1]["ilu_C"].nnz
         return total
 

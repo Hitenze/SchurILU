@@ -1,39 +1,17 @@
-"""
-ARMS: Algebraic Recursive Multilevel Solver with diagonal-dominance (ddPQ)
-ordering.
+"""Algebraic recursive multilevel solver (ARMS) with ddPQ ordering.
 
-The default variant ("itsol") implements the ARMS preconditioner of Saad and
-Suchomel, in the nonsymmetric-permutation variant ("ARMS with ddPQ") described
-in
+Each reduction permutes the current matrix into blocks [B F; E C] and
+approximates the Schur complement C - (E U^-1)(L^-1 F), with B ≈ L U.
+The ITSOL variant uses row and column scaling and separate drop tolerances
+for the factors and couplings. The armsC variant uses partial ILUT and
+lets the caller select the final solver.
 
-    Y. Saad and B. Suchomel, "ARMS: an algebraic recursive multilevel solver
-    for general sparse linear systems", Numer. Linear Algebra Appl. 9 (2002).
-    Y. Saad, "Multilevel ILU with reorderings for diagonal dominance",
-    SIAM J. Sci. Comput. 27 (2005).
-
-The implementation was written from the algorithm descriptions and checked
-against two reference implementations from Saad's software page: the MATLAB
-teaching suite (``armsC.m``, ``PQ.m``, ``presel.m``, ``descend.m``,
-``ascend.m``) and the C library ITSOL 2 (``arms2``, ``PQperm``, ``pilu``,
-``ilutD``, ``ilutpC``, ``armsol2``).  The algorithm structure follows the
-MATLAB code; the dropping rules follow ITSOL 2, because the MATLAB code
-delegates them to MATLAB's built-in ``luinc``.  The verification branch
-documents differences from the reference implementations.
-
-The optional "armsc" variant uses SchurILU's partial ILUT and a separate
-last-level solver. Its implementation is in ``_armsc.py``.
-
-At each level the current matrix ``S`` (``S = A`` at level 0) is
-
-1. optionally scaled, ``S <- D1 S D2`` (row then column 1-norm scaling);
-2. reordered by the ddPQ ordering, ``P S Q = [[B, F], [E, C]]`` where ``B``
-   collects rows/columns chosen to be diagonally dominant and sparse;
-3. factored by a partial ILUT: ``B ~ L U``, and the next Schur complement
-   ``S <- C - (E U^{-1}) (L^{-1} F)`` is formed with dropping.
-
-After the last level the remaining Schur complement is optionally scaled and
-reordered (ddPQ with tolerance 0), and factored by ILUT or by ILUTP (column
-pivoting).
+References
+----------
+Y. Saad and B. Suchomel, "ARMS: an algebraic recursive multilevel solver
+for general sparse linear systems", Numer. Linear Algebra Appl. 9 (2002).
+Y. Saad, "Multilevel ILU with reorderings for diagonal dominance",
+SIAM J. Sci. Comput. 27 (2005).
 """
 
 from __future__ import annotations
@@ -47,6 +25,7 @@ from scipy import sparse
 from scipy.sparse import csr_matrix, spmatrix
 from scipy.sparse.linalg import LinearOperator, spsolve_triangular
 
+from schurilu.preconditioners._base import _magnitudes
 from schurilu.preconditioners._params import check_int, check_real
 from schurilu.reordering.ddpq import ddpq
 from schurilu.utils._helpers import ensure_csr, get_dtype
@@ -59,18 +38,6 @@ _ITSOL_DROPCOEF = (1.6, 1.6, 1.6, 1.6, 0.004, 0.004, 0.004)
 _DROPTOL_NAMES = ("L", "U", "L^{-1}F", "EU^{-1}", "Schur", "last L", "last U")
 
 
-# ---------------------------------------------------------------------------
-# small helpers
-# ---------------------------------------------------------------------------
-
-
-def _magnitude(values):
-    """Use hypot for complex arrays as in the compiled kernels."""
-    if np.iscomplexobj(values):
-        return np.hypot(values.real, values.imag)
-    return np.abs(values)
-
-
 def _keep_largest(cols, vals, limit):
     """Keep at most ``limit`` entries of largest modulus, sorted by column.
 
@@ -79,7 +46,7 @@ def _keep_largest(cols, vals, limit):
     """
     m = cols.size
     if m > limit:
-        order = np.lexsort((cols, -_magnitude(vals)))[:limit]
+        order = np.lexsort((cols, -_magnitudes(vals)))[:limit]
         cols = cols[order]
         vals = vals[order]
     if cols.size > 1:
@@ -142,7 +109,7 @@ def _permute(S, p, q):
 def _row_scale(S):
     """1-norm row scaling: returns (d, d S); zero rows get d = 1."""
     nrm = np.zeros(S.shape[0])
-    np.add.at(nrm, np.repeat(np.arange(S.shape[0]), np.diff(S.indptr)), _magnitude(S.data))
+    np.add.at(nrm, np.repeat(np.arange(S.shape[0]), np.diff(S.indptr)), _magnitudes(S.data))
     d = np.ones_like(nrm)
     nz = nrm != 0
     d[nz] = 1.0 / nrm[nz]
@@ -154,18 +121,13 @@ def _row_scale(S):
 def _col_scale(S):
     """1-norm column scaling: returns (d, S d); zero columns get d = 1."""
     nrm = np.zeros(S.shape[1])
-    np.add.at(nrm, S.indices, _magnitude(S.data))
+    np.add.at(nrm, S.indices, _magnitudes(S.data))
     d = np.ones_like(nrm)
     nz = nrm != 0
     d[nz] = 1.0 / nrm[nz]
     out = S.copy()
     out.data = out.data * d[S.indices]
     return d, out
-
-
-# ---------------------------------------------------------------------------
-# ddPQ ordering
-# ---------------------------------------------------------------------------
 
 
 def ddpq_ordering(S: spmatrix, tol: float, scan: str = "c") -> Tuple[np.ndarray, np.ndarray, int]:
@@ -185,11 +147,6 @@ def ddpq_ordering(S: spmatrix, tol: float, scan: str = "c") -> Tuple[np.ndarray,
             raise ValueError("ddpq_ordering: matrix has a zero row")
     p, q, nB = ddpq(S, tol=tol, scan=scan)
     return np.argsort(p), np.argsort(q), nB
-
-
-# ---------------------------------------------------------------------------
-# factorization kernels
-# ---------------------------------------------------------------------------
 
 
 def _pilu(B, F, E, C, droptol, lfil, dtype):
@@ -276,7 +233,7 @@ def _pilu(B, F, E, C, droptol, lfil, dtype):
         tnorm = abs(t)
         ucols = np.asarray(upper, dtype=np.int64)
         uvals = w[ucols]
-        keep = _magnitude(uvals) > drop1 * tnorm
+        keep = _magnitudes(uvals) > drop1 * tnorm
         ucols, uvals = _keep_largest(ucols[keep], uvals[keep], fil1 - 1)
         U_c.append(ucols)
         U_v.append(uvals.copy())
@@ -287,11 +244,10 @@ def _pilu(B, F, E, C, droptol, lfil, dtype):
         # row of L^{-1} F
         wcols = np.asarray(touched2, dtype=np.int64)
         wvals = w2[wcols]
-        keep = _magnitude(wvals) > drop2 * tnorm
+        keep = _magnitudes(wvals) > drop2 * tnorm
         wcols, wvals = _keep_largest(wcols[keep], wvals[keep], fil2)
         W_c.append(wcols)
         W_v.append(wvals.copy())
-        # reset work arrays
         mark[i] = False
         w[i] = 0
         if upper:
@@ -303,7 +259,7 @@ def _pilu(B, F, E, C, droptol, lfil, dtype):
             mark2[ta] = False
             w2[ta] = 0
 
-    # ---- Schur complement rows ----
+    # Schur complement rows
     S_c: List[np.ndarray] = []
     S_v: List[np.ndarray] = []
     Erows = _rows_of(E)
@@ -355,8 +311,8 @@ def _pilu(B, F, E, C, droptol, lfil, dtype):
         if touched2:
             mark2[scols] = False
             w2[scols] = 0
-        a = _magnitude(svals)
-        # sequential sum in column order (deterministic; see PORT.md)
+        a = _magnitudes(svals)
+        # Sum in column order to match the ITSOL drop threshold.
         tnorm = float(np.cumsum(a)[-1]) if a.size else 0.0
         if tnorm == 0.0:
             scols = np.array([i], dtype=np.int64)
@@ -398,7 +354,7 @@ def _ilut_last(S, drop5, drop6, fil5, fil6, pivot, permtol, dtype):
     piv = np.zeros(n, dtype=dtype)
     dinv = np.zeros(n, dtype=dtype)
     npiv = 0
-    rowsums = _rowsum_sequential(S.indptr, _magnitude(S.data))
+    rowsums = _rowsum_sequential(S.indptr, _magnitudes(S.data))
     for i in range(n):
         rc, rv = rows[i]
         rowsum = float(rowsums[i])
@@ -444,9 +400,8 @@ def _ilut_last(S, drop5, drop6, fil5, fil6, pivot, permtol, dtype):
         ucols = np.asarray(upper, dtype=np.int64)
         uvals = w[ucols].copy()
         thr = drop6 * (avg if pivot else abs(t))
-        keep = _magnitude(uvals) > thr
+        keep = _magnitudes(uvals) > thr
         ucols, uvals = _keep_largest(ucols[keep], uvals[keep], fil6 - 1)
-        # reset work arrays
         mark[i] = False
         w[i] = 0
         if upper:
@@ -454,7 +409,7 @@ def _ilut_last(S, drop5, drop6, fil5, fil6, pivot, permtol, dtype):
             mark[ua] = False
             w[ua] = 0
         if pivot and ucols.size:
-            au = _magnitude(uvals)
+            au = _magnitudes(uvals)
             k = int(np.argmax(au))  # first maximum = smallest position
             if au[k] * permtol > abs(t):
                 j = int(ucols[k])
@@ -480,11 +435,6 @@ def _ilut_last(S, drop5, drop6, fil5, fil6, pivot, permtol, dtype):
     U = _pack_rows(U_c, U_v, n, n, dtype)
     colperm = iperm if pivot else None
     return L, piv, dinv, U, colperm, npiv
-
-
-# ---------------------------------------------------------------------------
-# result containers
-# ---------------------------------------------------------------------------
 
 
 class _TriFactors:
@@ -514,7 +464,7 @@ class _TriFactors:
             return b.copy()
         return spsolve_triangular(self._Ufull, b, lower=False)
 
-    # reference solves, operation for operation as ITSOL Lsol / Usol
+    # Keep the operation order of ITSOL Lsol and Usol for reference comparisons.
     def lsolve_ref(self, b):
         x = np.array(b, copy=True)
         ip, ix, dv = self.L.indptr, self.L.indices, self.L.data
@@ -748,11 +698,6 @@ class ARMSResult:
         )
 
 
-# ---------------------------------------------------------------------------
-# driver
-# ---------------------------------------------------------------------------
-
-
 def _expand(name, value, default, kind):
     if value is None:
         value = default
@@ -777,9 +722,6 @@ def arms(
 ) -> ARMSResult:
     """
     Build an ARMS preconditioner with ddPQ (diagonal dominance) orderings.
-
-    Pass options after nlev by name. The earlier armsC and ITSOL interfaces
-    assigned different meanings to the third positional argument.
 
     Parameters
     ----------

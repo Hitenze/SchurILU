@@ -71,9 +71,7 @@ Graph symmetric_pattern(vid n, const I* Ap, const I* Aj) {
     return g;
 }
 
-// ---------------------------------------------------------------------------
 // Approximate minimum degree on a quotient graph.
-// ---------------------------------------------------------------------------
 class Amd {
   public:
     // Orders the vertices of g; returns perm (new -> old).
@@ -312,9 +310,7 @@ class Amd {
     }
 };
 
-// ---------------------------------------------------------------------------
 // Nested dissection by level structures, AMD on the small pieces.
-// ---------------------------------------------------------------------------
 class NestedDissection {
   public:
     static std::vector<vid> run(const Graph& g, vid leaf_size = 256) {

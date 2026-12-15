@@ -8,9 +8,6 @@ C version ``ilutpC`` in ITSOL 2).  The factorization satisfies
     A[:, perm] ~= (I + L) * (U + diag(1/D))
 
 where ``perm`` maps a pivot position to a column of ``A``.
-
-This is an independent implementation; ITSOL 2 and Octave were only used as
-test oracles.
 """
 
 from __future__ import annotations
@@ -103,10 +100,6 @@ class ILUTPResult(ILUResult):
                 f"npivots={self.npivots}, dtype={self.dtype})")
 
 
-# ---------------------------------------------------------------------------
-# parameter handling
-# ---------------------------------------------------------------------------
-
 def _real_nonneg(name: str, value: Any) -> float:
     if isinstance(value, (bool, np.bool_)) or not isinstance(value, numbers.Real):
         raise TypeError(f"{name} must be a real number, got {type(value).__name__}")
@@ -136,8 +129,7 @@ def _pair(name: str, value: Any, conv) -> Tuple[Any, Any]:
 
 def _row_means(A: csr_matrix) -> npt.NDArray[np.float64]:
     """Mean modulus of the stored entries of each row, summed left to right."""
-    # Rows are processed longest first so that step k only touches the rows
-    # that have a k-th entry: total work O(nnz + max row length).
+    # Sorting by length groups all rows with a k-th entry into one prefix.
     n = A.shape[0]
     counts = np.diff(A.indptr)
     out = np.zeros(n, dtype=np.float64)
@@ -163,10 +155,6 @@ def _largest(idx: npt.NDArray[np.int64], val: npt.NDArray[Any], k: int):
     order = np.lexsort((idx, -_magnitudes(val)))[:k]
     return idx[order], val[order]
 
-
-# ---------------------------------------------------------------------------
-# factorization
-# ---------------------------------------------------------------------------
 
 def ilutp(
     A: Union[spmatrix, npt.ArrayLike],

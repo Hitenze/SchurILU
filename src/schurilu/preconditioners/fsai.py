@@ -8,6 +8,7 @@ from scipy.sparse import csr_matrix
 from scipy.sparse.csgraph import connected_components
 from scipy.sparse.linalg import ArpackError, LinearOperator, eigsh
 
+from schurilu.preconditioners._base import _magnitudes
 from schurilu.utils._helpers import ensure_csr, get_dtype
 
 
@@ -61,10 +62,6 @@ def _principal_submatrix(
     hit[hit] = P[pos[hit]] == cols[hit]
     out[rowid[hit], pos[hit]] = data[idx[hit]]
     return out
-
-
-def _magnitude(x):
-    return np.hypot(x.real, x.imag) if np.iscomplexobj(x) else np.abs(x)
 
 
 def _is_positive_definite(A, diag, off, radii):
@@ -164,8 +161,8 @@ def fsai0(A: csr_matrix, *, repair: bool = False) -> FSAI0Result:
     delta = (A - adjoint).tocoo()
     # Bound roundoff at the scale of each pair of rows, so that a large
     # entry elsewhere cannot mask a non-Hermitian small block.
-    scale = np.sqrt(_magnitude(A.diagonal()))
-    if np.any(_magnitude(delta.data) > 64 * eps * scale[delta.row] * scale[delta.col]):
+    scale = np.sqrt(_magnitudes(A.diagonal()))
+    if np.any(_magnitudes(delta.data) > 64 * eps * scale[delta.row] * scale[delta.col]):
         if not repair:
             raise LinAlgError("fsai0 requires a Hermitian matrix")
         warnings.warn("fsai0 is using the Hermitian part of A", RuntimeWarning, stacklevel=2)
@@ -173,7 +170,7 @@ def fsai0(A: csr_matrix, *, repair: bool = False) -> FSAI0Result:
         A.sort_indices()
 
     diag = A.diagonal().real
-    off = csr_matrix((_magnitude(A.data), A.indices, A.indptr), shape=A.shape, copy=True)
+    off = csr_matrix((_magnitudes(A.data), A.indices, A.indptr), shape=A.shape, copy=True)
     off.setdiag(0)
     off.eliminate_zeros()
     radii = np.asarray(off.sum(axis=1)).ravel()
@@ -189,7 +186,7 @@ def fsai0(A: csr_matrix, *, repair: bool = False) -> FSAI0Result:
     # A small shift based solely on the least eigenvalue may round away.
     # Gershgorin's bound plus a scale-dependent margin makes the shifted
     # matrix and every principal submatrix strictly diagonally dominant.
-    scale = _magnitude(A.data).max(initial=0)
+    scale = _magnitudes(A.data).max(initial=0)
     margin = max(np.finfo(A.dtype).tiny, np.sqrt(eps) * (scale or 1.0))
     shift = (radii - diag).max(initial=0) + margin
     warnings.warn(

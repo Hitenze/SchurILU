@@ -5,7 +5,6 @@ Flexible GMRES (complex) solver.
 from __future__ import annotations
 
 from typing import Optional, Union, Callable, Tuple, Any
-import numpy as np
 import numpy.typing as npt
 from scipy.sparse import spmatrix
 from scipy.sparse.linalg import LinearOperator

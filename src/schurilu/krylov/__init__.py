@@ -1,6 +1,4 @@
-"""
-Krylov solver module.
-"""
+"""Krylov solvers for real and complex linear systems."""
 
 from schurilu.krylov.fgmres import fgmres
 from schurilu.krylov.fgmrez import fgmrez

@@ -15,7 +15,7 @@
 
 namespace schurilu {
 
-// ============================================================== ILU(0)
+// ILU(0)
 template <class T, class I>
 Factor<T> ilu0(idx_t n, idx_t nB, const I *Ap, const I *Aj, const T *Aa,
                bool modified) {
@@ -55,7 +55,7 @@ Factor<T> ilu0(idx_t n, idx_t nB, const I *Ap, const I *Aj, const T *Aa,
         for (idx_t jj = 0; jj < lenu; ++jj) update(iU[jj], wU[jj]);
     };
 
-    // ----- B part
+    // B part
     for (idx_t i = 0; i < nB; ++i) {
         const idx_t rs = Ap[i], re = Ap[i + 1];
         T drop = T(0), dd = T(0);
@@ -118,7 +118,7 @@ Factor<T> ilu0(idx_t n, idx_t nB, const I *Ap, const I *Aj, const T *Aa,
         U.ptr[i + 1] = idx_t(U.idx.size());
     }
 
-    // ----- Schur part
+    // Schur part
     for (idx_t i = nB; i < n; ++i) {
         const idx_t rs = Ap[i], re = Ap[i + 1];
         T drop = T(0), dd = T(0);
@@ -183,7 +183,7 @@ Factor<T> ilu0(idx_t n, idx_t nB, const I *Ap, const I *Aj, const T *Aa,
     return F;
 }
 
-// ============================================================== ILU(k)
+// ILU(k)
 //
 // Level of fill as in Saad, Alg. 10.5: lev(i,j) = min(lev(i,j),
 // lev(i,k) + lev(k,j) + 1), with lev(k,j) the level of the stored U entry.
@@ -294,7 +294,7 @@ Factor<T> iluk(idx_t n, idx_t nB, const I *Ap, const I *Aj, const T *Aa,
         }
     };
 
-    // ----- B part
+    // B part
     for (idx_t i = 0; i < nB; ++i) {
         const idx_t rs = Ap[i], re = Ap[i + 1];
         T drop = T(0), dd = T(0);
@@ -371,7 +371,7 @@ Factor<T> iluk(idx_t n, idx_t nB, const I *Ap, const I *Aj, const T *Aa,
         U.ptr[i + 1] = idx_t(U.idx.size());
     }
 
-    // ----- Schur part
+    // Schur part
     for (idx_t i = nB; i < n; ++i) {
         const idx_t rs = Ap[i], re = Ap[i + 1];
         T drop = T(0), dd = T(0);
@@ -441,7 +441,7 @@ Factor<T> iluk(idx_t n, idx_t nB, const I *Ap, const I *Aj, const T *Aa,
     return F;
 }
 
-// ============================================================== ILUT
+// ILUT
 template <class T> struct KeepEntry {
     real_t<T> mag;
     idx_t pos;
@@ -518,7 +518,7 @@ Factor<T> ilut(idx_t n, idx_t nB, const I *Ap, const I *Aj, const T *Aa,
         return s;
     };
 
-    // ----- B part
+    // B part
     for (idx_t i = 0; i < nB; ++i) {
         const idx_t rs = Ap[i], re = Ap[i + 1];
         T dd = T(0);
@@ -605,7 +605,7 @@ Factor<T> ilut(idx_t n, idx_t nB, const I *Ap, const I *Aj, const T *Aa,
         }
     }
 
-    // ----- Schur part
+    // Schur part
     for (idx_t i = nB; i < n; ++i) {
         const idx_t rs = Ap[i], re = Ap[i + 1];
         T dd = T(0);
@@ -681,7 +681,7 @@ Factor<T> ilut(idx_t n, idx_t nB, const I *Ap, const I *Aj, const T *Aa,
     return F;
 }
 
-// ============================================================== solves
+// solves
 // Forward solve with unit-lower L restricted to the leading m x m block, then
 // backward solve with U + diag(1/D) on the same block. Columns >= m are
 // skipped when `restrict_cols` is set (the partial-factorization case).

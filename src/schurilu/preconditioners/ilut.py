@@ -1,6 +1,4 @@
-"""
-ILUT factorization with threshold-based dropping and Schur complement support.
-"""
+"""Threshold incomplete LU with optional partial elimination."""
 
 from __future__ import annotations
 
@@ -27,6 +25,7 @@ def _keep_entries(columns, work, threshold, limit, strict=False):
 
 
 def _discarded_sum(columns, kept, work, upper_row_sums=None):
+    # Weight each discarded multiplier by the sum of its pivot row in U.
     kept_cols = {col for col, _, _ in kept}
     dropped = (col for col in columns if col not in kept_cols)
     if upper_row_sums is None:
@@ -52,14 +51,15 @@ def ilut(
 
     Parameters
     ----------
-    A : sparse matrix
-        Input matrix (will be converted to CSR format).
+    A : sparse matrix or array_like
+        Square matrix to factor.
     droptol : float or list, optional
         Finite non-negative drop tolerance. A scalar applies to all parts
         (default 1e-2). A sequence of three gives separate values for B,
         E/F, and S. With two values, S uses the B tolerance.
     lfil : int or list, optional
-        Maximum fill per row, a non-negative integer (default 100).
+        Maximum number of retained off-diagonal entries per row of each
+        factor or coupling block (default 100).
         Sequences follow the same convention as ``droptol``.
     nB : int, optional
         Size of the B block, an integer with 0 <= nB <= n.
@@ -77,7 +77,8 @@ def ilut(
     Returns
     -------
     result : ILUResult
-        Object containing L, D, U factors and optionally E, F, S.
+        Triangular factors and reciprocal pivots. For a partial factorization,
+        the result also includes the transformed couplings and Schur complement.
 
     Notes
     -----
@@ -86,16 +87,7 @@ def ilut(
     exact zeros. Both ILUT and modified ILUT warn once if any pivots were
     replaced. The result reports ``n_pivot_replaced`` and the zero-based
     ``first_pivot_replaced`` (-1 if none).
-
-    The factorization is stored as:
-    - L: Lower triangular without diagonal (unit diagonal implied)
-    - D: Inverse of diagonal of U (1/d_ii)
-    - U: Upper triangular without diagonal
-    - E: E * U^{-1} block (when nB < n)
-    - F: L^{-1} * F block (when nB < n)
-    - S: Schur complement (when nB < n)
     """
-    # Convert to CSR and get dimensions
     A = ensure_csr(A, finite=True)
     n = A.shape[0]
 
@@ -103,16 +95,10 @@ def ilut(
         raise ValueError("Matrix A must be square")
 
     nB = check_nB(nB, n)
-
-    # Drop tolerances (finite, >= 0) and per-row fill limits (integers >= 0)
-    # for the B, E/F and S parts
     drolb, drolef, drols = check_droptols(droptol)
     lfilb, lfilef, lfils = check_fill_limits(lfil)
 
-    # Determine dtype
     dtype = get_dtype(A, dtype)
-
-    # Convert A to the desired dtype
     if A.dtype != dtype:
         A = A.astype(dtype)
 
@@ -129,12 +115,10 @@ def ilut(
     nS = n - nB
     real = np.finfo(dtype).dtype.type
 
-    # Get CSR data
     A_indptr = A.indptr
     A_indices = A.indices
     A_data = A.data
 
-    # Estimate sizes
     nnz = A.nnz
     expand_fact = 1.25
 
@@ -142,29 +126,23 @@ def ilut(
     U_size = L_size
     S_size = max(nS * (lfils + 1), 1) if nS > 0 else 1
 
-    # Allocate arrays for L
     L_indptr = np.zeros(n + 1, dtype=np.int64)
     L_indices = np.zeros(L_size, dtype=np.int64)
     L_data = np.zeros(L_size, dtype=dtype)
 
-    # Allocate arrays for U
     U_indptr = np.zeros(n + 1, dtype=np.int64)
     U_indices = np.zeros(U_size, dtype=np.int64)
     U_data = np.zeros(U_size, dtype=dtype)
 
-    # Allocate arrays for S
     S_indptr = np.zeros(nS + 1, dtype=np.int64)
     S_indices = np.zeros(S_size, dtype=np.int64)
     S_data = np.zeros(S_size, dtype=dtype)
 
-    # Diagonal (stored as inverse)
     D = np.zeros(n, dtype=dtype)
 
-    # Working arrays
     iw = -np.ones(n, dtype=np.int64)
     w = np.zeros(n, dtype=dtype)
 
-    # Store U data for elimination
     U_values = [{} for _ in range(n)]
     upper_row_sums = np.zeros(nB, dtype=dtype) if modified else None
 
@@ -172,12 +150,11 @@ def ilut(
     U_ptr = 0
     S_ptr = 0
 
-    # Column lists of the current row, allocated once and reused: only the
-    # first lenl / lenu entries are ever read.
+    # Only the first lenl and lenu entries of these buffers belong to the current row.
     iL = np.zeros(n, dtype=np.int64)
     iU = np.zeros(n, dtype=np.int64)
 
-    # ===== B part factorization (rows 0 to nB-1) =====
+    # Factor B and update the upper coupling block F.
     n_pivot_replaced, first_pivot_replaced = 0, -1
     for i in range(nB):
         row_start = A_indptr[i]
@@ -187,10 +164,8 @@ def ilut(
         lenl = 0
         lenu = 0
 
-        # Row size for the drop threshold: mean |a_ij| of the stored entries
         row_norm = _row_mean_abs(A_data[row_start:row_end])
 
-        # Copy row entries to working arrays (iL, iU are reused across rows)
         for k in range(row_start, row_end):
             col = A_indices[k]
             val = A_data[k]
@@ -211,12 +186,11 @@ def ilut(
         thr_b = real(drolb) * row_norm
         thr_ef = real(drolef) * row_norm
 
-        # Use heap to process L entries in column order
+        # New lower entries must enter the queue before later pivots are eliminated.
         l_heap = list(iL[:lenl])
         heapq.heapify(l_heap)
         processed = set()
 
-        # Elimination: process L entries in column order using heap
         while l_heap:
             jpiv = heapq.heappop(l_heap)
             if jpiv in processed:
@@ -226,27 +200,22 @@ def ilut(
             dpiv = w[jpiv] * D[jpiv]
             w[jpiv] = dpiv
 
-            # Loop through U[jpiv, :]
             for ucol, uval in U_values[jpiv].items():
                 if iw[ucol] >= 0:
-                    # Already in pattern
                     w[ucol] -= uval * dpiv
                 elif ucol == i:
                     dd -= uval * dpiv
                 elif drop_fill and abs(uval * dpiv) < (thr_ef if ucol >= nB else thr_b):
-                    # Fill rejected before elimination contributes its raw
-                    # value to the row sum, even in the lower triangle.
+                    # Before elimination, discarded fill contributes its unscaled value to the row sum.
                     if modified:
                         dd -= uval * dpiv
                 elif ucol < i:
-                    # Fill-in in L
                     iw[ucol] = lenl
                     iL[lenl] = ucol
                     w[ucol] = -uval * dpiv
                     lenl += 1
                     heapq.heappush(l_heap, ucol)
                 else:
-                    # Fill-in in U (ucol > i)
                     iw[ucol] = lenu
                     iU[lenu] = ucol
                     w[ucol] = -uval * dpiv
@@ -270,7 +239,6 @@ def ilut(
                 (val for _, val, _ in u_entries), dtype.type(0)
             )
 
-        # Store L entries
         final_lenl = len(l_entries)
         if final_lenl > 0:
             if L_ptr + final_lenl > L_size:
@@ -285,7 +253,6 @@ def ilut(
         L_ptr += final_lenl
         L_indptr[i + 1] = L_ptr
 
-        # Store U entries
         final_lenu = len(u_entries)
         if final_lenu > 0:
             if U_ptr + final_lenu > U_size:
@@ -301,7 +268,6 @@ def ilut(
         U_ptr += final_lenu
         U_indptr[i + 1] = U_ptr
 
-        # Reset working arrays
         for j in range(lenl):
             col = iL[j]
             iw[col] = -1
@@ -311,48 +277,41 @@ def ilut(
             iw[col] = -1
             w[col] = np.zeros(1, dtype=dtype)[0]
 
-    # ===== S part factorization (rows nB to n-1) =====
+    # Eliminate only columns of B. The remaining columns form the Schur complement.
     for i in range(nB, n):
         row_start = A_indptr[i]
         row_end = A_indptr[i + 1]
 
         dd = np.zeros(1, dtype=dtype)[0]
-        lenl = 0  # E part (cols < nB)
-        lenu = 0  # S part off-diagonals
+        lenl = 0
+        lenu = 0
 
-        # Row size for the drop threshold: mean |a_ij| of the stored entries
         row_norm = _row_mean_abs(A_data[row_start:row_end])
 
-        # Copy row entries to working arrays (iL, iU are reused across rows)
         for k in range(row_start, row_end):
             col = A_indices[k]
             val = A_data[k]
 
             if col < nB:
-                # E part (goes into L)
                 iw[col] = lenl
                 iL[lenl] = col
                 w[col] = val
                 lenl += 1
             elif col != i:
-                # S part (off-diagonal)
                 iw[col] = lenu
                 iU[lenu] = col
                 w[col] = val
                 lenu += 1
             else:
-                # Diagonal of S
                 dd = val
 
         thr_l = real(drolef) * row_norm
         thr_s = real(drols) * row_norm
 
-        # Use heap to process L entries in column order
         l_heap = list(iL[:lenl])
         heapq.heapify(l_heap)
         processed = set()
 
-        # Elimination
         while l_heap:
             jpiv = heapq.heappop(l_heap)
             if jpiv in processed:
@@ -368,18 +327,15 @@ def ilut(
                 elif ucol == i:
                     dd -= uval * dpiv
                 elif drop_fill and abs(uval * dpiv) < (thr_l if ucol < nB else thr_s):
-                    # Small fill-in is dropped as it is created
                     if modified:
                         dd -= uval * dpiv
                 elif ucol < nB:
-                    # Fill-in in E part
                     iw[ucol] = lenl
                     iL[lenl] = ucol
                     w[ucol] = -uval * dpiv
                     lenl += 1
                     heapq.heappush(l_heap, ucol)
                 elif ucol != i:
-                    # Fill-in in S part
                     iw[ucol] = lenu
                     iU[lenu] = ucol
                     w[ucol] = -uval * dpiv
@@ -407,7 +363,6 @@ def ilut(
         L_ptr += final_lenl
         L_indptr[i + 1] = L_ptr
 
-        # Store S entries (diagonal + off-diagonal)
         si = i - nB
 
         final_lenu = len(s_entries)
@@ -417,12 +372,10 @@ def ilut(
             S_indices = np.resize(S_indices, S_size)
             S_data = np.resize(S_data, S_size)
 
-        # Store diagonal of S
         S_indices[S_ptr] = si
         S_data[S_ptr] = dd
         S_ptr += 1
 
-        # Store off-diagonal of S
         for idx, (col, val, _) in enumerate(s_entries):
             S_indices[S_ptr + idx] = col - nB
             S_data[S_ptr + idx] = val
@@ -430,7 +383,6 @@ def ilut(
 
         S_indptr[si + 1] = S_ptr
 
-        # Reset working arrays
         for j in range(lenl):
             col = iL[j]
             iw[col] = -1
@@ -440,11 +392,9 @@ def ilut(
             iw[col] = -1
             w[col] = np.zeros(1, dtype=dtype)[0]
 
-    # Set U_indptr for S part rows (no U entries for rows >= nB)
     if nB < n:
         U_indptr[nB + 1 :] = U_ptr
 
-    # Trim arrays
     L_indices = L_indices[:L_ptr]
     L_data = L_data[:L_ptr]
     U_indices = U_indices[:U_ptr]
@@ -452,18 +402,12 @@ def ilut(
     S_indices = S_indices[:S_ptr]
     S_data = S_data[:S_ptr]
 
-    # Create sparse matrices
     L = csr_matrix((L_data, L_indices, L_indptr), shape=(n, n), dtype=dtype)
     U = csr_matrix((U_data, U_indices, U_indptr), shape=(n, n), dtype=dtype)
 
-    # Create E, F, S if partial factorization
     if nB < n:
         S = csr_matrix((S_data, S_indices, S_indptr), shape=(nS, nS), dtype=dtype)
-
-        # E is the lower-left part of L (rows nB:n, cols 0:nB)
         E = L[nB:, :nB].tocsr()
-
-        # F is the upper-right part of U (rows 0:nB, cols nB:n)
         F = U[:nB, nB:].tocsr()
     else:
         E = None

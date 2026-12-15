@@ -24,14 +24,12 @@ template <class T> using real_t = typename real_of<T>::type;
 template <class T> struct is_complex : std::false_type {};
 template <class R> struct is_complex<std::complex<R>> : std::true_type {};
 
-// ---------------------------------------------------------------- abs
 inline float absval(float x) { return std::fabs(x); }
 inline double absval(double x) { return std::fabs(x); }
 template <class R> inline R absval(const std::complex<R> &z) {
     return std::hypot(z.real(), z.imag());
 }
 
-// ---------------------------------------------------------------- multiply
 inline float mul(float a, float b) { return a * b; }
 inline double mul(double a, double b) { return a * b; }
 template <class R>
@@ -41,7 +39,6 @@ inline std::complex<R> mul(const std::complex<R> &a, const std::complex<R> &b) {
                            a.real() * b.imag() + a.imag() * b.real());
 }
 
-// ---------------------------------------------------------------- divide
 inline float div(float a, float b) { return a / b; }
 inline double div(double a, double b) { return a / b; }
 template <class R>
@@ -62,7 +59,6 @@ inline std::complex<R> div(const std::complex<R> &a, const std::complex<R> &b) {
     return std::complex<R>((ar * rat + ai) * scl, (ai * rat - ar) * scl);
 }
 
-// ---------------------------------------------------------------- pivots
 // Mirrors schurilu.preconditioners._base._pivot_floor.
 template <class T>
 inline real_t<T> pivot_floor(const T *row, idx_t len) {

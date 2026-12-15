@@ -1,6 +1,4 @@
-"""
-Preconditioners module: ILU factorizations and GeMSLR.
-"""
+"""Incomplete factorizations and multilevel preconditioners."""
 
 from schurilu.preconditioners._base import ILUResult
 from schurilu.preconditioners.ilu0 import ilu0
@@ -13,4 +11,20 @@ from schurilu.preconditioners.fsai import fsai0, FSAI0Result
 from schurilu.preconditioners.superlu import superlu, SuperLUResult
 from schurilu.preconditioners.arms import arms, ARMSResult
 
-__all__ = ["ilu0", "iluk", "ilut", "ilutp", "ILUTPResult", "iluc", "ILUResult", "GeMSLR", "arnoldi", "fsai0", "FSAI0Result", "superlu", "SuperLUResult", "arms", "ARMSResult"]
+__all__ = [
+    "ilu0",
+    "iluk",
+    "ilut",
+    "ilutp",
+    "ILUTPResult",
+    "iluc",
+    "ILUResult",
+    "GeMSLR",
+    "arnoldi",
+    "fsai0",
+    "FSAI0Result",
+    "superlu",
+    "SuperLUResult",
+    "arms",
+    "ARMSResult",
+]
