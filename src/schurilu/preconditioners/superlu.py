@@ -125,7 +125,7 @@ def superlu(
             p = _ordering.rcm(A)
     dtype = np.result_type(A.dtype, np.float64) if A.dtype.kind not in "fc" else A.dtype
     if dtype not in (np.float32, np.float64, np.complex64, np.complex128):
-        dtype = np.float64
+        dtype = np.complex128 if A.dtype.kind == "c" else np.float64
     B = A[p][:, p].tocsc().astype(dtype)
     if droptol is not None:
         droptol = check_real(droptol, "droptol")

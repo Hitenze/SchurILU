@@ -1,0 +1,170 @@
+"""armsC reduction with SchurILU partial ILUT factors and a separate last solve."""
+
+from __future__ import annotations
+
+import warnings
+
+import numpy as np
+from scipy.sparse import csr_matrix
+
+from schurilu.preconditioners._base import ILUResult
+from schurilu.preconditioners._params import check_int, check_real
+from schurilu.preconditioners.arms import ARMSResult
+from schurilu.preconditioners.ilut import ilut
+from schurilu.reordering.ddpq import ddpq
+from schurilu.utils import ensure_csr
+
+
+def _triple(value, name, check):
+    entries = [value] * 3 if np.isscalar(value) else list(value)
+    if len(entries) != 3:
+        raise ValueError(f"{name} must be a number or a sequence of 3")
+    return tuple(check(v, f"{name}[{i}]") for i, v in enumerate(entries))
+
+
+class _Level:
+    __slots__ = ("E", "F", "lower", "nB", "p", "q", "upper")
+
+    @property
+    def n(self):
+        return len(self.p)
+
+    @property
+    def nnz(self):
+        return self.lower.L.nnz + self.upper.U.nnz + self.nB + self.E.nnz + self.F.nnz
+
+
+class _ArmsCResult(ARMSResult):
+    def _apply(self, x, ref):
+        # ILUResult solves one vector at a time. _check_b gave us a copy.
+        if x.ndim == 1:
+            return self._solve(x, 0)
+        for column in x.T:
+            column[:] = self._solve(column, 0)
+        return x
+
+    def _solve(self, b, lev):
+        if lev == self.nlev:
+            return self.last.solve(b)
+        lv = self.levels[lev]
+        nB = lv.nB
+        y = b[lv.p]
+        y1 = lv.lower.solve(y[:nB])  # L_B^{-1} b_B
+        y2 = y[nB:] - lv.E @ y1  # b_C - E U^{-1} y1
+        x2 = self._solve(y2, lev + 1)
+        x1 = lv.upper.solve(y1 - lv.F @ x2)  # U_B^{-1} (y1 - L^{-1} F x2)
+        x = np.empty_like(y)
+        x[lv.q] = np.concatenate([x1, x2])
+        return x
+
+
+def _last_level(S, last, droptol, lfil, drop_fill):
+    if last == "superlu":
+        if np.iscomplexobj(S.data):
+            from schurilu.preconditioners._arms_superlu import (
+                isolated_superlu as factor,
+            )
+        else:
+            from schurilu.preconditioners.superlu import superlu as factor
+
+        errors = []
+        for dt in [droptol, None] if droptol else [None]:
+            try:
+                result = factor(S, droptol=dt)
+                # The complex worker checks the exported factors on import.
+                if not np.iscomplexobj(S.data):
+                    L, U = result.lu.L, result.lu.U
+                    if (not np.isfinite(L.data).all() or not np.isfinite(U.data).all()
+                            or np.any(U.diagonal() == 0)):
+                        raise RuntimeError("SuperLU produced a zero pivot or non-finite factors")
+            except RuntimeError as exc:
+                errors.append(str(exc))
+                continue
+            if errors:
+                warnings.warn(
+                    f"incomplete SuperLU failed on the last level ({errors[0]}). Using a complete LU there",
+                    RuntimeWarning,
+                    stacklevel=4,
+                )
+            return result, "spilu" if dt else "splu"
+        warnings.warn(
+            f"SuperLU failed on the last level ({', '.join(errors)}), using ILUT there",
+            RuntimeWarning,
+            stacklevel=4,
+        )
+    result = ilut(S, droptol=droptol, lfil=lfil, drop_fill=drop_fill)
+    if not all(np.isfinite(a).all() for a in (result.L.data, result.U.data, result.D)):
+        raise RuntimeError("ARMS last-level ILUT produced non-finite factors")
+    return result, "ilut"
+
+
+def _armsc(
+    A,
+    nlev,
+    droptol,
+    lfil,
+    *,
+    tol_ind: float = 0.2,
+    droptol_last: float = 1e-3,
+    lfil_last: int = 100,
+    min_block: int = 0,
+    last: str = "superlu",
+    drop_fill: bool = False,
+    pq_scan: str = "matlab",
+) -> ARMSResult:
+    A = ensure_csr(A, finite=True)
+    n = A.shape[0]
+    if A.ndim != 2 or A.shape[1] != n:
+        raise ValueError("Matrix A must be square")
+    nlev = check_int(nlev, "nlev")
+    tol_ind = check_real(tol_ind, "tol_ind")
+    if tol_ind > 1:
+        raise ValueError("tol_ind must be in [0, 1]")
+    min_block = check_int(min_block, "min_block")
+    droptol_last = check_real(droptol_last, "droptol_last")
+    lfil_last = check_int(lfil_last, "lfil_last")
+    if last not in ("ilut", "superlu"):
+        raise ValueError("last must be 'ilut' or 'superlu'")
+    if pq_scan not in ("matlab", "c"):
+        raise ValueError("pq_scan must be 'matlab' or 'c'")
+    if not isinstance(drop_fill, (bool, np.bool_)):
+        raise TypeError("drop_fill must be a bool")
+    droptol = _triple(droptol, "droptol", check_real)
+    lfil = _triple(lfil, "lfil", check_int)
+    params = {
+        "variant": "armsc",
+        "nlev": nlev,
+        "tol_ind": tol_ind,
+        "pq_scan": pq_scan,
+        "droptol": droptol,
+        "lfil": lfil,
+        "droptol_last": droptol_last,
+        "lfil_last": lfil_last,
+        "min_block": min_block,
+        "last": last,
+        "drop_fill": drop_fill,
+    }
+    dtype = np.result_type(A.dtype, np.float64)
+    S = A.astype(dtype, copy=False)
+    levels = []
+    while len(levels) < nlev and S.shape[0] > 0:
+        m = S.shape[0]
+        p, q, nB = ddpq(S, tol=tol_ind, scan=pq_scan)
+        if nB >= m or nB == 0 or nB < min_block:
+            break
+        A1 = S[p][:, q].tocsr()
+        r = ilut(A1, droptol=droptol, lfil=lfil, nB=nB, drop_fill=drop_fill)
+        lv = _Level()
+        lv.p, lv.q, lv.nB = p, q, nB
+        LB = r.L[:nB, :nB].tocsr()
+        UB = r.U[:nB, :nB].tocsr()
+        empty = csr_matrix((nB, nB), dtype=dtype)
+        lv.lower = ILUResult(LB, np.ones(nB, dtype=dtype), empty, n=nB, nB=nB)
+        lv.upper = ILUResult(empty, np.asarray(r.D[:nB]), UB, n=nB, nB=nB)
+        lv.E = r.E
+        lv.F = r.F
+        levels.append(lv)
+        S = r.S.tocsr()
+        S.sum_duplicates()
+    factor, solver = _last_level(S, last, droptol_last, lfil_last, drop_fill)
+    return _ArmsCResult(n, levels, factor, dtype, params, solver)
