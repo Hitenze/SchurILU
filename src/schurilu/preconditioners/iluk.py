@@ -12,27 +12,11 @@ from scipy.sparse import csr_matrix, spmatrix
 import heapq
 
 from schurilu import backend as _backend
-from schurilu.preconditioners._base import ILUResult, _inverse_pivot, _result_from_arrays
-from operator import index
-
+from schurilu.preconditioners._base import (
+    ILUResult, _inverse_pivot, _result_from_arrays, _warn_replaced_pivots,
+)
+from schurilu.preconditioners._params import check_levels, check_nB
 from schurilu.utils._helpers import ensure_csr, get_dtype
-
-def _all_int(*values):
-    try:
-        for v in values:
-            index(v)
-    except TypeError:
-        return False
-    return True
-
-
-def _all_real(*values):
-    return all(
-        isinstance(v, (int, float, np.integer, np.floating))
-        and not isinstance(v, bool)
-        for v in values
-    )
-
 
 
 def iluk(
@@ -54,11 +38,13 @@ def iluk(
     A : sparse matrix
         Input matrix (will be converted to CSR format).
     lfil : int or list, optional
-        Fill level. Can be:
+        Level of fill, a non-negative integer. Can be:
         - int: Same level for all parts (default 1)
         - [lfilb, lfilef, lfils]: Different levels for B, E/F, and S parts
+        - [lfilb, lfilef]: The S part uses lfilb
     nB : int, optional
-        Size of the B block. Default is n (full factorization).
+        Size of the B block, an integer with 0 <= nB <= n.
+        Default is n (full factorization).
     modified : bool, optional
         If True, use modified ILU (dropped entries added to diagonal).
         Default is False.
@@ -72,6 +58,13 @@ def iluk(
 
     Notes
     -----
+    Even with ``modified=True``, a zero or tiny pivot is replaced using
+    ``1e-4 * mean_j |a_ij|`` over the stored entries of the original row.
+    The replacement keeps the pivot's sign or complex phase and is
+    positive real for exact zeros. The result reports ``n_pivot_replaced``
+    and ``first_pivot_replaced`` (zero-based, -1 if none). A single warning
+    is issued if any pivots were replaced.
+
     The factorization is stored as:
     - L: Lower triangular without diagonal (unit diagonal implied)
     - D: Inverse of diagonal of U (1/d_ii)
@@ -87,22 +80,10 @@ def iluk(
     if A.shape[0] != A.shape[1]:
         raise ValueError("Matrix A must be square")
 
-    if nB is None:
-        nB = n
+    nB = check_nB(nB, n)
 
-    if nB < 0 or nB > n:
-        raise ValueError(f"nB must be between 0 and n={n}, got {nB}")
-
-    # Parse lfil
-    if isinstance(lfil, (list, tuple)):
-        if len(lfil) >= 3:
-            lfilb, lfilef, lfils = lfil[0], lfil[1], lfil[2]
-        elif len(lfil) == 2:
-            lfilb, lfilef, lfils = lfil[0], lfil[1], lfil[0]
-        else:
-            lfilb = lfilef = lfils = lfil[0]
-    else:
-        lfilb = lfilef = lfils = lfil
+    # Levels of fill for the B, E/F and S parts (non-negative integers)
+    lfilb, lfilef, lfils = check_levels(lfil)
 
     # Determine dtype
     dtype = get_dtype(A, dtype)
@@ -111,13 +92,15 @@ def iluk(
     if A.dtype != dtype:
         A = A.astype(dtype)
 
-    if _backend._use_compiled(dtype) and _all_int(lfilb, lfilef, lfils):
+    if _backend._use_compiled(dtype):
         indptr, indices, data = _backend._csr_args(A)
         arrays = _backend._core.iluk(
             indptr, indices, data, n, int(nB),
-            index(lfilb), index(lfilef), index(lfils), bool(modified),
+            lfilb, lfilef, lfils, bool(modified),
         )
-        return _result_from_arrays(arrays, n, nB, dtype)
+        result = _result_from_arrays(arrays, n, nB, dtype)
+        _warn_replaced_pivots(result.n_pivot_replaced, result.first_pivot_replaced, "iluk")
+        return result
 
     nS = n - nB
 
@@ -173,6 +156,7 @@ def iluk(
     S_ptr = 0
 
     # ===== B part factorization (rows 0 to nB-1) =====
+    n_pivot_replaced, first_pivot_replaced = 0, -1
     for i in range(nB):
         row_start = A_indptr[i]
         row_end = A_indptr[i + 1]
@@ -333,7 +317,11 @@ def iluk(
         if modified:
             dd = dd + drop
 
-        D[i] = _inverse_pivot(dd, A_data[row_start:row_end])
+        D[i], replaced = _inverse_pivot(dd, A_data[row_start:row_end], 0.0)
+        if replaced:
+            if n_pivot_replaced == 0:
+                first_pivot_replaced = i
+            n_pivot_replaced += 1
 
         # Store U entries
         if lenu > 0:
@@ -569,4 +557,8 @@ def iluk(
         F = None
         S = None
 
-    return ILUResult(L, D, U, E=E, F=F, S=S, n=n, nB=nB)
+    result = ILUResult(L, D, U, E=E, F=F, S=S, n=n, nB=nB)
+    result.n_pivot_replaced = n_pivot_replaced
+    result.first_pivot_replaced = first_pivot_replaced
+    _warn_replaced_pivots(n_pivot_replaced, first_pivot_replaced, "iluk")
+    return result

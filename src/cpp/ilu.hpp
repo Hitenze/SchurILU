@@ -111,7 +111,9 @@ Factor<T> ilu0(idx_t n, idx_t nB, const I *Ap, const I *Aj, const T *Aa,
         for (idx_t j = 0; j < lenl; ++j) L.push(iL[j], wL[j]);
         L.ptr[i + 1] = idx_t(L.idx.size());
         if (modified) dd = dd + drop;
-        D[i] = inverse_pivot(dd, Aa + rs, re - rs);
+        bool replaced;
+        D[i] = inverse_pivot(dd, Aa + rs, re - rs, 0.0, replaced, modified);
+        F.note_pivot(replaced, i);
         for (idx_t j = 0; j < lenu; ++j) U.push(iU[j], wU[j]);
         U.ptr[i + 1] = idx_t(U.idx.size());
     }
@@ -355,7 +357,9 @@ Factor<T> iluk(idx_t n, idx_t nB, const I *Ap, const I *Aj, const T *Aa,
         for (idx_t j = 0; j < lenl; ++j) L.push(iL[j], wL[j]);
         L.ptr[i + 1] = idx_t(L.idx.size());
         if (modified) dd = dd + drop;
-        D[i] = inverse_pivot(dd, Aa + rs, re - rs);
+        bool replaced;
+        D[i] = inverse_pivot(dd, Aa + rs, re - rs, 0.0, replaced);
+        F.note_pivot(replaced, i);
         perm.resize(lenu);
         for (idx_t j = 0; j < lenu; ++j) perm[j] = {iU[j], j};
         std::sort(perm.begin(), perm.end());

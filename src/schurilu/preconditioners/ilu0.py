@@ -11,7 +11,10 @@ from scipy import sparse
 from scipy.sparse import csr_matrix, spmatrix
 
 from schurilu import backend as _backend
-from schurilu.preconditioners._base import ILUResult, _inverse_pivot, _result_from_arrays
+from schurilu.preconditioners._base import (
+    ILUResult, _inverse_pivot, _result_from_arrays, _warn_replaced_pivots,
+)
+from schurilu.preconditioners._params import check_nB
 from schurilu.utils._helpers import ensure_csr, get_dtype
 
 
@@ -37,10 +40,12 @@ def ilu0(
     A : sparse matrix
         Input matrix (will be converted to CSR format).
     nB : int, optional
-        Size of the B block. Default is n (full factorization).
+        Size of the B block, an integer with 0 <= nB <= n.
+        Default is n (full factorization).
     modified : bool, optional
-        If True, use modified ILU (dropped entries added to diagonal).
-        Default is False.
+        If True, add dropped entries to the diagonal and raise zero or
+        tiny pivots to the numerical floor ``max(tiny, eps * max_j |a_ij|)``
+        to preserve row sums as closely as possible. Default is False.
     dtype : numpy dtype, optional
         Data type for computation. Default is A's dtype.
 
@@ -51,6 +56,13 @@ def ilu0(
 
     Notes
     -----
+    By default, a zero or tiny pivot is replaced using
+    ``1e-4 * mean_j |a_ij|`` over the stored entries of the original row.
+    The replacement keeps the pivot's sign or complex phase and is
+    positive real for exact zeros. The result reports ``n_pivot_replaced``
+    and ``first_pivot_replaced`` (zero-based, -1 if none). A single warning
+    is issued if any pivots were replaced.
+
     The factorization is stored as:
     - L: Lower triangular without diagonal (unit diagonal implied)
     - D: Inverse of diagonal of U (1/d_ii)
@@ -77,11 +89,7 @@ def ilu0(
     if A.shape[0] != A.shape[1]:
         raise ValueError("Matrix A must be square")
 
-    if nB is None:
-        nB = n
-
-    if nB < 0 or nB > n:
-        raise ValueError(f"nB must be between 0 and n={n}, got {nB}")
+    nB = check_nB(nB, n)
 
     # Determine dtype
     dtype = get_dtype(A, dtype)
@@ -93,7 +101,9 @@ def ilu0(
     if _backend._use_compiled(dtype):
         indptr, indices, data = _backend._csr_args(A)
         arrays = _backend._core.ilu0(indptr, indices, data, n, int(nB), bool(modified))
-        return _result_from_arrays(arrays, n, nB, dtype)
+        result = _result_from_arrays(arrays, n, nB, dtype)
+        _warn_replaced_pivots(result.n_pivot_replaced, result.first_pivot_replaced, "ilu0", modified)
+        return result
 
     nS = n - nB
 
@@ -140,6 +150,7 @@ def ilu0(
     S_ptr = 0
 
     # ===== B part factorization (rows 0 to nB-1) =====
+    n_pivot_replaced, first_pivot_replaced = 0, -1
     for i in range(nB):
         row_start = A_indptr[i]
         row_end = A_indptr[i + 1]
@@ -229,7 +240,11 @@ def ilu0(
         if modified:
             dd = dd + drop
 
-        D[i] = _inverse_pivot(dd, A_data[row_start:row_end])
+        D[i], replaced = _inverse_pivot(dd, A_data[row_start:row_end], 0.0, modified)
+        if replaced:
+            if n_pivot_replaced == 0:
+                first_pivot_replaced = i
+            n_pivot_replaced += 1
 
         # Store U entries
         if lenu > 0:
@@ -387,4 +402,8 @@ def ilu0(
         F = None
         S = None
 
-    return ILUResult(L, D, U, E=E, F=F, S=S, n=n, nB=nB)
+    result = ILUResult(L, D, U, E=E, F=F, S=S, n=n, nB=nB)
+    result.n_pivot_replaced = n_pivot_replaced
+    result.first_pivot_replaced = first_pivot_replaced
+    _warn_replaced_pivots(n_pivot_replaced, first_pivot_replaced, "ilu0", modified)
+    return result

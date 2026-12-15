@@ -31,7 +31,8 @@ static auto factor_to_tuple(Factor<T> &&F) {
                            to_numpy(std::move(F.L.val)), to_numpy(std::move(F.U.ptr)),
                            to_numpy(std::move(F.U.idx)), to_numpy(std::move(F.U.val)),
                            to_numpy(std::move(F.S.ptr)), to_numpy(std::move(F.S.idx)),
-                           to_numpy(std::move(F.S.val)), to_numpy(std::move(F.D)));
+                           to_numpy(std::move(F.S.val)), to_numpy(std::move(F.D)),
+                           F.npiv, F.first);
 }
 
 template <class I>

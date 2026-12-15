@@ -81,26 +81,48 @@ inline real_t<T> pivot_floor(const T *row, idx_t len) {
     return (scaled > tiny) ? scaled : tiny;
 }
 
-// Mirrors schurilu.preconditioners._base._inverse_pivot.
+// Original CSR row, including explicit zeros. Match the Python cumsum order.
+template <class T> inline real_t<T> row_mean_abs(const T *row, idx_t len) {
+    using R = real_t<T>;
+    R sum = R(0);
+    for (idx_t k = 0; k < len; ++k) sum += absval(row[k]);
+    return len ? sum / R(len) : R(0);
+}
+
+// Mirror _base._inverse_pivot. MILU(0) uses only the numerical floor to
+// preserve compensated row sums. Other levels use the ITSOL row scale.
 template <class T>
-inline T inverse_pivot(T pivot, const T *row, idx_t len) {
+inline T inverse_pivot(T pivot, const T *row, idx_t len, double droptol,
+                       bool &replaced, bool floor_only = false) {
     using R = real_t<T>;
     const R floor = pivot_floor(row, len);
     const R magnitude = absval(pivot);
-    if (magnitude < floor) {
+    replaced = magnitude < floor;
+    if (replaced) {
+        R size = floor;
+        if (!floor_only) {
+            size = R(1e-4 + droptol) * row_mean_abs(row, len);
+            // Empty/zero row or overflow in the sum.
+            if (!(size > R(0) && std::isfinite(size))) size = R(1);
+            if (size < floor) size = floor;
+        }
         if (magnitude == R(0)) {
-            pivot = T(floor);
+            pivot = T(size);
+        } else if constexpr (is_complex<T>::value) {
+            const T phase(pivot.real() / magnitude, pivot.imag() / magnitude);
+            pivot = mul(phase, T(size));
         } else {
-            if constexpr (is_complex<T>::value) {
-                const T phase(pivot.real() / magnitude, pivot.imag() / magnitude);
-                pivot = mul(phase, T(floor));
-            } else {
-                const R phase = pivot / magnitude;
-                pivot = phase * floor;
-            }
+            pivot = (pivot / magnitude) * size;
         }
     }
     return div(T(1), pivot);
+}
+
+// Keep the floor-only interface for kernels with their own pivot policy.
+template <class T>
+inline T inverse_pivot(T pivot, const T *row, idx_t len) {
+    bool replaced;
+    return inverse_pivot(pivot, row, len, 0.0, replaced, true);
 }
 
 // Euclidean norm of a row (stands in for scipy.linalg.norm on a 1-D array).
@@ -162,6 +184,15 @@ template <class T> struct CsrBuilder {
 template <class T> struct Factor {
     CsrBuilder<T> L, U, S;
     std::vector<T> D;
+    idx_t npiv = 0;
+    idx_t first = -1;
+
+    void note_pivot(bool replaced, idx_t i) {
+        if (!replaced) return;
+        if (npiv == 0) first = i;
+        ++npiv;
+    }
+
     Factor(idx_t n, idx_t nB, idx_t reserve)
         : L(n, reserve), U(n, reserve), S(n - nB, n > nB ? (n - nB) : 0),
           D(n, T(0)) {}

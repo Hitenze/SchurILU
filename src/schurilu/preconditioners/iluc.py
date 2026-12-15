@@ -173,7 +173,7 @@ def iluc(
         else:
             u_entries = _keep_entries(upat, wu, droptol * row_norm, limit)
             l_entries = _keep_entries(lpat, wl, droptol * col_norm, limit)
-        D[k] = _inverse_pivot(dd, Aa[rs:re])
+        D[k] = _inverse_pivot(dd, Aa[rs:re], floor_only=True)[0]
         dk = D[k]
 
         U_cols[k] = np.array([c for c, _, _ in u_entries], dtype=np.int64)

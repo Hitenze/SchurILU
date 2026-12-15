@@ -31,23 +31,90 @@ def _pivot_floor(entries):
     return max(precision.tiny, precision.eps * (scale or 1))
 
 
-def _inverse_pivot(pivot, row):
+def _row_mean_abs(row):
+    """Sequential mean of the original stored row, including explicit zeros."""
+    real = np.finfo(row.dtype).dtype.type
+    if not row.size:
+        return real(0)
+    return np.cumsum(_magnitudes(row))[-1] / real(row.size)
+
+
+def _replacement_pivot_size(row, droptol):
+    """
+    Size of the pivot that replaces a zero or tiny one, as in ITSOL.
+
+    ITSOL (ilutpC, ilutc) uses ``(1e-4 + droptol) * mean_j |a_ij|``: a value
+    on the scale of the row, so ``1/pivot`` stays moderate. The mean is the
+    left-to-right sum of the stored entries' moduli over their count (the
+    compiled kernels sum the same way). A zero or empty row, or a sum that
+    overflows, falls back to 1, and the size is never below the detection
+    floor.
+    """
+    real = np.finfo(row.dtype).dtype.type
     floor = _pivot_floor(row)
-    magnitude = abs(pivot)
+    if row.size:
+        mean = _row_mean_abs(row)
+        size = real(1e-4 + droptol) * mean
+    else:
+        size = real(0)
+    if not (size > 0 and np.isfinite(size)):
+        size = real(1)
+    if size < floor:
+        size = real(floor)
+    return size
+
+
+def _inverse_pivot(pivot, row, droptol=0.0, floor_only=False):
+    """
+    Return ``(1 / pivot, replaced)``.
+
+    A pivot with ``|pivot| < max(tiny, eps * max_j |a_ij|)`` is numerically
+    zero. It is replaced by ``_replacement_pivot_size(row, droptol)`` with the
+    pivot's own sign (phase for complex data; positive for an exact zero),
+    and ``replaced`` is True.
+
+    With ``floor_only`` (modified ILU(0)) the pivot is only raised to that
+    floor and stays tiny. MILU keeps row sums, so a matrix with zero row sums
+    gives a (near-)zero last pivot on purpose; a tiny pivot keeps A's near
+    null space in the preconditioner, as Octave's ``ilu(..., 'milu', 'row')``
+    does, while a row-sized one (ITSOL) breaks the compensation.
+    """
+    floor = _pivot_floor(row)
+    magnitude = np.hypot(pivot.real, pivot.imag) if np.iscomplexobj(pivot) else abs(pivot)
+    replaced = False
     if magnitude < floor:
+        replaced = True
+        if floor_only:
+            size = np.finfo(row.dtype).dtype.type(floor)
+        else:
+            size = _replacement_pivot_size(row, droptol)
         if magnitude == 0:
-            pivot = floor
+            pivot = size
         else:
             phase = pivot.real / magnitude
             if np.iscomplexobj(pivot):
                 phase += 1j * (pivot.imag / magnitude)
-            pivot = phase * floor
-    return 1.0 / pivot
+            pivot = phase * size
+    return row.dtype.type(1) / pivot, replaced
+
+
+def _warn_replaced_pivots(count: int, first: int, name: str, floor_only: bool = False) -> None:
+    """One warning per factorization when pivots were replaced."""
+    if count:
+        how = ("raised to max(tiny, eps * max|a_ij|) of their row (modified ILU "
+               "keeps them tiny, as Octave's milu does)" if floor_only else
+               "replaced by (1e-4 + droptol) * mean|a_ij| of their row, as in ITSOL")
+        warnings.warn(
+            f"{name}: {count} zero or tiny pivot(s) (first in row {first}) were "
+            f"{how}; A may be singular or need pivoting or a reordering (see ilutp)",
+            RuntimeWarning,
+            stacklevel=3,
+        )
 
 
 def _result_from_arrays(arrays, n: int, nB: int, dtype) -> "ILUResult":
     """Build an ILUResult from the arrays returned by the compiled kernels."""
-    Lp, Lj, La, Up, Uj, Ua, Sp, Sj, Sa, D = arrays
+    Lp, Lj, La, Up, Uj, Ua, Sp, Sj, Sa, D, npiv, first = arrays
     L = csr_matrix((La, Lj, Lp), shape=(n, n), dtype=dtype)
     U = csr_matrix((Ua, Uj, Up), shape=(n, n), dtype=dtype)
     if nB < n:
@@ -57,7 +124,10 @@ def _result_from_arrays(arrays, n: int, nB: int, dtype) -> "ILUResult":
         F = U[:nB, nB:].tocsr()
     else:
         E = F = S = None
-    return ILUResult(L, D, U, E=E, F=F, S=S, n=n, nB=nB)
+    result = ILUResult(L, D.astype(dtype, copy=False), U, E=E, F=F, S=S, n=n, nB=nB)
+    result.n_pivot_replaced = int(npiv)
+    result.first_pivot_replaced = int(first)
+    return result
 
 
 class ILUResult:
@@ -150,6 +220,8 @@ class ILUResult:
         self.nB = nB
 
         self.dtype = L.dtype
+        self.n_pivot_replaced = 0
+        self.first_pivot_replaced = -1
         if not (np.isfinite(D).all() and np.isfinite(L.data).all() and np.isfinite(U.data).all()):
             warnings.warn("ILU factors contain NaN or Inf (zero or tiny pivots); "
                           "a reordering such as ddpq may help", RuntimeWarning, stacklevel=3)

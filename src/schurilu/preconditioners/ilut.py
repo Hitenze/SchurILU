@@ -295,7 +295,7 @@ def ilut(
             dd += _discarded_sum(upper, u_entries, w)
             if drop_fill:
                 dd = dd + skip
-        D[i] = _inverse_pivot(dd, A_data[row_start:row_end])
+        D[i] = _inverse_pivot(dd, A_data[row_start:row_end], floor_only=True)[0]
         if modified:
             upper_row_sums[i] = 1 / D[i] + sum(val for _, val, _ in u_entries)
 
