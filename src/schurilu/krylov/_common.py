@@ -10,25 +10,13 @@ from scipy.sparse import issparse
 from scipy.sparse.linalg import LinearOperator
 
 from schurilu import backend
-from schurilu._operators import action, native, vector
+from schurilu._operators import checked, native, vector
 
 Preconditioner = Union[LinearOperator, Callable[[np.ndarray], np.ndarray], Any]
 
 
-def operators(A, M):
-    matvec = action(A, inverse=False)
-    if M is None:
-        return matvec, np.copy
-    return matvec, _checked(action(M))
-
-
-def _checked(psolve):
-    def apply(v):
-        z = psolve(v)
-        if not np.isfinite(z).all():
-            raise ValueError("preconditioner returned NaN or Inf (zero or tiny pivots?)")
-        return z
-    return apply
+def operators(A, M, n, dtype):
+    return checked(A, n, dtype, inverse=False), np.copy if M is None else checked(M, n, dtype)
 
 
 def iteration_limit(value, name, minimum):
@@ -47,11 +35,15 @@ def scale_power2(v, exponent):
     return np.ldexp(v, exponent)
 
 
-def _scaled_vector(v):
+def vector_exponent(v):
     largest = np.max(np.abs(v.real), initial=0)
     if np.iscomplexobj(v):
         largest = max(largest, np.max(np.abs(v.imag), initial=0))
-    exponent = int(np.frexp(largest)[1])
+    return int(np.frexp(largest)[1])
+
+
+def scaled_vector(v):
+    exponent = vector_exponent(v)
     return scale_power2(v, -exponent), exponent
 
 
@@ -93,7 +85,7 @@ def initial_state(b, x0, dtype, tol, atol):
             raise ValueError("x0 contains NaN or Inf")
         x = np.array(x0, dtype=np.result_type(x0.dtype, dtype))
     wide = np.result_type(x.dtype, np.float64)
-    scaled_b, b_exp = _scaled_vector(b.astype(wide, copy=False))
+    scaled_b, b_exp = scaled_vector(b.astype(wide, copy=False))
     tol_fraction, tol_exp = frexp(tol)
     relative = tol_fraction * norm(scaled_b)
     relative_exp = tol_exp + b_exp
@@ -117,5 +109,6 @@ def iterate(A, M, b, x, tolerance, maxiter, restart, callback):
 def true_residual(A, b, x):
     wide = np.result_type(x.dtype, np.float64)
     v = x.astype(wide, copy=False) if isinstance(A, np.ndarray) or issparse(A) else x
-    r = b.astype(wide, copy=False) - action(A, inverse=False)(v)
-    return _scaled_vector(r)
+    product = checked(A, len(b), wide, inverse=False)(v)
+    r = b.astype(wide, copy=False) - product
+    return scaled_vector(r)

@@ -105,8 +105,21 @@ idx_t pcg(const System<T> &sys, T *x, idx_t limit) {
     const double initial = sys.residual(x, r.data(), e);
     if (initial <= sys.tolerance(e)) return 0;
     T prev = 0;
+    int shift = 0;
     for (idx_t k = 1; k <= limit; ++k) {
         precondition(sys.M, r.data(), z.data(), n);
+        // A constant positive scaling of M cancels from PCG. Protect p*Ap
+        // from overflow or underflow when the inverse has extreme magnitude.
+        if (prev == T(0)) {
+            real_t<T> largest = 0;
+            for (T v : z)
+                largest = std::max({largest, std::abs(std::real(v)), std::abs(std::imag(v))});
+            std::frexp(largest, &shift);
+            if (std::abs(shift) <= std::numeric_limits<real_t<T>>::max_exponent / 4)
+                shift = 0;
+        }
+        if (shift)
+            for (T &v : z) v = scale(v, -shift);
         T rho = dot(r.data(), z.data(), n);
         if (prev != T(0)) axpy(z.data(), div(rho, prev), p.data(), n);
         p.swap(z);

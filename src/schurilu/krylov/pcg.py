@@ -15,6 +15,7 @@ from schurilu import backend as _backend
 
 from ._common import (
     Preconditioner, initial_state, iterate, iteration_limit, operators, rhs, scale_power2, true_residual,
+    vector_exponent,
 )
 
 
@@ -76,7 +77,7 @@ def pcg(
     x, tolerance = initial_state(b, x0, dtype, tol, atol)
     if _backend._use_compiled(x.dtype, backend):
         return iterate(A, M, b, x, tolerance, maxiter, 0, callback)
-    matvec, psolve = operators(A, M)
+    matvec, psolve = operators(A, M, len(b), x.dtype)
     r, exponent = true_residual(A, b, x)
     threshold = tolerance(exponent)
     if norm(r) <= threshold:
@@ -89,11 +90,17 @@ def pcg(
     rho_prev = None
     for k in range(1, maxiter + 1):
         z = psolve(r)
+        if p is None:
+            shift = vector_exponent(z)
+            if abs(shift) <= np.finfo(x.dtype).maxexp // 4:
+                shift = 0
+        if shift:
+            z = scale_power2(z, -shift)
         rho = np.vdot(r, z)
         p = z.copy() if p is None else z + (rho / rho_prev) * p
         Ap = matvec(p)
         curvature = np.vdot(p, Ap)
-        if curvature.real <= 0 or rho.real <= 0:
+        if not (np.isfinite(curvature) and np.isfinite(rho) and curvature.real > 0 and rho.real > 0):
             if callback is not None:
                 verified, verified_exp = true_residual(A, b, x)
                 callback(np.ldexp(norm(verified), verified_exp))

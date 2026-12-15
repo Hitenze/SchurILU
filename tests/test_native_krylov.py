@@ -151,3 +151,12 @@ def test_krylov_with_arms(monkeypatch, options):
         assert info == 0
         assert np.linalg.norm(A @ x - b) < 1e-10 * np.linalg.norm(b)
         assert np.isfinite(expected).all()
+
+
+def test_invalid_factor_row_pointer():
+    M = si.ilu0(np.eye(3), backend="cpp")
+    M.L.indptr[0] = -1
+    with pytest.raises(ValueError, match="indptr"):
+        M.solve(np.ones(3))
+    with pytest.raises(ValueError, match="indptr"):
+        si.fgmres(np.eye(3), np.ones(3), M=M, backend="cpp")

@@ -75,15 +75,6 @@ def fgmres(
                    complex_work=False, backend=backend)
 
 
-def _check_real_work(v, dtype, name):
-    """A real Krylov basis cannot hold a complex operator's output."""
-    if np.iscomplexobj(v) and not np.issubdtype(dtype, np.complexfloating):
-        raise TypeError(
-            f"{name} returned complex values but fgmres works in real "
-            "arithmetic; use fgmrez for complex operators"
-        )
-
-
 def _fgmres(A, b, x0, M, tol, maxiter, restart, atol, callback, *, complex_work, backend):
     restart = iteration_limit(restart, "restart", 1)
     maxiter = iteration_limit(maxiter, "maxiter", 0)
@@ -93,12 +84,12 @@ def _fgmres(A, b, x0, M, tol, maxiter, restart, atol, callback, *, complex_work,
     x, tolerance = initial_state(b, x0, dtype, tol, atol)
     if _backend._use_compiled(x.dtype, backend):
         return iterate(A, M, b, x, tolerance, maxiter, restart, callback)
-    matvec, psolve = operators(A, M)
+    dtype = x.dtype
+    matvec, psolve = operators(A, M, len(b), dtype)
     eps = np.finfo(dtype).eps
     lartg = get_lapack_funcs("lartg", (x,))
     used = 0
     r, exponent = true_residual(A, b, x)
-    _check_real_work(r, dtype, "A")
     threshold = tolerance(exponent)
     beta = norm(r)
     if beta <= threshold:
@@ -117,13 +108,9 @@ def _fgmres(A, b, x0, M, tol, maxiter, restart, atol, callback, *, complex_work,
         V[0] = r / beta
 
         for j in range(m):
-            z = psolve(V[j])
-            _check_real_work(z, dtype, "M")
-            Z[j] = z
+            Z[j] = psolve(V[j])
             # Own copy of the product, so the updates below can run in place.
-            w = matvec(Z[j])
-            _check_real_work(w, dtype, "A")
-            w = np.array(w, dtype=np.result_type(w, dtype))
+            w = matvec(Z[j]).copy()
             tmp = np.empty_like(w)
             col_norm = norm(w)
             for i in range(j + 1):

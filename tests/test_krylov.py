@@ -532,3 +532,49 @@ def test_fgmres_single_precision_preconditioner():
 
 def test_planczos_zero_steps():
     assert planczos(np.eye(2), np.ones(2), m=0).shape == (0,)
+
+
+@pytest.mark.parametrize("solver", [pcg, fgmres, fgmrez])
+@pytest.mark.parametrize("power", [-1000, -600, 600, 1000])
+def test_extreme_preconditioner_scaling(solver, power):
+    diag = np.array([1., 1.5, 2., 2.5])
+    b = np.array([-1., 2., 3., 4.])
+    history = []
+    x, info = solver(np.diag(diag), b, M=lambda v: (v / diag) * 2. ** power,
+                     tol=1e-12, maxiter=1, callback=history.append)
+    assert len(history) == 1 and info == 0
+    np.testing.assert_allclose(diag * x, b, rtol=1e-12)
+
+
+@pytest.mark.parametrize("solver", [pcg, fgmres, fgmrez, planczos])
+def test_column_operator_outputs(solver):
+    diag = np.arange(1., 5.)
+    b = np.ones(4)
+
+    def operator(v):
+        return (diag * v)[:, None]
+
+    def inverse(v):
+        return (v / diag)[:, None]
+
+    if solver is planczos:
+        np.testing.assert_allclose(solver(operator, b, M=inverse), 1.)
+    else:
+        x, info = solver(operator, b, M=inverse, maxiter=1)
+        assert info == 0
+        np.testing.assert_allclose(diag * x, b)
+    with pytest.raises(ValueError, match="shape"):
+        solver(lambda v: v[:1], b)
+
+
+@pytest.mark.parametrize("power", [-1000, 1000])
+def test_scaled_eigenvector_starts(power):
+    from schurilu import arnoldi
+
+    d = np.arange(1., 5.)
+    v = d * 2. ** power
+    A = np.diag(d)
+    np.testing.assert_allclose(planczos(A, v), d)
+    V, H, rank, _ = arnoldi(A, 4, neig=4, v0=v)
+    assert rank == 4
+    np.testing.assert_allclose(A @ V, V @ H, atol=1e-12)

@@ -14,7 +14,7 @@ from scipy.sparse.linalg import LinearOperator
 from schurilu import backend as _backend
 from schurilu._operators import native
 
-from ._common import Preconditioner, iteration_limit, operators, rhs
+from ._common import Preconditioner, iteration_limit, operators, rhs, scaled_vector
 
 
 def planczos(
@@ -70,13 +70,14 @@ def planczos(
     compiled = _backend._use_compiled(dtype, backend)
     if m == 0:
         return np.empty(0, dtype=np.result_type(v0.real.dtype, np.float32))
+    v0, _ = scaled_vector(v0.astype(dtype, copy=False))
     if compiled:
         n = len(v0)
         d, e = _backend._core.planczos(native(A, n, dtype, inverse=False), native(M, n, dtype),
-                                      np.ascontiguousarray(v0, dtype=dtype), m)
+                                      np.ascontiguousarray(v0), m)
         return d if len(d) == 1 else eigh_tridiagonal(d, e, eigvals_only=True)
 
-    matvec, psolve = operators(A, M)
+    matvec, psolve = operators(A, M, len(v0), dtype)
     length = norm(v0)
     if length == 0:
         raise ValueError("v0 must be nonzero")

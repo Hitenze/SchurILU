@@ -12,6 +12,7 @@ from scipy.sparse import issparse
 
 from schurilu import backend as _backend
 from schurilu._operators import action, native
+from schurilu.krylov._common import scaled_vector
 from schurilu.preconditioners._params import check_int, check_real
 
 
@@ -139,7 +140,7 @@ def _start_vector(n, dtype, v0, seed):
             raise ValueError(f"v0 must have shape ({n},), got {v.shape}")
         if np.iscomplexobj(v) and np.dtype(dtype).kind != "c":
             raise ValueError("v0 is complex but the Arnoldi basis is real")
-    v = np.asarray(v, dtype=dtype)
+    v, _ = scaled_vector(np.asarray(v, dtype=dtype))
     nv = _safe_norm(v)
     if not np.isfinite(nv) or nv == 0:
         raise ValueError("Arnoldi start vector must be finite and nonzero")
