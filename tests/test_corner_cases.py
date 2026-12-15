@@ -44,7 +44,8 @@ def _cases():
     c["dense_ndarray"] = lap.toarray()
     c["coo"] = lap.tocoo()
     c["csc"] = lap.tocsc()
-    c["csr_array"] = sp.csr_array(lap)
+    if hasattr(sp, "csr_array"):
+        c["csr_array"] = sp.csr_array(lap)
     c["unsorted_dup"] = sp.csr_matrix(
         (np.array([1.0, 2, 4, 1, 4, -1, 4]), np.array([1, 0, 0, 1, 1, 1, 2]), np.array([0, 3, 5, 7])),
         shape=(3, 3),
@@ -56,17 +57,13 @@ def _cases():
 
 
 CASES = _cases()
-def _ilutp(A):
-    with S.use_backend("python"):
-        return S.ilutp(A)
-
 
 METHODS = {
     "ilu0": lambda A: S.ilu0(A),
     "iluk": lambda A: S.iluk(A, lfil=1),
     "ilut": lambda A: S.ilut(A, droptol=1e-3, lfil=10),
     "iluc": lambda A: S.iluc(A),
-    "ilutp": _ilutp,
+    "ilutp": S.ilutp,
     "arms": lambda A: S.arms(A),
     "fsai0": lambda A: S.fsai0(A, repair=True),
     "gemslr": lambda A: S.GeMSLR(A),
