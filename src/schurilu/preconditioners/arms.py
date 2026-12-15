@@ -109,8 +109,8 @@ def arms(
         Stop reducing when ddPQ finds fewer than this many pivots.
     last : {"superlu", "ilut"}
         Factorization of the last Schur complement. "superlu" pivots
-        (``spilu``, droptol_last; ``droptol_last=0`` gives a complete LU),
-        as MATLAB armsC does with ``luinc``.
+        (``spilu`` after nested dissection, droptol_last; ``droptol_last=0``
+        gives a complete LU), as MATLAB armsC does with ``luinc``.
     """
     A = ensure_csr(A, finite=True)
     n = A.shape[0]
@@ -146,7 +146,7 @@ def arms(
         S.sum_duplicates()
     if last == "superlu":
         from schurilu.preconditioners.superlu import superlu
-        factor = superlu(S, droptol=droptol_last or None, ordering="natural")
+        factor = superlu(S, droptol=droptol_last or None)
     else:
         factor = ilut(S, droptol=droptol_last, lfil=lfil_last)
     return ARMSResult(levels, factor, n, dtype)
