@@ -40,6 +40,7 @@ template <class T> inline double length(const T *x, idx_t n) {
         double a = std::real(x[i]), b = std::imag(x[i]);
         sum += a * a + b * b;
     }
+    if (std::isnan(sum)) return sum;
     if (sum >= std::numeric_limits<double>::min() && std::isfinite(sum))
         return std::sqrt(sum);
     return row_norm2(x, n);

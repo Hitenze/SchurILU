@@ -69,7 +69,7 @@ class TestGeMSLRConstruction:
     @pytest.mark.parametrize("ilu_type", ["ilut", "iluk"])
     @pytest.mark.parametrize("partition", ["auto", "spectral"])
     @pytest.mark.parametrize("dtype", [np.float32, np.float64, np.complex64, np.complex128])
-    def test_identical_corrections_and_solves(self, ilu_type, partition, dtype):
+    def test_equivalent_corrections_and_solves(self, ilu_type, partition, dtype):
         rng = np.random.default_rng(93)
         A = fd3d(10, 10, 1).astype(dtype)
         if np.issubdtype(dtype, np.complexfloating):
@@ -82,15 +82,19 @@ class TestGeMSLRConstruction:
                            partition=partition, ilu_type=ilu_type)
                 assert M.partition == ("kway" if partition == "auto" else partition)
                 assert M.nlev > 1
-                return [M.p, M.lev_ptr, M.solve(b)] + [
-                    level[key] for level in M.levels[:-1] for key in ("Z", "G")
-                ]
+                return M
 
         py, cpp = run("python"), run("cpp")
-        assert len(py) == len(cpp)
-        for a, b_ in zip(py, cpp):
-            assert a.dtype == b_.dtype and a.shape == b_.shape
-            assert a.tobytes() == b_.tobytes()
+        np.testing.assert_array_equal(py.p, cpp.p)
+        np.testing.assert_array_equal(py.lev_ptr, cpp.lev_ptr)
+        np.testing.assert_allclose(py.solve(b), cpp.solve(b), rtol=2e-12, atol=2e-12)
+        for a, c in zip(py.levels[:-1], cpp.levels[:-1]):
+            # Schur bases can differ by signs, phases and block rotations.
+            z, w = a["Z"], c["Z"]
+            assert z.dtype == w.dtype and z.shape == w.shape
+            np.testing.assert_allclose(z @ z.conj().T, w @ w.conj().T, atol=2e-12, rtol=2e-12)
+            np.testing.assert_allclose(z @ a["G"] @ z.conj().T, w @ c["G"] @ w.conj().T,
+                                       atol=2e-12, rtol=2e-12)
 
     def test_gemslr_3d_problem(self):
         """GeMSLR should work for 3D problems."""

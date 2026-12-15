@@ -1,4 +1,5 @@
 #include "bind_operators.hpp"
+#include "gemslr.hpp"
 #include <nanobind/stl/string.h>
 
 namespace {
@@ -45,6 +46,21 @@ template <class T> Triangles<T> triangles(nb::handle obj, idx_t n) {
 }
 
 template <class T> void bind_apply(nb::module_ &m) {
+    m.def("materialize", [](nb::tuple op, In1<T> v) {
+        idx_t n = v.shape(0);
+        auto fn = parse_action<T>(op, n);
+        std::vector<T> columns(n * n), e(n);
+        {
+            nb::gil_scoped_release release;
+            for (idx_t i = 0; i < n; ++i) {
+                e[i] = 1;
+                fn(e.data(), columns.data() + i * n);
+                e[i] = 0;
+            }
+        }
+        return to_numpy(std::move(columns));
+    }, nb::arg("op"), nb::arg("v").noconvert());
+
     m.def("apply", [](nb::tuple op, In1<T> b) {
         auto fn = parse_action<T>(op, b.shape(0));
         std::vector<T> x(b.shape(0));
@@ -87,6 +103,24 @@ template <class T> Action<T> parse_action(nb::handle desc, idx_t n) {
     if (tag == "permute") {
         fields(t, 4);
         return permuted(n, permutation(t[1], n), permutation(t[2], n), parse_action<T>(t[3], n));
+    }
+    if (tag == "gemslr" || tag == "schur_error") {
+        fields(t, 7);
+        const idx_t k = nb::cast<idx_t>(t[1]);
+        const idx_t nc = tag == "gemslr" ? n - k : n;
+        if (k < 0 || nc < 0) throw nb::value_error("invalid interior size");
+        auto E = csr<T>(t[3], nc, k);
+        auto F = csr<T>(t[4], k, nc);
+        auto B = parse_action<T>(t[2], k);
+        auto next = parse_action<T>(t[5], nc);
+        if (tag == "schur_error")
+            return schur_error(std::move(B), E, F, std::move(next), csr<T>(t[6], nc, nc));
+        auto c = fields(t[6], 4);
+        auto r = nb::cast<idx_t>(c[0]);
+        if (r < 0 || r > nc) throw nb::value_error("invalid GeMSLR rank");
+        Correction<T> correction(nc, r, array<T>(c[1], nc * r), array<T>(c[2], r * r),
+                                 nb::cast<real_t<T>>(c[3]));
+        return gemslr_level(std::move(B), E, F, std::move(next), std::move(correction));
     }
     if (tag == "callback") {
         nb::handle fn = fields(t, 2)[1];

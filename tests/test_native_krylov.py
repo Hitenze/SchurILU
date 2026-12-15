@@ -90,3 +90,44 @@ def test_callback_errors_propagate():
             A = csr_matrix(np.eye(4))
             A.indices[0] = 4
             si.fgmres(A, np.ones(4))
+
+
+@pytest.mark.parametrize("dtype", [np.float64, np.complex128])
+def test_native_schur_actions(monkeypatch, dtype):
+    A = fd3d(9, 9, 1).astype(dtype)
+    p = np.random.default_rng(42).permutation(A.shape[0])
+    b = np.ones(len(p), dtype=dtype)
+    with si.use_backend("cpp"):
+        f = si.ilut(A[p][:, p], nB=64)
+        two = f.with_schur_solver(si.iluc(f.S), p=p)
+        monkeypatch.setattr(si.ILUResult, "solve", lambda *_: pytest.fail("Python ILU solve"))
+        gem = si.GeMSLR(A, p=p, lev_ptr=[0, 40, 64, 81], rank_k=5)
+        for M in (two, gem):
+            monkeypatch.setattr(M, "solve", lambda _: pytest.fail("Python block solve"))
+            x, info = si.fgmres(A, b, M=M, tol=1e-8)
+            assert info == 0
+            assert np.linalg.norm(A @ x - b) < 1e-8 * np.linalg.norm(b)
+
+
+def test_full_rank_respects_arnoldi_budget():
+    A = fd3d(4, 4, 1)
+    for name in ["python", "cpp"]:
+        with si.use_backend(name):
+            M = si.GeMSLR(A, p=np.arange(16), lev_ptr=[0, 8, 16],
+                          rank_k=8, arnoldi_maxiter=2)
+            assert M.levels[0]["Z"].shape[1] <= 2
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64, np.complex64, np.complex128])
+def test_arnoldi_sparse_and_callable(dtype):
+    d = np.linspace(.05, 1., 80).astype(dtype)
+    if np.iscomplexobj(d):
+        d += .2j
+    A = diags(d, format="csr")
+    with si.use_backend("cpp"):
+        for op in (A, A.dot):
+            V, H, rank, steps = si.arnoldi(op, len(d), neig=3, dtype=dtype, tol=2e-7,
+                                            maxiter=370, maxits=16)
+            assert rank == 3 and 13 < steps <= 370
+            assert V.dtype == H.dtype == dtype
+            assert np.linalg.norm(A @ V - V @ H) < (1e-4 if d.real.dtype == np.float32 else 1e-6)

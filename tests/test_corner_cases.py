@@ -8,7 +8,7 @@ import pytest
 import scipy.sparse as sp
 
 import schurilu as S
-import schurilu.preconditioners.gemslr as G
+import schurilu.krylov._arnoldi as G
 
 
 def _lap(n=6):

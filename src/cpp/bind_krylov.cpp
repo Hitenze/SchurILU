@@ -1,5 +1,5 @@
 #include "bind_operators.hpp"
-#include "krylov.hpp"
+#include "arnoldi.hpp"
 
 using namespace schurilu::krylov;
 
@@ -30,6 +30,33 @@ template <class T> static void bind_solvers(nb::module_ &m) {
     }, nb::arg("A"), nb::arg("M"), nb::arg("verify").none(), nb::arg("b").noconvert(),
        nb::arg("x0").noconvert(), nb::arg("limit"), nb::arg("restart"), nb::arg("absolute"),
        nb::arg("relative"), nb::arg("exponent"), nb::arg("callback").none());
+
+    m.def("arnoldi", [](nb::tuple a, In1<T> start, idx_t target, idx_t keep, double tol,
+                        double orth, idx_t limit, idx_t cycles, nb::callable project) {
+        idx_t n = start.shape(0);
+        if (target <= 0 || target > n || keep < 0 || keep > target || limit < 1 ||
+            cycles < 0 || !(orth > 0)) throw nb::value_error("invalid Arnoldi parameters");
+        auto A = parse_action<T>(a, n);
+        auto schur = [&](std::vector<T> h, idx_t j, idx_t rank) -> SchurBasis<T> {
+            nb::gil_scoped_acquire acquire;
+            auto result = nb::cast<nb::tuple>(project(to_numpy(std::move(h)), j, rank));
+            if (result.size() != 2) throw nb::value_error("invalid Schur projection");
+            auto H = nb::cast<In1<T>>(result[0], false);
+            auto Q = nb::cast<In1<T>>(result[1], false);
+            idx_t k = Q.shape(0) / j;
+            if (k <= 0 || k > j || j * k != idx_t(Q.shape(0)) || k * k != idx_t(H.shape(0)))
+                throw nb::value_error("invalid Schur projection dimensions");
+            return {{H.data(), H.data() + k * k}, {Q.data(), Q.data() + j * k}, k};
+        };
+        auto result = [&] {
+            nb::gil_scoped_release release;
+            return arnoldi(A, start.data(), n, target, keep, tol, orth, limit, cycles, schur);
+        }();
+        return std::make_tuple(to_numpy(std::move(result.V)), to_numpy(std::move(result.H)),
+                               result.rank, result.steps, result.failed_at);
+    }, nb::arg("A"), nb::arg("start").noconvert(), nb::arg("target"), nb::arg("keep"),
+       nb::arg("tol"), nb::arg("orthtol"), nb::arg("limit"), nb::arg("cycles"),
+       nb::arg("project"));
 
     m.def("planczos", [](nb::tuple a, nb::tuple precond, In1<T> v, idx_t steps) {
         idx_t n = v.shape(0);

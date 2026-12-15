@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 from scipy import sparse
 
-from schurilu import GeMSLR, backend, fgmres, fgmrez, ilu0, iluc, iluk, ilut, superlu
+from schurilu import GeMSLR, backend, fgmres, fgmrez, ilu0, iluc, iluk, ilut, ilutp, superlu
 from schurilu.utils import fd3d, rlap2d
 
 BACKENDS = ["python"] + (["cpp"] if backend.compiled_available() else [])
@@ -32,6 +32,7 @@ MATRICES = {
 EXACT = {
     "iluk": lambda A: iluk(A, lfil=A.shape[0]),
     "ilut": lambda A: ilut(A, droptol=0.0, lfil=A.shape[0]),
+    "ilutp": lambda A: ilutp(A, droptol=0.0, lfil=A.shape[0]),
     "iluc": lambda A: iluc(A, droptol=0.0, drop="matlab", lfil=None),
     "iluc_itsol": lambda A: iluc(A, droptol=0.0, drop="itsol", lfil=None),
     "superlu": lambda A: superlu(A, droptol=None),
@@ -77,12 +78,8 @@ def test_gemslr_full_rank_one_step(backend_name, ilu_type, nlev, matrix):
         M = GeMSLR(A, nlev=nlev, k=2, minsep=2, ilu_type=ilu_type, droptol=0.0, lfil=n,
                    level_k=n, rank_k=n)
         steps = _iterations(A, M)
-        if matrix == "nonsym" and any(lv["Z"].shape[1] < lv["nC"] for lv in M.levels[:-1]):
-            # A single Krylov start need not span a nonnormal Schur operator.
-            # Check actual convergence even when the full-rank premise fails.
-            assert steps <= 2
-            if steps != 1:
-                pytest.xfail("Arnoldi stopped on a proper invariant subspace of the nonsymmetric operator")
+        for lv in M.levels[:-1]:
+            assert lv["Z"].shape[1] == lv["nC"]
         assert steps == 1
 
 
