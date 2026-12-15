@@ -6,6 +6,7 @@ import warnings
 import numpy as np
 import pytest
 import scipy.sparse as sp
+from scipy.linalg import lapack
 
 import schurilu as S
 import schurilu.krylov._arnoldi as G
@@ -221,12 +222,19 @@ def test_dominant_schur_fixed_selection(monkeypatch, complex_form):
 
     monkeypatch.setattr(G, "schur", counted_schur)
     T, Q = G._dominant_schur(H, 4)
-    assert calls == [None]
+    if hasattr(lapack, "dtrsen"):
+        assert calls == [None]
     _check_dominant_subspace(H, T, Q, 4)
 
 
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
-def test_dominant_schur_pair_before_larger_mode(dtype):
+@pytest.mark.parametrize("legacy", [False, True])
+def test_dominant_schur_pair_before_larger_mode(dtype, legacy, monkeypatch):
+    if legacy:
+        def missing(*args):
+            raise ValueError("no TRSEN")
+
+        monkeypatch.setattr(G, "get_lapack_funcs", missing)
     H = np.array([[0., -.5, 0.], [.5, 0., 0.], [0., 0., .9]], dtype=dtype)
     T, Q = G._dominant_schur(H, 2)
     assert T.shape == (3, 3)

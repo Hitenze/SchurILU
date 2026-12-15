@@ -33,6 +33,24 @@ def _block_moduli(T):
     return radii
 
 
+def _sort_by_radius(T, Q, radii, keep):
+    """Reorder with GEES on SciPy versions that lack TRSEN wrappers."""
+    boundary = np.sort(radii)[-keep]
+    delta = 8 * np.finfo(T.dtype).eps * boundary
+
+    def selector(cutoff):
+        if np.iscomplexobj(T):
+            return lambda z: abs(z) >= cutoff
+        return lambda re, im: np.hypot(re, im) >= cutoff
+
+    for cutoff in (boundary - delta, boundary + delta):
+        T, rotation, count = schur(T, sort=selector(cutoff))
+        Q = Q @ rotation
+        if count <= keep or radii.max() <= boundary + delta:
+            break
+    return T, Q
+
+
 def _dominant_schur(H, target):
     """Reorder one Schur decomposition, keeping conjugate pairs together."""
     output = "complex" if np.iscomplexobj(H) else "real"
@@ -45,11 +63,15 @@ def _dominant_schur(H, target):
         if not selected[:keep].all():
             # TRSEN takes a fixed selection. Re-testing a threshold after
             # reordering can reject a valid subspace for clustered spectra.
-            trsen = get_lapack_funcs("trsen", (T,))
-            result = trsen(selected, T, Q, job="N")
-            T, Q, keep, info = result[0], result[1], result[-4], result[-1]
-            if info < 0:
-                raise np.linalg.LinAlgError(f"trsen failed with info={info}")
+            try:
+                trsen = get_lapack_funcs("trsen", (T,))
+            except ValueError:
+                T, Q = _sort_by_radius(T, Q, radii, keep)
+            else:
+                result = trsen(selected, T, Q, job="N")
+                T, Q, keep, info = result[0], result[1], result[-4], result[-1]
+                if info < 0:
+                    raise np.linalg.LinAlgError(f"trsen failed with info={info}")
         if keep < len(T) and T[keep, keep - 1] != 0:
             keep += 1
     return T[:keep, :keep], Q[:, :keep]

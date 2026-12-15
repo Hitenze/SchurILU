@@ -37,6 +37,10 @@ def main():
     np.testing.assert_allclose(reference.solve(b), M.solve(b), rtol=1e-14)
     shifted = schurilu.GeMSLR(A, p=[0, 1], lev_ptr=[0, 1, 2], rank_k=1, theta=.5)
     np.testing.assert_allclose(A @ shifted.solve(b), b, atol=1e-13, rtol=0)
+    V, H, rank, _ = schurilu.arnoldi(np.diag([.1, .5, .9]), 3, neig=1, v0=np.array([1., .2, .1]))
+    assert rank == 1
+    np.testing.assert_allclose(H, [[.9]], atol=1e-14)
+    np.testing.assert_allclose(V.T @ V, [[1.]], atol=1e-14)
     strip = rlap2d(2, 1, epsilon=1, theta=np.float32(0.37), D=np.uint8(2), shift=0.5)
     np.testing.assert_array_equal(strip.toarray(), [[7.5, -2], [-2, 7.5]])
     print(sys.version.split()[0], np.__version__, scipy.__version__, expected, location)
