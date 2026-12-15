@@ -168,3 +168,29 @@ def test_fuzz_backends_agree(seed):
                 assert np.array_equal(r1.S.indptr, r2.S.indptr)
                 np.testing.assert_allclose(r1.S.data, r2.S.data, rtol=0,
                                            atol=0, equal_nan=True)
+
+
+@pytest.mark.skipif("cpp" not in BACKENDS, reason="compiled backend not built")
+@pytest.mark.parametrize("seed", range(10))
+@pytest.mark.parametrize("modified", [False, True])
+def test_ilu0_dense_rows_backends_agree(seed, modified):
+    # Arrow-like: a few dense rows and columns take the long-U-row search path.
+    rng = np.random.default_rng(seed)
+    n = 300
+    A = sparse.random(n, n, density=0.01, random_state=rng, format="lil")
+    for r in rng.choice(n, 3, replace=False):
+        A[r, :] = rng.standard_normal(n)
+        A[:, r] = rng.standard_normal((n, 1))
+    A.setdiag(rng.uniform(2, 5, n))
+    A = A.tocsr()
+    nB = int(rng.integers(n // 2, n + 1))
+    out = []
+    for b in ("cpp", "python"):
+        with backend.use_backend(b):
+            out.append(ilu0(A, nB=nB, modified=modified))
+    r1, r2 = out
+    for a, b in ((r1.L, r2.L), (r1.U, r2.U)):
+        assert np.array_equal(a.indices, b.indices) and np.array_equal(a.data, b.data)
+    assert np.array_equal(r1.D, r2.D)
+    if r1.S is not None:
+        assert np.array_equal(r1.S.indices, r2.S.indices) and np.array_equal(r1.S.data, r2.S.data)

@@ -42,6 +42,19 @@ Factor<T> ilu0(idx_t n, idx_t nB, const I *Ap, const I *Aj, const T *Aa,
         }
     };
 
+    auto eliminate_by_search = [&](idx_t jpiv, T dpiv, idx_t j, idx_t lenl,
+                                   idx_t lenu, idx_t i, T &dd) {
+        const idx_t us = U.ptr[jpiv];
+        const idx_t *ub = U.idx.data() + us, *ue = U.idx.data() + U.ptr[jpiv + 1];
+        auto update = [&](idx_t col, T &w) {
+            const idx_t *p = std::lower_bound(ub, ue, col);
+            if (p != ue && *p == col) w = w + mul(-U.val[us + (p - ub)], dpiv);
+        };
+        for (idx_t jj = j + 1; jj < lenl; ++jj) update(iL[jj], wL[jj]);
+        update(i, dd);
+        for (idx_t jj = 0; jj < lenu; ++jj) update(iU[jj], wU[jj]);
+    };
+
     // ----- B part
     for (idx_t i = 0; i < nB; ++i) {
         const idx_t rs = Ap[i], re = Ap[i + 1];
@@ -71,6 +84,12 @@ Factor<T> ilu0(idx_t n, idx_t nB, const I *Ap, const I *Aj, const T *Aa,
             const T dpiv = mul(wL[j], D[jpiv]);
             wL[j] = dpiv;
             iw[jpiv] = -1;
+            // Long U row (e.g. a dense row): search it for the few
+            // entries of row i instead of scanning it. Same updates.
+            if (!modified && U.ptr[jpiv + 1] - U.ptr[jpiv] > 8 * (lenl - j + lenu)) {
+                eliminate_by_search(jpiv, dpiv, j, lenl, lenu, i, dd);
+                continue;
+            }
             for (idx_t k = U.ptr[jpiv]; k < U.ptr[jpiv + 1]; ++k) {
                 const idx_t col = U.idx[k];
                 const idx_t jpos = iw[col];
@@ -126,6 +145,12 @@ Factor<T> ilu0(idx_t n, idx_t nB, const I *Ap, const I *Aj, const T *Aa,
             const T dpiv = mul(wL[j], D[jpiv]);
             wL[j] = dpiv;
             iw[jpiv] = -1;
+            // Long U row (e.g. a dense row): search it for the few
+            // entries of row i instead of scanning it. Same updates.
+            if (!modified && U.ptr[jpiv + 1] - U.ptr[jpiv] > 8 * (lenl - j + lenu)) {
+                eliminate_by_search(jpiv, dpiv, j, lenl, lenu, i, dd);
+                continue;
+            }
             for (idx_t k = U.ptr[jpiv]; k < U.ptr[jpiv + 1]; ++k) {
                 const idx_t col = U.idx[k];
                 const idx_t jpos = iw[col];
