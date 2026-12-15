@@ -74,7 +74,12 @@ def fsai0(A: csr_matrix) -> FSAI0Result:
                 Lc = cholesky(Ka, lower=True, overwrite_a=False, check_finite=False)
             except LinAlgError:
                 tau = _pivot_floor(Ka)
-                Lc = cholesky(Ka + tau * np.eye(Ka.shape[0], dtype=Ka.dtype), lower=True, overwrite_a=False, check_finite=False)
+                try:
+                    Lc = cholesky(Ka + tau * np.eye(Ka.shape[0], dtype=Ka.dtype), lower=True,
+                                  overwrite_a=False, check_finite=False)
+                except LinAlgError as e:
+                    raise LinAlgError(f"fsai0 needs a symmetric positive definite matrix; "
+                                      f"the block for row {i} is not positive definite") from e
             y = solve_triangular(Lc, K_rhs, lower=True, trans='N', check_finite=False)
             y = solve_triangular(Lc, y, lower=True, trans='C', check_finite=False)
             S = K_ii - np.vdot(K_rhs, y).real

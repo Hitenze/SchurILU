@@ -194,3 +194,11 @@ def test_ilu0_dense_rows_backends_agree(seed, modified):
     assert np.array_equal(r1.D, r2.D)
     if r1.S is not None:
         assert np.array_equal(r1.S.indices, r2.S.indices) and np.array_equal(r1.S.data, r2.S.data)
+
+
+def test_fsai0_non_spd_message():
+    from scipy.linalg import LinAlgError
+    from schurilu import fsai0
+    A = sparse.csr_matrix(np.array([[1.0, 2.0, 1.0], [2.0, 1.0, 1.0], [1.0, 1.0, 3.0]]))
+    with pytest.raises(LinAlgError, match="symmetric positive definite"):
+        fsai0(A)
