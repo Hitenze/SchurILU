@@ -14,9 +14,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # ubuntu-24.04-arm builds aarch64 natively; macos-13 is Intel,
-        # macos-14 is Apple silicon; windows-11-arm builds ARM64.
-        os: [ubuntu-latest, ubuntu-24.04-arm, macos-13, macos-14, windows-latest, windows-11-arm]
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-15-intel, macos-15, windows-latest, windows-11-arm]
     steps:
       - uses: actions/checkout@v4
       - uses: pypa/cibuildwheel@v3.1.4
