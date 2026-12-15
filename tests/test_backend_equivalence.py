@@ -141,9 +141,10 @@ def test_ilut_matches(name, droptol, lfil, modified):
 
 @pytest.mark.parametrize("name", list(MATRICES))
 @pytest.mark.parametrize("droptol,lfil", [(0.0, None), (1e-3, None), (1e-1, None), (1e-2, 2), (1e-4, 0)])
-def test_iluc_matches(name, droptol, lfil):
+@pytest.mark.parametrize("drop", ["matlab", "itsol"])
+def test_iluc_matches(name, droptol, lfil, drop):
     A = MATRICES[name]()
-    _same_result(*_both(iluc, A, droptol=droptol, lfil=lfil))
+    _same_result(*_both(iluc, A, droptol=droptol, lfil=lfil, drop=drop))
 
 
 def test_real_factors_are_bit_identical():

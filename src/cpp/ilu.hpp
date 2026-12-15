@@ -424,12 +424,12 @@ template <class T> struct KeepEntry {
 template <class T>
 void keep_entries(const idx_t *cols, idx_t ncols, const std::vector<T> &w,
                   real_t<T> threshold, idx_t limit,
-                  std::vector<KeepEntry<T>> &out) {
+                  std::vector<KeepEntry<T>> &out, bool strict = false) {
     out.clear();
     for (idx_t p = 0; p < ncols; ++p) {
         const idx_t c = cols[p];
         const real_t<T> a = absval(w[c]);
-        if (a >= threshold) out.push_back({a, p, c});
+        if (strict ? a > threshold : a >= threshold) out.push_back({a, p, c});
     }
     const idx_t m = slice_len(idx_t(out.size()), limit);
     if (m < idx_t(out.size())) {

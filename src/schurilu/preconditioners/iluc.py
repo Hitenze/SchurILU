@@ -16,7 +16,12 @@ from scipy.linalg import norm
 from scipy.sparse import csr_matrix, spmatrix
 
 from schurilu import backend as _backend
-from schurilu.preconditioners._base import ILUResult, _inverse_pivot, _result_from_arrays
+from schurilu.preconditioners._base import (
+    ILUResult,
+    _inverse_pivot,
+    _pivot_floor,
+    _result_from_arrays,
+)
 from schurilu.preconditioners.ilut import _keep_entries
 from schurilu.utils._helpers import ensure_csr, get_dtype
 
@@ -25,6 +30,7 @@ def iluc(
     A: Union[spmatrix, npt.ArrayLike],
     droptol: float = 1e-2,
     lfil: Optional[int] = None,
+    drop: str = "matlab",
     dtype: Optional[npt.DTypeLike] = None,
 ) -> ILUResult:
     """
@@ -44,6 +50,9 @@ def iluc(
     lfil : int, optional
         Keep at most ``lfil`` largest entries in each row of U and each
         column of L. Default None: no limit.
+    drop : {"matlab", "itsol"}, optional
+        "itsol" uses ITSOL 2's ilutc rule instead: drop ``|u_kj| <= 0.9 * droptol * |u_kk|``
+        and ``|l_ik| <= 0.9 * droptol``.
     dtype : numpy dtype, optional
         Data type for computation. Default is A's dtype.
 
@@ -61,6 +70,9 @@ def iluc(
     limit = n if lfil is None else index(lfil)
     if limit < 0:
         raise ValueError("lfil must be non-negative")
+    if drop not in ("matlab", "itsol"):
+        raise ValueError("drop must be 'matlab' or 'itsol'")
+    itsol = drop == "itsol"
 
     dtype = get_dtype(A, dtype)
     if A.dtype != dtype:
@@ -68,7 +80,8 @@ def iluc(
 
     if _backend._use_compiled(dtype):
         indptr, indices, data = _backend._csr_args(A)
-        arrays = _backend._core.iluc(indptr, indices, data, n, float(droptol), int(limit))
+        arrays = _backend._core.iluc(
+            indptr, indices, data, n, float(droptol), int(limit), itsol)
         return _result_from_arrays(arrays, n, n, dtype)
 
     Ap, Aj, Aa = A.indptr, A.indices, A.data
@@ -152,8 +165,14 @@ def iluc(
                     ml[r] = True
                     lpat.append(r)
 
-        u_entries = _keep_entries(upat, wu, droptol * row_norm, limit)
-        l_entries = _keep_entries(lpat, wl, droptol * col_norm, limit)
+        if itsol:
+            floor = _pivot_floor(Aa[rs:re])
+            tol = 0.9 * (max(abs(dd), floor) * droptol)
+            u_entries = _keep_entries(upat, wu, tol, limit, strict=True)
+            l_entries = _keep_entries(lpat, wl, tol, limit, strict=True)
+        else:
+            u_entries = _keep_entries(upat, wu, droptol * row_norm, limit)
+            l_entries = _keep_entries(lpat, wl, droptol * col_norm, limit)
         D[k] = _inverse_pivot(dd, Aa[rs:re])
         dk = D[k]
 

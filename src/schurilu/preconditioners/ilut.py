@@ -35,9 +35,10 @@ def _all_real(*values):
 
 
 
-def _keep_entries(columns, work, threshold, limit):
+def _keep_entries(columns, work, threshold, limit, strict=False):
     entries = [(col, work[col], abs(work[col])) for col in columns
-               if abs(work[col]) >= threshold]
+               if (abs(work[col]) > threshold if strict
+                   else abs(work[col]) >= threshold)]
     entries.sort(key=lambda entry: -entry[2])
     return sorted(entries[:limit], key=lambda entry: entry[0])
 

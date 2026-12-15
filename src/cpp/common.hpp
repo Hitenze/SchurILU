@@ -63,9 +63,9 @@ inline std::complex<R> div(const std::complex<R> &a, const std::complex<R> &b) {
 }
 
 // ---------------------------------------------------------------- pivots
-// Mirrors schurilu.preconditioners._base._inverse_pivot.
+// Mirrors schurilu.preconditioners._base._pivot_floor.
 template <class T>
-inline T inverse_pivot(T pivot, const T *row, idx_t len) {
+inline real_t<T> pivot_floor(const T *row, idx_t len) {
     using R = real_t<T>;
     R scale = R(0);
     for (idx_t k = 0; k < len; ++k) {
@@ -78,7 +78,14 @@ inline T inverse_pivot(T pivot, const T *row, idx_t len) {
     const R eps = std::numeric_limits<R>::epsilon();
     // Python: max(tiny, eps * (scale or 1)); `scale or 1` keeps NaN.
     const R scaled = eps * ((scale != R(0)) ? scale : R(1));
-    const R floor = (scaled > tiny) ? scaled : tiny;
+    return (scaled > tiny) ? scaled : tiny;
+}
+
+// Mirrors schurilu.preconditioners._base._inverse_pivot.
+template <class T>
+inline T inverse_pivot(T pivot, const T *row, idx_t len) {
+    using R = real_t<T>;
+    const R floor = pivot_floor(row, len);
     const R magnitude = absval(pivot);
     if (magnitude < floor) {
         if (magnitude == R(0)) {

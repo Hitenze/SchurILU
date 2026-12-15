@@ -10,16 +10,21 @@ from schurilu.utils import fd3d
 BACKENDS = ["python"] + (["cpp"] if backend.compiled_available() else [])
 
 
-def _crout(A, tol):
-    """Dense Crout ILU with Octave's drop rules."""
+def _crout(A, tol, drop="matlab"):
+    """Dense Crout ILU with Octave's or ITSOL 2's drop rules."""
     A = np.array(A); n = A.shape[0]
     rn = np.linalg.norm(A, axis=1); cn = np.linalg.norm(A, axis=0)
     L = np.eye(n, dtype=A.dtype); U = np.zeros_like(A)
     for k in range(n):
         z = A[k, k:] - L[k, :k] @ U[:k, k:]
         w = A[k + 1:, k] - L[k + 1:, :k] @ U[:k, k]
-        z[1:][np.abs(z[1:]) < tol * rn[k]] = 0
-        w[np.abs(w) < tol * cn[k]] = 0
+        if drop == "itsol":
+            t = 0.9 * (abs(z[0]) * tol)
+            z[1:][np.abs(z[1:]) <= t] = 0
+            w[np.abs(w) <= t] = 0
+        else:
+            z[1:][np.abs(z[1:]) < tol * rn[k]] = 0
+            w[np.abs(w) < tol * cn[k]] = 0
         U[k, k:] = z
         L[k + 1:, k] = w / z[0]
     return L, U
@@ -48,20 +53,28 @@ def be(request):
 @pytest.mark.parametrize("seed", range(4))
 @pytest.mark.parametrize("tol", [1e-3, 1e-2, 1e-1])
 @pytest.mark.parametrize("complex_", [False, True])
-def test_matches_dense_reference(be, seed, tol, complex_):
+@pytest.mark.parametrize("drop", ["matlab", "itsol"])
+def test_matches_dense_reference(be, seed, tol, complex_, drop):
     A = _rand(30, seed, complex_)
-    L, U = _full(iluc(sparse.csr_matrix(A), droptol=tol))
-    Lr, Ur = _crout(A, tol)
+    L, U = _full(iluc(sparse.csr_matrix(A), droptol=tol, drop=drop))
+    Lr, Ur = _crout(A, tol, drop)
     np.testing.assert_array_equal(L != 0, Lr != 0)
     np.testing.assert_array_equal(U != 0, Ur != 0)
     np.testing.assert_allclose(L, Lr, atol=1e-12)
     np.testing.assert_allclose(U, Ur, atol=1e-12 * np.abs(Ur).max())
 
 
-def test_no_dropping_gives_lu(be):
+@pytest.mark.parametrize("drop", ["matlab", "itsol"])
+def test_no_dropping_gives_lu(be, drop):
     A = fd3d(6, 5, 2)
-    L, U = _full(iluc(A, droptol=0.0))
+    L, U = _full(iluc(A, droptol=0.0, drop=drop))
     np.testing.assert_allclose(L @ U, A.toarray(), atol=1e-12)
+
+
+def test_itsol_rule_is_relative_to_pivot(be):
+    A = sparse.csr_matrix(np.array([[10.0, 0.95, 0.85], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]))
+    r = iluc(A, droptol=0.1, drop="itsol")
+    assert list(r.U.indices) == [1]  # 0.85 <= 0.9 * 0.1 * 10 < 0.95
 
 
 @pytest.mark.parametrize("lfil", [0, 1, 3])
@@ -113,3 +126,5 @@ def test_errors():
         iluc(sparse.eye(3), droptol=-1)
     with pytest.raises(ValueError):
         iluc(sparse.eye(3), lfil=-1)
+    with pytest.raises(ValueError):
+        iluc(sparse.eye(3), drop="saad")

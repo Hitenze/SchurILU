@@ -7,7 +7,7 @@ namespace schurilu {
 
 template <class T, class I>
 Factor<T> iluc(idx_t n, const I *Ap, const I *Aj, const T *Aa, double droptol,
-               idx_t lfil) {
+               idx_t lfil, bool itsol = false) {
     using R = real_t<T>;
     const idx_t nnz = idx_t(Ap[n]);
 
@@ -108,8 +108,17 @@ Factor<T> iluc(idx_t n, const I *Ap, const I *Aj, const T *Aa, double droptol,
             }
         }
 
-        keep_entries(upat.data(), idx_t(upat.size()), wu, R(droptol) * rnorm, lfil, ukeep);
-        keep_entries(lpat.data(), idx_t(lpat.size()), wl, R(droptol) * cnorm, lfil, lkeep);
+        if (itsol) {
+            // ITSOL 2 ilutc, drop = 0: 0.9 * droptol * |pivot|, strict.
+            const R floor = pivot_floor(Aa + rs, re - rs);
+            const R mag = absval(dd);
+            const R tol = R(0.9) * ((mag < floor ? floor : mag) * R(droptol));
+            keep_entries(upat.data(), idx_t(upat.size()), wu, tol, lfil, ukeep, true);
+            keep_entries(lpat.data(), idx_t(lpat.size()), wl, tol, lfil, lkeep, true);
+        } else {
+            keep_entries(upat.data(), idx_t(upat.size()), wu, R(droptol) * rnorm, lfil, ukeep);
+            keep_entries(lpat.data(), idx_t(lpat.size()), wl, R(droptol) * cnorm, lfil, lkeep);
+        }
         D[k] = inverse_pivot(dd, Aa + rs, re - rs);
         const T dk = D[k];
 
