@@ -738,3 +738,11 @@ def test_ilut_independent_block_thresholds(thresholds):
 def test_integral_factor_dtype(factor):
     np.testing.assert_array_equal(factor(np.eye(2, dtype=bool)).solve([1, 2]), [1, 2])
     np.testing.assert_array_equal(factor([[2]], dtype=np.int32).solve([1]), [.5])
+
+
+@pytest.mark.parametrize("factor,options", [(iluk, {}), (ilut, {"droptol": 0})])
+def test_fill_above_matrix_order(factor, options):
+    A = fd3d(5, 5, 1)
+    f = factor(A, lfil=10**30, **options)
+    L, U = f.to_complete()
+    np.testing.assert_allclose((L @ U).toarray(), A.toarray(), atol=1e-14)

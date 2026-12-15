@@ -136,11 +136,10 @@ def test_fsai_reduces_pcg_iterations_on_laplacian():
     b = np.ones(A.shape[0])
     counts = []
     for M in (None, fsai0(A).to_linear_operator()):
-        n_it = [0]
-        _, info = pcg(A, b, M=M, tol=1e-8, maxiter=2000,
-                      callback=lambda r: n_it.__setitem__(0, n_it[0] + 1))
+        history = []
+        _, info = pcg(A, b, M=M, tol=1e-8, maxiter=2000, callback=history.append)
         assert info == 0
-        counts.append(n_it[0])
+        counts.append(len(history))
     assert counts[1] < counts[0]
 
 

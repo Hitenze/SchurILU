@@ -384,11 +384,10 @@ def test_exact_arms_one_step(backend_name, tol, nlev, matrix):
         b = np.ones(A.shape[0], dtype=np.result_type(A.dtype, np.float64))
         r = np.linalg.norm(b - A @ M.solve(b)) / np.linalg.norm(b)
         assert r < 1e-10
-        count = [0]
-        _x, info = fgmres(
-            A, b, M=M, tol=1e-10, maxiter=20, callback=lambda _: count.__setitem__(0, count[0] + 1)
-        )
-    assert info == 0 and count[0] <= 1
+        history = []
+        x, info = fgmres(A, b, M=M, tol=1e-10, maxiter=20, callback=history.append)
+    assert info == 0 and len(history) == 1
+    assert np.linalg.norm(A @ x - b) <= 1e-10 * np.linalg.norm(b)
 
 
 @pytest.mark.skipif(len(BACKENDS) < 2, reason="needs the compiled backend")

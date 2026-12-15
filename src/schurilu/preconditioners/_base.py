@@ -110,8 +110,8 @@ def _warn_replaced_pivots(count: int, first: int, name: str, floor_only: bool = 
         )
 
 
-def _result_from_arrays(arrays, n: int, nB: int, dtype) -> "ILUResult":
-    """Build an ILUResult from the arrays returned by the compiled kernels."""
+def _result_from_arrays(arrays, n: int, nB: int, dtype, *, backend="cpp") -> "ILUResult":
+    """Build an ILUResult from CSR arrays and reciprocal pivots."""
     Lp, Lj, La, Up, Uj, Ua, Sp, Sj, Sa, D, npiv, first = arrays
     L = csr_matrix((La, Lj, Lp), shape=(n, n), dtype=dtype)
     U = csr_matrix((Ua, Uj, Up), shape=(n, n), dtype=dtype)
@@ -122,7 +122,7 @@ def _result_from_arrays(arrays, n: int, nB: int, dtype) -> "ILUResult":
         F = U[:nB, nB:].tocsr()
     else:
         E = F = S = None
-    result = ILUResult(L, D.astype(dtype, copy=False), U, E=E, F=F, S=S, n=n, nB=nB, backend="cpp")
+    result = ILUResult(L, D.astype(dtype, copy=False), U, E=E, F=F, S=S, n=n, nB=nB, backend=backend)
     result.n_pivot_replaced = int(npiv)
     result.first_pivot_replaced = int(first)
     return result
