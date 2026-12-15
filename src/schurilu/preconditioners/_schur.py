@@ -1,7 +1,7 @@
 """Two-level solves using the transformed couplings of a partial ILU."""
 
 import numpy as np
-from scipy.sparse.linalg import LinearOperator
+from scipy.sparse.linalg import LinearOperator, SuperLU
 
 from schurilu import backend as _backend
 from schurilu._operators import action, csr, native, permutation, vector
@@ -18,6 +18,9 @@ class TwoLevel:
     def __init__(self, factors, solver, *, p=None, q=None):
         if factors.S is None or factors.E is None or factors.F is None:
             raise ValueError("a partial ILU with a Schur complement is required")
+        owner = getattr(solver, "__self__", None)
+        if owner is not None and getattr(solver, "__name__", None) == "solve":
+            solver = owner
         self.factors = factors
         self.schur_solver = solver
         self._apply = action(solver)
@@ -25,7 +28,8 @@ class TwoLevel:
         m = self.n - factors.nB
         if getattr(solver, "shape", (m, m)) != (m, m) or getattr(solver, "n", m) != m:
             raise ValueError(f"Schur solver must have shape ({m}, {m})")
-        self.dtype = np.result_type(factors.dtype, getattr(solver, "dtype", factors.dtype))
+        dtype = solver.L.dtype if isinstance(solver, SuperLU) else getattr(solver, "dtype", factors.dtype)
+        self.dtype = np.result_type(factors.dtype, dtype)
         self.backend = factors.backend
         self.p = None if p is None else permutation(p, self.n)
         self.q = self.p if q is None else permutation(q, self.n, "q")
@@ -53,6 +57,8 @@ class TwoLevel:
         y = vector(self._apply(rhs[k:] - f.E @ z), self.n - k, "Schur solver output")
         if not np.isfinite(y).all():
             raise ValueError("Schur solver returned NaN or Inf")
+        if np.iscomplexobj(y) and dtype.kind != "c":
+            raise TypeError("Schur solver returned complex values in a real solve; use a complex LinearOperator")
         x = np.concatenate((z - f.F @ y, y))
         f._backward(x)
         if self.q is None:

@@ -76,3 +76,15 @@ def test_invalid_schur_solvers(name):
     for apply in (lambda x: x[:1], lambda x: x * np.nan):
         with pytest.raises(ValueError):
             f.with_schur_solver(apply)(np.ones(4))
+
+
+@pytest.mark.parametrize("name", BACKENDS)
+def test_real_interior_complex_interface(name):
+    f = si.ilu0(np.array([[2., 1.], [1., 3.]]), nB=1, backend=name)
+    lu = splu(csr_matrix([[1 + 2j]]).tocsc())
+    for solver in (lu, lu.solve):
+        M = f.with_schur_solver(solver)
+        assert M.dtype == np.complex128
+        np.testing.assert_allclose(M(np.ones(2)), [.45 + .1j, .1 - .2j])
+    with pytest.raises(TypeError, match="complex"):
+        f.with_schur_solver(lambda v: 1j * v)(np.ones(2))

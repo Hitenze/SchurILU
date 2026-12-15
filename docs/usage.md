@@ -138,6 +138,8 @@ For `A[p][:, q]`, split `b[p]` into `b_B` and `b_C`. The preconditioner
 computes `z = solve(L_B, b_B)`, `y = solver(b_C - E @ z)` and
 `x_B = solve(U_B, z - F @ y)`, then scatters `(x_B, y)` into `x[q]`.
 Each call to `with_schur_solver` shares the elimination with `M`.
+For a complex interface solver on a real system, pass the complex factors
+directly or wrap the callback in a `LinearOperator` with a complex `dtype`.
 
 ### Comparing fill
 
@@ -191,6 +193,11 @@ complete LU on failure, and then tries ILUT. It warns on fallback.
 Complex SuperLU factorizations on this block run in a separate process with
 a 60-second timeout per attempt. Inspect `M.params` for expanded parameters
 and `M.last_solver` for the solver actually used.
+
+For an armsC full-fill check, set the limits for both the reductions and
+the last block. With `n = A.shape[0]`, use `arms(A, variant="armsc",
+droptol=0, lfil=n, last="ilut", droptol_last=0, lfil_last=n)`. The final
+block has its own dropping parameters even if no reduction takes place.
 
 ## GeMSLR and graph partitioning
 
