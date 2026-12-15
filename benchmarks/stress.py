@@ -17,7 +17,7 @@ import subprocess
 import sys
 import time
 
-KERNELS = ["ilu0", "iluk1", "ilut", "ilut_df", "iluc", "iluc_itsol", "superlu", "fsai0", "ddpq", "arms", "gemslr"]
+KERNELS = ["ilu0", "iluk1", "ilut", "ilut_df", "iluc", "iluc_itsol", "superlu", "fsai0", "ddpq", "arms", "armsc", "ilutp", "gemslr"]
 
 
 def build(spec):
@@ -56,39 +56,47 @@ def run_case(spec, kernel, backend_name):
         elif kernel == "iluk1":
             M = s.iluk(A, lfil=1)
         elif kernel == "ilut":
-            M = s.ilut(A, droptol=1e-2, lfil=20)
+            M = s.ilut(A, droptol=1e-2, lfil=20, drop_fill=False)
         elif kernel == "ilut_df":
             M = s.ilut(A, droptol=1e-2, lfil=20, drop_fill=True)
         elif kernel == "iluc":
-            M = s.iluc(A, droptol=1e-2, lfil=20)
+            M = s.iluc(A, droptol=1e-2, lfil=20, drop="matlab")
         elif kernel == "iluc_itsol":
             M = s.iluc(A, droptol=1e-2, lfil=20, drop="itsol")
         elif kernel == "superlu":
             M = s.superlu(A, droptol=1e-4)
         elif kernel == "fsai0":
-            M = s.fsai0(A)
+            M = s.fsai0(A, repair=True)
         elif kernel == "ddpq":
             M = None
             s.ddpq(A, tol=0.1)
         elif kernel == "arms":
-            M = s.arms(A, nlev=4, tol_ind=0.2, droptol=1e-2, lfil=20)
+            M = s.arms(A)
+        elif kernel == "armsc":
+            M = s.arms(A, variant="armsc", nlev=4, tol_ind=0.2, droptol=1e-2, lfil=20)
+        elif kernel == "ilutp":
+            M = s.ilutp(A)
         elif kernel == "gemslr":
             M = s.GeMSLR(A, nlev=2, k=4, rank_k=5) if n >= 64 else None
     setup = time.perf_counter() - t0
     its, solve = None, 0.0
+    info, residual = None, None
     if M is not None and n > 0:
         b = np.ones(n, dtype=np.result_type(A.dtype, np.float64))
         count = [0]
         t0 = time.perf_counter()
         try:
-            s.fgmres(A, b, M=M, tol=1e-8, maxiter=200, restart=50,
-                     callback=lambda r: count.__setitem__(0, count[0] + 1))
+            solver = s.fgmrez if np.iscomplexobj(b) else s.fgmres
+            x, info = solver(A, b, M=M, tol=1e-8, maxiter=200, restart=50,
+                             callback=lambda r: count.__setitem__(0, count[0] + 1))
+            residual = float(np.linalg.norm(b - A @ x) / np.linalg.norm(b))
             its = count[0]
         except ValueError as e:
             its = f"error: {e}"
         solve = time.perf_counter() - t0
     peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024  # MiB on Linux
-    return dict(n=n, nnz=int(A.nnz), setup=setup, solve=solve, its=its, peak_mib=peak)
+    return dict(n=n, nnz=int(A.nnz), setup=setup, solve=solve, its=its, peak_mib=peak,
+                info=info, relative_residual=residual, last_solver=getattr(M, "last_solver", None))
 
 
 def _size(spec):
@@ -126,7 +134,7 @@ def main():
     p.add_argument("--max-n", type=float, default=1.1e6)
     p.add_argument("--python-max-n", type=float, default=1.1e5, help="largest n for the Python backend")
     p.add_argument("--slow-max-n", type=float, default=1.1e5,
-                   help="largest n for gemslr and fsai0, which are Python-only")
+                   help="largest n for gemslr, fsai0, ilutp and ITSOL ARMS")
     p.add_argument("--timeout", type=float, default=900)
     p.add_argument("--mem-gib", type=float, default=12, help="address-space limit per case")
     p.add_argument("--mtx", default=None)
@@ -148,9 +156,11 @@ def main():
         for spec in specs:
             label = spec.get("name") or f"{spec['kind']}({spec['n']})"
             for kernel in a.kernels.split(","):
-                if kernel in ("gemslr", "fsai0") and _size(spec) > a.slow_max_n:
+                if kernel in ("gemslr", "fsai0", "ilutp", "arms") and _size(spec) > a.slow_max_n:
                     continue
                 for b in backends:
+                    if kernel == "ilutp" and b == "cpp":
+                        continue
                     t0 = time.perf_counter()
                     try:
                         proc = subprocess.run([sys.executable, __file__, "--case", json.dumps([spec, kernel, b])],

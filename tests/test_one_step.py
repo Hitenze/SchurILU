@@ -10,7 +10,7 @@ from schurilu import GeMSLR, backend, fgmres, fgmrez, ilu0, iluc, iluk, ilut, su
 from schurilu.utils import fd3d, rlap2d
 
 BACKENDS = ["python"] + (["cpp"] if backend.compiled_available() else [])
-MATDIR = "/mnt/project-files/schurilu-accel/matrices"
+MATDIR = os.environ.get("SCHURILU_MATRIX_DIR", os.path.join(os.path.dirname(__file__), "matrices"))
 
 
 def _nonsym(n=40, seed=0):
