@@ -16,10 +16,17 @@ from scipy.sparse.linalg import LinearOperator
 from schurilu import backend as _backend
 
 
+def _magnitudes(entries):
+    """Use hypot for complex data, matching std::abs in compiled kernels."""
+    if np.iscomplexobj(entries):
+        return np.hypot(entries.real, entries.imag)
+    return np.abs(entries)
+
+
 def _pivot_floor(entries):
     precision = np.finfo(entries.dtype)
     # hypot: NumPy's complex array abs depends on the CPU's SIMD path.
-    mags = np.hypot(entries.real, entries.imag) if np.iscomplexobj(entries) else np.abs(entries)
+    mags = _magnitudes(entries)
     scale = np.max(mags, initial=0)
     return max(precision.tiny, precision.eps * (scale or 1))
 

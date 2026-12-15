@@ -7,9 +7,10 @@ from schurilu.preconditioners.ilu0 import ilu0
 from schurilu.preconditioners.iluk import iluk
 from schurilu.preconditioners.ilut import ilut
 from schurilu.preconditioners.iluc import iluc
+from schurilu.preconditioners.ilutp import ilutp, ILUTPResult
 from schurilu.preconditioners.gemslr import GeMSLR, arnoldi
 from schurilu.preconditioners.fsai import fsai0, FSAI0Result
 from schurilu.preconditioners.superlu import superlu, SuperLUResult
 from schurilu.preconditioners.arms import arms, ARMSResult
 
-__all__ = ["ilu0", "iluk", "ilut", "iluc", "ILUResult", "GeMSLR", "arnoldi", "fsai0", "FSAI0Result", "superlu", "SuperLUResult", "arms", "ARMSResult"]
+__all__ = ["ilu0", "iluk", "ilut", "ilutp", "ILUTPResult", "iluc", "ILUResult", "GeMSLR", "arnoldi", "fsai0", "FSAI0Result", "superlu", "SuperLUResult", "arms", "ARMSResult"]

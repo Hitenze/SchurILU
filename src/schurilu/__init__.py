@@ -6,7 +6,7 @@ A Python package for ILU preconditioners and Krylov solvers.
 
 from schurilu import backend
 from schurilu.backend import get_backend, set_backend, use_backend
-from schurilu.preconditioners import ilu0, iluk, ilut, iluc, ILUResult, GeMSLR, arnoldi, fsai0, FSAI0Result, superlu, SuperLUResult, arms, ARMSResult
+from schurilu.preconditioners import ilu0, iluk, ilut, ilutp, ILUTPResult, iluc, ILUResult, GeMSLR, arnoldi, fsai0, FSAI0Result, superlu, SuperLUResult, arms, ARMSResult
 from schurilu.krylov import fgmres, fgmrez, pcg, planczos
 from schurilu.reordering import (
     multilevel_partition,
@@ -33,6 +33,8 @@ __all__ = [
     "ilu0",
     "iluk",
     "ilut",
+    "ilutp",
+    "ILUTPResult",
     "iluc",
     "ILUResult",
     "fsai0",
