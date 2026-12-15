@@ -13,13 +13,78 @@ from typing import Optional, List, Tuple, Callable, Any, Dict, Union
 import warnings
 import numpy as np
 import numpy.typing as npt
-from scipy.linalg import eigvals, schur
-from scipy.sparse import csr_matrix, issparse, spmatrix
+from scipy.linalg import eigvals, lapack, schur
+from scipy.sparse import spmatrix
 from scipy.sparse.linalg import LinearOperator
 
 from schurilu.preconditioners.ilut import ilut
 from schurilu.preconditioners.iluk import iluk
+from schurilu.preconditioners._params import (
+    check_droptols, check_fill_limits, check_int, check_levels,
+    check_real,
+)
 from schurilu.reordering import multilevel_partition
+from schurilu.reordering.kway import kway_available, multilevel_partition_kway
+from schurilu.utils._helpers import ensure_csr
+
+
+def _moduli(z):
+    """Compute complex magnitudes with hypot, including near overflow."""
+    return np.hypot(z.real, z.imag)
+
+
+def _block_moduli(T):
+    """Eigenvalue modulus at each diagonal position of a (quasi-)triangular T."""
+    n = len(T)
+    radii = _moduli(np.diag(T)).astype(float)
+    if np.iscomplexobj(T):
+        return radii
+    i = 0
+    while i < n - 1:
+        if T[i + 1, i] != 0:
+            r = _moduli(eigvals(T[i:i + 2, i:i + 2])[0])
+            radii[i] = radii[i + 1] = r
+            i += 2
+        else:
+            i += 1
+    return radii
+
+
+def _reorder_schur(T, Q, select):
+    """
+    Move the eigenvalues marked in ``select`` to the top of the Schur form.
+
+    Used when ``scipy.linalg.schur(..., sort=...)`` refuses a reordering
+    ("Leading eigenvalues do not satisfy sort condition"): its gees driver
+    re-evaluates the sort condition after reordering, and rounding near the
+    selection boundary can flip it. LAPACK's trsen takes the selection as
+    given. If trsen itself cannot swap two nearly equal eigenvalues it
+    returns a partly reordered but still valid Schur form, which is used.
+    """
+    select = np.asarray(select, dtype=np.int32)
+    trsen = lapack.ztrsen if np.iscomplexobj(T) else lapack.dtrsen
+    out = trsen(select, T, Q, job="N")
+    T2, Q2, info = out[0], out[1], out[-1]
+    if info < 0:
+        raise np.linalg.LinAlgError(f"trsen failed with info={info}")
+    return T2, Q2
+
+
+def _sorted_schur(T, Q, select_fn):
+    """Reorder (T, Q) so the eigenvalues picked by ``select_fn(modulus)`` lead."""
+    complex_form = np.iscomplexobj(T)
+    try:
+        if complex_form:
+            T2, rotation, count = schur(T, output="complex", sort=lambda z: select_fn(_moduli(z)))
+        else:
+            T2, rotation, count = schur(
+                T, output="real", sort=lambda re, im: select_fn(np.hypot(re, im))
+            )
+        return T2, Q @ rotation, count
+    except np.linalg.LinAlgError:
+        select = select_fn(_block_moduli(T))
+        T2, Q2 = _reorder_schur(T, Q, select)
+        return T2, Q2, int(np.count_nonzero(select))
 
 
 def _dominant_real_schur(H, target):
@@ -27,24 +92,91 @@ def _dominant_real_schur(H, target):
     T, Q = schur(H, output="real")
     keep = min(target, len(T))
     if 0 < keep < len(T):
-        radii = np.sort(abs(eigvals(T)))[::-1]
+        radii = np.sort(_moduli(eigvals(T)))[::-1]
         boundary = radii[keep - 1]
         slack = 8 * np.finfo(T.dtype).eps * boundary
 
-        def selected(real, imag):
-            return np.hypot(real, imag) >= boundary - slack
-
-        T, rotation, count = schur(T, output="real", sort=selected)
-        Q = Q @ rotation
+        T, Q, count = _sorted_schur(T, Q, lambda r: r >= boundary - slack)
         if count > keep and radii[0] > boundary + slack:
-            def larger(real, imag):
-                return np.hypot(real, imag) > boundary + slack
-
-            T, rotation, _ = schur(T, output="real", sort=larger)
-            Q = Q @ rotation
+            T, Q, _ = _sorted_schur(T, Q, lambda r: r > boundary + slack)
         if T[keep, keep - 1] != 0:
             keep += 1
     return T[:keep, :keep], Q[:, :keep]
+
+
+def _dominant_complex_schur(H, target):
+    """
+    Complex Schur subspace for the largest-magnitude eigenvalues.
+
+    Follows parGeMSLR's complex ``OrdLowRank``: a complex Schur form of the
+    Hessenberg matrix, reordered so the ``target`` eigenvalues of largest
+    modulus lead (no conjugate pairs to keep together in complex arithmetic).
+    """
+    T, Q = schur(H, output="complex")
+    keep = min(target, len(T))
+    if 0 < keep < len(T):
+        radii = np.sort(_moduli(np.diag(T)))[::-1]
+        boundary = radii[keep - 1]
+        slack = 8 * np.finfo(T.dtype).eps * boundary
+
+        T, Q, count = _sorted_schur(T, Q, lambda r: r >= boundary - slack)
+        if count > keep and radii[0] > boundary + slack:
+            T, Q, _ = _sorted_schur(T, Q, lambda r: r > boundary + slack)
+    return T[:keep, :keep], Q[:, :keep]
+
+
+def _dominant_schur(H, target):
+    if np.iscomplexobj(H):
+        return _dominant_complex_schur(H, target)
+    return _dominant_real_schur(H, target)
+
+
+def _start_vector(n, dtype, v0, seed):
+    """
+    Arnoldi start vector, normalized.
+
+    Without ``v0`` this follows parGeMSLR (``SetupLowRank*``): the random
+    engine is re-seeded before each Arnoldi run and every entry is drawn
+    uniformly from [0, 1), real and imaginary parts alike for complex data.
+    A private generator is used, so the caller's global NumPy random state
+    is neither read nor advanced.
+    """
+    if v0 is None:
+        rng = np.random.default_rng(seed)
+        v = rng.random(n)
+        if np.dtype(dtype).kind == "c":
+            v = v + 1j * rng.random(n)
+    else:
+        v = np.asarray(v0)
+        if v.shape != (n,):
+            raise ValueError(f"v0 must have shape ({n},), got {v.shape}")
+        if np.iscomplexobj(v) and np.dtype(dtype).kind != "c":
+            raise ValueError("v0 is complex but the Arnoldi basis is real")
+    v = np.asarray(v, dtype=dtype)
+    nv = _safe_norm(v)
+    if not np.isfinite(nv) or nv == 0:
+        raise ValueError("Arnoldi start vector must be finite and nonzero")
+    return v / nv
+
+
+def _safe_norm(w):
+    """2-norm that does not overflow for large finite entries."""
+    with np.errstate(over="ignore"):
+        t = np.linalg.norm(w)
+    if not np.isfinite(t) and np.all(np.isfinite(w)):
+        scale = np.max(_moduli(w))
+        t = scale * np.linalg.norm(w / scale)
+    return t
+
+
+def _warn_arnoldi_stop(kept):
+    warnings.warn(
+        "arnoldi: the operator returned NaN or Inf (or values too large to "
+        f"orthogonalize); stopped early and kept {kept} Krylov vector(s). "
+        "This usually means an ILU factor inside the operator is unstable.",
+        RuntimeWarning,
+        stacklevel=3,
+    )
 
 
 def arnoldi(
@@ -55,9 +187,20 @@ def arnoldi(
     tol: float = 1e-12,
     maxiter: int = 600,
     orthtol: float = 1e-16,
+    *,
+    maxits: Optional[int] = None,
+    dtype: npt.DTypeLike = np.float64,
+    v0: Optional[npt.ArrayLike] = None,
+    seed: Optional[int] = 0,
 ) -> Tuple[npt.NDArray[Any], npt.NDArray[Any], int, int]:
     """
-    Arnoldi iteration with deflation to find dominant eigenvalues.
+    Thick-restart Arnoldi iteration for the dominant eigenvalues.
+
+    The Krylov basis holds ``min(neig + 10, n)`` vectors. When it is full and
+    the wanted Schur vectors have not converged, it is restarted from the
+    dominant Schur vectors (Krylov-Schur thick restart, as in parGeMSLR's
+    ``PargemslrArnoldiThickRestartNoLock``), so ``tol`` and ``maxiter`` both
+    take effect.
 
     Parameters
     ----------
@@ -71,92 +214,176 @@ def arnoldi(
         Target number to keep, rounded up at a real conjugate-pair boundary.
         Default is the same as neig.
     tol : float, optional
-        Absolute invariant-subspace residual tolerance for early stopping.
-        Default is 1e-12.
+        Absolute invariant-subspace residual tolerance ||A Y - Y T|| for the
+        ``neig`` dominant Schur vectors Y. Default is 1e-12.
     maxiter : int, optional
-        Maximum number of Arnoldi iterations. Default is 600.
+        Maximum number of matrix-vector products. Default is 600.
     orthtol : float, optional
-        Orthogonalization tolerance. Default is 1e-16.
+        Absolute breakdown tolerance of the orthogonalization, raised to at
+        least machine epsilon as in parGeMSLR. Default is 1e-16.
+    maxits : int, optional
+        Maximum number of Krylov cycles (the first plus restarts), like
+        parGeMSLR's ``lr_maxits``. Default None: limited by maxiter only.
+    dtype : dtype, optional
+        Arithmetic of the Krylov basis. Use a complex dtype for a complex
+        operator; inner products are then conjugated. Default float64.
+    v0 : array_like, optional
+        Start vector. Default: drawn from a generator seeded with ``seed``.
+    seed : int or None, optional
+        Seed for the default start vector. Default 0, so runs are
+        reproducible and the global NumPy random state is left alone.
 
     Returns
     -------
     V : ndarray
-        Matrix of Ritz vectors (n x m), orthonormal columns.
+        Matrix of Schur vectors (n x m), orthonormal columns.
     H : ndarray
-        Real quasi-triangular Schur form (m x m).
+        Schur form (m x m): real quasi-triangular for a real basis, upper
+        triangular for a complex basis.
     m : int
         Number of retained Ritz values.
-    converged : int
-        Total number of iterations performed.
+    iterations : int
+        Total number of matrix-vector products performed.
     """
-    if neig_keep is None:
-        neig_keep = neig
+    n = check_int(n, "n")
+    neig = check_int(neig, "neig")
+    neig_keep = neig if neig_keep is None else check_int(neig_keep, "neig_keep")
+    maxiter = check_int(maxiter, "maxiter", minimum=1)
+    if maxits is not None:
+        maxits = check_int(maxits, "maxits", minimum=1)
+    tol = check_real(tol, "tol")
+    orthtol = check_real(orthtol, "orthtol")
+
+    dtype = np.dtype(dtype)
+    if dtype.kind not in "fc":
+        dtype = np.result_type(dtype, np.float64)
+    is_complex = dtype.kind == "c"
+    orthtol = max(orthtol, float(np.finfo(dtype).eps))
 
     neig_keep = min(neig_keep, neig)
 
-    if n == 0:
-        return np.zeros((0, 0)), np.zeros((0, 0)), 0, 0
+    if n == 0 or neig == 0:
+        return np.zeros((n, 0), dtype=dtype), np.zeros((0, 0), dtype=dtype), 0, 0
 
-    # Limit iterations to matrix size
-    maxiter = min(maxiter, n)
     neig = min(neig, n)
     neig_keep = min(neig_keep, n)
 
-    # Initialize
-    m = min(neig + 10, maxiter, n)  # Krylov subspace dimension
+    m = min(neig + 10, n)  # Krylov basis size per cycle
     # Basis vectors are stored as rows so that each one is contiguous.
-    V = np.zeros((m + 1, n))
-    H = np.zeros((m + 1, m))
-
-    # Random starting vector
-    v0 = np.random.randn(n)
-    V[0] = v0 / np.linalg.norm(v0)
+    V = np.zeros((m + 1, n), dtype=dtype)
+    H = np.zeros((m + 1, m), dtype=dtype)
+    V[0] = _start_vector(n, dtype, v0, seed)
 
     alpha = 1.0 / np.sqrt(2.0)  # Re-orthogonalization threshold
     tits = 0
+    cycles = 1
     check_interval = 10
+    k = 0  # Schur vectors carried over by the last restart
 
-    for i in range(m):
-        tits += 1
+    def result(j):
+        T, Q = _dominant_schur(H[:j, :j], neig_keep)
+        return V[:j].T @ Q, T, len(T), tits
 
-        # Compute A*v
-        V[i + 1] = matvec(V[i])
+    while True:
+        j = k
+        for i in range(k, m):
+            if tits >= maxiter:
+                break
+            tits += 1
 
-        # Store norm before orthogonalization
-        normv = np.linalg.norm(V[i + 1])
+            w = np.asarray(matvec(V[i]))
+            if np.iscomplexobj(w) and not is_complex:
+                raise TypeError(
+                    "matvec returned complex values but the Arnoldi basis is "
+                    "real; pass a complex dtype"
+                )
+            w = np.array(w, dtype=dtype).reshape(-1)
+            if w.size != n:
+                raise ValueError(f"matvec must return a vector of length {n}, got {w.size}")
+            normv = _safe_norm(w)
+            if not np.isfinite(normv):
+                # The operator gave NaN/Inf: keep the finite part of the
+                # basis built so far (columns < i of H are complete).
+                H[:, i:] = 0
+                _warn_arnoldi_stop(i)
+                return result(i) if i > 0 else (V[:0].T, H[:0, :0], 0, tits)
 
-        # Modified Gram-Schmidt
-        for j in range(i + 1):
-            h = np.dot(V[j], V[i + 1])
-            H[j, i] = h
-            V[i + 1] = V[i + 1] - h * V[j]
+            # Modified Gram-Schmidt (conjugated inner products)
+            for jj in range(i + 1):
+                h = np.vdot(V[jj], w)
+                H[jj, i] = h
+                w -= h * V[jj]
 
-        # Re-orthogonalization if needed
-        t = np.linalg.norm(V[i + 1])
-        while t >= orthtol and t < alpha * normv:
-            normv = t
-            for j in range(i + 1):
-                h = np.dot(V[j], V[i + 1])
-                H[j, i] += h
-                V[i + 1] = V[i + 1] - h * V[j]
-            t = np.linalg.norm(V[i + 1])
+            # Re-orthogonalization if needed
+            t = _safe_norm(w)
+            while t >= orthtol and t < alpha * normv:
+                normv = t
+                for jj in range(i + 1):
+                    h = np.vdot(V[jj], w)
+                    H[jj, i] += h
+                    w -= h * V[jj]
+                t = _safe_norm(w)
 
-        H[i + 1, i] = t
+            if not (np.isfinite(t) and np.all(np.isfinite(H[: i + 1, i]))):
+                H[:, i:] = 0
+                _warn_arnoldi_stop(i)
+                return result(i) if i > 0 else (V[:0].T, H[:0, :0], 0, tits)
 
-        final = t <= orthtol or i + 1 == m
-        if not final:
-            V[i + 1] /= t
-        if final or ((i + 1) % check_interval == 0 and i + 1 >= neig):
-            k = i + 1
-            projected = H[:k, :k]
-            if not final:
-                _, Q = _dominant_real_schur(projected, neig)
-                if t * np.linalg.norm(Q[-1, :]) > tol:
-                    continue
-            T, Q = _dominant_real_schur(projected, neig_keep)
-            return V[:k].T @ Q, T, len(T), tits
+            H[i + 1, i] = t
+            j = i + 1
 
-    return V[:0].T, H[:0, :0], 0, tits
+            if t <= orthtol:
+                # Invariant subspace: the Ritz values are exact.
+                H[j, :j] = 0
+                return result(j)
+            V[j] = w / t
+
+            if (j % check_interval == 0 and j >= neig) or j == m:
+                _, Q = _dominant_schur(H[:j, :j], neig)
+                if np.linalg.norm(H[j, :j] @ Q) <= tol:
+                    return result(j)
+
+        out_of_budget = tits >= maxiter or (maxits is not None and cycles >= maxits)
+        if j < m or out_of_budget or m == n:
+            return result(j) if j > 0 else (V[:0].T, H[:0, :0], 0, tits)
+
+        # Thick restart: keep the dominant Schur vectors of the full basis.
+        keep = min(max(neig, (m + neig) // 2), m - 2)
+        T, Q = _dominant_schur(H[:m, :m], keep)
+        p = len(T)
+        if p == 0 or p >= m:
+            return result(m)
+        V[:p] = (V[:m].T @ Q).T
+        V[p] = V[m]
+        b = H[m, :m] @ Q
+        H[:] = 0
+        H[:p, :p] = T
+        H[p, :p] = b
+        k = p
+        cycles += 1
+
+
+def _check_partition(p, lev_ptr, n):
+    """Validate a user-supplied permutation and level pointer."""
+    p = np.asarray(p)
+    lev_ptr = np.asarray(lev_ptr)
+    if p.ndim != 1 or p.shape[0] != n:
+        raise ValueError(f"p must be a 1-D array of length n={n}, got shape {p.shape}")
+    if n and p.dtype.kind not in "iu":
+        raise ValueError("p must hold integers")
+    p = p.astype(np.int64)
+    if n and not np.array_equal(np.sort(p), np.arange(n)):
+        raise ValueError("p must be a permutation of range(n)")
+    if lev_ptr.ndim != 1 or lev_ptr.shape[0] < 2:
+        raise ValueError("lev_ptr must be a 1-D array with at least 2 entries")
+    if lev_ptr.dtype.kind not in "iu":
+        raise ValueError("lev_ptr must hold integers")
+    lev_ptr = lev_ptr.astype(np.int64)
+    if lev_ptr[0] != 0 or lev_ptr[-1] != n:
+        raise ValueError(f"lev_ptr must start at 0 and end at n={n}")
+    if np.any(np.diff(lev_ptr) < 0):
+        raise ValueError("lev_ptr must be non-decreasing")
+    return p, lev_ptr
 
 
 class GeMSLR:
@@ -171,13 +398,15 @@ class GeMSLR:
     A : sparse matrix
         Input matrix.
     p : ndarray, optional
-        User-provided permutation. If None, spectral partitioning is used.
+        User-provided permutation. If None, the ordering is computed with
+        the partitioner chosen by ``partition``.
     lev_ptr : ndarray, optional
         Level pointers (required if p is provided).
     nlev : int, optional
         Number of levels (used if p is None). Default is 2.
     k : int, optional
         Number of partitions per level (used if p is None). Default is 4.
+        Both partitioners accept any integer >= 2.
     minsep : int, optional
         Minimum separator size (used if p is None). Default is 16.
     ilu_type : str, optional
@@ -196,7 +425,30 @@ class GeMSLR:
     arnoldi_tol : float, optional
         Tolerance for Arnoldi eigenvalue computation. Default is 1e-12.
     arnoldi_maxiter : int, optional
-        Maximum Arnoldi iterations. Default is 600.
+        Maximum Arnoldi matrix-vector products per level. Default is 600.
+    arnoldi_maxits : int, optional
+        Maximum thick-restart Arnoldi cycles per level, like parGeMSLR's
+        ``lr_maxits`` (default 3 there and here).
+    arnoldi_rand_init : bool, optional
+        Start Arnoldi from a random vector (seeded, see ``arnoldi_seed``)
+        or, when False, from the vector of ones, like parGeMSLR's
+        ``lr_rand_init``. Default True.
+    arnoldi_seed : int, optional
+        Seed of the random start vector, re-applied for every level as in
+        parGeMSLR. Default 0.
+    partition : {'auto', 'kway', 'spectral'}, optional
+        Partitioner used when ``p`` is None. 'kway' is the METIS-style
+        multilevel k-way partitioner (:func:`multilevel_partition_kway`,
+        compiled extension), 'spectral' the spectral partitioner
+        (:func:`multilevel_partition`). 'auto' (default) uses 'kway' when the
+        compiled extension is available and 'spectral' otherwise. An explicit
+        'kway' request requires the extension.
+
+    Raises
+    ------
+    ValueError
+        If A is not square, a parameter is out of range, or a user-supplied
+        p / lev_ptr is not a permutation / valid level partition.
 
     Attributes
     ----------
@@ -208,6 +460,9 @@ class GeMSLR:
         Permutation array.
     lev_ptr : ndarray
         Level pointers.
+    partition : str
+        Actual ordering method, 'kway', 'spectral' or 'custom' when the
+        caller supplied the permutation and level pointers.
     """
 
     def __init__(
@@ -226,38 +481,75 @@ class GeMSLR:
         theta: float = 0.0,
         arnoldi_tol: float = 1e-12,
         arnoldi_maxiter: int = 600,
+        arnoldi_maxits: Optional[int] = 3,
+        arnoldi_rand_init: bool = True,
+        arnoldi_seed: Optional[int] = 0,
+        partition: str = "auto",
     ) -> None:
-        if not issparse(A):
-            A = csr_matrix(A)
+        A = ensure_csr(A, finite=True)
+        if A.ndim != 2 or A.shape[0] != A.shape[1]:
+            raise ValueError(f"Matrix A must be square, got shape {A.shape}")
 
-        self.A_orig = A.tocsr()
+        if A.dtype.kind not in "fc":
+            # Integer or boolean input: compute in floating point, as the
+            # ILU factorizations do.
+            A = A.astype(np.result_type(A.dtype, np.float64))
+        self.A_orig = A
         self.n = A.shape[0]
         self.dtype = A.dtype
 
         # Store parameters
-        self.ilu_type = ilu_type
+        ilu_key = str(ilu_type).strip().lower() if isinstance(ilu_type, str) else ilu_type
+        if ilu_key not in ("ilut", "iluk"):
+            raise ValueError(f"ilu_type must be 'ilut' or 'iluk', got {ilu_type!r}")
+        self.ilu_type = ilu_key
+        # The factorization parameters are checked by ilut / iluk; check them
+        # here as well so a bad value fails before any work is done.
+        check_droptols(droptol)
+        check_fill_limits(lfil)
+        check_levels(level_k)
         self.droptol = droptol
         self.lfil = lfil
         self.level_k = level_k
-        self.rank_k = rank_k
+        self.rank_k = check_int(rank_k, "rank_k")
+        theta = check_real(theta, "theta", minimum=-np.inf)
         if theta == 1:
             raise ValueError("theta must differ from 1")
         self.theta = theta
         self._schur_scale = float(1 / (1.0 - theta))
-        self.arnoldi_tol = arnoldi_tol
-        self.arnoldi_maxiter = arnoldi_maxiter
+        self.arnoldi_tol = check_real(arnoldi_tol, "arnoldi_tol")
+        self.arnoldi_maxiter = check_int(arnoldi_maxiter, "arnoldi_maxiter", minimum=1)
+        self.arnoldi_maxits = (
+            None if arnoldi_maxits is None
+            else check_int(arnoldi_maxits, "arnoldi_maxits", minimum=1)
+        )
+        self.arnoldi_rand_init = bool(arnoldi_rand_init)
+        self.arnoldi_seed = (
+            None if arnoldi_seed is None else check_int(arnoldi_seed, "arnoldi_seed")
+        )
 
+        part_key = str(partition).strip().lower() if isinstance(partition, str) else partition
+        if part_key not in ("auto", "kway", "spectral"):
+            raise ValueError(
+                f"partition must be 'auto', 'kway' or 'spectral', got {partition!r}"
+            )
         # Get or compute permutation
         if p is not None:
             if lev_ptr is None:
                 raise ValueError("lev_ptr must be provided when p is given")
-            self.p = np.asarray(p, dtype=np.int64)
-            self.lev_ptr = np.asarray(lev_ptr, dtype=np.int64)
-            self.nlev = len(lev_ptr) - 1
+            self.partition = "custom"
+            self.p, self.lev_ptr = _check_partition(p, lev_ptr, self.n)
+            self.nlev = len(self.lev_ptr) - 1
         else:
-            self.p, self.lev_ptr, self.nlev = multilevel_partition(
-                A, nlev=nlev, k=k, minsep=minsep
-            )
+            if lev_ptr is not None:
+                raise ValueError("p must be provided when lev_ptr is given")
+            if part_key == "auto":
+                part_key = "kway" if kway_available() else "spectral"
+            elif part_key == "kway" and not kway_available():
+                raise RuntimeError("partition='kway' requires the compiled extension")
+            self.partition = part_key
+            order = multilevel_partition_kway if part_key == "kway" else multilevel_partition
+            self.p, self.lev_ptr, self.nlev = order(A, nlev=nlev, k=k, minsep=minsep)
 
         # Inverse permutation
         self.p_inv = np.zeros(self.n, dtype=np.int64)
@@ -373,7 +665,9 @@ class GeMSLR:
 
             return y
 
-        # Run Arnoldi to find eigenvalues of SCinv
+        # Run Arnoldi to find eigenvalues of SCinv, in complex arithmetic
+        # for a complex matrix (parGeMSLR's complex GeMSLR path).
+        work_dtype = np.result_type(self.dtype, np.float64)
         V, H, m, tits = arnoldi(
             SCinv,
             nC,
@@ -381,6 +675,10 @@ class GeMSLR:
             neig_keep=rank_k,
             tol=self.arnoldi_tol,
             maxiter=self.arnoldi_maxiter,
+            maxits=self.arnoldi_maxits,
+            dtype=work_dtype,
+            v0=None if self.arnoldi_rand_init else np.ones(nC, dtype=work_dtype),
+            seed=self.arnoldi_seed,
         )
 
         if m == 0:
@@ -458,12 +756,15 @@ class GeMSLR:
         # Apply low-rank correction
         Z = level["Z"]
         if Z.shape[1]:
-            coefficients = Z.T @ zC
+            # Z has orthonormal columns; its projector is Z Z^H (conjugate
+            # transpose for complex data).
+            ZH = Z.conj().T
+            coefficients = ZH @ zC
             corrected = Z @ (level["G"] @ coefficients)
             if Z.shape[1] < len(zC):
                 omitted = zC - Z @ coefficients
                 if self._schur_scale != 1:
-                    omitted -= Z @ (Z.T @ omitted)
+                    omitted -= Z @ (ZH @ omitted)
                 corrected += self._schur_scale * omitted
         else:
             corrected = self._schur_scale * zC
@@ -490,10 +791,12 @@ class GeMSLR:
         y : ndarray
             Preconditioned vector.
         """
-        b = np.asarray(b).flatten()
-
-        if len(b) != self.n:
-            raise ValueError(f"Input size {len(b)} != matrix size {self.n}")
+        b = np.asarray(b)
+        if b.shape not in ((self.n,), (self.n, 1)):
+            raise ValueError(
+                f"b must have shape ({self.n},) or ({self.n}, 1), got {b.shape}"
+            )
+        b = b.reshape(-1)
 
         # Apply permutation
         b_perm = b[self.p]
@@ -546,6 +849,8 @@ class GeMSLR:
 
     def fill_factor(self) -> float:
         """Compute fill factor relative to original matrix."""
+        if self.A_orig.nnz == 0:
+            return 0.0 if self.nnz == 0 else float("inf")
         return self.nnz / self.A_orig.nnz
 
     def __repr__(self) -> str:

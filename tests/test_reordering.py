@@ -110,11 +110,18 @@ class TestSpectralKway:
         for count in counts:
             assert 4 <= count <= 32
 
-    def test_spectral_invalid_k_raises(self):
-        """Non-power-of-2 k should raise error."""
-        A = fd3d(6, 6, 1)
-        with pytest.raises(ValueError):
-            spectral_kway(A, k=3)
+    @pytest.mark.parametrize("k", [3, 5, 6, 11])
+    def test_spectral_non_power_of_two(self, k):
+        for A in (fd3d(6, 6, 1), np.eye(36)):
+            labels = spectral_kway(A, k=k)
+            counts = np.bincount(labels)
+            assert len(counts) == k
+            assert counts.min() > 0 and counts.max() - counts.min() <= 1
+
+    @pytest.mark.parametrize("k", [0, -1, 2.5, True])
+    def test_spectral_invalid_k_raises(self, k):
+        with pytest.raises((ValueError, TypeError), match="k"):
+            spectral_kway(fd3d(6, 6, 1), k=k)
 
 
 # =============================================================================
@@ -123,6 +130,21 @@ class TestSpectralKway:
 
 class TestMultilevelPartition:
     """Tests for multilevel domain decomposition partitioning."""
+
+    def test_nonsymmetric_separator_takes_both_endpoints(self):
+        upper = np.diag(np.ones(27), k=1)
+        p, levels, nlev = multilevel_partition(upper, k=3)
+        assert nlev == 2
+        assert levels[1] == len(p) - 4
+        p_t, levels_t, _ = multilevel_partition(upper.T, k=3)
+        np.testing.assert_array_equal(p_t, p)
+        np.testing.assert_array_equal(levels_t, levels)
+
+    @pytest.mark.parametrize("A", [np.eye(20), np.ones((20, 20))])
+    def test_stop_before_empty_level(self, A):
+        p, levels, nlev = multilevel_partition(A, k=3, nlev=5)
+        assert nlev == 1
+        np.testing.assert_array_equal(levels, [0, len(p)])
 
     def test_permutation_valid(self):
         """Permutation should be a valid permutation."""

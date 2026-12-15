@@ -176,8 +176,11 @@ template <class I> static void bind_order(nb::module_ &m) {
         nb::arg("Ap"), nb::arg("Aj"), nb::arg("n"), nb::arg("leaf") = 256);
 }
 
+#include "bind_partition.hpp"
+
 template <class I> static void bind_index(nb::module_ &m) {
     bind_order<I>(m);
+    bind_partition<I>(m);
     bind_type<double, I>(m);
     bind_type<float, I>(m);
     bind_type<std::complex<double>, I>(m);

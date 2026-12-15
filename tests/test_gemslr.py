@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 from scipy.sparse import diags
 
-from schurilu import GeMSLR, arnoldi, fgmres, multilevel_partition
+from schurilu import GeMSLR, arnoldi, backend, fgmres, multilevel_partition
 from tests.conftest import fd3d
 
 
@@ -20,7 +20,7 @@ class TestArnoldi:
     def test_arnoldi_orthonormal_output(self):
         """Arnoldi should return orthonormal vectors."""
         n = 50
-        A = diags([1, 2, 1], [-1, 0, 1], shape=(n, n)).toarray()
+        A = diags([1., 2., 1.], [-1, 0, 1], shape=(n, n)).toarray()
 
         def matvec(v):
             return A @ v
@@ -71,7 +71,69 @@ class TestGeMSLRConstruction:
         pre = GeMSLR(A, p=p, lev_ptr=lev_ptr, droptol=1e-2, rank_k=3)
 
         assert pre.n == n
+        assert pre.partition == "custom"
         np.testing.assert_array_equal(pre.p, p)
+
+    def test_explicit_spectral(self):
+        A = fd3d(8, 8, 1)
+        pre = GeMSLR(A, nlev=3, k=3, rank_k=2, partition="spectral")
+        assert pre.partition == "spectral"
+        p, levels, _ = multilevel_partition(A, nlev=3, k=3)
+        np.testing.assert_array_equal(pre.p, p)
+        np.testing.assert_array_equal(pre.lev_ptr, levels)
+
+    def test_auto_without_extension(self, monkeypatch):
+        from schurilu.reordering import kway_partition, multilevel_partition_kway
+
+        monkeypatch.setattr(backend, "_core", None)
+        A = fd3d(8, 8, 1)
+        pre = GeMSLR(A, k=3, rank_k=2)
+        assert pre.partition == "spectral"
+        assert np.all(np.isfinite(pre.solve(np.ones(pre.n))))
+        with pytest.raises(RuntimeError, match="compiled"):
+            GeMSLR(A, partition="kway")
+        with pytest.raises(RuntimeError, match="compiled"):
+            kway_partition(A, 3)
+        with pytest.warns(RuntimeWarning, match="spectral"):
+            p, levels, _ = multilevel_partition_kway(A, k=3)
+        np.testing.assert_array_equal(pre.p, p)
+        np.testing.assert_array_equal(pre.lev_ptr, levels)
+
+    @pytest.mark.parametrize("options", [
+        {"partition": "metis"}, {"k": 1}, {"k": True}, {"k": 2.5},
+        {"partition": "spectral", "k": 1}, {"nlev": 0}, {"minsep": -1},
+        {"lev_ptr": [0, 4]}, {"arnoldi_seed": -1},
+    ])
+    def test_invalid_options_on_small_graph(self, options):
+        with pytest.raises((ValueError, TypeError)):
+            GeMSLR(np.eye(4), **options)
+
+    @pytest.mark.skipif(not backend.compiled_available(), reason="compiled backend required")
+    @pytest.mark.parametrize("ilu_type", ["ilut", "iluk"])
+    @pytest.mark.parametrize("partition", ["auto", "spectral"])
+    @pytest.mark.parametrize("dtype", [np.float32, np.float64, np.complex64, np.complex128])
+    def test_identical_corrections_and_solves(self, ilu_type, partition, dtype):
+        rng = np.random.default_rng(93)
+        A = fd3d(10, 10, 1).astype(dtype)
+        if np.issubdtype(dtype, np.complexfloating):
+            A = (A + diags(0.12j * rng.uniform(size=99), 1)).astype(dtype)
+        b = rng.uniform(size=100).astype(dtype)
+
+        def run(name):
+            with backend.use_backend(name):
+                M = GeMSLR(A, nlev=3, k=3, minsep=5, rank_k=4,
+                           partition=partition, ilu_type=ilu_type)
+                assert M.partition == ("kway" if partition == "auto" else partition)
+                assert M.nlev > 1
+                return [M.p, M.lev_ptr, M.solve(b)] + [
+                    level[key] for level in M.levels[:-1] for key in ("Z", "G")
+                ]
+
+        py, cpp = run("python"), run("cpp")
+        assert len(py) == len(cpp)
+        for a, b_ in zip(py, cpp):
+            assert a.dtype == b_.dtype and a.shape == b_.shape
+            assert a.tobytes() == b_.tobytes()
 
     def test_gemslr_3d_problem(self):
         """GeMSLR should work for 3D problems."""
@@ -457,10 +519,12 @@ class TestGeMSLRILUKOneStep:
         assert iterations[0] <= 15, f"Expected <=15 iterations, got {iterations[0]}"
 
 
-def test_arnoldi_dominant_mode(monkeypatch):
-    monkeypatch.setattr(np.random, "randn", lambda n: np.array([1., .1]))
+def test_arnoldi_dominant_mode():
+    # The start vector is now an argument (it used to be drawn from the
+    # global np.random.randn, which this test monkeypatched).
     A = np.diag([.1, .9])
-    V, H, m, steps = arnoldi(lambda v: A @ v, 2, neig=2, neig_keep=1)
+    V, H, m, steps = arnoldi(lambda v: A @ v, 2, neig=2, neig_keep=1,
+                             v0=np.array([1., .1]))
     assert (m, steps) == (1, 2)
     np.testing.assert_allclose(H, [[.9]], rtol=1e-14)
     np.testing.assert_allclose(A @ V, V @ H, atol=1e-14)
@@ -516,7 +580,12 @@ def test_singular_projected_solve_uses_shift_baseline():
 
 
 def test_shift_changes_only_omitted_mode(monkeypatch):
-    monkeypatch.setattr(np.random, "randn", lambda n: np.array([1., 0.]))
+    # Start Arnoldi from [1, 0] as before; the start vector is now passed to
+    # arnoldi instead of drawn from the global np.random.randn.
+    import schurilu.preconditioners.gemslr as gemslr_module
+    real_arnoldi = gemslr_module.arnoldi
+    monkeypatch.setattr(gemslr_module, "arnoldi",
+                        lambda *a, **kw: real_arnoldi(*a, **{**kw, "v0": np.array([1., 0.])}))
     A = np.array([[1., .5, 0.], [.5, 1., 0.], [0., 0., 1.]])
     theta = np.nextafter(1., 0.)
     pre = GeMSLR(A, p=[0, 1, 2], lev_ptr=[0, 1, 3], rank_k=1, theta=theta)
@@ -525,9 +594,10 @@ def test_shift_changes_only_omitted_mode(monkeypatch):
     )
 
 
-def test_shift_on_noncoordinate_retained_mode(monkeypatch):
-    monkeypatch.setattr(np.random, "randn", np.ones)
+def test_shift_on_noncoordinate_retained_mode():
+    # A ones start vector, as the former np.random.randn monkeypatch gave;
+    # arnoldi_rand_init=False is parGeMSLR's option for exactly that.
     A = np.array([[1., .5, .5], [.5, 1., 0.], [.5, 0., 1.]])
     pre = GeMSLR(A, p=[0, 1, 2], lev_ptr=[0, 1, 3], rank_k=1,
-                 theta=np.nextafter(1., 0.))
+                 theta=np.nextafter(1., 0.), arnoldi_rand_init=False)
     np.testing.assert_allclose(pre.solve([0., 1., 1.]), [-2., 2., 2.], rtol=1e-14)

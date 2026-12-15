@@ -7,14 +7,25 @@ creating multilevel orderings suitable for GeMSLR preconditioners.
 
 from __future__ import annotations
 
+import warnings
+
 from typing import List, Tuple, Optional, Union, Any
 import numpy as np
 import numpy.typing as npt
 from scipy.sparse import csr_matrix, diags, issparse, spmatrix
-from scipy.sparse.linalg import eigsh
-from collections import deque
+from scipy.sparse.csgraph import breadth_first_order
+from scipy.sparse.csgraph import connected_components as _cc_labels
+from scipy.sparse.linalg import ArpackError, ArpackNoConvergence, eigsh
 
+from schurilu.preconditioners._params import check_int
 from schurilu.utils._helpers import ensure_csr
+
+
+def _square_csr(A):
+    A = ensure_csr(A, finite=True)
+    if A.ndim != 2 or A.shape[0] != A.shape[1]:
+        raise ValueError(f"A must be square, got shape {A.shape}")
+    return A
 
 
 def unweighted_laplacian(
@@ -40,27 +51,13 @@ def unweighted_laplacian(
     D : csr_matrix
         Degree matrix (diagonal).
     """
-    n = A.shape[0]
-
-    # Make symmetric and take absolute values
-    A_abs = abs(A)
-    if issparse(A_abs):
-        A_sym = A_abs + A_abs.T
-    else:
-        A_sym = A_abs + A_abs.T
-
-    # Convert to CSR if needed
-    if not isinstance(A_sym, csr_matrix):
-        A_sym = csr_matrix(A_sym)
-
-    # Remove diagonal (self-loops)
-    A_sym = A_sym.tolil()
-    A_sym.setdiag(0)
-    A_sym = A_sym.tocsr()
-
-    # Create unweighted adjacency (all nonzeros become 1)
-    W = A_sym.copy()
-    W.data = np.ones_like(W.data)
+    # Build the symmetric pattern directly. This avoids cancellations,
+    # overflow and complex arithmetic, even for oppositely signed edges.
+    pattern = _square_csr(A) != 0
+    sym = pattern.maximum(pattern.T).tocoo()
+    off = sym.row != sym.col
+    W = csr_matrix((np.ones(np.count_nonzero(off)), (sym.row[off], sym.col[off])),
+                   shape=sym.shape)
 
     # Degree matrix
     degrees = np.array(W.sum(axis=1)).flatten()
@@ -86,37 +83,36 @@ def connected_components(A: Union[spmatrix, npt.ArrayLike]) -> List[List[int]]:
     components : list of lists
         Each element is a list of node indices in that component.
     """
-    pattern = ensure_csr(A) != 0
+    pattern = _square_csr(A) != 0
     n = pattern.shape[0]
     A_csr = pattern.maximum(pattern.T).tocsr()
+    A_csr.sort_indices()
+    if n == 0:
+        return []
 
-    marker = np.zeros(n, dtype=np.int32)
+    # Components in the order of their smallest node, each listed in the
+    # breadth-first order of the former pure-Python loop (FIFO from the
+    # smallest node, neighbours in column order). scipy does both in C.
+    ncomp, labels = _cc_labels(A_csr, directed=False)
+    sizes = np.bincount(labels, minlength=ncomp)
+    starts = np.full(ncomp, n, dtype=np.int64)
+    np.minimum.at(starts, labels, np.arange(n))
+    order = np.argsort(starts, kind="stable")
     components = []
-
-    for start in range(n):
-        if marker[start] == 0:
-            # BFS from this node
-            component = []
-            queue = deque([start])
-            marker[start] = 1
-
-            while queue:
-                node = queue.popleft()
-                component.append(node)
-
-                # Get neighbors
-                row_start = A_csr.indptr[node]
-                row_end = A_csr.indptr[node + 1]
-                neighbors = A_csr.indices[row_start:row_end]
-
-                for neighbor in neighbors:
-                    if marker[neighbor] == 0:
-                        marker[neighbor] = 1
-                        queue.append(neighbor)
-
-            components.append(component)
-
+    for c in order:
+        start = int(starts[c])
+        if sizes[c] == 1:
+            components.append([start])
+        else:
+            nodes = breadth_first_order(A_csr, start, directed=False,
+                                        return_predecessors=False)
+            components.append(nodes.tolist())
     return components
+
+
+# Restarts allowed to plain Lanczos before switching to shift-invert. About
+# 18 matrix-vector products each, so at most about 540 in all.
+_PLAIN_LANCZOS_RESTARTS = 30
 
 
 def _fiedler_vector(L: spmatrix, n: int) -> npt.NDArray[Any]:
@@ -146,27 +142,59 @@ def _fiedler_vector(L: spmatrix, n: int) -> npt.NDArray[Any]:
         idx = np.argsort(eigenvalues)[1]
         v = eigenvectors[:, idx]
     else:
-        # Large matrix: use sparse solver
+        # Large matrix: sparse Lanczos. A fixed start vector (re-seeded,
+        # uniform in [0, 1), as parGeMSLR draws its start vectors) keeps the
+        # result reproducible.
+        v0 = np.random.default_rng(0).random(n)
+        k = min(2, n - 1)
+        ncv = min(max(2 * k + 1, 20), n)
         try:
-            # Find 2 smallest eigenvalues
-            k = min(2, n - 1)
-            ncv = min(max(2 * k + 1, 20), n)
-            eigenvalues, eigenvectors = eigsh(L, k=k, which="SM", ncv=ncv)
-            # Get eigenvector for 2nd smallest
-            idx = np.argsort(eigenvalues)
-            if len(idx) >= 2:
-                v = eigenvectors[:, idx[1]]
-            else:
-                v = eigenvectors[:, idx[0]]
-        except Exception:
-            # Fallback to random vector
-            v = np.random.randn(n)
+            # First the former call, plain Lanczos for the smallest
+            # eigenvalues, but with a capped number of restarts. It is quick
+            # on graphs with a large spectral gap, and when it converges the
+            # vector (and so the partition) is exactly what it was before.
+            eigenvalues, eigenvectors = eigsh(L, k=k, which="SM", ncv=ncv, v0=v0,
+                                              maxiter=_PLAIN_LANCZOS_RESTARTS)
+        except ArpackNoConvergence:
+            # On meshes the gap is tiny and plain Lanczos stalled (on a
+            # 128x128 grid it ran into ARPACK's limit of 10n restarts and fell
+            # back to a random split). Shift-invert about a small negative
+            # shift makes 0 and the Fiedler value the largest eigenvalues of
+            # (L - sigma I)^{-1}; it converges in a few steps for the price
+            # of one sparse LU of L.
+            Lf = csr_matrix(L, dtype=np.float64)
+            sigma = -1e-6 * (float(abs(Lf.diagonal()).max()) or 1.0)
+            try:
+                eigenvalues, eigenvectors = eigsh(Lf, k=k, sigma=sigma, which="LM",
+                                                  ncv=ncv, v0=v0)
+            except (ArpackNoConvergence, ArpackError, RuntimeError) as exc:
+                # RuntimeError covers a failed sparse factorization. Fall
+                # back to the (seeded) start vector, so the split stays
+                # reproducible, and say so instead of hiding the failure.
+                warnings.warn(
+                    f"Fiedler vector did not converge ({exc}); using a seeded "
+                    "random split vector instead",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+                return v0 - v0.mean()
+        except ArpackError as exc:
+            warnings.warn(
+                f"Fiedler vector did not converge ({exc}); using a seeded "
+                "random split vector instead",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+            return v0 - v0.mean()
+        # Get eigenvector for 2nd smallest
+        idx = np.argsort(eigenvalues)
+        v = eigenvectors[:, idx[1]] if len(idx) >= 2 else eigenvectors[:, idx[0]]
 
     return v
 
 
 def _spectral_bisection(
-    W: spmatrix, nodes: Optional[npt.ArrayLike] = None
+    W: spmatrix, nodes: Optional[npt.ArrayLike] = None, parts: int = 2
 ) -> Tuple[List[int], List[int]]:
     """
     Perform spectral bisection on a graph.
@@ -177,6 +205,8 @@ def _spectral_bisection(
         Adjacency matrix.
     nodes : array-like, optional
         Node indices (if working on subgraph).
+    parts : int
+        Allocate the left subtree enough vertices for ``parts // 2`` leaves.
 
     Returns
     -------
@@ -203,47 +233,35 @@ def _spectral_bisection(
     part0_local = []
     part1_local = []
 
+    # Divide in proportion to the number of final parts on each side.
+    # Round cumulative counts so disconnected components, including
+    # isolated vertices, do not accumulate rounding errors.
+    left_parts = parts // 2
+    seen = 0
     for comp in comps:
-        if len(comp) <= 1:
-            # Single node goes to smaller partition
-            if len(part0_local) <= len(part1_local):
-                part0_local.extend(comp)
-            else:
-                part1_local.extend(comp)
+        seen += len(comp)
+        count = (seen * left_parts + parts // 2) // parts - len(part0_local)
+        if count == 0:
+            part1_local.extend(comp)
+            continue
+        if count == len(comp):
+            part0_local.extend(comp)
             continue
 
-        # Get subgraph for this component
-        comp_arr = np.array(comp)
+        comp_arr = np.asarray(comp)
         L_comp = L_sub[comp_arr, :][:, comp_arr]
-
-        # Compute Fiedler vector
         v = _fiedler_vector(L_comp, len(comp))
 
-        # Split by median
-        median_val = np.median(v)
-
-        # Handle ties at median
-        at_median = np.where(v == median_val)[0]
-        if len(at_median) > 0:
-            # Randomly perturb ties
-            rng = np.random.default_rng(42)
-            perturb = rng.standard_normal(len(at_median))
-            for i, idx in enumerate(at_median):
-                if perturb[i] > 0:
-                    v[idx] = median_val + 1e-10
-                else:
-                    v[idx] = median_val - 1e-10
-
-        # Partition
-        for i, local_idx in enumerate(comp):
-            if v[i] > median_val:
-                part0_local.append(local_idx)
-            else:
-                part1_local.append(local_idx)
+        # A stable rank split preserves the traversal order at tied
+        # Fiedler entries and gives an exact number of vertices per side.
+        upper = np.zeros(len(comp), dtype=bool)
+        upper[np.argsort(-v, kind="stable")[:count]] = True
+        part0_local.extend(comp_arr[upper].tolist())
+        part1_local.extend(comp_arr[~upper].tolist())
 
     # Map back to original node indices
-    part0 = [nodes_arr[i] for i in part0_local]
-    part1 = [nodes_arr[i] for i in part1_local]
+    part0 = nodes_arr[np.asarray(part0_local, dtype=np.int64)].tolist()
+    part1 = nodes_arr[np.asarray(part1_local, dtype=np.int64)].tolist()
 
     return part0, part1
 
@@ -257,59 +275,34 @@ def spectral_kway(A: Union[spmatrix, npt.ArrayLike], k: int) -> npt.NDArray[np.i
     A : sparse matrix
         Input matrix (pattern defines graph).
     k : int
-        Number of partitions (must be power of 2).
+        Number of parts (any positive integer).
 
     Returns
     -------
     partition : ndarray
         Array of length n with partition labels (0 to k-1).
     """
+    k = check_int(k, "k", minimum=1)
+    A = _square_csr(A)
     n = A.shape[0]
-
-    if k < 1 or (k & (k - 1)) != 0:
-        raise ValueError(f"k must be a power of 2, got {k}")
-
+    if k >= n:
+        return np.arange(n, dtype=np.int32)
     if k == 1:
         return np.zeros(n, dtype=np.int32)
 
-    # Get adjacency matrix
     _, W, _ = unweighted_laplacian(A)
+    partition = np.empty(n, dtype=np.int32)
 
-    # Number of bisection levels
-    num_levels = int(np.log2(k))
+    def split(nodes, first, parts):
+        if parts == 1:
+            partition[nodes] = first
+            return
+        left, right = _spectral_bisection(W, nodes, parts)
+        half = parts // 2
+        split(left, first, half)
+        split(right, first + half, parts - half)
 
-    # Initialize partition labels
-    partition = np.zeros(n, dtype=np.int32)
-
-    # Recursive bisection
-    # Start with all nodes in partition 0
-    current_partitions = {0: list(range(n))}
-
-    for level in range(num_levels):
-        new_partitions = {}
-        for part_id, nodes in current_partitions.items():
-            if len(nodes) <= 1:
-                # Can't split further
-                new_partitions[2 * part_id] = nodes
-                new_partitions[2 * part_id + 1] = []
-            else:
-                nodes_arr = np.array(nodes)
-                part0, part1 = _spectral_bisection(W, nodes_arr)
-                new_partitions[2 * part_id] = part0
-                new_partitions[2 * part_id + 1] = part1
-
-        current_partitions = new_partitions
-
-    # Assign final partition labels
-    for part_id, nodes in current_partitions.items():
-        for node in nodes:
-            partition[node] = part_id
-
-    # Renumber partitions to be contiguous 0 to k-1
-    unique_parts = np.unique(partition)
-    remap = {old: new for new, old in enumerate(unique_parts)}
-    partition = np.array([remap[p] for p in partition], dtype=np.int32)
-
+    split(np.arange(n), 0, k)
     return partition
 
 
@@ -335,7 +328,7 @@ def multilevel_partition(
     nlev : int, optional
         Target number of levels. Default is 2.
     k : int, optional
-        Number of partitions per level (must be power of 2). Default is 4.
+        Number of partitions per level (any integer >= 2). Default is 4.
     minsep : int, optional
         Minimum separator size to continue partitioning. Default is 16.
 
@@ -348,63 +341,35 @@ def multilevel_partition(
     nlev : int
         Actual number of levels (may be less than requested).
     """
+    nlev = check_int(nlev, "nlev", minimum=1)
+    k = check_int(k, "k", minimum=2)
+    minsep = max(check_int(minsep, "minsep"), k)
+    A = _square_csr(A)
     n = A.shape[0]
-
-    if not issparse(A):
-        A = csr_matrix(A)
-
-    # Ensure k is at least 2 and power of 2
-    if k < 2:
-        k = 2
-    minsep = max(minsep, k)
-
-    # Build permutation by multilevel partitioning
-    p = np.zeros(n, dtype=np.int64)
-    ptr = 0
-    remaining = list(range(n))
+    p = np.empty(n, dtype=np.int64)
+    remaining = np.arange(n)
     lev_ptr = [0]
-    current_level = 1
 
-    while current_level < nlev and len(remaining) > minsep:
-        remaining_arr = np.array(remaining)
-        B = A[remaining_arr, :][:, remaining_arr]
-
+    while len(lev_ptr) < nlev and len(remaining) > minsep:
+        B = A[remaining, :][:, remaining]
         partition = spectral_kway(B, k)
-        B_csr = B.tocsr()
 
-        interior_local = []
-        separator_local = []
+        # Both endpoints of a cut edge belong to the separator, including
+        # when the original matrix stores just one direction of the edge.
+        rows, cols = B.nonzero()
+        cut = partition[rows] != partition[cols]
+        is_separator = np.zeros(len(remaining), dtype=bool)
+        is_separator[rows[cut]] = True
+        is_separator[cols[cut]] = True
+        if is_separator.all() or not is_separator.any():
+            break
 
-        for local_idx in range(len(remaining)):
-            my_part = partition[local_idx]
+        interior = remaining[~is_separator]
+        end = lev_ptr[-1] + len(interior)
+        p[lev_ptr[-1]:end] = interior
+        lev_ptr.append(end)
+        remaining = remaining[is_separator]
 
-            row_start = B_csr.indptr[local_idx]
-            row_end = B_csr.indptr[local_idx + 1]
-            neighbors = B_csr.indices[row_start:row_end]
-
-            is_separator = any(partition[nb] != my_part for nb in neighbors)
-
-            if is_separator:
-                separator_local.append(local_idx)
-            else:
-                interior_local.append(local_idx)
-
-        # Map to global indices
-        for local_idx in interior_local:
-            p[ptr] = remaining_arr[local_idx]
-            ptr += 1
-
-        lev_ptr.append(ptr)
-
-        # Update remaining to separator nodes
-        remaining = [remaining_arr[i] for i in separator_local]
-        current_level += 1
-
-    # Add remaining nodes to final level
-    for node in remaining:
-        p[ptr] = node
-        ptr += 1
-
+    p[lev_ptr[-1]:] = remaining
     lev_ptr.append(n)
-
     return p, np.array(lev_ptr, dtype=np.int64), len(lev_ptr) - 1
