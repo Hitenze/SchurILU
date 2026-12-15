@@ -188,17 +188,27 @@ class ILUResult:
         Parameters
         ----------
         b : ndarray
-            Right-hand side vector.
+            Right-hand side vector of length n, shape (n,) or (n, 1).
 
         Returns
         -------
         x : ndarray
-            Solution vector.
+            Solution vector of shape (n,).
+
+        Raises
+        ------
+        ValueError
+            If b does not hold exactly one vector of length n.
         """
-        b_arr = np.asarray(b).reshape(-1)
+        b_arr = np.asarray(b)
+        if b_arr.shape not in ((self.n,), (self.n, 1)):
+            raise ValueError(
+                f"b must have shape ({self.n},) or ({self.n}, 1), got {b_arr.shape}"
+            )
+        b_arr = b_arr.reshape(-1)
         b_arr = b_arr.astype(np.result_type(self.dtype, b_arr.dtype), copy=False)
 
-        if b_arr.shape[0] == self.n and _backend._use_compiled(b_arr.dtype):
+        if _backend._use_compiled(b_arr.dtype):
             return self._solve_compiled(b_arr)
 
         if self.nB == self.n:
@@ -390,7 +400,7 @@ class ILUResult:
 
     @property
     def nnz(self) -> int:
-        """Total number of nonzeros in L, U, and S."""
+        """Stored entries in L, U and S. The reciprocal diagonal D is separate."""
         total = self.L.nnz + self.U.nnz
         if self.S is not None:
             total += self.S.nnz

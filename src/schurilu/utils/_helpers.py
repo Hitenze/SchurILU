@@ -255,7 +255,15 @@ def rlap2d(
     Returns
     -------
     A : scipy.sparse.csr_matrix
-        (nx*ny) x (nx*ny) sparse matrix in unit scaling.
+        (nx*ny) x (nx*ny) sparse matrix in unit scaling, with a positive
+        diagonal. With grid index j taken as the +y direction, the cross
+        term matches the textbook tensor R(-theta) diag(1, epsilon)
+        R(-theta)^T; keep this convention when comparing with other codes.
+
+    Raises
+    ------
+    ValueError
+        If nx or ny is negative, or a real epsilon is not positive.
     """
     nx, ny = index(nx), index(ny)
     if nx < 0 or ny < 0:
@@ -264,6 +272,10 @@ def rlap2d(
     real_dtype = np.empty((), dtype=dtype).real.dtype
     epsilon = np.asarray(epsilon).item()
     dx = np.asarray(D).item()
+    if np.isrealobj(epsilon) and not epsilon > 0:
+        # A ratio <= 0 (or nan) flips or removes the y coupling and the
+        # stencil is no longer an anisotropic Laplacian.
+        raise ValueError(f"epsilon must be a positive anisotropy ratio, got {epsilon!r}")
 
     if epsilon == 1:
         c_n = c_w = -dx

@@ -18,6 +18,7 @@ import numpy.typing as npt
 from scipy.sparse import csc_matrix, issparse, spmatrix
 from scipy.sparse.linalg import splu, spilu
 
+from schurilu.preconditioners._params import check_finite_matrix, check_real
 from schurilu.reordering import ordering as _ordering
 
 
@@ -50,8 +51,8 @@ class SuperLUResult:
     def solve(self, b: npt.ArrayLike) -> npt.NDArray[Any]:
         """Apply the preconditioner: x ~ A^{-1} b."""
         b = np.asarray(b)
-        if b.shape[0] != self.n:
-            raise ValueError(f"b has {b.shape[0]} rows, expected {self.n}")
+        if b.ndim not in (1, 2) or b.shape[0] != self.n:
+            raise ValueError(f"b must have shape (n,) or (n, k) with n={self.n}, got {b.shape}")
         bp = b[self.perm]
         if np.iscomplexobj(bp) and self.dtype.kind != "c":
             # Complex right-hand side with a real factorization.
@@ -106,6 +107,7 @@ def superlu(
     SuperLUResult
     """
     A = csc_matrix(A) if not issparse(A) else A.tocsc()
+    check_finite_matrix(A)
     n = A.shape[0]
     if A.shape[0] != A.shape[1]:
         raise ValueError(f"matrix must be square, got shape {A.shape}")
@@ -124,9 +126,20 @@ def superlu(
     if dtype not in (np.float32, np.float64, np.complex64, np.complex128):
         dtype = np.float64
     B = A[p][:, p].tocsc().astype(dtype)
+    if droptol is not None:
+        droptol = check_real(droptol, "droptol")
+    fill_factor = check_real(fill_factor, "fill_factor", minimum=1.0)
+    if n:
+        # A structurally singular matrix needs no native factorization.
+        B = B.copy()
+        B.sum_duplicates()
+        B.eliminate_zeros()
+        check_finite_matrix(B)
+        if np.any(np.diff(B.indptr) == 0) or np.bincount(B.indices, minlength=n).min() == 0:
+            raise RuntimeError("Factor is exactly singular (empty row or column)")
     opts = {}
     if diag_pivot_thresh is not None:
-        opts["diag_pivot_thresh"] = float(diag_pivot_thresh)
+        opts["diag_pivot_thresh"] = check_real(diag_pivot_thresh, "diag_pivot_thresh")
     if droptol is None or droptol == 0:
         lu = splu(B, permc_spec="NATURAL", **opts)
     else:

@@ -61,6 +61,8 @@ def pcg(
     info : int
         0: successful convergence
         >0: did not converge, info = iterations used (1 for a zero budget)
+        <0: breakdown (non-positive curvature or preconditioned residual
+        product, e.g. an indefinite A or M) at iteration -info
     """
     maxiter = iteration_limit(maxiter, "maxiter", 0)
     matvec, psolve = operators(A, M)
@@ -86,7 +88,9 @@ def pcg(
             if callback is not None:
                 verified, verified_exp = true_residual(A, b, x)
                 callback(np.ldexp(norm(verified), verified_exp))
-            return x, k
+            # Negative, so a breakdown is not mistaken for running out of
+            # iterations (scipy uses info < 0 for breakdown as well).
+            return x, -k
         alpha = rho / curvature
         x = x + scale_power2(alpha * p, exponent)
         r = r - alpha * Ap
