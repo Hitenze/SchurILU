@@ -1,0 +1,35 @@
+SchurILU
+
+SchurILU's ARMS and ILUTP implementations were developed independently
+based on the published algorithms. We chose LGPL-2.1-only to match ITSOL
+2.0 and respect Yousef Saad's preference for a consistent license across
+implementations of the same algorithm. LICENSE lists the covered files.
+
+ARMS
+Yousef Saad and Brian Suchomel developed ARMS. The ddPQ ordering follows
+the method described by Yousef Saad. The variant names refer to ITSOL 2.0
+and Saad's MATLAB armsC teaching code.
+https://doi.org/10.1002/nla.279
+https://doi.org/10.1137/030602733
+
+ILUTP
+ILUTP extends Yousef Saad's ILUT algorithm with column pivoting.
+Reference routines include SPARSKIT2 ilutp and ITSOL 2.0 ilutpC.
+https://doi.org/10.1002/nla.1680010405
+
+Reference software distributed separately
+  ITSOL 2.0 (LGPL-2.1-only)
+  https://www-users.cse.umn.edu/~saad/software/ITSOL/COPYRIGHT.html
+
+  SPARSKIT2 (LGPL-2.1-or-later)
+  https://www-users.cse.umn.edu/~saad/software/SPARSKIT/README
+
+  MATLAB teaching suite (armsC)
+  https://www-users.cse.umn.edu/~saad/software/
+
+Native wheels
+The _core extension includes ARMS and ILUTP. Its C++ sources and CMake
+build file are in schurilu/_native_src. The source distribution includes
+the Python modules, C++ sources and build configuration for the same release.
+The extension also includes nanobind (BSD-3-Clause, LICENSE.nanobind)
+and robin-map (MIT, LICENSE.robin-map).
