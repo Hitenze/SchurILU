@@ -1,83 +1,100 @@
 # SchurILU
 
-SchurILU provides incomplete LU factorizations and Krylov solvers for sparse
-linear systems in Python. Partial factorization exposes the interior factors,
-the coupling blocks and the approximate Schur complement. You can reuse the
-same elimination to compare different solvers on the interface.
+[![Python 3.8+](https://img.shields.io/badge/Python-3.8%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
+[![NumPy 1.20+](https://img.shields.io/badge/NumPy-1.20%2B-167B9A?logo=numpy&logoColor=white)](https://numpy.org/)
+[![SciPy 1.6+](https://img.shields.io/badge/SciPy-1.6%2B-654FF0?logo=scipy&logoColor=white)](https://scipy.org/)
+[![Optional C++17 backend](https://img.shields.io/badge/C%2B%2B17-optional-B85C00?logo=cplusplus&logoColor=white)](docs/usage.md#choosing-the-kernels)
+[![MIT license](https://img.shields.io/badge/License-MIT-218739)](LICENSE)
+
+SchurILU provides classical and multilevel incomplete LU (ILU) preconditioners
+for sparse linear systems in Python. With partial ILU, you can change the
+Schur complement solver while reusing the interior factors and coupling blocks.
+
+[Usage guide](docs/usage.md) · [Examples](examples/) · [Methods](#methods) · [Related papers](#related-papers)
 
 ## Installation
 
-Install the [published release](https://pypi.org/project/schurilu/) with
-`python -m pip install schurilu`. To use the features documented here, install
-this checkout from the repository root.
+The examples below use the **0.2 development branch**.
 
 ```bash
-python -m pip install .
+python -m pip install "git+https://github.com/Hitenze/SchurILU.git@schurilu-0.2"
 ```
 
-SchurILU requires Python 3.8 or newer, NumPy and SciPy. On Python 3.10 or newer,
-a source build uses nanobind and a C++17 compiler when available. To build
-without the extension on a POSIX shell, run `SCHURILU_PURE_PYTHON=1 python -m pip install .`.
+From a local checkout, run `python -m pip install .`. For the older
+[PyPI release](https://pypi.org/project/schurilu/), use `python -m pip install schurilu`.
 
-## Solve a sparse system
+The optional C++ backend requires Python 3.10+ and a C++17 compiler for source
+builds. To skip compilation on Linux or macOS, set `SCHURILU_PURE_PYTHON=1`.
 
-Build an ILUT preconditioner for a 3D Laplacian and check the relative residual
-of the solution returned by flexible GMRES.
+## Usage
+
+### ILUT with flexible GMRES
 
 ```python
 import numpy as np
-from schurilu import fgmres, ilut
+import schurilu as si
 from schurilu.utils import fd3d
 
 A = fd3d(10, 10, 10)
 b = np.ones(A.shape[0])
-M = ilut(A, droptol=1e-3, lfil=20)
-x, info = fgmres(A, b, M=M, tol=1e-10)
-print(info, np.linalg.norm(b - A @ x) / np.linalg.norm(b))
+M = si.ilut(A, droptol=1e-3, lfil=20)
+x, info = si.fgmres(A, b, M=M, tol=1e-10)
+
+residual = np.linalg.norm(b - A @ x) / np.linalg.norm(b)
+print(f"backend={M.backend}, info={info}, relative residual={residual:.2e}")
 ```
 
-`M.solve(b)` applies the preconditioner once. Use `M.to_linear_operator()` with
-SciPy iterative solvers. Choose `backend="python"` or `backend="cpp"` on
-the factorization and the solver independently. The default, `"auto"`,
-selects C++ when available for the working precision. `M.backend` records
-the implementation used to build and apply the factors.
+`info == 0` indicates convergence in the original system. Both calls accept
+[`backend`](docs/usage.md#choosing-the-kernels) values `"auto"` (default), `"python"` and `"cpp"`.
+With the C++ backend, pass `M` directly to avoid a Python callback at each
+iteration. For SciPy solvers, use `M.to_linear_operator()`.
 
-## Change only the Schur solver
+### Compare two Schur complement solvers
 
-Eliminate the first 90 variables once. Both preconditioners use the same
-interior factors and coupling blocks.
+Use one column of a 32 × 32 grid as the interface and order its unknowns last.
+Partial ILU(0) eliminates the first `nB` unknowns and returns the approximate
+Schur complement in `f.S`.
 
 ```python
+import numpy as np
 import schurilu as si
 from scipy.sparse import diags
 from scipy.sparse.linalg import splu
 from schurilu.utils import fd3d
 
-A = fd3d(10, 10)
-f = si.ilu0(A, nB=90)
-diagonal = f.with_schur_solver(diags(1 / f.S.diagonal()))
-direct = f.with_schur_solver(splu(f.S.tocsc()))
+A = fd3d(32, 32)
+b = np.ones(A.shape[0])
+interface = np.arange(A.shape[0]) % 32 == 16
+p = np.argsort(interface, kind="stable")
+f = si.ilu0(si.permute(A, p), nB=np.count_nonzero(~interface))
+
+diagonal = f.with_schur_solver(diags(1 / f.S.diagonal()), p=p)
+direct = f.with_schur_solver(splu(f.S.tocsc()), p=p)
+
+for name, M in [("Diagonal", diagonal), ("Sparse LU", direct)]:
+    history = []
+    x, info = si.fgmres(A, b, M=M, restart=30, tol=1e-6, callback=history.append)
+    print(f"{name}  iterations={len(history)}  info={info}")
 ```
 
-Pass either object as `M` to `fgmres`. The
-[interface example](examples/04_schur_solver.py) compares both choices
-on a grid split by one column of unknowns.
+On this grid, FGMRES(30) takes **36 iterations** with diagonal scaling.
+With sparse LU it converges in **27 iterations**, before the first restart.
 
 ## Methods
 
-| Task | Functions and classes |
+| Method | API |
 |---|---|
-| Factor a matrix or its leading block | [`ilu0`, `iluk`, `ilut`](docs/usage.md#ilu-factorizations) |
-| Inspect a reduced system | [`ddpq` and partial ILU with `nB`](docs/usage.md#schur-complements-and-iluresult) |
-| Use Crout dropping or column pivoting | [`iluc`, `ilutp`](docs/usage.md#ilut-crout-ilu-and-ilutp) |
-| Build a multilevel preconditioner | [`arms`](docs/usage.md#arms), [`GeMSLR`](docs/usage.md#gemslr-and-graph-partitioning) |
-| Apply a sparse approximate inverse or SuperLU | [`fsai0`, `superlu`](docs/usage.md#fsai0-and-superlu) |
-| Solve a system or estimate eigenvalues | [`fgmres`, `fgmrez`, `pcg`, `planczos`](docs/usage.md#solvers-and-right-hand-sides) |
+| [Classical and modified ILU](docs/usage.md#ilu-factorizations) | `ilu0`, `iluk`, `ilut` |
+| [Partial ILU](docs/usage.md#schur-complements-and-iluresult) | `nB`, `with_schur_solver` |
+| [Crout ILU and ILUT with column pivoting](docs/usage.md#ilut-crout-ilu-and-ilutp) | `iluc`, `ilutp` |
+| [Multilevel preconditioners](docs/usage.md#arms) | `arms`, [`GeMSLR`](docs/usage.md#gemslr-and-graph-partitioning) |
+| [Sparse approximate inverse and SuperLU](docs/usage.md#fsai0-and-superlu) | `fsai0`, `superlu` |
+| [Krylov methods](docs/usage.md#solvers-and-right-hand-sides) | `fgmres`, `fgmrez`, `pcg`, `planczos`, `arnoldi` |
+| [Reordering](docs/usage.md#reordering-utilities) | `ddpq`, `rcm`, `amd`, `nested_dissection`, `permute` |
 
-The [usage guide](docs/usage.md) covers backend support, dropping rules,
-permutations, solver tolerances and examples of both ARMS variants.
+## Examples and tests
 
-## Tests and examples
+[ILU sparsity](examples/01_ilu_basics.py) · [FGMRES convergence](examples/02_preconditioned_gmres.py) · [GeMSLR rank](examples/03_gemslr_preconditioner.py) · [Schur solvers](examples/04_schur_solver.py)
 
 ```bash
 python -m pip install -e ".[dev,examples]"
@@ -85,23 +102,10 @@ python -m pytest -q
 SCHURILU_BACKEND=python python -m pytest -q
 ```
 
-To run the optional SuiteSparse tests, set `SCHURILU_MATRIX_DIR` to the
-directory containing the Matrix Market files listed in
-[the one-step tests](tests/test_one_step.py).
+For the optional SuiteSparse tests, set `SCHURILU_MATRIX_DIR` to the directory
+containing the [Matrix Market files](tests/test_one_step.py).
 
-| Example | Description |
-|---------|-------------|
-| [01_ilu_basics.py](examples/01_ilu_basics.py) | ILU factorizations and sparsity visualization |
-| [02_preconditioned_gmres.py](examples/02_preconditioned_gmres.py) | FGMRES convergence with ILU preconditioners |
-| [03_gemslr_preconditioner.py](examples/03_gemslr_preconditioner.py) | GeMSLR with a fixed hierarchy and two correction ranks |
-| [04_schur_solver.py](examples/04_schur_solver.py) | Two solves with the same approximate Schur complement |
+## Related papers
 
-## Related publications
-
-- T. Xu, R. Li, and D. Osei-Kuffuor, "A Two-level GPU-Accelerated Incomplete LU Preconditioner for General Sparse Linear Systems," *International Journal of High Performance Computing Applications*, 39(3):424-442, 2025.
-
-- T. Xu, V. Kalantzis, R. Li, Y. Xi, G. Dillon, and Y. Saad, "parGeMSLR: A Parallel Multilevel Schur Complement Low-Rank Preconditioning and Solution Package for General Sparse Matrices," *Parallel Computing*, 113:102956, 2022.
-
-## License
-
-[MIT](LICENSE)
+- T. Xu, R. Li, and D. Osei-Kuffuor. [A two-level GPU-accelerated incomplete LU preconditioner for general sparse linear systems](https://doi.org/10.1177/10943420251319334). *The International Journal of High Performance Computing Applications* 39(3), 424–442, 2025.
+- T. Xu, V. Kalantzis, R. Li, Y. Xi, G. Dillon, and Y. Saad. [parGeMSLR: A parallel multilevel Schur complement low-rank preconditioning and solution package for general sparse matrices](https://doi.org/10.1016/j.parco.2022.102956). *Parallel Computing* 113, 102956, 2022.
