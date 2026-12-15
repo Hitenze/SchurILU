@@ -91,6 +91,19 @@ template <class T> Action<T> parse_action(nb::handle desc, idx_t n) {
             }
         };
     }
+    if (tag == "fsai") {
+        auto L = csr<T>(fields(t, 2)[1], n, n);
+        return [L, n](const T *x, T *y) {
+            std::fill_n(y, n, T(0));
+            for (idx_t i = 0; i < n; ++i) {
+                T v = 0;
+                for (idx_t k = L.ptr[i]; k < L.ptr[i + 1]; ++k)
+                    v += mul(L.val[k], x[L.col[k]]);
+                for (idx_t k = L.ptr[i]; k < L.ptr[i + 1]; ++k)
+                    y[L.col[k]] += mul(conjv(L.val[k]), v);
+            }
+        };
+    }
     if (tag == "ilu") return triangles<T>(t, n);
     if (tag == "schur") {
         fields(t, 5);

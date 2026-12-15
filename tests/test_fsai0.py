@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 from scipy import sparse
 
-from schurilu import fsai0
+from schurilu import backend, fsai0
 from schurilu.utils import fd3d
 
 
@@ -205,7 +205,7 @@ def test_fsai_failed_shift_reports_row(monkeypatch):
         raise np.linalg.LinAlgError("Internal potrf")
 
     monkeypatch.setattr(fsai, "cholesky", fail)
-    with pytest.warns(RuntimeWarning, match="shift"):
+    with backend.use_backend("python"), pytest.warns(RuntimeWarning, match="shift"):
         with pytest.raises(np.linalg.LinAlgError, match="shift.*row 1") as exc:
             fsai0(fd3d(2), repair=True)
     assert "potrf" not in str(exc.value)
@@ -244,3 +244,31 @@ def test_fsai0_spd_no_warning():
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         fsai0(fd3d(10, 10, 1))
+
+
+@pytest.mark.skipif(not backend.compiled_available(), reason="requires C++")
+@pytest.mark.parametrize("dtype", [np.float32, np.float64, np.complex64, np.complex128])
+def test_fsai_backends(dtype):
+    rng = np.random.default_rng(2)
+    A = fd3d(6, 5, 1).astype(dtype)
+    v = rng.normal(size=A.shape[0]) + 1j * rng.normal(size=A.shape[0])
+    if np.iscomplexobj(A):
+        D = sparse.diags(np.exp(1j * v.real).astype(dtype))
+        A = (D @ A @ D.conj().T + sparse.eye(len(v), dtype=dtype)).tocsr()
+    with backend.use_backend("python"):
+        P = fsai0(A)
+    with backend.use_backend("cpp"):
+        C = fsai0(A)
+    np.testing.assert_array_equal(P.L.indptr, C.L.indptr)
+    np.testing.assert_array_equal(P.L.indices, C.L.indices)
+    tol = np.finfo(dtype).eps * 32
+    np.testing.assert_allclose(P.L.data, C.L.data, rtol=tol, atol=tol)
+    np.testing.assert_allclose(P(v), C(v), rtol=tol, atol=tol)
+
+
+@pytest.mark.skipif(not backend.compiled_available(), reason="requires C++")
+def test_nonpositive_local_pivot():
+    from schurilu.preconditioners.fsai import _factor
+
+    with backend.use_backend("cpp"), pytest.raises(np.linalg.LinAlgError, match="row 1"):
+        _factor(sparse.csr_matrix([[1., 2.], [2., 1.]]))

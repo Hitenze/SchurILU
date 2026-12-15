@@ -8,6 +8,8 @@ from scipy.sparse import csr_matrix
 from scipy.sparse.csgraph import connected_components
 from scipy.sparse.linalg import ArpackError, LinearOperator, eigsh
 
+from schurilu import backend as _backend
+from schurilu._operators import csr, vector
 from schurilu.preconditioners._base import _magnitudes
 from schurilu.utils._helpers import ensure_csr, get_dtype
 
@@ -17,14 +19,17 @@ class FSAI0Result:
         self.L = L.tocsr()
         self.n = L.shape[0]
         self.dtype = L.dtype
+        self.backend = "cpp" if _backend._use_compiled(self.dtype) else "python"
+
+    def _native(self, dtype):
+        return ("fsai", csr(self.L, dtype))
 
     def solve(self, b: np.ndarray) -> np.ndarray:
-        x = np.asarray(b)
-        if x.shape not in ((self.n,), (self.n, 1)):
-            raise ValueError(
-                f"b must have shape ({self.n},) or ({self.n}, 1), got {x.shape}"
-            )
-        y = self.L @ x.reshape(-1)
+        x = vector(b, self.n)
+        dtype = np.result_type(self.dtype, x.dtype)
+        if self.backend == "cpp" and dtype in _backend._SUPPORTED:
+            return _backend._core.apply(self._native(dtype), np.ascontiguousarray(x, dtype=dtype))
+        y = self.L @ x
         z = self.L.conjugate(copy=False).T @ y
         return np.asarray(z)
 
@@ -100,6 +105,13 @@ def _is_positive_definite(A, diag, off, radii):
 def _factor(A):
     """Compute the last row of the inverse Cholesky factor of each local block."""
     n = A.shape[0]
+    if _backend._use_compiled(A.dtype):
+        try:
+            p, j, a = _backend._core.fsai0(*csr(A, A.dtype), n)
+        except ValueError as exc:
+            raise LinAlgError(str(exc)) from exc
+        return FSAI0Result(csr_matrix((a, j, p), shape=A.shape))
+
     indptr = np.empty(n + 1, dtype=np.int64)
     indices_list: list[int] = []
     data_list = []

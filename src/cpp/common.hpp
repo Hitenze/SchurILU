@@ -24,6 +24,15 @@ template <class T> using real_t = typename real_of<T>::type;
 template <class T> struct is_complex : std::false_type {};
 template <class R> struct is_complex<std::complex<R>> : std::true_type {};
 
+template <class T> inline T conjv(T x) {
+    if constexpr (is_complex<T>::value) return std::conj(x);
+    return x;
+}
+
+template <class T> inline bool finite(T x) {
+    return std::isfinite(std::real(x)) && std::isfinite(std::imag(x));
+}
+
 inline float absval(float x) { return std::fabs(x); }
 inline double absval(double x) { return std::fabs(x); }
 template <class R> inline R absval(const std::complex<R> &z) {

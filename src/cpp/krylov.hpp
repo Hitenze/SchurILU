@@ -7,20 +7,11 @@ namespace schurilu::krylov {
 
 template <class T> using Wide = std::conditional_t<is_complex<T>::value, std::complex<double>, double>;
 
-template <class T> inline T conjv(T x) {
-    if constexpr (is_complex<T>::value) return std::conj(x);
-    return x;
-}
-
 template <class T> inline T scale(T x, int e) {
     if constexpr (is_complex<T>::value)
         return T(std::ldexp(x.real(), e), std::ldexp(x.imag(), e));
     else
         return std::ldexp(x, e);
-}
-
-template <class T> inline bool finite(T x) {
-    return std::isfinite(std::real(x)) && std::isfinite(std::imag(x));
 }
 
 template <class T> inline void check(const T *x, idx_t n, const char *message) {
