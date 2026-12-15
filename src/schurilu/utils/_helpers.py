@@ -22,6 +22,11 @@ def _canonical_csr(A, dtype=None) -> csr_matrix:
     if not sparse.issparse(A):
         return csr_matrix(A)
     matrix = A
+    if A.format in ("csr", "csc") and A.ndim == 2:
+        # Some SciPy versions leave the cached ordering flags stale after setdiag.
+        matrix = type(A)((A.data, A.indices, A.indptr), shape=A.shape, copy=False)
+        if matrix.has_canonical_format:
+            return A.tocsr()
     if not getattr(matrix, "has_canonical_format", False):
         target = get_dtype(matrix, dtype)
         if matrix.dtype.kind == "c" and target.kind != "c":
