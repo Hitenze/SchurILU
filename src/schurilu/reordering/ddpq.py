@@ -16,7 +16,7 @@ from schurilu import backend as _backend
 
 
 def ddpq(
-    A: Union[spmatrix, npt.ArrayLike], tol: float = 0.1
+    A: Union[spmatrix, npt.ArrayLike], tol: float = 0.1, *, scan: str = "matlab"
 ) -> Tuple[npt.NDArray[np.int64], npt.NDArray[np.int64], int]:
     """
     ddPQ ordering.
@@ -36,6 +36,11 @@ def ddpq(
     tol : float, optional
         Candidate threshold, 0 <= tol <= 1 (default 0.1).
 
+    scan : {"matlab", "c"}, optional
+        Visit columns in sorted order ("matlab", the default), or swap
+        the first maximum into the first position before screening ("c").
+        Both modes return new-to-old permutations.
+
     Returns
     -------
     p, q : ndarray of int64
@@ -54,20 +59,22 @@ def ddpq(
     A.sort_indices()
     if A.dtype.kind in "fc" and not np.isfinite(A.data).all():
         raise ValueError("Matrix A contains NaN or Inf entries")
-    if not np.isfinite(tol):
-        raise ValueError("tol must be finite")
+    if not isinstance(scan, str) or scan not in ("matlab", "c"):
+        raise ValueError("scan must be 'matlab' or 'c'")
+    if not np.isfinite(tol) or not 0 <= tol <= 1:
+        raise ValueError("tol must be finite and in [0, 1]")
     indptr = A.indptr.astype(np.int64)
     indices = A.indices.astype(np.int64)
     if np.iscomplexobj(A.data):
         # hypot, as MATLAB/Octave's abs (NumPy's complex abs can differ in the last bit)
         mag = np.hypot(A.data.real, A.data.imag).astype(np.float64)
     else:
-        mag = np.abs(A.data).astype(np.float64)
+        mag = np.abs(A.data.astype(np.float64, copy=False))
 
     if _backend.get_backend() == "cpp" and _backend._core is not None:
-        P, Q, nB = _backend._core.ddpq(indptr, indices, mag, n, float(tol))
+        P, Q, nB = _backend._core.ddpq(indptr, indices, mag, n, float(tol), scan == "c")
     else:
-        P, Q, nB = _ddpq_python(indptr, indices, mag, n, float(tol))
+        P, Q, nB = _ddpq_python(indptr, indices, mag, n, float(tol), scan == "c")
     p = np.empty(n, dtype=np.int64)
     q = np.empty(n, dtype=np.int64)
     p[P] = np.arange(n)
@@ -75,7 +82,7 @@ def ddpq(
     return p, q, int(nB)
 
 
-def _ddpq_python(indptr, indices, mag, n, tol):
+def _ddpq_python(indptr, indices, mag, n, tol, scan_c=False):
     # Candidate rows and their best entries.
     weight = np.zeros(n)
     jbest = np.full(n, -1, dtype=np.int64)
@@ -113,11 +120,19 @@ def _ddpq_python(indptr, indices, mag, n, tol):
             continue
         s, e = indptr[ii], indptr[ii + 1]
         rn = 0.0
+        pivot_pos = s
         for k in range(s, e):
             if mag[k] > rn:
                 rn = mag[k]
+                pivot_pos = k
         rnz = e - s - 1
-        for k in range(s, e):
+        for pos in range(s, e):
+            k = pos
+            if scan_c:
+                if pos == s:
+                    k = pivot_pos
+                elif pos == pivot_pos:
+                    k = s
             col = indices[k]
             if Q[col] >= 0:
                 rn -= mag[k]
@@ -129,7 +144,13 @@ def _ddpq_python(indptr, indices, mag, n, tol):
         P[ii] = nB
         Q[jj] = nB
         nB += 1
-        for k in range(s, e):
+        for pos in range(s, e):
+            k = pos
+            if scan_c:
+                if pos == s:
+                    k = pivot_pos
+                elif pos == pivot_pos:
+                    k = s
             col = indices[k]
             if Q[col] == -1:
                 if rnz * mag[k] > rn:

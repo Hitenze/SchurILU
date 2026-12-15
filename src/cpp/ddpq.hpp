@@ -13,7 +13,7 @@ namespace schurilu {
 // mag holds |a_ij| of a CSR matrix with sorted rows and no stored zeros.
 // Returns old-to-new row and column positions and the size of the B block.
 inline std::tuple<std::vector<idx_t>, std::vector<idx_t>, idx_t>
-ddpq(idx_t n, const idx_t *Ap, const idx_t *Aj, const double *mag, double tol) {
+ddpq(idx_t n, const idx_t *Ap, const idx_t *Aj, const double *mag, double tol, bool scan_c = false) {
     std::vector<double> weight(n, 0.0);
     std::vector<idx_t> jbest(n, -1);
     double wmax = 0.0;
@@ -54,10 +54,20 @@ ddpq(idx_t n, const idx_t *Ap, const idx_t *Aj, const double *mag, double tol) {
         if (Q[jj] != -1) continue;
         const idx_t s = Ap[ii], e = Ap[ii + 1];
         double rn = 0.0;
-        for (idx_t k = s; k < e; ++k)
-            if (mag[k] > rn) rn = mag[k];
-        idx_t rnz = e - s - 1;
+        idx_t pivot_pos = s;
         for (idx_t k = s; k < e; ++k) {
+            if (mag[k] > rn) {
+                rn = mag[k];
+                pivot_pos = k;
+            }
+        }
+        const auto position = [&](idx_t pos) {
+            if (!scan_c) return pos;
+            return pos == s ? pivot_pos : (pos == pivot_pos ? s : pos);
+        };
+        idx_t rnz = e - s - 1;
+        for (idx_t pos = s; pos < e; ++pos) {
+            const idx_t k = position(pos);
             const idx_t col = Aj[k];
             if (Q[col] >= 0) {
                 rn -= mag[k];
@@ -70,7 +80,8 @@ ddpq(idx_t n, const idx_t *Ap, const idx_t *Aj, const double *mag, double tol) {
         P[ii] = nB;
         Q[jj] = nB;
         ++nB;
-        for (idx_t k = s; k < e; ++k) {
+        for (idx_t pos = s; pos < e; ++pos) {
+            const idx_t k = position(pos);
             const idx_t col = Aj[k];
             if (Q[col] == -1) {
                 if (double(rnz) * mag[k] > rn)

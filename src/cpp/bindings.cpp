@@ -188,15 +188,16 @@ NB_MODULE(_core, m) {
     bind_index<std::int64_t>(m);
     m.def(
         "ddpq",
-        [](In1<idx_t> Ap, In1<idx_t> Aj, In1<double> mag, idx_t n, double tol) {
+        [](In1<idx_t> Ap, In1<idx_t> Aj, In1<double> mag, idx_t n, double tol, bool scan_c) {
             check_csr(n, 0, Ap, Aj, mag.shape(0));
             std::tuple<std::vector<idx_t>, std::vector<idx_t>, idx_t> r;
             {
                 nb::gil_scoped_release release;
-                r = ddpq(n, Ap.data(), Aj.data(), mag.data(), tol);
+                r = ddpq(n, Ap.data(), Aj.data(), mag.data(), tol, scan_c);
             }
             return std::make_tuple(to_numpy(std::move(std::get<0>(r))),
                                    to_numpy(std::move(std::get<1>(r))), std::get<2>(r));
         },
-        nb::arg("Ap"), nb::arg("Aj"), nb::arg("mag"), nb::arg("n"), nb::arg("tol"));
+        nb::arg("Ap"), nb::arg("Aj"), nb::arg("mag"), nb::arg("n"), nb::arg("tol"),
+        nb::arg("scan_c") = false);
 }

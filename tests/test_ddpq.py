@@ -74,12 +74,13 @@ def test_zero_rows_and_empty(be):
 @pytest.mark.skipif(len(BACKENDS) < 2, reason="compiled kernels not built")
 @pytest.mark.parametrize("seed", range(4))
 @pytest.mark.parametrize("complex_", [False, True])
-def test_backends_agree(seed, complex_):
+@pytest.mark.parametrize("scan", ["matlab", "c"])
+def test_backends_agree(seed, complex_, scan):
     A = _weak(120, seed, complex_)
     out = []
     for b in BACKENDS:
         with backend.use_backend(b):
-            out.append(ddpq(A, 0.2))
+            out.append(ddpq(A, 0.2, scan=scan))
     for x, y in zip(out[0], out[1]):
         np.testing.assert_array_equal(x, y)
 
@@ -87,3 +88,23 @@ def test_backends_agree(seed, complex_):
 def test_errors():
     with pytest.raises(ValueError):
         ddpq(sparse.csr_matrix(np.ones((2, 3))))
+
+@pytest.mark.parametrize("scan", ["matlab", "c"])
+def test_public_permutations_are_direct_indices(be, scan):
+    A = _weak(43, 24)
+    p, q, nB = ddpq(A, 0.3, scan=scan)
+    _check(A, p, q, nB)
+    assert (np.abs(A[p][:, q].diagonal()[:nB]) > 0).all()
+
+
+def test_configurable_scan(be):
+    A = np.array([[1, 3, 5], [4, 6, 3], [5, 6, 7]])
+    default = ddpq(A)
+    matlab = ddpq(A, scan="matlab")
+    other = ddpq(A, scan="c")
+    for x, y in zip(default, matlab):
+        np.testing.assert_array_equal(x, y)
+    assert (matlab[2], other[2]) == (2, 1)
+    np.testing.assert_array_equal(other[1], [2, 0, 1])
+    with pytest.raises(ValueError, match="scan"):
+        ddpq(A, scan="unknown")
