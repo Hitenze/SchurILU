@@ -61,15 +61,17 @@ def test_exact_arms_one_step(backend_name, tol, nlev, matrix):
 
 
 @pytest.mark.skipif(len(BACKENDS) < 2, reason="needs the compiled backend")
+@pytest.mark.parametrize("drop_fill", [False, True])
 @pytest.mark.parametrize("last", ["superlu", "ilut"])
 @pytest.mark.parametrize("matrix", list(MATRICES))
-def test_arms_backends_agree(matrix, last):
+def test_arms_backends_agree(matrix, last, drop_fill):
     A = MATRICES[matrix]()
     out = {}
     for b in BACKENDS:
         with backend.use_backend(b), warnings.catch_warnings():
             warnings.simplefilter("ignore")
-            M = arms(A, nlev=3, tol_ind=0.5, droptol=1e-2, lfil=10, droptol_last=1e-3, lfil_last=20, last=last)
+            M = arms(A, nlev=3, tol_ind=0.5, droptol=1e-2, lfil=10, droptol_last=1e-3, lfil_last=20, last=last,
+                     drop_fill=drop_fill)
             out[b] = (M, M.solve(np.arange(A.shape[0], dtype=float)))
     (Mp, xp), (Mc, xc) = out["python"], out["cpp"]
     assert [lv.nB for lv in Mp.levels] == [lv.nB for lv in Mc.levels]

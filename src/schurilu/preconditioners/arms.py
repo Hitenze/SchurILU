@@ -89,6 +89,7 @@ def arms(
     lfil_last: int = 100,
     min_block: int = 0,
     last: str = "superlu",
+    drop_fill: bool = False,
 ) -> ARMSResult:
     """
     ARMS preconditioner with ddPQ orderings.
@@ -111,6 +112,8 @@ def arms(
         Factorization of the last Schur complement. "superlu" pivots
         (``spilu`` after nested dissection, droptol_last; ``droptol_last=0``
         gives a complete LU), as MATLAB armsC does with ``luinc``.
+    drop_fill : bool
+        Passed to :func:`ilut` (skip small fill during elimination).
     """
     A = ensure_csr(A, finite=True)
     n = A.shape[0]
@@ -131,7 +134,7 @@ def arms(
         if nB >= m or nB == 0 or nB < min_block:
             break
         A1 = S[p][:, q].tocsr()
-        r = ilut(A1, droptol=droptol, lfil=lfil, nB=nB)
+        r = ilut(A1, droptol=droptol, lfil=lfil, nB=nB, drop_fill=drop_fill)
         lv = _Level()
         lv.p, lv.q, lv.nB = p, q, nB
         LB = r.L[:nB, :nB].tocsr()
@@ -148,5 +151,5 @@ def arms(
         from schurilu.preconditioners.superlu import superlu
         factor = superlu(S, droptol=droptol_last or None)
     else:
-        factor = ilut(S, droptol=droptol_last, lfil=lfil_last)
+        factor = ilut(S, droptol=droptol_last, lfil=lfil_last, drop_fill=drop_fill)
     return ARMSResult(levels, factor, n, dtype)
