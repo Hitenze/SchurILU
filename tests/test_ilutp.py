@@ -492,3 +492,13 @@ def test_gmres_convdiff():
     assert np.linalg.norm(b - A @ x) <= 1e-6 * np.linalg.norm(b)
     _, _, its0 = _run_fgmres(A, None, b)
     assert its <= 15 < its0
+
+
+def test_cpp_environment_without_extension_still_requests_cpp(monkeypatch):
+    monkeypatch.setattr(backend, "_core", None)
+    monkeypatch.setenv("SCHURILU_BACKEND", "cpp")
+    monkeypatch.setattr(backend, "_mode", backend._initial())
+    with pytest.raises(NotImplementedError, match="ILUTP"):
+        ilutp(sp.eye(3))
+    with backend.use_backend("auto"):
+        np.testing.assert_allclose(ilutp(sp.eye(3)).solve(np.ones(3)), np.ones(3))

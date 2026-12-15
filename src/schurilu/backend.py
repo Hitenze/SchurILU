@@ -51,8 +51,8 @@ def _initial() -> str:
         key = _normalize(env)
     except ValueError:
         key = "auto"
-    if key == "cpp" and _core is None:
-        key = "auto"
+    # Keep explicit requests distinct for Python-only operations such as ILUTP.
+    # get_backend() still resolves available kernels for the other methods.
     return key
 
 

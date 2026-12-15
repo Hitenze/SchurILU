@@ -18,9 +18,10 @@ from schurilu.utils import fd3d
 def solve_with_history(A, b, M=None, label=""):
     """Solve and track residual history."""
     residuals = []
+    bnorm = np.linalg.norm(b)
 
     def callback(r):
-        residuals.append(r)
+        residuals.append(r / bnorm)
 
     x, info = fgmres(A, b, M=M, tol=1e-10, maxiter=200, restart=30, callback=callback)
 
@@ -68,7 +69,7 @@ def main():
     plt.semilogy(res_ilut, 'r-', label='ILUT', linewidth=2)
 
     plt.xlabel('Iteration', fontsize=12)
-    plt.ylabel('Relative Residual', fontsize=12)
+    plt.ylabel('Estimated Relative Residual', fontsize=12)
     plt.title(f'FGMRES Convergence ({nx}x{ny}x{nz} 3D Laplacian)', fontsize=14)
     plt.legend(fontsize=11)
     plt.grid(True, alpha=0.3)

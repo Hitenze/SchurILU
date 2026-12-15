@@ -1,321 +1,334 @@
 # SchurILU
 
-A NumPy/SciPy-based library for **incomplete LU preconditioners with explicit Schur complement support**, designed to provide a clean, reproducible ILU baseline for research in iterative solvers and learning-based preconditioning.
+SchurILU provides incomplete LU preconditioners with explicit Schur complements
+for sparse linear systems. It includes NumPy/SciPy implementations, optional
+C++ kernels, and Krylov solvers. You can use the factors directly, inspect the
+reduced system, or pass a preconditioner to a SciPy iterative solver.
 
-## Overview
-
-SchurILU focuses on:
-
-- Well-defined **ILU(0) / ILU(k) / ILUT** implementations
-- **Partial / two-level ILU** on block-partitioned systems
-- **GeMSLR**: General Multilevel Schur Low-Rank preconditioner
-- Work with SciPy's Krylov solvers
-
-This library is intended as a transparent, research-friendly reference implementation. The factorizations and triangular solves also ship as compiled C++ kernels (built with nanobind) that give the same results as the Python code, about 100x faster; the Python code remains the readable reference and the fallback where no compiled wheel exists.
-
-> **Status: Alpha (v0.1.x)**
+> **Alpha (v0.1.x)**
 >
-> This is early-stage research code. APIs may change between minor versions.
-> Tested primarily on real SPD and general non-singular matrices.
-> Bug reports and PRs are welcome -- see [Issues](https://github.com/Hitenze/SchurILU/issues).
+> This is research software. APIs may change between minor versions.
+> Please report problems through [Issues](https://github.com/Hitenze/SchurILU/issues).
 
 ## Installation
 
-```bash
-pip install schurilu
-```
-
-Or install from source:
+To use the API documented here, install from the root of this source checkout
+in an active Python environment.
 
 ```bash
-git clone https://github.com/Hitenze/SchurILU.git
-cd SchurILU
-pip install -e .
+python -m pip install .
 ```
 
-Wheels with the compiled kernels are built for Linux (x86_64, aarch64),
-macOS (Intel, Apple silicon) and Windows (x86_64, ARM64) on Python 3.10 and
-newer. Elsewhere, including Python 3.8 and 3.9, pip installs the pure-Python
-package, which gives the same results more slowly. Building from source needs a
-C++17 compiler; without one the pure-Python package is installed. Set
-`SCHURILU_PURE_PYTHON=1` to build the pure-Python package on purpose.
+For the published release, use `python -m pip install schurilu`. Its API
+may differ from this checkout.
+
+The package requires Python 3.8 or newer, NumPy and SciPy. On Python 3.10
+and newer, the build uses nanobind and a C++17 compiler when available.
+Python 3.8 and 3.9, or builds without a C++ compiler, use the Python
+implementation. To skip the extension explicitly on a POSIX shell, run
+
+```bash
+SCHURILU_PURE_PYTHON=1 python -m pip install .
+```
+
+For development, install the checkout in editable mode with pytest and the
+plotting dependencies used by the examples.
+
+```bash
+python -m pip install -e ".[dev,examples]"
+```
+
+## Quick start
+
+Build an ILUT preconditioner for a 3D Laplacian, solve with flexible GMRES
+and check the relative residual.
+
+```python
+import numpy as np
+from schurilu import fgmres, ilut
+from schurilu.utils import fd3d
+
+A = fd3d(10, 10, 10)
+b = np.ones(A.shape[0])
+M = ilut(A, droptol=1e-3, lfil=20)
+x, info = fgmres(A, b, M=M, tol=1e-10)
+print(info, np.linalg.norm(b - A @ x) / np.linalg.norm(b))
+```
+
+`M.solve(b)` applies the preconditioner once. Use `M.to_linear_operator()`
+to pass this ILUT preconditioner to SciPy. For a rotated anisotropic 2D
+Laplacian, use `schurilu.utils.rlap2d(64, 64, epsilon=3.0, theta=np.pi / 6)`
+with a positive anisotropy ratio and an angle in radians.
 
 ### Choosing the kernels
 
+The default mode, `"auto"`, uses compiled kernels when available. Set
+`SCHURILU_BACKEND=python` before import or use `set_backend("python")` to
+change the global selection. A `use_backend` context restores the previous
+selection on exit. Keep construction and solves in the same context when
+comparing implementations.
+
 ```python
 import schurilu
-schurilu.get_backend()          # "cpp" when the compiled kernels are installed
-schurilu.set_backend("python")  # use the pure-Python reference code
+from schurilu.utils import fd3d
+
+print(schurilu.get_backend(), schurilu.backend.compiled_available())
 with schurilu.use_backend("python"):
-    M = schurilu.ilut(A)
+    M = schurilu.ilut(fd3d(4))
+    y = M.solve([1., 1., 1., 1.])
 ```
 
-The environment variable `SCHURILU_BACKEND=python` does the same at import.
+| Method | Implementation |
+|---|---|
+| `ilu0`, `iluk`, `ilut`, `iluc`, ILU triangular solves, `ddpq` | Python or C++ |
+| `ilutp` | Python in `"auto"` and `"python"` modes. Explicit `"cpp"` mode raises `NotImplementedError`. |
+| `arms` | Python reduction for `"itsol"`. The `"armsc"` variant uses the selected ILUT kernels. |
+| `fsai0`, `superlu` | NumPy/SciPy and SciPy's SuperLU, respectively |
+| `GeMSLR` | Selected ILU kernels with independently chosen partitioning |
+| AMD, nested dissection, k-way partitioning | Require the compiled extension. RCM and spectral partitioning work without it. |
 
-For development (includes pytest):
+`get_backend()` reports the resolved ILU backend. For instance, `"auto"` may
+resolve to `"cpp"` while `ilutp` still runs in Python.
+`set_backend("cpp")` requires the extension and raises `ImportError` without it.
 
-```bash
-pip install -e ".[dev]"
-```
+## ILU factorizations
 
-## Features
+Use a square matrix with finite entries. The ILU routines accept SciPy sparse
+matrices and dense arrays. They support `float32`, `float64`, `complex64` and
+`complex128`. Integer and boolean inputs default to `float64`.
 
-### ILU Factorizations
+| Factorization and defaults | Fill and dropping |
+|---|---|
+| `ilu0(A)` | Keep the original sparsity pattern. |
+| `iluk(A, lfil=1)` | Keep entries up to the specified level of fill. |
+| `ilut(A, droptol=1e-2, lfil=100, drop_fill=True)` | Drop by row threshold and limit the number of entries retained per row. |
+| `iluc(A, droptol=1e-2, lfil=100, drop=0)` | Crout ILU limits each column of L and row of U, excluding the diagonal. |
+| `ilutp(A, droptol=1e-2, lfil=100, permtol=0.1, mband=None)` | ILUT with threshold column pivoting. Use scalar tolerances and limits or separate `(L, U)` pairs. |
 
-- **ilu0**: ILU(0) with no fill-in
-- **iluk**: ILU(k) with level-based fill (Saad, Alg. 10.5)
-- **ilut**: ILUT with threshold-based dropping
+`ilu0`, `iluk` and `ilut` accept `modified=True` to compensate for dropped
+entries. They also support partial factorization through `nB`. The default
+`nB=None` factors the whole matrix.
 
-All factorizations support:
-- Schur complement computation (partial factorization)
-- float32, float64, complex64, complex128
-- CSR sparse matrix input
+### ILUT, Crout ILU and ILUTP
 
-ILU uses a pivot floor of `max(tiny, eps * row_max)` in the factor's real
-precision. `row_max` is the largest magnitude in the original row, or 1 for
-an all-zero row. Smaller pivots are raised to the floor with their phase
-preserved. A zero pivot takes the positive floor.
+- **ILUT** scales the threshold by the mean magnitude of the original stored
+  entries of each row. Explicit zeros count in that mean. An empty row has
+  scale zero. The default drops small fill during elimination. Set
+  `drop_fill=False` to let it contribute to later updates before filtering the
+  completed row. The fill limit still applies at `droptol=0`.
+- **Crout ILU** uses the pivot-based rule `drop=0` (alias `"itsol"`).
+  Rule `1` uses row and column averages. Rules `2`, `3` and `4` use inverse
+  norm estimates. Use `drop="matlab", lfil=None` for original row and column
+  2-norms and unlimited fill. Ties at the fill limit favor smaller indices.
+  The keyword `symmetrize_pattern=True` adds explicit zeros at missing
+  transpose positions.
+- **ILUTP** searches the remaining row by default. Set `permtol=0` or
+  `mband=0` to disable column swaps. The `ILUTPResult` factors
+  `A[:, M.perm]` and undoes the permutation in `solve`. Inspect `M.npivots`
+  for column swaps and `M.nzero_pivots` for exact zero replacements.
 
-### FSAI0 Preconditioner
+### Pivot handling
 
-- **fsai0**: Factorized Sparse Approximate Inverse (pattern from A)
-  - Builds the approximate inverse `L.conj().T @ L` from the sparsity pattern of A
-  - Supports real symmetric and complex Hermitian positive definite matrices
+`ilu0`, `iluk` and `ilut` detect pivots below
+`max(tiny, eps * row_max)` in magnitude. The replacement magnitude is
+`(1e-4 + t) * row_mean`, bounded below by that floor. Here `t` is zero
+for ILU(0) and ILU(k), or the leading block's drop tolerance for ILUT.
+A nonpositive or nonfinite replacement size defaults to one before applying
+the floor. An all-zero row uses `row_max=1`. Nonzero pivots retain their
+sign or complex phase. Exact zeros receive a positive real value.
 
-### GeMSLR Preconditioner
+Modified ILU(0) raises tiny pivots only to the floor to preserve near-zero
+row sums. These routines warn once per factorization with replacements.
+Check `M.n_pivot_replaced` and `M.first_pivot_replaced` (zero-based, `-1` if
+none). Crout ILU, ILUTP and ARMS use their own pivot rules.
 
-- **GeMSLR**: General Multilevel Schur Low-Rank preconditioner
-  - Multilevel domain decomposition via spectral graph partitioning
-  - ILU factorization on interior blocks
-  - Low-rank correction for Schur complement approximation
-  - Arnoldi-based eigenvalue computation for optimal correction
+### Schur complements and ILUResult
 
-> **Note on parallelism**: The GeMSLR algorithm is designed for parallel execution -- the interior blocks at each level are independent and can be factored/solved in parallel. This pure-Python implementation is sequential; for production HPC use, see [parGeMSLR](https://github.com/Hitenze/pargemslr).
-
-### Reordering
-
-- **multilevel_partition**: Spectral k-way partitioning for multilevel ordering
-- **spectral_kway**: Recursive spectral bisection using Fiedler vector
-- **unweighted_laplacian**: Graph Laplacian construction
-- **connected_components**: Graph connectivity analysis
-
-- **rcm**, **amd**, **nested_dissection**, **reorder**: fill-reducing orderings
-  on the pattern of A + A^T; `permute(A, p)` returns `A[p][:, p]`. AMD and
-  nested dissection run in the compiled extension.
-
-> **Note**: The built-in spectral partitioner is a naive implementation for research/prototyping. For better partition quality, consider using METIS and passing a custom permutation to `GeMSLR(A, p=your_perm, lev_ptr=your_lev_ptr)`.
-
-### SuperLU for small drop tolerances
-
-`superlu(A, droptol=1e-4, ordering="nd")` reorders A and factors it with the
-SuperLU that ships in SciPy (`spilu`, or `splu` when `droptol=None`). With a
-nested dissection ordering this is usually faster than ILUT for drop
-tolerances of 1e-4 and below.
-
-### Krylov Solvers
-
-- **fgmres**: Flexible GMRES (real)
-- **fgmrez**: Flexible GMRES (complex)
-- **pcg**: Preconditioned Conjugate Gradient
-- **planczos**: Preconditioned Lanczos for eigenvalue estimation
-
-`pcg`, `fgmres`, and `fgmrez` return `info=0` when the recomputed Euclidean
-residual satisfies `||b - A x|| <= max(atol, tol * ||b||)`. Both tolerances
-must be finite and nonnegative. The defaults are `tol=1e-6` and zero
-absolute tolerance. For `b=0`, only `atol` contributes.
-
-## Usage
+The following example uses ddPQ to select a leading block of size `nB`.
+The public permutations map each new position to the original row or column.
 
 ```python
-import numpy as np
-from schurilu import ilu0, iluk, ilut, fgmres, pcg
+from schurilu import ddpq, ilut
 from schurilu.utils import fd3d
 
-# Create a 3D Laplacian matrix (10x10x10 grid)
-A = fd3d(10, 10, 10)
-
-# ILU factorization
-ilu = ilu0(A)
-
-# Solve with preconditioned GMRES
-b = np.ones(A.shape[0])
-x, info = fgmres(A, b, M=ilu, tol=1e-10)
-
-# Solve with preconditioned CG (for SPD matrices)
-x, info = pcg(A, b, M=ilu, tol=1e-10)
+A = fd3d(12, 12)
+p, q, nB = ddpq(A, tol=0.8, scan="matlab")
+M = ilut(A[p][:, q], nB=nB, droptol=(1e-3, 1e-3, 1e-4))
+L_B, U_B = M.to_complete()
+print(nB, M.S.shape)
 ```
 
-Rotated anisotropic 2D Laplacian (9‑point):
+`ddpq` defaults to `tol=0.1` and skips empty rows. The example uses a higher
+threshold to leave a nonempty Schur complement. The default `scan="matlab"`
+visits columns in sorted order. With `scan="c"`, the first maximum moves to
+the front.
+
+For partial ILU, `iluk.lfil`, `ilut.droptol` and `ilut.lfil` accept separate
+values for `(B, E/F, S)`. Two values `(x, y)` expand to `(x, y, x)`.
+
+- `ILUResult.L` and `.U` omit the diagonal. L has implicit unit diagonal.
+  `D[:nB]` holds the reciprocal pivots of U. `to_complete()` restores both
+  diagonals and returns the two leading `nB × nB` triangular factors.
+- When `nB < n`, `E` and `F` contain the transformed coupling blocks
+  `E_orig @ inv(U_B)` and `inv(L_B) @ F_orig`. `S` is the approximate Schur
+  complement. These three attributes are `None` for full factorizations.
+- A partial `solve(b)` applies the triangular solves to the leading block
+  and passes the remaining components through unchanged.
+
+## ARMS
+
+`arms(A, nlev=None, *, droptol=None, lfil=None, variant="itsol", **options)`
+recursively reduces the matrix using ddPQ. **Pass all options after `nlev`
+by keyword.** Defaults depend on the variant.
 
 ```python
-import numpy as np
-from schurilu import fgmres
-from schurilu.utils import rlap2d
-
-# 2D rotated anisotropic Laplacian on a 64x64 interior grid
-nx, ny = 64, 64
-epsilon = 3.0       # anisotropy ratio (>0)
-theta = np.pi / 6   # rotation angle (radians)
-
-A = rlap2d(nx, ny, epsilon=epsilon, theta=theta)
-
-# Solve Au = b with a simple ILU(0) preconditioner
-from schurilu import ilu0
-pre = ilu0(A)
-b = np.ones(A.shape[0])
-u, info = fgmres(A, b, M=pre, tol=1e-10)
-```
-
-FSAI0 (factorized sparse approximate inverse) preconditioner:
-
-```python
-import numpy as np
-from schurilu import fgmres, fsai0
+from schurilu import arms
 from schurilu.utils import fd3d
 
-# SPD test matrix (e.g., 2D Laplacian)
-A = fd3d(64, 64, 1)
-
-# Build FSAI0 from A's sparsity pattern
-pre = fsai0(A)
-
-# Use with GMRES/FGMRES
-b = np.ones(A.shape[0])
-x, info = fgmres(A, b, M=pre, tol=1e-10)
+A = fd3d(12, 12)
+M = arms(A, 3, tol_dd=0.7)
+N = arms(A, 3, variant="armsc", tol_ind=0.8, last="ilut")
+for pre in (M, N):
+    print(pre.variant, pre.nlev, pre.last_solver)
 ```
 
-### Schur Complement
+| Option | `variant="itsol"` (default) | `variant="armsc"` |
+|---|---|---|
+| Maximum reductions | `nlev=10` | `nlev=4` |
+| Ordering | `tol_dd=0.7`, `pq_scan="c"` | `tol_ind=0.2`, `pq_scan="matlab"` |
+| Reduction | `bsize=30`, `scale=True` | `min_block=0`, `drop_fill=False` |
+| Dropping and fill | Scalar or seven values | Scalar or three values for `(B, E/F, S)`, default `droptol=1e-2`, `lfil=100` |
+| Final block | `last_ordering=True`, `last_pivot=True`, `permtol=0.99` | `last="superlu"`, `droptol_last=1e-3`, `lfil_last=100` |
+
+The ITSOL arms2 variant requires nonzero rows. Its seven thresholds apply
+to L, U, the two transformed couplings F and E, the Schur complement, and
+the final L and U. The first four default to `1.6e-3` and the rest to
+`4e-6`. Each fill limit defaults to `50 * max(nnz(A) // n, 1)` after
+eliminating explicit zeros, or 50 for the empty matrix. Set
+`last_pivot=False` to use ILUT on the final block in place of ILUTP.
+
+The armsC variant starts with incomplete SuperLU on the final block, tries
+complete LU on failure, and then tries ILUT. It warns on fallback.
+`droptol_last=0` starts with complete LU. `last="ilut"` uses ILUT directly.
+Complex SuperLU factorizations on this block run in a separate process with
+a 60-second timeout per attempt. Inspect `M.params` for expanded parameters
+and `M.last_solver` for the solver actually used.
+
+## GeMSLR and graph partitioning
+
+GeMSLR combines multilevel domain decomposition, ILU on interior blocks
+and a low-rank Schur correction. Both partitioners accept any integer
+`k >= 2`. To use the same partitioning method across installations, set
+`partition="spectral"` or supply the same `p` and `lev_ptr`.
 
 ```python
-# Partial factorization with Schur complement
-nB = 50  # Size of B block
-result = ilu0(A, nB=nB)
-
-# Access Schur complement
-S = result.S  # Schur complement matrix
-E = result.E  # Transformed lower-left block (E_orig * U_B^{-1})
-F = result.F  # Transformed upper-right block (L_B^{-1} * F_orig)
-```
-
-### ILU with Fill-in Control
-
-```python
-# Level-based fill
-result = iluk(A, lfil=2)  # Allow fill up to level 2
-
-# Threshold-based dropping
-result = ilut(A, droptol=1e-4, lfil=20)
-```
-
-### GeMSLR Preconditioner
-
-```python
+import numpy as np
 from schurilu import GeMSLR, fgmres
+from schurilu.utils import fd3d
 
-# Create GeMSLR preconditioner with automatic spectral partitioning
-pre = GeMSLR(A, nlev=3, k=4, droptol=1e-3, rank_k=10)
-
-# Solve with FGMRES
-x, info = fgmres(A, b, M=pre, tol=1e-10)
-
-# Disable threshold dropping and allow all block fill
-pre = GeMSLR(A, nlev=2, k=2, droptol=0.0, lfil=A.shape[0], rank_k=50,
-             arnoldi_tol=1e-14, arnoldi_maxiter=100)
+A = fd3d(12, 12)
+b = np.ones(A.shape[0])
+M = GeMSLR(A, nlev=3, k=3, partition="spectral", rank_k=5)
+x, info = fgmres(A, b, M=M, tol=1e-8)
+print(info, M.partition, M.nlev, M.fill_factor())
 ```
 
-Key parameters:
-- `nlev`: Number of levels in the multilevel hierarchy
-- `k`: Number of partitions per level (must be power of 2)
-- `droptol`: ILUT magnitude threshold. At zero, the per-row fill limit `lfil` still applies.
-- `rank_k`: Target rank for low-rank correction
-- `theta`: Spectrum shift (default 0). Omitted Schur modes receive a factor of `1 / (1 - theta)`.
+- `partition="auto"` chooses compiled k-way partitioning whenever the
+  extension is available, even in Python ILU mode. Otherwise it uses
+  spectral partitioning. Explicit `partition="kway"` requires the extension.
+  `M.partition` reports `"kway"`, `"spectral"` or `"custom"` for supplied
+  permutations. Inspect `M.p` and `M.lev_ptr` for the actual hierarchy.
+- Defaults are `nlev=2`, `k=4` and `minsep=16`. For block ILU the default is
+  `ilu_type="ilut"` with `droptol=1e-2` and `lfil=100`. Use `ilu_type="iluk"`
+  for level-based fill (`level_k=1`).
+- `rank_k=5` sets the target correction rank. Set it to zero to disable the
+  correction. Omitted modes receive a factor of `1 / (1 - theta)`, with
+  `theta=0` by default. `M.nnz_ilu`, `M.nnz_lowrank` and `M.nnz` report storage.
+- Thick-restart Arnoldi uses a private random generator with
+  `arnoldi_seed=0`. Set `arnoldi_rand_init=False` for an all-ones start.
+  The defaults per level are `arnoldi_tol=1e-12`, `arnoldi_maxiter=600`
+  matrix-vector products and `arnoldi_maxits=3` cycles. Complex systems use
+  conjugate inner products and the projector formed with `Z.conj().T`.
 
-## API Reference
+For standalone Arnoldi, `V, H, m, iters = arnoldi(matvec, n, neig=5)`
+returns the retained Schur vectors, the small Schur form, the retained
+dimension and the number of matrix-vector products. Use
+`dtype=np.complex128` for complex operators. The default `maxits=None`
+leaves the cycle count unrestricted within the `maxiter=600` budget.
 
-### ILUResult
+### Reordering utilities
 
-All ILU functions return an `ILUResult` object with:
+- `multilevel_partition` and `spectral_kway` provide spectral orderings and
+  labels. `unweighted_laplacian` and `connected_components` inspect the graph.
+- Import `kway_partition`, `multilevel_partition_kway` and
+  `partition_edge_cut` from `schurilu.reordering`. The multilevel helper
+  warns and uses spectral partitioning without the extension unless
+  `return_domains=True`, which requires compiled support.
+- `reorder` selects `rcm`, `amd` (default) or `nested_dissection`.
+  `permute(A, p)` returns `A[p][:, p]`.
 
-**Attributes:**
-- `L`: Lower triangular factor (n x n sparse matrix, unit diagonal not stored)
-- `D`: Diagonal stored as inverse (1/d_ii). For partial factorization, only `D[:nB]` is valid.
-- `U`: Upper triangular factor (n x n sparse matrix, diagonal not stored)
-- `E`, `F`, `S`: Schur complement parts (only present if `nB < n`). Note: `E` stores `E_orig * U_B^{-1}` and `F` stores `L_B^{-1} * F_orig`, not the original blocks.
-- `n`: Matrix dimension
-- `nB`: Size of B block (`nB == n` for full factorization)
+## FSAI(0) and SuperLU
 
-**Methods:**
-- `solve(b)`: Apply preconditioner. For partial factorization, solves only the B-block; the C-block is passed through unchanged.
-- `to_linear_operator()`: Convert to scipy LinearOperator (n x n).
-- `to_complete()`: Returns `(L_complete, U_complete)` with diagonals restored. Returns (nB x nB) matrices containing only the B-block factors.
-
-### GeMSLR
-
-The `GeMSLR` class provides a multilevel Schur low-rank preconditioner:
-
-**Attributes:**
-- `n`: Matrix dimension
-- `nlev`: Number of levels in hierarchy
-- `p`: Permutation array
-- `lev_ptr`: Level pointers
-
-**Methods:**
-- `solve(b)`: Apply preconditioner
-- `to_linear_operator()`: Convert to scipy LinearOperator
-
-**Properties:**
-- `nnz`: Total nonzeros in preconditioner
-- `nnz_ilu`: Nonzeros in ILU factors
-- `nnz_lowrank`: Nonzeros in low-rank corrections
-- `fill_factor()`: Ratio of preconditioner nnz to original matrix nnz
-
-### arnoldi
-
-Low-level Arnoldi iteration for computing dominant eigenvalues:
+`fsai0(A)` builds a factorized sparse approximate inverse on the lower
+triangular pattern. It stores the factor as `M.L` and applies
+`M.L.conj().T @ M.L`. The default `repair=False` raises `LinAlgError`
+when the Hermitian positive definiteness check fails. With
+`repair=True`, the routine can take the Hermitian part and shift the
+diagonal to strict dominance. Each correction emits a warning. The original
+linear system still uses the original matrix.
 
 ```python
-V, H, m, iters = arnoldi(matvec, n, neig=5, tol=1e-12, maxiter=600)
+import numpy as np
+from schurilu import fsai0, pcg
+from schurilu.utils import fd3d
+
+A = fd3d(12, 12)
+b = np.ones(A.shape[0])
+x, info = pcg(A, b, M=fsai0(A), tol=1e-8)
+print(info)
 ```
 
-**Parameters:**
-- `matvec`: Callable for matrix-vector product
-- `n`: Matrix dimension
-- `neig`: Target number of eigenvalues
-- `tol` sets the absolute invariant-subspace residual threshold for early stopping.
-- `maxiter`: Maximum iterations
+`superlu(A, droptol=1e-4, fill_factor=20.0, ordering="nd")` calls SciPy's
+`spilu`. Use `droptol=0` or `None` for complete LU via `splu`. Without the
+extension, SuperLU substitutes RCM for AMD or nested dissection.
+An explicit `perm` overrides `ordering`.
 
-**Returns:**
-- `V`: Ritz vectors (n x m)
-- `H`: Real quasi-triangular Schur form (m x m)
-- `m`: Number of retained Ritz values, including when the iteration limit is reached
-- `iters`: Total iterations performed
+## Solvers and right-hand sides
 
-## Testing
+Use `fgmres` for real systems, `fgmrez` for complex arithmetic and `pcg`
+for Hermitian positive definite systems with a compatible positive definite
+preconditioner. `planczos` estimates eigenvalues using preconditioned Lanczos.
+
+`fgmres`, `fgmrez` and `pcg` return `(x, info)`. Success (`info=0`) requires
+the recomputed residual to satisfy `||b - A x|| <= max(atol, tol * ||b||)`.
+Defaults are `tol=1e-6`, zero absolute tolerance and `maxiter=1000`.
+The callback receives an absolute residual norm or an estimate each iteration.
+PCG returns `info=-k` for breakdown at iteration `k`. A preconditioner that
+returns NaN or Inf raises `ValueError`.
+
+ILU, ILUTP, FSAI(0) and GeMSLR accept `solve(b)` with `b.shape` equal to
+`(n,)` or `(n, 1)` and return a vector. ARMS and SuperLU also accept
+`(n, k)` arrays and preserve the shape.
+
+## Testing and examples
+
+After installing the development dependencies, run
 
 ```bash
-pytest tests/ -v
-SCHURILU_BACKEND=python pytest tests/ -q   # the pure-Python kernels
+python -m pytest tests/ -q
+SCHURILU_BACKEND=python python -m pytest tests/ -q
 ```
 
-`tests/test_backend_equivalence.py` checks that the compiled and pure-Python
-kernels give the same factors and solves.
-
-## Examples
-
-The `examples/` directory contains runnable scripts:
+The backend comparison tests check factors and solves when the extension
+is installed. Tests that need unavailable local matrices skip those cases.
 
 | Example | Description |
 |---------|-------------|
-| `01_ilu_basics.py` | ILU factorizations and sparsity visualization |
-| `02_preconditioned_gmres.py` | FGMRES convergence with ILU preconditioners |
-| `03_gemslr_preconditioner.py` | GeMSLR multilevel preconditioner comparison |
+| [01_ilu_basics.py](examples/01_ilu_basics.py) | ILU factorizations and sparsity visualization |
+| [02_preconditioned_gmres.py](examples/02_preconditioned_gmres.py) | FGMRES convergence with ILU preconditioners |
+| [03_gemslr_preconditioner.py](examples/03_gemslr_preconditioner.py) | GeMSLR multilevel preconditioner comparison |
 
-Run with:
-
-```bash
-pip install matplotlib  # for visualization
-python examples/01_ilu_basics.py
-```
+To generate the sparsity plots, run `python examples/01_ilu_basics.py`.
 
 ## Related Publications
 

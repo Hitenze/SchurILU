@@ -3,7 +3,7 @@
 Example 3: GeMSLR Multilevel Preconditioner
 
 Demonstrates:
-- Building a GeMSLR preconditioner with spectral partitioning
+- Building a GeMSLR preconditioner with automatic partitioning
 - Comparing GeMSLR vs ILU for FGMRES convergence
 - Visualizing the multilevel structure
 """
@@ -11,16 +11,17 @@ Demonstrates:
 import numpy as np
 import matplotlib.pyplot as plt
 
-from schurilu import GeMSLR, ilu0, ilut, fgmres, multilevel_partition
+from schurilu import GeMSLR, ilu0, ilut, fgmres
 from schurilu.utils import fd3d
 
 
 def solve_with_history(A, b, M, label=""):
     """Solve and track residual history."""
     residuals = []
+    bnorm = np.linalg.norm(b)
 
     def callback(r):
-        residuals.append(r)
+        residuals.append(r / bnorm)
 
     x, info = fgmres(A, b, M=M, tol=1e-10, maxiter=300, restart=30, callback=callback)
 
@@ -32,7 +33,7 @@ def solve_with_history(A, b, M, label=""):
 
 
 def main():
-    # Create problem: 3D Laplacian with diagonal shift (mildly indefinite)
+    # Create problem: 3D Laplacian with diagonal shift
     nx, ny, nz = 10, 10, 10
     shift = 0.2 # Makes problem harder
     A = fd3d(nx, ny, nz, shift=shift)
@@ -44,7 +45,7 @@ def main():
 
     print(f"Problem size: {n}")
     print(f"Matrix nnz: {A.nnz}")
-    print(f"Diagonal shift: {shift} (mildly indefinite)")
+    print(f"Diagonal shift: {shift}")
     print("=" * 60)
 
     # Build preconditioners
@@ -86,14 +87,14 @@ def main():
     ax1.semilogy(res_gemslr, 'r-', label='GeMSLR (rank=10)', linewidth=2)
 
     ax1.set_xlabel('Iteration', fontsize=12)
-    ax1.set_ylabel('Relative Residual', fontsize=12)
+    ax1.set_ylabel('Estimated Relative Residual', fontsize=12)
     ax1.set_title('FGMRES Convergence Comparison', fontsize=14)
     ax1.legend(fontsize=10)
     ax1.grid(True, alpha=0.3)
 
     # Visualize permuted matrix structure
     ax2 = axes[1]
-    p, lev_ptr, nlev = multilevel_partition(A, nlev=3, k=4)
+    p, lev_ptr = M_gemslr.p, M_gemslr.lev_ptr
     Ap = A[p, :][:, p]
 
     ax2.spy(Ap, markersize=0.3)
