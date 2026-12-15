@@ -58,6 +58,7 @@ def ilut(
     nB: Optional[int] = None,
     modified: bool = False,
     dtype: Optional[npt.DTypeLike] = None,
+    drop_fill: bool = False,
 ) -> ILUResult:
     """
     Compute the ILUT factorization with optional Schur complement.
@@ -86,6 +87,9 @@ def ilut(
         Default is False.
     dtype : numpy dtype, optional
         Data type for computation. Default is A's dtype.
+    drop_fill : bool, optional
+        If True, skip new fill smaller than the drop threshold during
+        elimination, as pargemslr does. Faster; results differ. Default False.
 
     Returns
     -------
@@ -154,6 +158,7 @@ def ilut(
             indptr, indices, data, n, int(nB),
             float(drolb), float(drolef), float(drols),
             index(lfilb), index(lfilef), index(lfils), bool(modified),
+            bool(drop_fill),
         )
         return _result_from_arrays(arrays, n, nB, dtype)
 
@@ -213,6 +218,7 @@ def ilut(
 
         # Compute row norm for dropping
         row_norm = norm(A_data[row_start:row_end]) if row_end > row_start else 0.0
+        skip = np.zeros(1, dtype=dtype)[0]
 
         # Copy row entries to working arrays
         iL = np.zeros(n, dtype=np.int64)
@@ -259,6 +265,10 @@ def ilut(
                     dd -= uval * dpiv
                 elif ucol < i:
                     # Fill-in in L
+                    if drop_fill and abs(-uval * dpiv) < drolb * row_norm:
+                        if modified:
+                            skip = skip + -uval * dpiv * D[ucol] * upper_row_sums[ucol]
+                        continue
                     iw[ucol] = lenl
                     iL[lenl] = ucol
                     w[ucol] = -uval * dpiv
@@ -266,6 +276,10 @@ def ilut(
                     heapq.heappush(l_heap, ucol)
                 else:
                     # Fill-in in U (ucol > i)
+                    if drop_fill and abs(-uval * dpiv) < (drolb if ucol < nB else drolef) * row_norm:
+                        if modified:
+                            skip = skip + -uval * dpiv
+                        continue
                     iw[ucol] = lenu
                     iU[lenu] = ucol
                     w[ucol] = -uval * dpiv
@@ -279,6 +293,8 @@ def ilut(
         if modified:
             dd += _discarded_sum(lower, l_entries, w, upper_row_sums)
             dd += _discarded_sum(upper, u_entries, w)
+            if drop_fill:
+                dd = dd + skip
         D[i] = _inverse_pivot(dd, A_data[row_start:row_end])
         if modified:
             upper_row_sums[i] = 1 / D[i] + sum(val for _, val, _ in u_entries)
@@ -335,6 +351,7 @@ def ilut(
 
         # Compute row norm for dropping
         row_norm = norm(A_data[row_start:row_end]) if row_end > row_start else 0.0
+        skip = np.zeros(1, dtype=dtype)[0]
 
         iL = np.zeros(n, dtype=np.int64)
         iU = np.zeros(n, dtype=np.int64)
@@ -382,6 +399,10 @@ def ilut(
                     dd -= uval * dpiv
                 elif ucol < nB:
                     # Fill-in in E part
+                    if drop_fill and abs(-uval * dpiv) < drolef * row_norm:
+                        if modified:
+                            skip = skip + -uval * dpiv * D[ucol] * upper_row_sums[ucol]
+                        continue
                     iw[ucol] = lenl
                     iL[lenl] = ucol
                     w[ucol] = -uval * dpiv
@@ -389,6 +410,10 @@ def ilut(
                     heapq.heappush(l_heap, ucol)
                 elif ucol != i:
                     # Fill-in in S part
+                    if drop_fill and abs(-uval * dpiv) < drols * row_norm:
+                        if modified:
+                            skip = skip + -uval * dpiv
+                        continue
                     iw[ucol] = lenu
                     iU[lenu] = ucol
                     w[ucol] = -uval * dpiv
@@ -401,6 +426,8 @@ def ilut(
         if modified:
             dd += _discarded_sum(lower, l_entries, w, upper_row_sums)
             dd += _discarded_sum(upper, s_entries, w)
+            if drop_fill:
+                dd = dd + skip
 
         final_lenl = len(l_entries)
         if final_lenl > 0:

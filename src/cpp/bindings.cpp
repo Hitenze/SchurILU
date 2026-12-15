@@ -80,20 +80,21 @@ template <class T, class I> static void bind_type(nb::module_ &m) {
           nb::arg("modified"));
     m.def("ilut",
           [](In1<I> Ap, In1<I> Aj, In1<T> Aa, idx_t n, idx_t nB, double db, double def,
-             double ds, idx_t lb, idx_t lef, idx_t ls, bool modified) {
+             double ds, idx_t lb, idx_t lef, idx_t ls, bool modified, bool drop_fill) {
               check_csr(n, nB, Ap, Aj, Aa.shape(0));
               std::unique_ptr<Factor<T>> F;
               {
                   nb::gil_scoped_release release;
                   F = std::make_unique<Factor<T>>(ilut<T, I>(n, nB, Ap.data(), Aj.data(),
                                                              Aa.data(), db, def, ds, lb,
-                                                             lef, ls, modified));
+                                                             lef, ls, modified, drop_fill));
               }
               return factor_to_tuple(std::move(*F));
           },
           nb::arg("indptr"), nb::arg("indices"), nb::arg("data"), nb::arg("n"),
           nb::arg("nB"), nb::arg("drolb"), nb::arg("drolef"), nb::arg("drols"),
-          nb::arg("lfilb"), nb::arg("lfilef"), nb::arg("lfils"), nb::arg("modified"));
+          nb::arg("lfilb"), nb::arg("lfilef"), nb::arg("lfils"), nb::arg("modified"),
+          nb::arg("drop_fill") = false);
     m.def("iluc",
           [](In1<I> Ap, In1<I> Aj, In1<T> Aa, idx_t n, double droptol, idx_t lfil,
              bool itsol) {
