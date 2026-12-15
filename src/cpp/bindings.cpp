@@ -156,6 +156,7 @@ NB_MODULE(_core, m) {
     scalar_fma<double> = numpy_contraction<double>("complex128");
     m.doc() = "Compiled kernels for schurilu";
     bind_operators(m);
+    bind_parallel(m);
     bind_krylov(m);
     bind_arms(m);
     bind_factors(m);

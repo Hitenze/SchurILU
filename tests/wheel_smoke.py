@@ -1,5 +1,7 @@
 import sys
+from importlib import import_module
 from importlib.metadata import distribution
+from importlib.util import find_spec
 from pathlib import Path
 
 import numpy as np
@@ -28,6 +30,10 @@ def check_licenses(compiled: bool) -> None:
 
 
 def main():
+    assert "torch" not in sys.modules
+    metadata = distribution("schurilu").metadata
+    assert "parallel" in (metadata.get_all("Provides-Extra") or ())
+    assert metadata["Version"] == schurilu.__version__
     location = Path(schurilu.__file__).resolve()
     assert Path(sys.prefix).resolve() in location.parents, location
     A = csr_matrix([[2., 1.], [1., 3.]])
@@ -36,6 +42,15 @@ def main():
     if "--require-cpp" in sys.argv:
         assert expected == "cpp"
     check_licenses(expected == "cpp")
+    if expected == "python" or find_spec("torch") is None:
+        try:
+            import_module("schurilu.parallel")
+        except ImportError as exc:
+            hint = "native SchurILU wheel" if expected == "python" else "schurilu[parallel]"
+            assert hint in str(exc), exc
+        else:
+            raise AssertionError("parallel import succeeded without its dependencies")
+        assert "torch" not in sys.modules
     M = schurilu.ilu0(A)
     assert M.backend == expected
     assert schurilu.factor_nnz(M) == A.nnz

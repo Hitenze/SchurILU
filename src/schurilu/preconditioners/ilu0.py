@@ -30,8 +30,7 @@ def ilu0(
     nB = check_nB(nB, n)
 
     if _backend._use_compiled(dtype, backend):
-        indptr, indices, data = _backend._csr_args(A)
-        arrays = _backend._core.ilu0(indptr, indices, data, n, int(nB), bool(modified))
+        arrays = _backend._factorize("ilu0", A, nB, bool(modified))
         result = _result_from_arrays(arrays, n, nB, dtype)
     else:
         result = fixed_pattern(A, nB, modified)

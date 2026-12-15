@@ -28,22 +28,22 @@ const idx_t *permutation(nb::handle obj, idx_t n) {
     return p;
 }
 
-template <class T> Csr<T> csr(nb::handle obj, idx_t rows, idx_t cols) {
+template <class T> Csr<T> csr(nb::handle obj, idx_t rows, idx_t cols, Executor exec) {
     auto t = fields(obj, 3);
     auto p = nb::cast<In1<idx_t>>(t[0], false);
     auto j = nb::cast<In1<idx_t>>(t[1], false);
     auto a = nb::cast<In1<T>>(t[2], false);
     check_csr(rows, 0, p, j, a.shape(0), cols);
-    return {rows, p.data(), j.data(), a.data()};
+    return {rows, p.data(), j.data(), a.data(), exec};
 }
 
-template <class T> Triangles<T> triangles(nb::handle obj, idx_t n) {
+template <class T> Triangles<T> triangles(nb::handle obj, idx_t n, Executor exec) {
     auto t = fields(obj, 5);
     auto k = nb::cast<idx_t>(t[1]);
     if (k < 0 || k > n) throw nb::value_error("invalid nB");
     auto d = nb::cast<In1<T>>(t[4], false);
     if (d.shape(0) < size_t(k)) throw nb::value_error("diagonal too short");
-    return {n, k, csr<T>(t[2], n, n), csr<T>(t[3], n, n), d.data()};
+    return {n, k, csr<T>(t[2], n, n, exec), csr<T>(t[3], n, n, exec), d.data()};
 }
 
 template <class T> void bind_apply(nb::module_ &m) {
@@ -78,13 +78,17 @@ template <class T> void bind_apply(nb::module_ &m) {
 
 } // namespace
 
-template <class T> Action<T> parse_action(nb::handle desc, idx_t n) {
+template <class T> Action<T> parse_action(nb::handle desc, idx_t n, Executor exec) {
     auto t = nb::cast<nb::tuple>(desc, false);
     if (t.size() == 0) throw nb::value_error("empty operator descriptor");
     auto tag = nb::cast<std::string>(t[0]);
+    if (tag == "parallel") {
+        fields(t, 3);
+        return parse_action<T>(t[2], n, nb::cast<Executor>(t[1]));
+    }
     if (tag == "identity")
         return [n](const T *x, T *y) { std::copy_n(x, n, y); };
-    if (tag == "csr") return csr<T>(fields(t, 2)[1], n, n);
+    if (tag == "csr") return csr<T>(fields(t, 2)[1], n, n, exec);
     if (tag == "dense") {
         auto a = array<T>(fields(t, 2)[1], n * n);
         return [a, n](const T *x, T *y) {
@@ -96,7 +100,28 @@ template <class T> Action<T> parse_action(nb::handle desc, idx_t n) {
         };
     }
     if (tag == "fsai") {
-        auto L = csr<T>(fields(t, 2)[1], n, n);
+        auto L = csr<T>(fields(t, 2)[1], n, n, exec);
+        if (exec) {
+            auto adjoint = std::make_shared<CsrBuilder<T>>(n);
+            for (idx_t j = 0; j < L.ptr[n]; ++j) ++adjoint->ptr[L.col[j] + 1];
+            std::partial_sum(adjoint->ptr.begin(), adjoint->ptr.end(), adjoint->ptr.begin());
+            adjoint->idx.resize(L.ptr[n]);
+            adjoint->val.resize(L.ptr[n]);
+            auto offset = adjoint->ptr;
+            for (idx_t i = 0; i < n; ++i) {
+                for (idx_t j = L.ptr[i]; j < L.ptr[i + 1]; ++j) {
+                    const idx_t dst = offset[L.col[j]]++;
+                    adjoint->idx[dst] = i;
+                    adjoint->val[dst] = conjv(L.val[j]);
+                }
+            }
+            return [L, adjoint, tmp = std::vector<T>(n)](const T *x, T *y) mutable {
+                L(x, tmp.data());
+                Csr<T> H{L.rows, adjoint->ptr.data(), adjoint->idx.data(),
+                         adjoint->val.data(), L.exec};
+                H(tmp.data(), y);
+            };
+        }
         return [L, n](const T *x, T *y) {
             std::fill_n(y, n, T(0));
             for (idx_t i = 0; i < n; ++i) {
@@ -108,24 +133,24 @@ template <class T> Action<T> parse_action(nb::handle desc, idx_t n) {
             }
         };
     }
-    if (tag == "ilu") return triangles<T>(t, n);
+    if (tag == "ilu") return triangles<T>(t, n, exec);
     if (tag == "schur") {
         fields(t, 5);
-        auto f = triangles<T>(t[1], n);
+        auto f = triangles<T>(t[1], n, exec);
         idx_t k = f.k;
         if (k == n) throw nb::value_error("empty Schur complement");
-        return two_level(f, csr<T>(t[2], n - k, k), csr<T>(t[3], k, n - k),
-                         parse_action<T>(t[4], n - k));
+        return two_level(f, csr<T>(t[2], n - k, k, exec), csr<T>(t[3], k, n - k, exec),
+                         parse_action<T>(t[4], n - k, exec));
     }
     if (tag == "arms" || tag == "armsc") {
         fields(t, 6);
         idx_t k = nb::cast<idx_t>(t[1]);
         if (k <= 0 || k >= n) throw nb::value_error("invalid ARMS block size");
-        auto f = triangles<T>(t[2], k);
+        auto f = triangles<T>(t[2], k, exec);
         if (f.k != k) throw nb::value_error("invalid ARMS factors");
-        auto E = csr<T>(t[3], n - k, k);
-        auto F = csr<T>(t[4], k, n - k);
-        auto next = parse_action<T>(t[5], n - k);
+        auto E = csr<T>(t[3], n - k, k, exec);
+        auto F = csr<T>(t[4], k, n - k, exec);
+        auto next = parse_action<T>(t[5], n - k, exec);
         if (tag == "armsc") return two_level(f, E, F, std::move(next));
         return arms_level(f, E, F, std::move(next));
     }
@@ -134,31 +159,32 @@ template <class T> Action<T> parse_action(nb::handle desc, idx_t n) {
         auto d1 = t[3].is_none() ? nullptr : array<double>(t[3], n);
         auto d2 = t[4].is_none() ? nullptr : array<double>(t[4], n);
         return scaled_order(n, permutation(t[1], n), permutation(t[2], n), d1, d2,
-                            parse_action<T>(t[5], n));
+                            parse_action<T>(t[5], n, exec), exec);
     }
     if (tag == "permute") {
         fields(t, 4);
-        return permuted(n, permutation(t[1], n), permutation(t[2], n), parse_action<T>(t[3], n));
+        return permuted(n, permutation(t[1], n), permutation(t[2], n), parse_action<T>(t[3], n, exec), exec);
     }
     if (tag == "gemslr" || tag == "schur_error") {
         fields(t, 7);
         const idx_t k = nb::cast<idx_t>(t[1]);
         if (k < 0 || (tag == "gemslr" && k > n)) throw nb::value_error("invalid interior size");
         const idx_t nc = tag == "gemslr" ? n - k : n;
-        auto E = csr<T>(t[3], nc, k);
-        auto F = csr<T>(t[4], k, nc);
-        auto B = parse_action<T>(t[2], k);
-        auto next = parse_action<T>(t[5], nc);
+        auto E = csr<T>(t[3], nc, k, exec);
+        auto F = csr<T>(t[4], k, nc, exec);
+        auto B = parse_action<T>(t[2], k, exec);
+        auto next = parse_action<T>(t[5], nc, exec);
         if (tag == "schur_error")
-            return schur_error(std::move(B), E, F, std::move(next), csr<T>(t[6], nc, nc));
+            return schur_error(std::move(B), E, F, std::move(next), csr<T>(t[6], nc, nc, exec));
         auto c = fields(t[6], 4);
         auto r = nb::cast<idx_t>(c[0]);
         if (r < 0 || r > nc) throw nb::value_error("invalid GeMSLR rank");
         Correction<T> correction(nc, r, array<T>(c[1], nc * r), array<T>(c[2], r * r),
-                                 nb::cast<real_t<T>>(c[3]));
+                                 nb::cast<real_t<T>>(c[3]), exec);
         return gemslr_level(std::move(B), E, F, std::move(next), std::move(correction));
     }
     if (tag == "callback") {
+        if (exec) throw nb::type_error("parallel plans require native operators");
         nb::handle fn = fields(t, 2)[1];
         return [fn, n](const T *x, T *y) {
             nb::gil_scoped_acquire acquire;

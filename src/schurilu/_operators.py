@@ -98,7 +98,7 @@ def native(op, n, dtype, inverse=True):
         raise ValueError(f"operator must have shape ({n}, {n})")
     if np.iscomplexobj(op) and np.dtype(dtype).kind != "c":
         raise TypeError("complex operator in a real solve; use fgmrez")
-    if inverse and getattr(op, "backend", None) == "cpp" and hasattr(op, "_native"):
+    if inverse and getattr(op, "backend", None) in ("cpp", "parallel") and hasattr(op, "_native"):
         return op._native(dtype)
     if issparse(op):
         return ("csr", csr(op, dtype))

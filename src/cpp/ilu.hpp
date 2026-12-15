@@ -9,17 +9,52 @@ namespace schurilu {
 
 using PivotQueue = std::priority_queue<idx_t, std::vector<idx_t>, std::greater<idx_t>>;
 
-template <bool Levels, class T, class I>
-Factor<T> fixed_pattern(idx_t n, idx_t nB, const I *ptr, const I *col, const T *val,
-                        idx_t fillB, idx_t fillEF, idx_t fillS, bool modified) {
-    Factor<T> f(n, nB, nB + ptr[n] / 2);
-    auto &U = f.U;
-    std::vector<T> row(n);
-    std::vector<idx_t> level(n, -1), upper_level, lower, upper;
-    PivotQueue pending;
-    if constexpr (Levels) upper_level.reserve(U.idx.capacity());
+template <class T> struct UpperRow {
+    const idx_t *idx;
+    const T *val;
+    const idx_t *level;
+    idx_t size;
+};
 
-    for (idx_t i = 0; i < n; ++i) {
+template <class T> struct SerialRows {
+    Factor<T> &f;
+    std::vector<T> &D;
+    std::vector<idx_t> levels;
+
+    explicit SerialRows(Factor<T> &f) : f(f), D(f.D) {}
+
+    UpperRow<T> upper_row(idx_t i) const {
+        auto first = f.U.ptr[i], count = f.U.ptr[i + 1] - first;
+        if (!count) return {};
+        return {f.U.idx.data() + first, f.U.val.data() + first,
+                levels.empty() ? nullptr : levels.data() + first, count};
+    }
+
+    void reserve(idx_t, idx_t, idx_t) {}
+    void lower(idx_t, idx_t j, T a) { f.L.push(j, a); }
+    void upper(idx_t, idx_t j, T a, idx_t level = -1) {
+        f.U.push(j, a);
+        if (level >= 0) levels.push_back(level);
+    }
+    void schur(idx_t, idx_t j, T a) { f.S.push(j, a); }
+    void pivot(idx_t i, bool replaced) { f.note_pivot(replaced, i); }
+    void finish(idx_t i, idx_t nB) {
+        f.L.ptr[i + 1] = idx_t(f.L.idx.size());
+        f.U.ptr[i + 1] = idx_t(f.U.idx.size());
+        if (i >= nB) f.S.ptr[i - nB + 1] = idx_t(f.S.idx.size());
+    }
+};
+
+template <bool WithLevels, class T> struct FixedWork {
+    std::vector<T> row;
+    std::vector<idx_t> level, lower, upper;
+    PivotQueue pending;
+
+    explicit FixedWork(idx_t n) : row(n), level(n, -1) {}
+
+    template <class I, class Output>
+    void factor(idx_t i, idx_t nB, const I *ptr, const I *col, const T *val,
+                idx_t fillB, idx_t fillEF, idx_t fillS, bool modified, Output &out) {
         const idx_t start = ptr[i], end = ptr[i + 1], split = std::min(i, nB);
         lower.clear();
         upper.clear();
@@ -30,22 +65,23 @@ Factor<T> fixed_pattern(idx_t n, idx_t nB, const I *ptr, const I *col, const T *
             row[j] = val[k];
             level[j] = 0;
             if (j < split) {
-                if constexpr (Levels) pending.push(j);
+                if constexpr (WithLevels) pending.push(j);
                 else lower.push_back(j);
             } else if (j != i) {
                 upper.push_back(j);
             }
         }
 
-        if constexpr (Levels) {
+        if constexpr (WithLevels) {
             const idx_t left = i < nB ? fillB : fillEF;
             const idx_t right = i < nB ? fillEF : fillS;
             while (!pending.empty()) {
                 const idx_t j = pending.top();
                 pending.pop();
                 lower.push_back(j);
-                for (idx_t k = U.ptr[j]; k < U.ptr[j + 1]; ++k) {
-                    const idx_t c = U.idx[k], next = level[j] + upper_level[k] + 1;
+                auto U = out.upper_row(j);
+                for (idx_t k = 0; k < U.size; ++k) {
+                    const idx_t c = U.idx[k], next = level[j] + U.level[k] + 1;
                     if (next > (c < nB ? left : right)) continue;
                     if (level[c] < 0) {
                         level[c] = next;
@@ -60,50 +96,60 @@ Factor<T> fixed_pattern(idx_t n, idx_t nB, const I *ptr, const I *col, const T *
             if (i < nB) std::sort(upper.begin(), upper.end());
         }
 
+        out.reserve(i, lower.size(), upper.size() + (i >= nB));
         T dropped = 0;
         for (auto it = lower.begin(); it != lower.end(); ++it) {
-            const idx_t j = *it, begin = U.ptr[j], stop = U.ptr[j + 1];
-            const T multiplier = scalar_mul(row[j], f.D[j]);
-            f.L.push(j, multiplier);
+            const idx_t j = *it;
+            auto U = out.upper_row(j);
+            const T multiplier = scalar_mul(row[j], out.D[j]);
+            out.lower(i, j, multiplier);
             level[j] = -1;
 
-            if (!modified && stop - begin > 8 * (lower.end() - it + idx_t(upper.size()))) {
+            if (!modified && U.size > 8 * (lower.end() - it + idx_t(upper.size()))) {
                 auto update = [&](idx_t c) {
-                    auto p = std::lower_bound(U.idx.begin() + begin, U.idx.begin() + stop, c);
-                    if (p != U.idx.begin() + stop && *p == c)
-                        row[c] += scalar_mul(-U.val[p - U.idx.begin()], multiplier);
+                    auto p = std::lower_bound(U.idx, U.idx + U.size, c);
+                    if (p != U.idx + U.size && *p == c)
+                        row[c] += scalar_mul(-U.val[p - U.idx], multiplier);
                 };
                 for (auto p = it + 1; p != lower.end(); ++p) update(*p);
                 update(i);
                 for (idx_t c : upper) update(c);
             } else {
-                for (idx_t k = begin; k < stop; ++k) {
+                for (idx_t k = 0; k < U.size; ++k) {
                     const idx_t c = U.idx[k];
                     if (level[c] >= 0) row[c] += scalar_mul(-U.val[k], multiplier);
                     else if (modified) dropped -= scalar_mul(U.val[k], multiplier);
                 }
             }
         }
-        f.L.ptr[i + 1] = idx_t(f.L.idx.size());
         if (modified) row[i] += dropped;
         if (i < nB) {
             bool replaced;
-            f.D[i] = inverse_pivot(row[i], val + start, end - start, 0., replaced,
-                                   modified && !Levels);
-            f.note_pivot(replaced, i);
+            out.D[i] = inverse_pivot(row[i], val + start, end - start, 0., replaced,
+                                   modified && !WithLevels);
+            out.pivot(i, replaced);
             for (idx_t c : upper) {
-                U.push(c, row[c]);
-                if constexpr (Levels) upper_level.push_back(level[c]);
+                out.upper(i, c, row[c], WithLevels ? level[c] : -1);
             }
         } else {
-            f.S.push(i - nB, row[i]);
-            for (idx_t c : upper) f.S.push(c - nB, row[c]);
-            f.S.ptr[i - nB + 1] = idx_t(f.S.idx.size());
+            out.schur(i, i - nB, row[i]);
+            for (idx_t c : upper) out.schur(i, c - nB, row[c]);
         }
-        U.ptr[i + 1] = idx_t(U.idx.size());
+        out.finish(i, nB);
         level[i] = -1;
         for (idx_t c : upper) level[c] = -1;
     }
+};
+
+template <bool WithLevels, class T, class I>
+Factor<T> fixed_pattern(idx_t n, idx_t nB, const I *ptr, const I *col, const T *val,
+                        idx_t fillB, idx_t fillEF, idx_t fillS, bool modified) {
+    Factor<T> f(n, nB, nB + ptr[n] / 2);
+    SerialRows<T> out(f);
+    if constexpr (WithLevels) out.levels.reserve(f.U.idx.capacity());
+    FixedWork<WithLevels, T> work(n);
+    for (idx_t i = 0; i < n; ++i)
+        work.factor(i, nB, ptr, col, val, fillB, fillEF, fillS, modified, out);
     return f;
 }
 
@@ -149,23 +195,22 @@ void keep_entries(const idx_t *cols, idx_t ncols, const std::vector<T> &w,
               [](const KeepEntry<T> &a, const KeepEntry<T> &b) { return a.col < b.col; });
 }
 
-template <class T, class I>
-Factor<T> ilut(idx_t n, idx_t nB, const I *ptr, const I *col, const T *val,
-               double tolB, double tolEF, double tolS, idx_t fillB,
-               idx_t fillEF, idx_t fillS, bool modified, bool drop_fill = true,
-               bool drop_row = true, bool l2 = false, bool coefficient = false) {
+template <class T> struct ThresholdWork {
     using R = real_t<T>;
-    const idx_t nnz = ptr[n];
-    const idx_t estimate = nB * fillB + (n - nB) * fillEF;
-    Factor<T> f(n, nB, std::clamp(estimate, nnz, 4 * nnz + n));
-    auto &U = f.U;
-    std::vector<T> row(n), upper_sum(modified ? nB : 0);
-    std::vector<R> lower_magnitude(drop_row && coefficient ? nB : 0);
-    std::vector<idx_t> mark(n, -1), lower, upper, interior, coupling;
+    std::vector<T> row;
+    std::vector<R> lower_magnitude;
+    std::vector<idx_t> mark, lower, upper, interior, coupling;
     std::vector<KeepEntry<T>> kept_l, kept_u, kept_f;
     PivotQueue pending;
 
-    for (idx_t i = 0; i < n; ++i) {
+    ThresholdWork(idx_t n, idx_t nB, bool track_magnitude)
+        : row(n), lower_magnitude(track_magnitude ? nB : 0), mark(n, -1) {}
+
+    template <class I, class Output>
+    void factor(idx_t i, idx_t n, idx_t nB, const I *ptr, const I *col, const T *val,
+                double tolB, double tolEF, double tolS, idx_t fillB, idx_t fillEF,
+                idx_t fillS, bool modified, bool drop_fill, bool drop_row, bool l2,
+                std::vector<T> &upper_sum, Output &out) {
         const idx_t start = ptr[i], end = ptr[i + 1], split = std::min(i, nB);
         auto norm = [&](const T *v) {
             return l2 ? row_norm2(v, end - start) : row_mean_abs(v, end - start);
@@ -205,9 +250,10 @@ Factor<T> ilut(idx_t n, idx_t nB, const I *ptr, const I *col, const T *val,
             const idx_t j = pending.top();
             pending.pop();
             if (!lower_magnitude.empty()) lower_magnitude[j] = absval(row[j] * weight);
-            const T multiplier = scalar_mul(row[j], f.D[j]);
+            const T multiplier = scalar_mul(row[j], out.D[j]);
             row[j] = multiplier;
-            for (idx_t k = U.ptr[j]; k < U.ptr[j + 1]; ++k) {
+            auto U = out.upper_row(j);
+            for (idx_t k = 0; k < U.size; ++k) {
                 const idx_t c = U.idx[k];
                 const T update = scalar_mul(U.val[k], multiplier);
                 if (mark[c] == i) {
@@ -251,53 +297,77 @@ Factor<T> ilut(idx_t n, idx_t nB, const I *ptr, const I *col, const T *val,
             row[i] += dl;
             row[i] += du;
         }
-        for (const auto &e : kept_l) f.L.push(e.col, row[e.col]);
-        f.L.ptr[i + 1] = idx_t(f.L.idx.size());
+        out.reserve(i, kept_l.size(), kept_u.size() + (i >= nB));
+        for (const auto &e : kept_l) out.lower(i, e.col, row[e.col]);
         if (i < nB) {
             bool replaced;
-            f.D[i] = inverse_pivot(row[i], val + start, end - start, tolB, replaced);
-            f.note_pivot(replaced, i);
-            for (const auto &e : kept_u) U.push(e.col, row[e.col]);
+            out.D[i] = inverse_pivot(row[i], val + start, end - start, tolB, replaced);
+            out.pivot(i, replaced);
+            for (const auto &e : kept_u) out.upper(i, e.col, row[e.col]);
             if (modified) {
                 T sum = 0;
                 for (const auto &e : kept_u) sum += row[e.col];
-                upper_sum[i] = reciprocal(f.D[i]) + sum;
+                upper_sum[i] = reciprocal(out.D[i]) + sum;
             }
         } else {
-            f.S.push(i - nB, row[i]);
-            for (const auto &e : kept_u) f.S.push(e.col - nB, row[e.col]);
-            f.S.ptr[i - nB + 1] = idx_t(f.S.idx.size());
+            out.schur(i, i - nB, row[i]);
+            for (const auto &e : kept_u) out.schur(i, e.col - nB, row[e.col]);
         }
-        U.ptr[i + 1] = idx_t(U.idx.size());
+        out.finish(i, nB);
     }
+};
+
+template <class T, class I>
+Factor<T> ilut(idx_t n, idx_t nB, const I *ptr, const I *col, const T *val,
+               double tolB, double tolEF, double tolS, idx_t fillB,
+               idx_t fillEF, idx_t fillS, bool modified, bool drop_fill = true,
+               bool drop_row = true, bool l2 = false, bool coefficient = false) {
+    const idx_t nnz = ptr[n];
+    const idx_t estimate = nB * fillB + (n - nB) * fillEF;
+    Factor<T> f(n, nB, std::clamp(estimate, nnz, 4 * nnz + n));
+    SerialRows<T> out(f);
+    ThresholdWork<T> work(n, nB, drop_row && coefficient);
+    std::vector<T> upper_sum(modified ? nB : 0);
+    for (idx_t i = 0; i < n; ++i)
+        work.factor(i, n, nB, ptr, col, val, tolB, tolEF, tolS, fillB, fillEF, fillS,
+                    modified, drop_fill, drop_row, l2, upper_sum, out);
     return f;
 }
 
 template <class T, class I>
-void lower_solve(idx_t m, bool restrict_cols, const I *Lp, const I *Lj, const T *La, T *x) {
-    for (idx_t i = 0; i < m; ++i) {
-        T yi = x[i];
-        for (idx_t k = Lp[i]; k < idx_t(Lp[i + 1]); ++k) {
-            const idx_t j = Lj[k];
-            if (restrict_cols && j >= m) continue;
-            yi = yi - scalar_mul(La[k], x[j]);
-        }
-        x[i] = yi;
+inline void lower_row(idx_t i, idx_t m, bool restrict_cols, const I *Lp, const I *Lj, const T *La, T *x) {
+    T yi = x[i];
+    for (idx_t k = Lp[i]; k < idx_t(Lp[i + 1]); ++k) {
+        const idx_t j = Lj[k];
+        if (restrict_cols && j >= m) continue;
+        yi = yi - scalar_mul(La[k], x[j]);
     }
+    x[i] = yi;
+}
+
+template <class T, class I>
+void lower_solve(idx_t m, bool restrict_cols, const I *Lp, const I *Lj, const T *La, T *x) {
+    for (idx_t i = 0; i < m; ++i)
+        lower_row(i, m, restrict_cols, Lp, Lj, La, x);
+}
+
+template <class T, class I>
+inline void upper_row(idx_t i, idx_t m, bool restrict_cols, const I *Up, const I *Uj, const T *Ua,
+                 const T *D, T *x) {
+    T xi = x[i];
+    for (idx_t k = Up[i]; k < idx_t(Up[i + 1]); ++k) {
+        const idx_t j = Uj[k];
+        if (restrict_cols && j >= m) continue;
+        xi = xi - scalar_mul(Ua[k], x[j]);
+    }
+    x[i] = scalar_mul(xi, D[i]);
 }
 
 template <class T, class I>
 void upper_solve(idx_t m, bool restrict_cols, const I *Up, const I *Uj, const T *Ua,
                  const T *D, T *x) {
-    for (idx_t i = m - 1; i >= 0; --i) {
-        T xi = x[i];
-        for (idx_t k = Up[i]; k < idx_t(Up[i + 1]); ++k) {
-            const idx_t j = Uj[k];
-            if (restrict_cols && j >= m) continue;
-            xi = xi - scalar_mul(Ua[k], x[j]);
-        }
-        x[i] = scalar_mul(xi, D[i]);
-    }
+    for (idx_t i = m - 1; i >= 0; --i)
+        upper_row(i, m, restrict_cols, Up, Uj, Ua, D, x);
 }
 
 template <class T, class I>

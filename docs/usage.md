@@ -44,6 +44,74 @@ solver to keep matrix-vector products and supported preconditioner
 applications in C++. A Python callable or SciPy `LinearOperator` invokes
 Python on each application.
 
+## Parallel CPU preconditioners
+
+On Python 3.10 or newer, install the native build with
+`python -m pip install ".[parallel]"` from the checkout. This adds PyTorch
+2.10 or newer. The base install needs only NumPy and SciPy at runtime.
+Importing `schurilu` leaves PyTorch unloaded. Import `schurilu.parallel`
+to use its CPU thread pool. SchurILU ships no OpenMP runtime and leaves
+the process thread count unchanged.
+
+For CPU-only PyTorch on Linux or Windows, you can install
+`python -m pip install --index-url https://download.pytorch.org/whl/cpu "torch>=2.10"`
+before installing the extra. On macOS no separate OpenMP install is needed.
+
+```python
+import numpy as np
+import torch
+import schurilu as si
+from schurilu import parallel
+from schurilu.utils import fd3d
+
+torch.set_num_threads(4)
+A = fd3d(24, 24, 24)
+M = parallel.ilut(A, droptol=1e-2, lfil=10, ordering="nd")
+B = torch.ones((A.shape[0], 8), dtype=torch.float64)
+X = M.solve(B)
+x, info = si.fgmres(A, np.ones(A.shape[0]), M=M, tol=1e-8)
+```
+
+`parallel.ilu0`, `parallel.iluk` and `parallel.ilut` take the usual factor
+options and one of three orderings.
+
+| `ordering` | Factorization order |
+| --- | --- |
+| `"wavefront"` | Keep the original numbering. This is the default. |
+| `"multicolor"` | Group a greedy coloring of the undirected nonzero pattern. |
+| `"nd"` | Use nested dissection with `leaf_size=64` by default. |
+
+For a partial factorization, only the first `nB` unknowns are reordered.
+`M.p` maps factor indices to the original matrix. `M.factor` holds the
+ordinary factors of `A[M.p][:, M.p]`. The solve takes and returns vectors
+in the original order. Changing the order can change fill and convergence.
+The default keeps the arithmetic order within each row. Level schedules
+account for fill dependencies. Independent subtrees can run together.
+ILU(0) and triangular solves can group contiguous rows into a single task.
+Narrow sweeps use a serial loop. Multiple right-hand sides are distributed
+by column. To compare thread counts, keep the ordering and drop settings
+fixed and measure setup separately from repeated solves. Run
+`python benchmarks/parallel.py --size 24 --threads 1 4` for a 3D Poisson
+example with single and batched solves and a true FGMRES residual check.
+
+`parallel.fsai0` builds local factors independently and applies both sparse
+products by row. `parallel.arms` and `parallel.GeMSLR` keep the hierarchy
+ordered and parallelize work inside levels. DD-PQ selection, column pivots
+and successive Arnoldi iterations retain their dependencies.
+
+Use `parallel.prepare(factor)` to reuse existing native factors, including
+ILUC and ILUTP. Preparation takes a snapshot. Rebuild the plan after changing
+the factors. A partial plan accepts a native Schur solver through
+`M.with_schur_solver(parallel.ilut(M.factor.S))`. Use
+`M.to_linear_operator()` for SciPy.
+
+Coefficient matrices can be SciPy sparse matrices, NumPy arrays, or dense
+or CSR CPU tensors. Dense right-hand sides have shape `(n,)` or `(n, k)`.
+The output preserves the shape and array family. The working dtype follows
+NumPy promotion for float32, float64, complex64 and complex128. ARMS solves
+use at least double precision. Tensor inputs must be on the CPU with
+`requires_grad=False`. The plans have no autograd rule.
+
 ## ILU factorizations
 
 Use a square matrix with finite entries. The ILU routines accept SciPy sparse

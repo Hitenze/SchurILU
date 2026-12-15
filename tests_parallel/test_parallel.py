@@ -1,0 +1,124 @@
+import warnings
+
+import numpy as np
+import pytest
+import torch
+from scipy import sparse
+
+import schurilu as si
+from schurilu import parallel
+
+
+def poisson(m, dtype=np.float64):
+    line = sparse.diags([-1., 2., -1.], [-1, 0, 1], shape=(m, m))
+    return sparse.kronsum(line, line, format="csr").astype(dtype)
+
+
+def assert_csr(actual, expected):
+    assert actual.dtype == expected.dtype
+    assert actual.shape == expected.shape
+    for name in ("indptr", "indices", "data"):
+        np.testing.assert_array_equal(getattr(actual, name), getattr(expected, name))
+
+
+def assert_factor(f, ref):
+    np.testing.assert_array_equal(f.D, ref.D)
+    assert f.n_pivot_replaced == ref.n_pivot_replaced
+    assert f.first_pivot_replaced == ref.first_pivot_replaced
+    for name in ("L", "U", "S", "E", "F"):
+        if getattr(ref, name) is None:
+            assert getattr(f, name) is None
+        else:
+            assert_csr(getattr(f, name), getattr(ref, name))
+
+
+@pytest.mark.parametrize("name", ["ilu0", "iluk", "ilut"])
+@pytest.mark.parametrize("ordering", ["wavefront", "multicolor", "nd"])
+@pytest.mark.parametrize("dtype", [np.float32, np.float64, np.complex64, np.complex128])
+@pytest.mark.parametrize("partial", [False, True])
+def test_factor_and_solve(name, ordering, dtype, partial):
+    A = poisson(25, dtype)
+    if np.issubdtype(dtype, np.complexfloating):
+        A.data[::3] += .17j
+    k = 496 if partial else A.shape[0]
+    kw = {"nB": k, "modified": partial}
+    if name != "ilu0":
+        kw["lfil"] = [1, 2, 1] if name == "iluk" else [6, 3, 5]
+    if name == "ilut":
+        kw.update(droptol=[.01, .02, .03], drop_lower="coefficient", row_scale="l2")
+    with warnings.catch_warnings(record=True) as actual:
+        warnings.simplefilter("always")
+        M = getattr(parallel, name)(A, **kw, ordering=ordering)
+    p = M.p
+    np.testing.assert_array_equal(np.sort(p), np.arange(len(p)))
+    np.testing.assert_array_equal(p[k:], np.arange(k, len(p)))
+    if ordering == "wavefront":
+        np.testing.assert_array_equal(p, np.arange(len(p)))
+    else:
+        assert np.any(p != np.arange(len(p)))
+    with warnings.catch_warnings(record=True) as expected:
+        warnings.simplefilter("always")
+        ref = getattr(si, name)(A[p][:, p], **kw, backend="cpp")
+    assert [(w.category, str(w.message)) for w in actual] == [
+        (w.category, str(w.message)) for w in expected
+    ]
+    assert_factor(M.factor, ref)
+    B = np.random.default_rng(5).normal(size=(len(p), 5)).astype(dtype)
+    X = np.column_stack([ref.solve(b) for b in B[p].T])
+    np.testing.assert_array_equal(M.solve(B)[p], X)
+    np.testing.assert_array_equal(M(B[:, 0])[p], X[:, 0])
+
+
+@pytest.mark.parametrize("method", ["iluk", "ilut"])
+def test_fill_creates_a_new_predecessor(method):
+    block = sparse.csr_matrix([[4., 2., 0.], [1., 3., 1.], [2., 0., 4.]])
+    A = sparse.block_diag([block] * 512, format="csr")
+    kw = {"lfil": 2} if method == "iluk" else {"droptol": 0}
+    M = getattr(parallel, method)(A, **kw)
+    ref = getattr(si, method)(A, backend="cpp", **kw)
+    assert ref.L[2, 1] != 0
+    assert M.setup_widths[0].tolist() == [512] * 3
+    assert_factor(M.factor, ref)
+    b = np.linspace(0, 2, A.shape[0])
+    np.testing.assert_allclose(A @ M(b), b, atol=1e-15, rtol=1e-15)
+
+
+def test_torch_cpu():
+    A = poisson(16)
+    b = torch.arange(A.shape[0] * 6, dtype=torch.float64).reshape(-1, 6)[:, ::2]
+    M = parallel.ilu0(torch.from_numpy(A.toarray()), ordering="multicolor")
+    assert M.solve(b).dtype == b.dtype
+    np.testing.assert_array_equal(M.solve(b).numpy(), M.solve(b.numpy()))
+    torch.testing.assert_close(M.solve(b[:, 0]), M(b)[:, 0], rtol=0, atol=0)
+    assert M.solve(b[:, :1]).shape == (len(b), 1)
+    assert M.solve(b[:, :0]).shape == (len(b), 0)
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64, np.complex64, np.complex128])
+def test_fsai(dtype):
+    A = poisson(33, dtype)
+    if np.issubdtype(dtype, np.complexfloating):
+        A.data[A.indices > np.repeat(np.arange(A.shape[0]), np.diff(A.indptr))] += .01j
+        A = ((A + A.conj().T) / 2).tocsr()
+    M = parallel.fsai0(A)
+    ref = si.fsai0(A, backend="cpp")
+    assert_csr(M.factor.L, ref.L)
+    b = np.linspace(0, 2, A.shape[0]).astype(dtype)
+    np.testing.assert_array_equal(M(b), ref.solve(b))
+
+
+@pytest.mark.parametrize("name,kw", [
+    ("GeMSLR", {"nlev": 3, "rank_k": 3, "theta": .5, "ilu_type": "iluk", "partition": "auto"}),
+    ("arms", {"variant": "itsol", "nlev": 3, "bsize": 10}),
+    ("arms", {"variant": "armsc", "nlev": 3, "last": "ilut", "tol_ind": .8}),
+])
+def test_multilevel(name, kw):
+    A = poisson(25)
+    ref = getattr(si, name)(A, backend="cpp", **kw)
+    M = getattr(parallel, name)(A, **kw)
+    assert M.factor.nlev > 1
+    b = np.linspace(0, 2, A.shape[0])
+    np.testing.assert_allclose(M.solve(b), ref.solve(b), rtol=2e-13, atol=2e-13)
+    x, info = si.fgmres(A, b, M=M, tol=1e-9, maxiter=100)
+    assert info == 0
+    assert np.linalg.norm(A @ x - b) <= 1e-9 * np.linalg.norm(b)

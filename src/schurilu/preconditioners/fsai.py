@@ -117,7 +117,8 @@ def _factor(A, backend=None):
     n = A.shape[0]
     if backend == "cpp":
         try:
-            p, j, a = _backend._core.fsai0(*csr(A, A.dtype), n)
+            kernels = _backend._runtime() or _backend._core
+            p, j, a = kernels.fsai0(*csr(A, A.dtype), n)
         except ValueError as exc:
             raise LinAlgError(str(exc)) from exc
         return FSAI0Result(csr_matrix((a, j, p), shape=A.shape), backend=backend)

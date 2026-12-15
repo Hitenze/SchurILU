@@ -18,6 +18,7 @@ struct Options {
     idx_t levels, block_size;
     double tol, permtol;
     bool scale, order_last, pivot, scan_c;
+    Executor exec{};
 };
 
 template <class T> using Scaled = std::conditional_t<is_complex<T>::value, std::complex<double>, double>;
@@ -51,7 +52,7 @@ auto prepare(Csr<T> A, const Options &opt, bool last) {
     if (opt.scale) {
         order.d1.resize(n);
         order.d2.resize(n);
-        for (idx_t i = 0; i < n; ++i) {
+        opt.exec.rows(n, 128, [&](idx_t i) {
             double sum = 0;
             for (idx_t j = A.ptr[i]; j < A.ptr[i + 1]; ++j) sum += absval(A.val[j]);
             double scale = 1;
@@ -62,18 +63,16 @@ auto prepare(Csr<T> A, const Options &opt, bool last) {
                     sum += absval(A.val[j] * real_t<T>(scale));
             }
             order.d1[i] = sum ? std::min(scale / sum, std::numeric_limits<double>::max()) : 1;
-            for (idx_t j = A.ptr[i]; j < A.ptr[i + 1]; ++j) {
-                values[j] *= order.d1[i];
-                order.d2[A.col[j]] += absval(values[j]);
-            }
-        }
+            for (idx_t j = A.ptr[i]; j < A.ptr[i + 1]; ++j) values[j] *= order.d1[i];
+        });
+        for (idx_t j = 0; j < A.ptr[n]; ++j) order.d2[A.col[j]] += absval(values[j]);
         for (auto &d : order.d2) d = d ? std::min(1 / d, std::numeric_limits<double>::max()) : 1;
-        for (idx_t j = 0; j < A.ptr[n]; ++j) values[j] *= order.d2[A.col[j]];
+        opt.exec.rows(A.ptr[n], 2048, [&](idx_t j) { values[j] *= order.d2[A.col[j]]; });
     }
     idx_t k = 0;
     if (!last || opt.order_last) {
         std::vector<double> mag(values.size());
-        for (idx_t i = 0; i < n; ++i) {
+        opt.exec.rows(n, 128, [&](idx_t i) {
             if (A.ptr[i] == A.ptr[i + 1])
                 throw std::invalid_argument("ddpq_ordering: matrix has an empty row");
             bool nonzero = false;
@@ -92,7 +91,7 @@ auto prepare(Csr<T> A, const Options &opt, bool last) {
                 }
             }
             if (!nonzero) throw std::invalid_argument("ddpq_ordering: matrix has a zero row");
-        }
+        });
         std::tie(order.p, order.q, k) = ddpq(n, A.ptr, A.col, mag.data(),
                                                last ? 0. : opt.tol, opt.scan_c);
     }
@@ -100,50 +99,116 @@ auto prepare(Csr<T> A, const Options &opt, bool last) {
 }
 
 template <class T>
-CsrBuilder<Scaled<T>> ordered(Csr<T> A, const std::vector<Scaled<T>> &values, const Ordering &o) {
+CsrBuilder<Scaled<T>> ordered(Csr<T> A, const std::vector<Scaled<T>> &values,
+                              const Ordering &o, Executor exec) {
     using W = Scaled<T>;
     CsrBuilder<W> P(A.rows, A.ptr[A.rows]);
     std::vector<idx_t> rows(A.rows);
     for (idx_t i = 0; i < A.rows; ++i) rows[o.p.empty() ? i : o.p[i]] = i;
-    std::vector<std::pair<idx_t, W>> row;
-    for (idx_t i = 0; i < A.rows; ++i) {
-        row.clear();
-        for (idx_t j = A.ptr[rows[i]]; j < A.ptr[rows[i] + 1]; ++j) {
-            idx_t c = A.col[j];
-            row.emplace_back(o.q.empty() ? c : o.q[c], values[j]);
+    for (idx_t i = 0; i < A.rows; ++i)
+        P.ptr[i + 1] = P.ptr[i] + A.ptr[rows[i] + 1] - A.ptr[rows[i]];
+    P.idx.resize(P.ptr.back());
+    P.val.resize(P.ptr.back());
+    exec.ranges(A.rows, 128, [&](idx_t first, idx_t last) {
+        std::vector<std::pair<idx_t, W>> row;
+        for (idx_t i = first; i < last; ++i) {
+            row.clear();
+            for (idx_t j = A.ptr[rows[i]]; j < A.ptr[rows[i] + 1]; ++j) {
+                idx_t c = A.col[j];
+                row.emplace_back(o.q.empty() ? c : o.q[c], values[j]);
+            }
+            std::sort(row.begin(), row.end(), [](const auto &a, const auto &b) {
+                return a.first < b.first;
+            });
+            idx_t j = P.ptr[i];
+            for (const auto &e : row) {
+                P.idx[j] = e.first;
+                P.val[j++] = e.second;
+            }
         }
-        std::sort(row.begin(), row.end(), [](const auto &a, const auto &b) {
-            return a.first < b.first;
-        });
-        for (const auto &e : row) P.push(e.first, e.second);
-        P.ptr[i + 1] = idx_t(P.idx.size());
-    }
+    });
     return P;
 }
+
+template <class T> struct BlockRows {
+    CsrBuilder<T> &matrix;
+    std::vector<std::vector<RowEntry<T>>> rows;
+
+    BlockRows(CsrBuilder<T> &matrix, bool parallel)
+        : matrix(matrix), rows(parallel ? matrix.ptr.size() - 1 : 0) {}
+
+    void store(idx_t i, std::vector<RowEntry<T>> &row, idx_t cap) {
+        keep_largest(row, cap);
+        if (rows.empty()) {
+            for (const auto &e : row) matrix.push(e.col, e.value);
+            matrix.ptr[i + 1] = idx_t(matrix.idx.size());
+        } else {
+            rows[i] = row;
+        }
+        row.clear();
+    }
+
+    template <class F> void visit(idx_t i, const F &apply) const {
+        if (rows.empty()) {
+            for (idx_t j = matrix.ptr[i]; j < matrix.ptr[i + 1]; ++j)
+                apply(matrix.idx[j], matrix.val[j]);
+        } else {
+            for (const auto &e : rows[i]) apply(e.col, e.value);
+        }
+    }
+
+    void pack(Executor exec) {
+        if (rows.empty()) return;
+        for (size_t i = 0; i < rows.size(); ++i)
+            matrix.ptr[i + 1] = matrix.ptr[i] + rows[i].size();
+        matrix.idx.resize(matrix.ptr.back());
+        matrix.val.resize(matrix.ptr.back());
+        exec.rows(rows.size(), 256, [&](idx_t i) {
+            idx_t j = matrix.ptr[i];
+            for (const auto &e : rows[i]) {
+                matrix.idx[j] = e.col;
+                matrix.val[j++] = e.value;
+            }
+        });
+    }
+};
 
 template <class T>
 CsrBuilder<T> reduce(const CsrBuilder<Scaled<T>> &A, Level<T> &level, const Options &opt) {
     using R = real_t<T>;
     using Entry = RowEntry<T>;
     auto &f = level.factors;
-    auto &L = f.L;
-    auto &U = f.U;
     const auto &drop = opt.drop;
     const auto &fill = opt.fill;
     const idx_t k = f.D.size(), n = idx_t(A.ptr.size()) - 1;
-    CsrBuilder<T> W(k), S(n - k);
-    std::vector<T> w(n);
-    std::vector<idx_t> stamp(n, -1), upper, border;
-    std::priority_queue<idx_t, std::vector<idx_t>, std::greater<idx_t>> lower;
-    std::vector<Entry> row;
-    auto store = [&](CsrBuilder<T> &out, idx_t i, idx_t cap) {
-        keep_largest(row, cap);
-        for (const auto &e : row) out.push(e.col, e.value);
-        out.ptr[i + 1] = idx_t(out.idx.size());
-        row.clear();
+    CsrBuilder<T> coupling(k), schur(n - k);
+    const bool parallel = n >= 256 && opt.exec.threads() > 1;
+    BlockRows<T> L(f.L, parallel), U(f.U, parallel), W(coupling, parallel), S(schur, parallel);
+    for (idx_t i = 0; i < n; ++i) {
+        for (idx_t j = A.ptr[i]; j < A.ptr[i + 1]; ++j) {
+            const idx_t c = A.idx[j];
+            if (i < k && c >= k) level.F.push(c - k, A.val[j]);
+            if (i >= k && c < k) level.E.push(c, A.val[j]);
+        }
+        if (i < k) level.F.ptr[i + 1] = idx_t(level.F.idx.size());
+        else level.E.ptr[i - k + 1] = idx_t(level.E.idx.size());
+    }
+
+    struct Work {
+        std::vector<T> values;
+        std::vector<idx_t> mark, above, interface_cols;
+        std::priority_queue<idx_t, std::vector<idx_t>, std::greater<idx_t>> pending;
+        std::vector<Entry> entries;
+        explicit Work(idx_t n) : values(n), mark(n, -1) {}
     };
 
-    for (idx_t i = 0; i < n; ++i) {
+    auto eliminate = [&](idx_t i, Work &work) {
+        auto &w = work.values;
+        auto &stamp = work.mark;
+        auto &upper = work.above;
+        auto &border = work.interface_cols;
+        auto &lower = work.pending;
+        auto &row = work.entries;
         const bool interior = i < k;
         upper.clear();
         border.clear();
@@ -155,12 +220,12 @@ CsrBuilder<T> reduce(const CsrBuilder<Scaled<T>> &A, Level<T> &level, const Opti
             else if (c < i) lower.push(c);
             else if (c > i) upper.push_back(c);
         };
-        auto subtract = [&](const CsrBuilder<T> &matrix, idx_t r, T a, idx_t offset) {
-            for (idx_t j = matrix.ptr[r]; j < matrix.ptr[r + 1]; ++j) {
-                idx_t c = offset + matrix.idx[j];
+        auto subtract = [&](const BlockRows<T> &matrix, idx_t r, T a, idx_t offset) {
+            matrix.visit(r, [&](idx_t column, T value) {
+                idx_t c = offset + column;
                 touch(c);
-                w[c] -= mul(a, matrix.val[j]);
-            }
+                w[c] -= mul(a, value);
+            });
         };
         if (interior) touch(i);
         bool has_b = false;
@@ -168,8 +233,6 @@ CsrBuilder<T> reduce(const CsrBuilder<Scaled<T>> &A, Level<T> &level, const Opti
             idx_t c = A.idx[j];
             touch(c);
             w[c] = T(A.val[j]);
-            if (interior && c >= k) level.F.push(c - k, A.val[j]);
-            if (!interior && c < k) level.E.push(c, A.val[j]);
             if (c < k && w[c] != T(0)) has_b = true;
         }
         if (interior && !has_b)
@@ -186,15 +249,14 @@ CsrBuilder<T> reduce(const CsrBuilder<Scaled<T>> &A, Level<T> &level, const Opti
             row.push_back({j, a, mag});
         }
         if (interior) {
-            level.F.ptr[i + 1] = idx_t(level.F.idx.size());
-            store(L, i, fill[0]);
+            L.store(i, row, fill[0]);
             T pivot = w[i];
             R size = absval(pivot);
             for (idx_t c : upper) {
                 R mag = absval(w[c]);
                 if (mag > R(drop[1]) * size) row.push_back({c, w[c], mag});
             }
-            store(U, i, fill[1] - 1);
+            U.store(i, row, fill[1] - 1);
             if (pivot == T(0)) pivot = T(R(1e-4 + drop[1]));
             f.pivots[i] = pivot;
             f.D[i] = reciprocal(pivot);
@@ -202,11 +264,10 @@ CsrBuilder<T> reduce(const CsrBuilder<Scaled<T>> &A, Level<T> &level, const Opti
                 R mag = absval(w[c]);
                 if (mag > R(drop[2]) * size) row.push_back({c - k, w[c], mag});
             }
-            store(W, i, fill[2]);
-            continue;
+            W.store(i, row, fill[2]);
+            return;
         }
 
-        level.E.ptr[i - k + 1] = idx_t(level.E.idx.size());
         keep_largest(row, fill[3]);
         for (const auto &e : row) subtract(W, e.col, e.value, k);
         row.clear();
@@ -234,9 +295,19 @@ CsrBuilder<T> reduce(const CsrBuilder<Scaled<T>> &A, Level<T> &level, const Opti
                 if (mag > threshold) row.push_back({c - k, w[c], mag});
             }
         }
-        store(S, i - k, fill[4]);
+        S.store(i - k, row, fill[4]);
+    };
+    if (parallel) {
+        auto schedule = factor_levels(n, k, A.ptr.data(), A.idx.data(), true);
+        factor_by_level(opt.exec, schedule, 16, [n] { return Work(n); }, eliminate);
+        L.pack(opt.exec);
+        U.pack(opt.exec);
+        S.pack(opt.exec);
+    } else {
+        Work work(n);
+        for (idx_t i = 0; i < n; ++i) eliminate(i, work);
     }
-    return S;
+    return schur;
 }
 
 template <class T> Hierarchy<T> setup(Csr<T> A, const Options &opt) {
@@ -245,17 +316,17 @@ template <class T> Hierarchy<T> setup(Csr<T> A, const Options &opt) {
     for (idx_t l = 0; l < opt.levels && A.rows > opt.block_size; ++l) {
         auto [order, k, values] = prepare(A, opt, false);
         if (k == 0 || k == A.rows) break;
-        auto P = ordered(A, values, order);
+        auto P = ordered(A, values, order, opt.exec);
         auto &level = result.levels.emplace_back(std::move(order), A.rows, k);
         S = reduce(P, level, opt);
         A = {A.rows - k, S.ptr.data(), S.idx.data(), S.val.data()};
     }
     auto [last, k, values] = prepare(A, opt, true);
-    auto P = ordered(A, values, last);
+    auto P = ordered(A, values, last, opt.exec);
     const idx_t n = A.rows;
     std::vector<double> means(n);
     std::vector<T> a(P.val.size());
-    for (idx_t i = 0; i < n; ++i) {
+    opt.exec.rows(n, 128, [&](idx_t i) {
         double sum = 0;
         for (idx_t j = P.ptr[i]; j < P.ptr[i + 1]; ++j) {
             a[j] = T(P.val[j]);
@@ -264,7 +335,7 @@ template <class T> Hierarchy<T> setup(Csr<T> A, const Options &opt) {
         if (!sum) throw std::invalid_argument("arms: zero row " + std::to_string(i) +
                                               " in the last Schur complement");
         means[i] = sum / double(P.ptr[i + 1] - P.ptr[i]);
-    }
+    });
     result.last = std::move(last);
     result.factors = ilutp(n, P.ptr.data(), P.idx.data(), a.data(), opt.drop[5], opt.drop[6],
                            opt.fill[5], opt.fill[6] - 1, opt.pivot ? opt.permtol : 0, n,

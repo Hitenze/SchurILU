@@ -29,6 +29,12 @@ Tools with `xcode-select --install`. Pip installs the build dependencies,
 including nanobind. To build without a compiler on Linux or macOS, use
 `SCHURILU_PURE_PYTHON=1 python -m pip install .`.
 
+For optional CPU parallelism, install `python -m pip install ".[parallel]"`
+from this checkout on Python 3.10+ and import `from schurilu import parallel`.
+The [parallel interface](docs/usage.md#parallel-cpu-preconditioners) uses
+PyTorch's CPU threads for ILU, FSAI, ARMS and GeMSLR. The base install
+keeps its NumPy and SciPy dependencies.
+
 ## Usage
 
 ### ILUT with flexible GMRES

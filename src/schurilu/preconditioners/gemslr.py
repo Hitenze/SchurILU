@@ -57,7 +57,9 @@ class _SchurError:
         return residual + level["E"] @ interior
 
     def _native(self, dtype):
-        return self.parent._native_level(self.index, dtype, error=True)
+        op = self.parent._native_level(self.index, dtype, error=True)
+        runtime = _backend._runtime()
+        return op if runtime is None else ("parallel", runtime, op)
 
 
 class GeMSLR:

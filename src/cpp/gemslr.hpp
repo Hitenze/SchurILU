@@ -8,37 +8,50 @@ template <class T> struct Correction {
     idx_t n, rank;
     const T *Z, *G;
     real_t<T> shift;
-    std::vector<T> coefficients, omitted;
+    Executor exec;
+    std::vector<T> coefficients, weights, omitted;
 
-    Correction(idx_t n, idx_t rank, const T *Z, const T *G, real_t<T> shift)
-        : n(n), rank(rank), Z(Z), G(G), shift(shift), coefficients(rank), omitted(n) {}
+    Correction(idx_t n, idx_t rank, const T *Z, const T *G, real_t<T> shift, Executor exec)
+        : n(n), rank(rank), Z(Z), G(G), shift(shift), exec(exec),
+          coefficients(rank), weights(rank), omitted(n) {}
+
+    void project(const T *x) {
+        exec.rows(rank, Executor::grain(n), [&](idx_t j) {
+            coefficients[j] = krylov::dot(Z + j * n, x, n);
+        });
+    }
+
+    void subtract(T *x) {
+        exec.ranges(n, Executor::grain(rank), [&](idx_t first, idx_t last) {
+            for (idx_t j = 0; j < rank; ++j)
+                krylov::axpy(x + first, -coefficients[j], Z + j * n + first, last - first);
+        });
+    }
 
     void operator()(const T *x, T *y) {
-        using krylov::dot;
-        using krylov::axpy;
         if (rank == 0) {
-            for (idx_t i = 0; i < n; ++i) y[i] = x[i] * shift;
+            exec.rows(n, Executor::vector_grain, [&](idx_t i) { y[i] = x[i] * shift; });
             return;
         }
-        for (idx_t j = 0; j < rank; ++j)
-            coefficients[j] = dot(Z + j * n, x, n);
-        std::fill_n(y, n, T(0));
+        project(x);
         for (idx_t j = 0; j < rank; ++j) {
             T a = 0;
             for (idx_t k = 0; k < rank; ++k) a += mul(G[j * rank + k], coefficients[k]);
-            axpy(y, a, Z + j * n, n);
+            weights[j] = a;
         }
+        exec.ranges(n, Executor::grain(rank), [&](idx_t first, idx_t last) {
+            std::fill(y + first, y + last, T(0));
+            for (idx_t j = 0; j < rank; ++j)
+                krylov::axpy(y + first, weights[j], Z + j * n + first, last - first);
+        });
         if (rank == n) return;
         std::copy_n(x, n, omitted.data());
-        for (idx_t j = 0; j < rank; ++j)
-            axpy(omitted.data(), -coefficients[j], Z + j * n, n);
+        subtract(omitted.data());
         if (shift != 1) {
-            for (idx_t j = 0; j < rank; ++j)
-                coefficients[j] = dot(Z + j * n, omitted.data(), n);
-            for (idx_t j = 0; j < rank; ++j)
-                axpy(omitted.data(), -coefficients[j], Z + j * n, n);
+            project(omitted.data());
+            subtract(omitted.data());
         }
-        axpy(y, T(shift), omitted.data(), n);
+        krylov::axpy(y, T(shift), omitted.data(), n);
     }
 };
 

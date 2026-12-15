@@ -1,0 +1,242 @@
+"""CPU preconditioners using PyTorch's intra-op threads."""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+from typing import Any, Sequence, Union, overload
+
+import numpy as np
+import numpy.typing as npt
+from scipy.sparse import csr_matrix, spmatrix
+from scipy.sparse.linalg import LinearOperator
+
+import schurilu as si
+from schurilu import backend as _backend
+from schurilu._operators import checked, csr, permutation
+from schurilu._params import check_int, check_nB
+from schurilu.utils._helpers import _canonical_csr
+
+if not _backend.compiled_available():
+    raise ImportError("schurilu.parallel requires a native SchurILU wheel") from _backend._import_error
+
+try:
+    import torch
+except ModuleNotFoundError as exc:
+    if exc.name != "torch":
+        raise
+    raise ImportError("Install schurilu[parallel] to use the parallel backend") from exc
+
+__all__ = ["GeMSLR", "Prepared", "arms", "fsai0", "ilu0", "iluk", "ilut", "prepare"]
+
+_Matrix = Union[spmatrix, npt.ArrayLike, torch.Tensor]
+_DType = Union[npt.DTypeLike, torch.dtype, None]
+
+_library = {"darwin": "libtorch_cpu.dylib", "win32": "torch_cpu.dll"}.get(sys.platform, "libtorch_cpu.so")
+_runtime = _backend._core._torch_executor(str(Path(torch.__file__).parent / "lib" / _library))
+
+
+def _dtype(dtype):
+    if isinstance(dtype, torch.dtype):
+        if dtype not in (torch.float32, torch.float64, torch.complex64, torch.complex128):
+            raise TypeError(f"unsupported factor dtype {dtype}")
+        return torch.empty(0, dtype=dtype, device="cpu").numpy().dtype
+    return dtype
+
+
+def _array(x, *, matrix=False):
+    if not isinstance(x, torch.Tensor):
+        return x
+    if x.device.type != "cpu":
+        raise ValueError("schurilu.parallel requires CPU tensors")
+    if x.requires_grad:
+        raise ValueError("autograd is unsupported; pass a detached tensor")
+    if x.layout == torch.strided:
+        return x.resolve_conj().resolve_neg().numpy()
+    if matrix and x.layout == torch.sparse_csr and x.ndim == 2:
+        A = csr_matrix((_array(x.values()), _array(x.col_indices()), _array(x.crow_indices())),
+                       shape=tuple(x.shape))
+        A.check_format(full_check=True)
+        return A
+    raise TypeError("expected a dense CPU tensor or a 2-D CSR coefficient matrix")
+
+
+class _Setup:
+    runtime = _runtime
+
+    def __init__(self) -> None:
+        self.widths: list[npt.NDArray[np.int64]] = []
+
+    def factorize(self, name, A, nB, *options):
+        kernel = getattr(_runtime, name)
+        arrays, ptr = kernel(*csr(A, A.dtype), A.shape[0], nB, *options)
+        self.widths.append(np.diff(ptr))
+        return arrays
+
+    def build(self, method, A, *args, **kwargs):
+        token = _backend._executor.set(self)
+        try:
+            return method(A, *args, backend="cpp", **kwargs)
+        finally:
+            _backend._executor.reset(token)
+
+
+def _snapshot(value, dtype=None):
+    if isinstance(value, np.ndarray):
+        if dtype is None:
+            return value.copy()
+        return value if value.dtype.kind not in "fc" else value.astype(dtype, copy=False)
+    if isinstance(value, tuple):
+        if value and isinstance(value[0], str):
+            if value[0] == "parallel":
+                return _snapshot(value[2], dtype)
+            if dtype is not None and value[0] == "scaled_order":
+                return (*value[:-1], _snapshot(value[-1], dtype))
+        return tuple(_snapshot(item, dtype) for item in value)
+    return value
+
+
+class Prepared:
+    """Reusable solve plan for a snapshot of the factors."""
+
+    backend = "parallel"
+
+    def __init__(self, factor, *, ordering="wavefront", p=None, widths=()):
+        if not hasattr(factor, "_native"):
+            raise TypeError("expected SchurILU factors with a native solve")
+        self.factor = factor
+        self.n = factor.n
+        self.shape = (self.n, self.n)
+        self.dtype = np.dtype(factor.dtype)
+        if isinstance(factor, si.ARMSResult):
+            self.dtype = np.result_type(self.dtype, np.float64)
+        _backend._resolve("cpp", self.dtype)
+        self.ordering = ordering
+        self.p = np.arange(self.n, dtype=np.int64) if p is None else permutation(p, self.n)
+        self.p.flags.writeable = False
+        self.setup_widths = tuple(widths)
+        desc = factor._native(self.dtype)
+        if p is not None:
+            desc = ("permute", self.p, self.p, desc)
+        self._op = _snapshot(desc)
+        self._plans: dict[Any, Any] = {}
+        self._plan(self.dtype)
+
+    def _descriptor(self, dtype):
+        return self._op if dtype == self.dtype else _snapshot(self._op, dtype)
+
+    def _native(self, dtype):
+        if np.result_type(self.dtype, dtype) != dtype:
+            return ("callback", checked(self, self.n, dtype))
+        return ("parallel", _runtime, self._descriptor(dtype))
+
+    def _plan(self, dtype):
+        if dtype not in self._plans:
+            _backend._resolve("cpp", dtype)
+            self._plans[dtype] = _runtime.prepare(self._descriptor(dtype), np.empty(self.n, dtype))
+        return self._plans[dtype]
+
+    @overload
+    def solve(self, b: npt.NDArray[Any] | Sequence[Any]) -> npt.NDArray[Any]: ...
+
+    @overload
+    def solve(self, b: torch.Tensor) -> torch.Tensor: ...
+
+    def solve(self, b):
+        rhs = np.asarray(_array(b))
+        if rhs.ndim not in (1, 2) or rhs.shape[0] != self.n:
+            raise ValueError(f"b must have shape ({self.n},) or ({self.n}, k)")
+        if rhs.dtype.kind not in "biufc":
+            raise TypeError("b must be numeric")
+        dtype = np.result_type(self.dtype, rhs.dtype)
+        if not np.isfinite(rhs).all():
+            raise ValueError("b contains NaN or Inf")
+        apply = self._plan(dtype)
+        x = apply(np.asfortranarray(rhs, dtype=dtype)).reshape(rhs.shape, order="F")
+        if not np.isfinite(x).all():
+            raise ValueError("preconditioner returned NaN or Inf")
+        return torch.from_numpy(x) if isinstance(b, torch.Tensor) else x
+
+    __call__ = solve
+
+    def to_linear_operator(self) -> LinearOperator:
+        return LinearOperator(self.shape, matvec=self.solve, matmat=self.solve, dtype=self.dtype)
+
+
+class _PreparedILU(Prepared):
+    def with_schur_solver(self, solver, *, p=None, q=None) -> Prepared:
+        rows = self.p if p is None else permutation(p, self.n)[self.p]
+        cols = rows if q is None else permutation(q, self.n, "q")[self.p]
+        return prepare(self.factor.with_schur_solver(solver, p=rows, q=cols))
+
+
+def prepare(factor) -> Prepared:
+    if isinstance(factor, si.ILUResult):
+        return _PreparedILU(factor)
+    return Prepared(factor)
+
+
+def _ilu(method, A, nB, ordering, leaf_size, **options):
+    options["dtype"] = _dtype(options.get("dtype"))
+    A = _canonical_csr(_array(A, matrix=True), options["dtype"])
+    n = A.shape[0]
+    if A.shape != (n, n):
+        raise ValueError("Matrix A must be square")
+    nB = check_nB(nB, n)
+    leaf_size = check_int(leaf_size, "leaf_size", minimum=1)
+    p = None
+    if ordering in ("multicolor", "nd"):
+        block = A[:nB, :nB].tocsr()
+        if ordering == "multicolor":
+            ptr, cols, _ = csr(block, block.dtype)
+            leading, _ = _runtime.multicolor(ptr, cols, nB)
+        else:
+            leading = si.nested_dissection(block, leaf_size=leaf_size, backend="cpp")
+        p = np.concatenate((leading, np.arange(nB, n, dtype=np.int64)))
+        A = A[p][:, p].tocsr()
+        A.sort_indices()
+    elif ordering != "wavefront":
+        raise ValueError("ordering must be 'wavefront', 'multicolor' or 'nd'")
+    setup = _Setup()
+    factor = setup.build(method, A, nB=nB, **options)
+    return _PreparedILU(factor, ordering=ordering, p=p, widths=setup.widths)
+
+
+def ilu0(A: _Matrix, nB: int | None = None, modified: bool = False, dtype: _DType = None,
+         *, ordering: str = "wavefront", leaf_size: int = 64) -> _PreparedILU:
+    return _ilu(si.ilu0, A, nB, ordering, leaf_size, modified=modified, dtype=dtype)
+
+
+def iluk(A: _Matrix, lfil: int | Sequence[int] = 1, nB: int | None = None,
+         modified: bool = False, dtype: _DType = None, *, ordering: str = "wavefront",
+         leaf_size: int = 64) -> _PreparedILU:
+    return _ilu(si.iluk, A, nB, ordering, leaf_size, lfil=lfil, modified=modified, dtype=dtype)
+
+
+def ilut(A: _Matrix, droptol: float | Sequence[float] = 1e-2, lfil: int | Sequence[int] = 100,
+         nB: int | None = None, modified: bool = False, dtype: _DType = None,
+         drop_fill: bool = True, *, drop_row: bool = True, row_scale: str = "mean",
+         drop_lower: str = "multiplier", ordering: str = "wavefront",
+         leaf_size: int = 64) -> _PreparedILU:
+    return _ilu(si.ilut, A, nB, ordering, leaf_size, droptol=droptol, lfil=lfil,
+                modified=modified, dtype=dtype, drop_fill=drop_fill, drop_row=drop_row,
+                row_scale=row_scale, drop_lower=drop_lower)
+
+
+def fsai0(A: _Matrix, *, repair: bool = False) -> Prepared:
+    return Prepared(_Setup().build(si.fsai0, _array(A, matrix=True), repair=repair))
+
+
+def arms(A: _Matrix, nlev: int | None = None, **options: Any) -> Prepared:
+    if "dtype" in options:
+        options["dtype"] = _dtype(options["dtype"])
+    setup = _Setup()
+    factor = setup.build(si.arms, _array(A, matrix=True), nlev=nlev, **options)
+    return Prepared(factor, widths=setup.widths)
+
+
+class GeMSLR(Prepared):
+    def __init__(self, A: _Matrix, *args: Any, **options: Any) -> None:
+        setup = _Setup()
+        factor = setup.build(si.GeMSLR, _array(A, matrix=True), *args, **options)
+        super().__init__(factor, widths=setup.widths)

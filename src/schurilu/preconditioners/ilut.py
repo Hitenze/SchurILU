@@ -52,9 +52,8 @@ def ilut(
     limits = min(n, b), min(n, ef), min(n, s)
 
     if _backend._use_compiled(dtype, backend):
-        indptr, indices, data = _backend._csr_args(A)
-        arrays = _backend._core.ilut(
-            indptr, indices, data, n, int(nB),
+        arrays = _backend._factorize(
+            "ilut", A, nB,
             *tolerances, *limits, bool(modified), bool(drop_fill), bool(drop_row),
             row_scale == "l2", coefficient,
         )
