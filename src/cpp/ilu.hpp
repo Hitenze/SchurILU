@@ -477,7 +477,7 @@ template <class T, class I>
 Factor<T> ilut(idx_t n, idx_t nB, const I *Ap, const I *Aj, const T *Aa,
                double drolb, double drolef, double drols, idx_t lfilb,
                idx_t lfilef, idx_t lfils, bool modified, bool drop_fill = true,
-               bool l2 = false) {
+               bool drop_row = true, bool l2 = false) {
     using R = real_t<T>;
     const idx_t nS = n - nB;
     const idx_t nnz = n > 0 ? idx_t(Ap[n]) : 0;
@@ -571,12 +571,12 @@ Factor<T> ilut(idx_t n, idx_t nB, const I *Ap, const I *Aj, const T *Aa,
                 }
             }
         }
-        keep_entries(iL.data(), lenl, w, thr_b, lfilb, lkeep);
+        keep_entries(iL.data(), lenl, w, drop_row ? thr_b : R(0), lfilb, lkeep);
         iUb.clear();
         iUef.clear();
         for (idx_t j = 0; j < lenu; ++j) (iU[j] < nB ? iUb : iUef).push_back(iU[j]);
-        keep_entries(iUb.data(), idx_t(iUb.size()), w, thr_b, lfilb, ukeep);
-        keep_entries(iUef.data(), idx_t(iUef.size()), w, thr_ef, lfilef, ukeep2);
+        keep_entries(iUb.data(), idx_t(iUb.size()), w, drop_row ? thr_b : R(0), lfilb, ukeep);
+        keep_entries(iUef.data(), idx_t(iUef.size()), w, drop_row ? thr_ef : R(0), lfilef, ukeep2);
         if (modified) {
             dd = dd + discarded_sum(iL.data(), lenl, lkeep, nullptr, true);
             dd = dd + discarded_sum(iU.data(), lenu, ukeep, &ukeep2, false);
@@ -657,8 +657,8 @@ Factor<T> ilut(idx_t n, idx_t nB, const I *Ap, const I *Aj, const T *Aa,
                 }
             }
         }
-        keep_entries(iL.data(), lenl, w, thr_l, lfilef, lkeep);
-        keep_entries(iU.data(), lenu, w, thr_s, lfils, ukeep);
+        keep_entries(iL.data(), lenl, w, drop_row ? thr_l : R(0), lfilef, lkeep);
+        keep_entries(iU.data(), lenu, w, drop_row ? thr_s : R(0), lfils, ukeep);
         if (modified) {
             dd = dd + discarded_sum(iL.data(), lenl, lkeep, nullptr, true);
             dd = dd + discarded_sum(iU.data(), lenu, ukeep, nullptr, false);

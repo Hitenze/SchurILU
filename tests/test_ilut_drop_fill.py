@@ -70,6 +70,7 @@ def test_drop_fill_backends_agree(seed, drop_fill, row_scale):
     kw = dict(droptol=[0.05, 0.1, 0.02][: 1 + seed % 3], lfil=int(rng.integers(2, 10)),
               nB=int(rng.integers(0, n + 1)), modified=bool(seed % 2), drop_fill=drop_fill)
     kw["row_scale"] = row_scale
+    kw["drop_row"] = seed % 3 != 0
     out = {}
     for b in BACKENDS:
         with backend.use_backend(b):
@@ -231,3 +232,22 @@ def test_poisson_row_thresholds(backend_name, tau, default_nnz, l2_nnz):
 def test_ilut_invalid_row_scale(value):
     with pytest.raises(ValueError, match="row_scale"):
         ilut(np.eye(2), row_scale=value)
+
+
+@pytest.mark.parametrize("backend_name", BACKENDS)
+@pytest.mark.parametrize("nB", [2, 3])
+def test_ilut_threshold_only_on_new_fill(backend_name, nB):
+    A = np.array([[1., 1/8, 0.], [0., 2., 1.], [1/4, 0., 8.]])
+    M = ilut(A, droptol=0.1, nB=nB, backend=backend_name, drop_row=False)
+    assert M.L[2, 0] == 1/4  # Original entry below the completed row threshold.
+    assert M.L[2, 1] == 0    # New fill of size 1/32 was dropped.
+    full = ilut(A, 0.1, 3, backend=backend_name, drop_fill=False, drop_row=False)
+    np.testing.assert_allclose(A @ full.solve(np.ones(3)), np.ones(3), atol=1e-14)
+    capped = ilut(A, 0.1, 0, backend=backend_name, drop_row=False)
+    assert capped.L.nnz == capped.U.nnz == 0
+
+
+@pytest.mark.parametrize("key", ["drop_fill", "drop_row"])
+def test_ilut_drop_flags(key):
+    with pytest.raises(TypeError, match=key):
+        ilut(np.eye(2), **{key: "False"})

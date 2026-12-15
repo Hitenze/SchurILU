@@ -54,7 +54,7 @@ matrices and dense arrays. They support `float32`, `float64`, `complex64` and
 |---|---|
 | `ilu0(A)` | Keep the original sparsity pattern. |
 | `iluk(A, lfil=1)` | Keep entries up to the specified level of fill. |
-| `ilut(A, droptol=1e-2, lfil=100, drop_fill=True, row_scale="mean")` | Drop by row threshold and limit the number of entries retained per row. |
+| `ilut(A, droptol=1e-2, lfil=100, drop_fill=True, drop_row=True, row_scale="mean")` | Drop by row threshold and limit the number of entries retained per row. |
 | `iluc(A, droptol=1e-2, lfil=100, drop=0)` | Crout ILU limits each column of L and row of U, excluding the diagonal. |
 | `ilutp(A, droptol=1e-2, lfil=100, permtol=0.1, mband=None)` | ILUT with threshold column pivoting. Use scalar tolerances and limits or separate `(L, U)` pairs. |
 
@@ -66,11 +66,13 @@ entries. They also support partial factorization through `nB`. The default
 
 - **ILUT** scales the threshold by the mean magnitude of the original stored
   entries of each row. Explicit zeros count in that mean. An empty row has
-  scale zero. The default drops small fill during elimination. Set
-  `drop_fill=False` to let it contribute to later updates before filtering the
-  completed row. Use `row_scale="l2"` for the original row 2-norm. Together,
-  `row_scale="l2", drop_fill=False` reproduce the threshold convention used
-  in 0.1.3. The fill limit still applies at `droptol=0`.
+  scale zero. By default, ILUT drops small fill as it is created and filters
+  the completed row. With `drop_row=False`, the threshold only screens new
+  fill, as in hypre. With `drop_fill=False`, small fill can contribute to
+  later updates before the row is filtered. To reproduce the threshold
+  convention in 0.1.3, use `row_scale="l2", drop_fill=False`. The fill
+  limits for the factor, coupling and Schur blocks apply independently of
+  these choices, even at `droptol=0`.
 - **Crout ILU** uses the pivot-based rule `drop=0` (alias `"itsol"`).
   Rule `1` uses row and column averages. Rules `2`, `3` and `4` use inverse
   norm estimates. Use `drop="matlab", lfil=None` for original row and column
