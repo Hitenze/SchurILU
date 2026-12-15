@@ -15,7 +15,7 @@ from scipy.sparse.linalg import LinearOperator
 from schurilu import backend as _backend
 from schurilu._operators import native
 
-from ._common import Preconditioner, iteration_limit, operators, rhs, scaled_vector
+from ._common import Preconditioner, iteration_limit, operators, rhs, scaled_vector, working_dtype
 
 
 def planczos(
@@ -66,8 +66,7 @@ def planczos(
     """
     v0 = rhs(v0)
     m = min(iteration_limit(m, "m", 0), len(v0))
-    dtype = np.result_type(v0.dtype, getattr(A, "dtype", v0.dtype),
-                           getattr(M, "dtype", v0.dtype), np.float32)
+    dtype = working_dtype(A, v0, M)
     compiled = _backend._use_compiled(dtype, backend)
     if m == 0:
         return np.empty(0, dtype=np.result_type(v0.real.dtype, np.float32))

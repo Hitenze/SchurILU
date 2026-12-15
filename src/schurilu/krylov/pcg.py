@@ -24,6 +24,7 @@ from ._common import (
     scale_power2,
     true_residual,
     vector_exponent,
+    working_dtype,
 )
 
 
@@ -81,7 +82,7 @@ def pcg(
     """
     maxiter = iteration_limit(maxiter, "maxiter", 0)
     b = rhs(b)
-    dtype = np.result_type(b.dtype, getattr(A, "dtype", b.dtype), np.float32)
+    dtype = working_dtype(A, b, M)
     x, tolerance = initial_state(b, x0, dtype, tol, atol)
     if _backend._use_compiled(x.dtype, backend):
         return iterate(A, M, b, x, tolerance, maxiter, 0, callback)

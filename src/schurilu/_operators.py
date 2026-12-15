@@ -71,7 +71,7 @@ def csr(A, dtype):
 
 def native(op, n, dtype, inverse=True):
     """Describe one operator for the duration of a native solve."""
-    if op is None:
+    if op is None and inverse:
         return ("identity",)
     if getattr(op, "shape", (n, n)) != (n, n) or getattr(op, "n", n) != n:
         raise ValueError(f"operator must have shape ({n}, {n})")

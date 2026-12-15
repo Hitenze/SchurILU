@@ -297,7 +297,10 @@ preconditioner. `planczos` estimates eigenvalues using preconditioned Lanczos.
 `fgmres`, `fgmrez` and `pcg` return `(x, info)`. Success (`info=0`) requires
 the recomputed residual to satisfy `||b - A x|| <= max(atol, tol * ||b||)`.
 Defaults are `tol=1e-6`, zero absolute tolerance and `maxiter=1000`.
-FGMRES uses right preconditioning. `maxiter` counts inner iterations across
+FGMRES uses right preconditioning. On real systems, `fgmres` takes its
+working precision from `b` and `x0`, with at least single precision. For
+tolerances below single-precision roundoff, pass a double-precision `b`.
+`maxiter` counts inner iterations across
 restarts. The callback receives an absolute residual norm or estimate at
 each iteration. Check the returned solution directly with
 `np.linalg.norm(b - A @ x) / np.linalg.norm(b)` for nonzero `b`.

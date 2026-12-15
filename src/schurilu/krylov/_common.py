@@ -1,6 +1,5 @@
 """Operator dispatch and stopping rules shared by the Krylov solvers."""
 
-import operator
 from math import frexp, isfinite
 from typing import Any, Callable, NamedTuple, Union
 
@@ -11,6 +10,7 @@ from scipy.sparse.linalg import LinearOperator
 
 from schurilu import backend
 from schurilu._operators import checked, native, vector
+from schurilu._params import check_int
 
 Preconditioner = Union[LinearOperator, Callable[[np.ndarray], np.ndarray], Any]
 
@@ -21,12 +21,15 @@ def operators(A, M, n, dtype):
 
 def iteration_limit(value, name, minimum):
     try:
-        value = operator.index(value)
-    except TypeError:
-        raise ValueError(f"{name} must be an integer >= {minimum}") from None
-    if value < minimum:
-        raise ValueError(f"{name} must be an integer >= {minimum}")
-    return value
+        return check_int(value, name, minimum)
+    except TypeError as exc:
+        raise ValueError(str(exc)) from None
+
+
+def working_dtype(A, b, M):
+    """Use the precision of all declared operators, including the inverse."""
+    return np.result_type(b.dtype, getattr(A, "dtype", b.dtype),
+                          getattr(M, "dtype", b.dtype), np.float32)
 
 
 def scale_power2(v, exponent):

@@ -87,7 +87,7 @@ def _fgmres(A, b, x0, M, tol, maxiter, restart, atol, callback, *, complex_work,
     restart = iteration_limit(restart, "restart", 1)
     maxiter = iteration_limit(maxiter, "maxiter", 0)
     b = rhs(b)
-    complex_basis = complex_work or np.iscomplexobj(A) or np.iscomplexobj(x0)
+    complex_basis = complex_work or any(np.iscomplexobj(v) for v in (A, M, x0))
     dtype = np.result_type(b.dtype, np.complex128 if complex_basis else np.float32)
     x, tolerance = initial_state(b, x0, dtype, tol, atol)
     if _backend._use_compiled(x.dtype, backend):

@@ -409,7 +409,7 @@ def test_initial_guess_zero_budget(solver, x0, converged):
 
 
 @pytest.mark.parametrize("solver", [fgmres, fgmrez])
-@pytest.mark.parametrize("restart", [0, -1, 1.5])
+@pytest.mark.parametrize("restart", [0, -1, 1.5, True])
 def test_invalid_restart(solver, restart):
     with pytest.raises(ValueError, match="restart"):
         solver(np.eye(1), np.ones(1), restart=restart, maxiter=1)
@@ -578,3 +578,31 @@ def test_scaled_eigenvector_starts(power):
     V, H, rank, _ = arnoldi(A, 4, neig=4, v0=v)
     assert rank == 4
     np.testing.assert_allclose(A @ V, V @ H, atol=1e-12)
+
+
+@pytest.mark.parametrize("solver", [fgmres, fgmrez, pcg, planczos])
+def test_missing_system_matrix(solver):
+    with pytest.raises(TypeError):
+        solver(None, np.ones(3))
+
+
+def test_fgmres_preserves_rhs_precision_and_verifies_the_residual():
+    A = np.diag([3., 1.])
+    b = np.ones(2, dtype=np.float32)
+    x, status = fgmres(A, b, tol=1e-12, maxiter=2)
+    assert x.dtype == np.float32 and status == 2
+    assert np.linalg.norm(A @ x - b) > 1e-12 * np.linalg.norm(b)
+
+
+@pytest.mark.parametrize("solver", [fgmres, pcg])
+def test_mixed_operator_precision(solver):
+    A = np.diag([3., 1.])
+    b = np.ones(2, dtype=np.float32)
+    x, status = solver(A, b, x0=np.zeros(2), tol=1e-12, maxiter=2)
+    assert x.dtype == np.float64 and status == 0
+    np.testing.assert_allclose(A @ x, b, rtol=1e-12)
+
+    M = np.diag([1/3, 1.]).astype(np.complex128)
+    x, status = solver(A.astype(np.float32), b, M=M, tol=1e-12, maxiter=1)
+    assert x.dtype == np.complex128 and status == 0
+    np.testing.assert_allclose(A @ x, b, rtol=1e-12)
