@@ -17,7 +17,7 @@ import subprocess
 import sys
 import time
 
-KERNELS = ["ilu0", "iluk1", "ilut", "iluc", "iluc_itsol", "superlu", "fsai0", "ddpq", "arms", "gemslr"]
+KERNELS = ["ilu0", "iluk1", "ilut", "ilut_df", "iluc", "iluc_itsol", "superlu", "fsai0", "ddpq", "arms", "gemslr"]
 
 
 def build(spec):
@@ -57,6 +57,8 @@ def run_case(spec, kernel, backend_name):
             M = s.iluk(A, lfil=1)
         elif kernel == "ilut":
             M = s.ilut(A, droptol=1e-2, lfil=20)
+        elif kernel == "ilut_df":
+            M = s.ilut(A, droptol=1e-2, lfil=20, drop_fill=True)
         elif kernel == "iluc":
             M = s.iluc(A, droptol=1e-2, lfil=20)
         elif kernel == "iluc_itsol":
@@ -101,6 +103,17 @@ def ladder(max_n):
     return specs
 
 
+def _limit(gib):
+    if not gib or not hasattr(os, "fork"):
+        return None
+    import resource
+
+    def f():
+        lim = int(gib * 2**30)
+        resource.setrlimit(resource.RLIMIT_AS, (lim, lim))
+    return f
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--max-n", type=float, default=1.1e6)
@@ -108,6 +121,7 @@ def main():
     p.add_argument("--slow-max-n", type=float, default=1.1e5,
                    help="largest n for gemslr and fsai0, which are Python-only")
     p.add_argument("--timeout", type=float, default=900)
+    p.add_argument("--mem-gib", type=float, default=12, help="address-space limit per case")
     p.add_argument("--mtx", default=None)
     p.add_argument("--kernels", default=",".join(KERNELS))
     p.add_argument("--out", default="stress.jsonl")
@@ -133,7 +147,8 @@ def main():
                     t0 = time.perf_counter()
                     try:
                         proc = subprocess.run([sys.executable, __file__, "--case", json.dumps([spec, kernel, b])],
-                                              capture_output=True, text=True, timeout=a.timeout)
+                                              capture_output=True, text=True, timeout=a.timeout,
+                                              preexec_fn=_limit(a.mem_gib))
                         if proc.returncode == 0:
                             rec = json.loads(proc.stdout.strip().splitlines()[-1])
                         else:
