@@ -1,5 +1,6 @@
 import numpy as np
 import pytest
+from scipy import linalg
 from scipy.sparse import csr_matrix
 from scipy.sparse.linalg import aslinearoperator, splu
 
@@ -24,7 +25,7 @@ def test_exact_two_level(name, k, dtype):
     with si.use_backend(name):
         f = si.ilut(csr_matrix(A), nB=k, droptol=0, lfil=n)
         solvers = [si.iluc(f.S, droptol=0, lfil=n), splu(f.S.tocsc())]
-        solvers += [solvers[1].solve, aslinearoperator(np.linalg.inv(f.S.toarray()))]
+        solvers += [solvers[1].solve, aslinearoperator(linalg.inv(f.S.toarray()))]
     original = A[np.argsort(p)][:, np.argsort(q)]
     tol = 1e-5 if np.finfo(dtype).eps > 1e-10 else 1e-12
     for solver in solvers:
@@ -49,12 +50,12 @@ def test_fixed_factors(name, factor, modified):
         f = factor(A, nB=20, modified=modified)
     b = np.arange(25) + 1j
     L, U = (a.toarray() for a in f.to_complete())
-    z = np.linalg.solve(L, b[:20])
+    z = linalg.solve(L, b[:20])
     r = b[20:] - f.E @ z
     diagonal = f.S.diagonal()
-    for solve in (lambda v: v / diagonal, lambda v: np.linalg.solve(f.S.toarray(), v)):
+    for solve in (lambda v: v / diagonal, lambda v: linalg.solve(f.S.toarray(), v)):
         y = solve(r)
-        expected = np.r_[np.linalg.solve(U, z - f.F @ y), y]
+        expected = np.r_[linalg.solve(U, z - f.F @ y), y]
         np.testing.assert_allclose(f.with_schur_solver(solve)(b), expected)
 
 

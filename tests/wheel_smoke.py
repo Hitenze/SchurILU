@@ -30,6 +30,12 @@ def main():
         x, info = solver(A, b, M=direct, maxiter=1, tol=1e-13, backend=expected)
         assert info == 0
         np.testing.assert_allclose(A @ x, b, atol=1e-13, rtol=0)
+    repeated = csr_matrix((np.array([100, 100], np.int8), [0, 0], [0, 2]), shape=(1, 1))
+    np.testing.assert_array_equal(schurilu.ilu0(repeated).solve([200]), [1.])
+    np.testing.assert_array_equal(repeated.data, [100, 100])
+    z = 2.75e38 + 2.75e38j
+    wide = np.array([[z, 1.9543154e36], [0., z]], np.complex64)
+    assert schurilu.ilutp(wide, droptol=.01, lfil=2).U[0, 1] == wide[0, 1]
     reference = schurilu.ilutp(A, backend="python")
     assert reference.backend == "python"
     np.testing.assert_allclose(reference.solve(b), M.solve(b), rtol=1e-14)

@@ -121,6 +121,14 @@ class TestGeMSLRSolve:
 
         assert np.linalg.norm(r1) < np.linalg.norm(r)
 
+    @pytest.mark.parametrize("shift", [0., 1.5 - 0.1j])
+    def test_full_interface(self, shift):
+        A = fd3d(6, 6, 1) - shift * diags(np.ones(36))
+        M = GeMSLR(A, p=np.arange(36), lev_ptr=[0, 18, 36], rank_k=18,
+                   droptol=0., lfil=18)
+        b = np.arange(1., 37.)
+        np.testing.assert_allclose(A @ M.solve(b), b, rtol=0., atol=1e-11)
+
     def test_gemslr_callable(self):
         A = fd3d(8, 8, 1)
         pre = GeMSLR(A, nlev=2, k=4, droptol=1e-2, rank_k=3)

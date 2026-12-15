@@ -5,6 +5,7 @@ from typing import Any, Dict, List, Optional, Union
 
 import numpy as np
 import numpy.typing as npt
+from scipy.linalg import inv
 from scipy.sparse import spmatrix
 from scipy.sparse.linalg import LinearOperator
 
@@ -243,7 +244,7 @@ class GeMSLR:
             return
 
         try:
-            G = np.linalg.inv(np.eye(m) - H)
+            G = inv(np.eye(m) - H)
         except np.linalg.LinAlgError:
             warnings.warn(
                 "GeMSLR: singular I - H, skipping correction",

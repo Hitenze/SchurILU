@@ -2,7 +2,7 @@ import warnings
 
 import numpy as np
 import pytest
-from scipy import sparse
+from scipy import linalg, sparse
 
 from schurilu import backend, fsai0
 from schurilu.utils import fd3d
@@ -117,7 +117,7 @@ def test_dense_pattern_gives_inverse_cholesky_factor(dtype):
     Ad = X @ X.conj().T + n * np.eye(n)
     G = fsai0(sparse.csr_matrix(Ad.astype(dtype))).L.toarray()
     Lc = np.linalg.cholesky(Ad)
-    np.testing.assert_allclose(G, np.linalg.inv(Lc), rtol=1e-11, atol=1e-13)
+    np.testing.assert_allclose(G, linalg.inv(Lc), rtol=1e-11, atol=1e-13)
     np.testing.assert_allclose(G @ Ad @ G.conj().T, np.eye(n), atol=1e-11)
 
 

@@ -1,6 +1,6 @@
 import numpy as np
 import pytest
-from scipy import sparse
+from scipy import linalg, sparse
 
 from schurilu import backend, ilu0, iluc, iluk, ilut
 from schurilu.utils import fd3d
@@ -85,7 +85,7 @@ def test_exact_schur(backend_name, kernel, name):
     n = A.shape[0]
     nB = n // 2
     Ad = A.toarray()
-    S_ref = Ad[nB:, nB:] - Ad[nB:, :nB] @ np.linalg.solve(Ad[:nB, :nB], Ad[:nB, nB:])
+    S_ref = Ad[nB:, nB:] - Ad[nB:, :nB] @ linalg.solve(Ad[:nB, :nB], Ad[:nB, nB:])
     with backend.use_backend(backend_name):
         if kernel == "iluk":
             r = iluk(A, lfil=n, nB=nB)

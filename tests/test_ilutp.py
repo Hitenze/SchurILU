@@ -263,12 +263,10 @@ def test_antidiagonal_is_solved_exactly():
 
 
 def test_missing_and_explicit_zero_diagonal():
-    A = lap2d(4).tolil()
-    A[3, 3] = 0.0
-    A = A.tocsr()
+    A2 = lap2d(4)
+    A2[3, 3] = 0.0
+    A = A2.copy()
     A.eliminate_zeros()
-    A2 = A.copy()
-    A2.setdiag(A.diagonal())
     assert A2.nnz == A.nnz + 1
     for matrix in (A, A2):
         result = ilutp(matrix, droptol=0., lfil=16, permtol=.1)

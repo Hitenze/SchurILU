@@ -4,6 +4,8 @@ import numpy as np
 from scipy.sparse import issparse
 from scipy.sparse.linalg import SuperLU
 
+from schurilu.utils._helpers import _canonical_csr
+
 
 def permutation(p, n, name="p"):
     p = np.asarray(p)
@@ -82,9 +84,8 @@ def checked(op, n, dtype, inverse=True):
 
 
 def csr(A, dtype) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    if A.format != "csr" and A.dtype != dtype:
-        A = A.astype(dtype)
-    A = A.tocsr()
+    if A.format != "csr":
+        A = _canonical_csr(A, dtype)
     return (np.ascontiguousarray(A.indptr, dtype=np.int64),
             np.ascontiguousarray(A.indices, dtype=np.int64),
             np.ascontiguousarray(A.data, dtype=dtype))

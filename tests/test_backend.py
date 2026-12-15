@@ -3,6 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import pytest
+from scipy import linalg
 from scipy.sparse import csr_matrix
 
 import schurilu as si
@@ -171,6 +172,6 @@ def test_factor_input_canonicalization(indices):
     a = np.array([2., 1., 3.])
     A = csr_matrix((a, j, p), shape=(2, 2))
     M = si.ilu0(A, backend="cpp")
-    np.testing.assert_allclose(M.solve(np.ones(2)), np.linalg.solve(A.toarray(), np.ones(2)))
+    np.testing.assert_allclose(M.solve(np.ones(2)), linalg.solve(A.toarray(), np.ones(2)))
     with pytest.raises(ValueError, match="canonical"):
         si.backend._core.ilu0(p, j, a, 2, 2, False)

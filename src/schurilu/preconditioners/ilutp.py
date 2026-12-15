@@ -225,7 +225,9 @@ def _factor(n, indptr, indices, data, tnorm, w, mark, col, pos, dinv,
             w[ua] = zero
             magnitudes = _magnitudes(uv * .5 if half else uv)
             threshold = tol_U * (mean * .5 if half else mean) / divisor
-            keep = (uv != 0) if half and threshold == 0 else (magnitudes > threshold)
+            keep = (uv != 0) if half and threshold == 0 else (
+                magnitudes.astype(np.float64, copy=False) > threshold
+            )
             ua, uv = ua[keep], uv[keep]
         if ua.size:
             order = np.lexsort((ua, -magnitudes[keep]))[:lfil_U]

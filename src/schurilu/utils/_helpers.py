@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from fractions import Fraction
 from operator import index
-from typing import Optional, Union, cast
+from typing import Optional, Union
 
 import numpy as np
 import numpy.typing as npt
@@ -21,13 +21,15 @@ def ensure_csr(A: Union[spmatrix, npt.ArrayLike], finite: bool = False) -> csr_m
 def _canonical_csr(A, dtype=None) -> csr_matrix:
     if not sparse.issparse(A):
         return csr_matrix(A)
-    matrix = cast(spmatrix, A)
+    matrix = A
     if not getattr(matrix, "has_canonical_format", False):
         target = get_dtype(matrix, dtype)
         if matrix.dtype.kind == "c" and target.kind != "c":
             raise ValueError(f"A is complex but dtype {target} is real")
         work = np.result_type(matrix.dtype, target, np.float64)
-        matrix = matrix.astype(work, copy=True).tocsr()
+        entries = matrix.tocoo(copy=True)
+        entries.data = entries.data.astype(work, copy=False)
+        matrix = entries.tocsr()
         matrix.sum_duplicates()
         return matrix.astype(target, copy=False)
     return matrix.tocsr()

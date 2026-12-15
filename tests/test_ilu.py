@@ -1,5 +1,6 @@
 import numpy as np
 import pytest
+from scipy import linalg
 from scipy.sparse import csr_matrix, coo_matrix, diags
 
 from schurilu import ilu0, iluk, ilut, ILUResult
@@ -126,7 +127,7 @@ class TestILUK:
         F_block = A_dense[:nB, nB:]
         E_block = A_dense[nB:, :nB]
         C = A_dense[nB:, nB:]
-        S_exact = C - E_block @ np.linalg.inv(B) @ F_block
+        S_exact = C - E_block @ linalg.solve(B, F_block)
 
         result = iluk(A, lfil=n, nB=nB)
 
@@ -253,7 +254,7 @@ class TestILUT:
         F_block = A_dense[:nB, nB:]
         E_block = A_dense[nB:, :nB]
         C = A_dense[nB:, nB:]
-        S_exact = C - E_block @ np.linalg.inv(B) @ F_block
+        S_exact = C - E_block @ linalg.solve(B, F_block)
 
         result = ilut(A, droptol=0, lfil=n, nB=nB)
 
@@ -382,7 +383,7 @@ class TestLargerProblems:
         F_block = A_dense[:nB, nB:]
         E_block = A_dense[nB:, :nB]
         C = A_dense[nB:, nB:]
-        S_exact = C - E_block @ np.linalg.inv(B) @ F_block
+        S_exact = C - E_block @ linalg.solve(B, F_block)
 
         result = iluk(A, lfil=n, nB=nB)
 
