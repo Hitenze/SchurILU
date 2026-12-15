@@ -117,6 +117,19 @@ def _fiedler_vector(L: spmatrix, n: int) -> npt.NDArray[Any]:
     return v
 
 
+def _upper_part(v, count):
+    magnitude = np.abs(v)
+    peak = magnitude.max()
+    if v[np.argmax(magnitude >= peak / 2)] < 0:
+        v = -v
+    delta = v - np.partition(v, -count)[-count]
+    tol = v.size * np.finfo(v.dtype).eps * peak
+    upper = delta > tol
+    ties = np.flatnonzero(np.abs(delta) <= tol)
+    upper[ties[:count - np.count_nonzero(upper)]] = True
+    return upper
+
+
 def _spectral_bisection(
     W: spmatrix, nodes: Optional[npt.ArrayLike] = None, parts: int = 2
 ) -> Tuple[List[int], List[int]]:
@@ -153,8 +166,7 @@ def _spectral_bisection(
         L_comp = L_sub[comp_arr, :][:, comp_arr]
         v = _fiedler_vector(L_comp, len(comp))
 
-        upper = np.zeros(len(comp), dtype=bool)
-        upper[np.argsort(-v, kind="stable")[:count]] = True
+        upper = _upper_part(v, count)
         part0_local.extend(comp_arr[upper].tolist())
         part1_local.extend(comp_arr[~upper].tolist())
 

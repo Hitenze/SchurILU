@@ -225,3 +225,30 @@ def test_connected_components_order_unchanged():
         [0, 0, 0, 1, 0, 0],
     ]))
     assert spectral.connected_components(A) == [[0, 3, 5], [1, 4], [2]]
+
+
+def test_recursive_split_is_invariant_to_fiedler_sign(monkeypatch):
+    from scipy.sparse import diags
+
+    A = fd3d(10, 10) + diags(np.full(99, .125j), 1)
+    reference = multilevel_partition(A, nlev=3, k=3, minsep=5)
+    fiedler = spectral._fiedler_vector
+
+    def reverse_first(L, n):
+        v = fiedler(L, n)
+        return -v if n == 100 else v
+
+    monkeypatch.setattr(spectral, "_fiedler_vector", reverse_first)
+    actual = multilevel_partition(A, nlev=3, k=3, minsep=5)
+    for expected, observed in zip(reference, actual):
+        np.testing.assert_array_equal(observed, expected)
+
+
+def test_spectral_split_resolves_roundoff_ties(monkeypatch):
+    from scipy.sparse import diags
+
+    graph = diags([1., 1.], [-1, 1], shape=(4, 4))
+    for sign in (-1, 1):
+        v = np.array([1., -1., sign * 1e-16, -sign * 1e-16])
+        monkeypatch.setattr(spectral, "_fiedler_vector", lambda L, n: v)
+        np.testing.assert_array_equal(spectral_kway(graph, 2), [0, 1, 0, 1])
