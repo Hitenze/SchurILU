@@ -272,3 +272,11 @@ def test_nonpositive_local_pivot():
 
     with backend.use_backend("cpp"), pytest.raises(np.linalg.LinAlgError, match="row 1"):
         _factor(sparse.csr_matrix([[1., 2.], [2., 1.]]))
+
+
+def test_prescribed_pattern_after_cancellation():
+    A = sparse.csr_matrix([[4., 2., 1.], [2., 2., 1.], [1., 1., 3.]])
+    L = fsai0(A).L
+    np.testing.assert_array_equal(L.indptr, [0, 1, 3, 6])
+    np.testing.assert_array_equal(L.indices, [0, 0, 1, 0, 1, 2])
+    np.testing.assert_allclose(L[2, 0], 0., atol=1e-15)

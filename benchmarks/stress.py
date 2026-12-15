@@ -12,12 +12,14 @@ import argparse
 import glob
 import json
 import os
-import resource
 import subprocess
 import sys
 import time
 
-KERNELS = ["ilu0", "iluk1", "ilut", "ilut_df", "iluc", "iluc_itsol", "superlu", "fsai0", "ddpq", "arms", "armsc", "ilutp", "gemslr"]
+KERNELS = [
+    "ilu0", "iluk1", "ilut", "ilut_df", "iluc", "iluc_itsol", "ilutp",
+    "schur", "superlu", "fsai0", "ddpq", "arms", "armsc", "gemslr",
+]
 
 
 def build(spec):
@@ -74,6 +76,10 @@ def run_case(spec, kernel, backend_name):
             M = s.arms(A)
         elif kernel == "armsc":
             M = s.arms(A, variant="armsc", nlev=4, tol_ind=0.2, droptol=1e-2, lfil=20)
+        elif kernel == "schur":
+            M = s.ilut(A, nB=n // 2, lfil=20)
+            if n:
+                M = M.with_schur_solver(s.ilut(M.S, lfil=20))
         elif kernel == "ilutp":
             M = s.ilutp(A)
         elif kernel == "gemslr":
@@ -87,14 +93,20 @@ def run_case(spec, kernel, backend_name):
         t0 = time.perf_counter()
         try:
             solver = s.fgmrez if np.iscomplexobj(b) else s.fgmres
-            x, info = solver(A, b, M=M, tol=1e-8, maxiter=200, restart=50,
-                             callback=lambda r: count.__setitem__(0, count[0] + 1))
+            with s.use_backend(backend_name):
+                x, info = solver(A, b, M=M, tol=1e-8, maxiter=200, restart=50,
+                                 callback=lambda r: count.__setitem__(0, count[0] + 1))
             residual = float(np.linalg.norm(b - A @ x) / np.linalg.norm(b))
+            if info == 0 and not residual <= 1e-8:
+                raise AssertionError(f"false convergence: relative residual {residual}")
             its = count[0]
         except ValueError as e:
             its = f"error: {e}"
         solve = time.perf_counter() - t0
-    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024  # MiB on Linux
+    peak = 0.
+    if os.name == "posix":
+        import resource
+        peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / (2**20 if sys.platform == "darwin" else 1024)
     return dict(n=n, nnz=int(A.nnz), setup=setup, solve=solve, its=its, peak_mib=peak,
                 info=info, relative_residual=residual, last_solver=getattr(M, "last_solver", None))
 
@@ -159,8 +171,6 @@ def main():
                 if kernel in ("gemslr", "fsai0", "ilutp", "arms") and _size(spec) > a.slow_max_n:
                     continue
                 for b in backends:
-                    if kernel == "ilutp" and b == "cpp":
-                        continue
                     t0 = time.perf_counter()
                     try:
                         proc = subprocess.run([sys.executable, __file__, "--case", json.dumps([spec, kernel, b])],

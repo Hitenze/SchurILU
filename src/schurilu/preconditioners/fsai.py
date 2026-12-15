@@ -140,7 +140,6 @@ def _factor(A):
     if not np.isfinite(data).all():
         raise LinAlgError("fsai0 obtained a non-finite factor")
     L = csr_matrix((data, np.asarray(indices_list, dtype=np.int64), indptr), shape=A.shape)
-    L.eliminate_zeros()
     return FSAI0Result(L)
 
 
@@ -152,6 +151,7 @@ def fsai0(A: csr_matrix, *, repair: bool = False) -> FSAI0Result:
     For each row i, P contains i and the stored columns j < i of row i.
     If A[P, P] = C C^H, G[i, P] is the last row of C^{-1}. Thus
     diag(G A G^H) = 1. The result stores G as L and applies G^H G.
+    Entries in the prescribed pattern are retained even when they cancel.
 
     A must be square and finite. By default, failed Hermitian or positive
     definiteness checks raise LinAlgError. When diagonal dominance cannot

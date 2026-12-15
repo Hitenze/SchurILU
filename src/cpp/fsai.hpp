@@ -50,7 +50,7 @@ CsrBuilder<T> fsai0(idx_t n, const idx_t *p, const idx_t *col, const T *a) {
             if (!finite(g[j])) throw std::domain_error("fsai0 obtained a non-finite factor");
         }
         for (idx_t j = 0; j < m; ++j) {
-            if (g[j] != T(0)) G.push(P[j], g[j]);
+            G.push(P[j], g[j]);
             local[P[j]] = -1;
         }
         G.ptr[i + 1] = idx_t(G.idx.size());
