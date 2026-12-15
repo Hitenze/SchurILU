@@ -10,22 +10,10 @@ import scipy.sparse as sp
 from schurilu import backend, fgmres
 from schurilu.preconditioners.ilutp import ILUTPResult, ilutp
 
-# helpers
-
-
-@pytest.fixture(autouse=True)
-def python_kernel():
-    with backend.use_backend("python"):
+@pytest.fixture(autouse=True, params=["python", "cpp"] if backend.compiled_available() else ["python"])
+def kernel(request):
+    with backend.use_backend(request.param):
         yield
-
-
-def test_ilutp_backend_policy():
-    A = sp.eye(3, format="csr")
-    with backend.use_backend("auto"):
-        np.testing.assert_array_equal(ilutp(A).solve(np.ones(3)), np.ones(3))
-    if backend.compiled_available():
-        with backend.use_backend("cpp"), pytest.raises(NotImplementedError, match="ILUTP"):
-            ilutp(A)
 
 
 def lap2d(m):
@@ -480,11 +468,9 @@ def test_gmres_convdiff():
     assert its <= 15 < its0
 
 
-def test_cpp_environment_without_extension_still_requests_cpp(monkeypatch):
+def test_explicit_cpp_requires_extension(monkeypatch):
     monkeypatch.setattr(backend, "_core", None)
-    monkeypatch.setenv("SCHURILU_BACKEND", "cpp")
-    monkeypatch.setattr(backend, "_mode", backend._initial())
-    with pytest.raises(NotImplementedError, match="ILUTP"):
-        ilutp(sp.eye(3))
+    with pytest.raises(ImportError):
+        backend.set_backend("cpp")
     with backend.use_backend("auto"):
-        np.testing.assert_allclose(ilutp(sp.eye(3)).solve(np.ones(3)), np.ones(3))
+        assert ilutp(sp.eye(3)).backend == "python"

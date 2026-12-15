@@ -1,0 +1,107 @@
+#include "bind_operators.hpp"
+#include <nanobind/stl/string.h>
+
+namespace {
+
+nb::tuple fields(nb::handle obj, size_t size) {
+    auto t = nb::cast<nb::tuple>(obj, false);
+    if (t.size() != size) throw nb::value_error("invalid operator descriptor");
+    return t;
+}
+
+template <class T> const T *array(nb::handle obj, idx_t n) {
+    auto a = nb::cast<In1<T>>(obj, false);
+    if (a.shape(0) != size_t(n)) throw nb::value_error("incorrect array length");
+    return a.data();
+}
+
+const idx_t *permutation(nb::handle obj, idx_t n) {
+    if (obj.is_none()) return nullptr;
+    auto p = array<idx_t>(obj, n);
+    std::vector<bool> seen(n);
+    for (idx_t i = 0; i < n; ++i) {
+        if (p[i] < 0 || p[i] >= n || seen[p[i]]) throw nb::value_error("invalid permutation");
+        seen[p[i]] = true;
+    }
+    return p;
+}
+
+template <class T> Csr<T> csr(nb::handle obj, idx_t rows, idx_t cols) {
+    auto t = fields(obj, 3);
+    auto p = nb::cast<In1<idx_t>>(t[0], false);
+    auto j = nb::cast<In1<idx_t>>(t[1], false);
+    auto a = nb::cast<In1<T>>(t[2], false);
+    check_csr(rows, 0, p, j, a.shape(0), cols);
+    return {rows, p.data(), j.data(), a.data()};
+}
+
+template <class T> Triangles<T> triangles(nb::handle obj, idx_t n) {
+    auto t = fields(obj, 5);
+    auto k = nb::cast<idx_t>(t[1]);
+    if (k < 0 || k > n) throw nb::value_error("invalid nB");
+    auto d = nb::cast<In1<T>>(t[4], false);
+    if (d.shape(0) < size_t(k)) throw nb::value_error("diagonal too short");
+    return {n, k, csr<T>(t[2], n, n), csr<T>(t[3], n, n), d.data()};
+}
+
+template <class T> void bind_apply(nb::module_ &m) {
+    m.def("apply", [](nb::tuple op, In1<T> b) {
+        auto fn = parse_action<T>(op, b.shape(0));
+        std::vector<T> x(b.shape(0));
+        {
+            nb::gil_scoped_release release;
+            if (!x.empty()) fn(b.data(), x.data());
+        }
+        return to_numpy(std::move(x));
+    }, nb::arg("op"), nb::arg("b").noconvert());
+}
+
+} // namespace
+
+template <class T> Action<T> parse_action(nb::handle desc, idx_t n) {
+    auto t = nb::cast<nb::tuple>(desc, false);
+    if (t.size() == 0) throw nb::value_error("empty operator descriptor");
+    auto tag = nb::cast<std::string>(t[0]);
+    if (tag == "identity")
+        return [n](const T *x, T *y) { std::copy_n(x, n, y); };
+    if (tag == "csr") return csr<T>(fields(t, 2)[1], n, n);
+    if (tag == "dense") {
+        auto a = array<T>(fields(t, 2)[1], n * n);
+        return [a, n](const T *x, T *y) {
+            for (idx_t i = 0; i < n; ++i) {
+                T sum = 0;
+                for (idx_t j = 0; j < n; ++j) sum += mul(a[i * n + j], x[j]);
+                y[i] = sum;
+            }
+        };
+    }
+    if (tag == "ilu") return triangles<T>(t, n);
+    if (tag == "schur") {
+        fields(t, 5);
+        auto f = triangles<T>(t[1], n);
+        idx_t k = f.k;
+        if (k == n) throw nb::value_error("empty Schur complement");
+        return two_level(f, csr<T>(t[2], n - k, k), csr<T>(t[3], k, n - k),
+                         parse_action<T>(t[4], n - k));
+    }
+    if (tag == "permute") {
+        fields(t, 4);
+        return permuted(n, permutation(t[1], n), permutation(t[2], n), parse_action<T>(t[3], n));
+    }
+    if (tag == "callback") {
+        nb::handle fn = fields(t, 2)[1];
+        return [fn, n](const T *x, T *y) {
+            nb::gil_scoped_acquire acquire;
+            auto result = fn(to_numpy(std::vector<T>(x, x + n)));
+            std::copy_n(array<T>(result, n), n, y);
+        };
+    }
+    throw nb::value_error("unknown operator type");
+}
+
+void bind_operators(nb::module_ &m) {
+    bind_apply<double>(m);
+    bind_apply<float>(m);
+    bind_apply<std::complex<double>>(m);
+    bind_apply<std::complex<float>>(m);
+}

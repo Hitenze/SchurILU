@@ -14,15 +14,14 @@ from __future__ import annotations
 
 import heapq
 import numbers
-import warnings
 from typing import Any, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import numpy.typing as npt
-from scipy.sparse import csr_matrix, identity, diags, spmatrix
-from scipy.sparse.linalg import LinearOperator, spsolve_triangular
+from scipy.sparse import csr_matrix, spmatrix
 
 from schurilu import backend as _backend
+from schurilu._operators import csr
 from schurilu.preconditioners._base import ILUResult, _magnitudes
 from schurilu.utils._helpers import ensure_csr, get_dtype
 
@@ -51,6 +50,9 @@ class ILUTPResult(ILUResult):
         Number of zero pivots that were replaced (see :func:`ilutp`).
     """
 
+    _nonfinite_message = ("ilutp: the factors contain Inf or NaN (the factorization broke down; "
+                          "try a smaller droptol, a larger lfil or a larger permtol)")
+
     def __init__(self, L, D, U, perm, npivots=0, nzero_pivots=0):
         super().__init__(L, D, U)
         self.perm = perm
@@ -59,41 +61,16 @@ class ILUTPResult(ILUResult):
         self.iperm = iperm
         self.npivots = int(npivots)
         self.nzero_pivots = int(nzero_pivots)
-        self._tri = None
 
-    def _triangles(self):
-        if self._tri is None:
-            n = self.n
-            eye = identity(n, dtype=self.dtype, format="csr")
-            Lc = (self.L + eye).tocsr()
-            Uc = (self.U + diags(1.0 / self.D, format="csr", dtype=self.dtype)).tocsr()
-            Lc.sort_indices()
-            Uc.sort_indices()
-            self._tri = (Lc, Uc)
-        return self._tri
+    def _native(self, dtype):
+        return ("permute", None, self.perm, super()._native(dtype))
 
     def solve(self, b: npt.ArrayLike) -> npt.NDArray[Any]:
-        """
-        Apply the preconditioner: return ``x`` with ``M x = b``, where
-        ``M[:, perm] = (I + L)(U + diag(1/D))``.
-        """
-        b_arr = np.asarray(b)
-        if b_arr.shape not in ((self.n,), (self.n, 1)):
-            raise ValueError(f"b must have shape ({self.n},) or ({self.n}, 1), got {b_arr.shape}")
-        b_arr = b_arr.reshape(-1)
-        out_dtype = np.result_type(self.dtype, b_arr.dtype)
-        if self.n == 0:
-            return np.zeros(0, dtype=out_dtype)
-        Lc, Uc = self._triangles()
-        z = b_arr.astype(out_dtype, copy=True)
-        z = spsolve_triangular(Lc, z, lower=True, unit_diagonal=True)
-        z = spsolve_triangular(Uc, z, lower=False)
-        x = np.empty(self.n, dtype=out_dtype)
+        """Solve in pivot order and scatter the result to the original columns."""
+        z = super().solve(b)
+        x = np.empty_like(z)
         x[self.perm] = z
         return x
-
-    def to_linear_operator(self) -> LinearOperator:
-        return LinearOperator(shape=(self.n, self.n), matvec=self.solve, dtype=self.dtype)
 
     def __repr__(self) -> str:
         return (f"ILUTPResult(n={self.n}, nnz(L)={self.L.nnz}, nnz(U)={self.U.nnz}, "
@@ -165,7 +142,7 @@ def ilutp(
     dtype: Optional[npt.DTypeLike] = None,
 ) -> ILUTPResult:
     """
-    ILUT with threshold column pivoting (ILUTP). Python and auto modes only.
+    ILUT with threshold column pivoting (ILUTP).
 
     Parameters
     ----------
@@ -202,10 +179,6 @@ def ilutp(
     A zero pivot is replaced by ``(1e-4 + tol_U) * t_i`` as in ITSOL; when
     row ``i`` of ``A`` is empty (``t_i = 0``) it is replaced by 1 instead.
     """
-    if _backend._mode == "cpp":
-        raise NotImplementedError(
-            "ILUTP has no C++ kernel. Use use_backend('python') or 'auto' for ILUTP."
-        )
     tol_L, tol_U = _pair("droptol", droptol, _real_nonneg)
     lfil_L, lfil_U = _pair("lfil", lfil, _int_nonneg)
     permtol = _real_nonneg("permtol", permtol)
@@ -227,6 +200,14 @@ def ilutp(
 
     n = A.shape[0]
     band = n if mband is None else mband
+    if _backend._use_compiled(dtype):
+        lp, lj, la, up, uj, ua, d, perm, swaps, zeros = _backend._core.ilutp(
+            *csr(A, dtype), n, tol_L, tol_U, min(n, lfil_L), min(n, lfil_U),
+            permtol, min(n, band),
+        )
+        L = csr_matrix((la, lj, lp), shape=A.shape)
+        U = csr_matrix((ua, uj, up), shape=A.shape)
+        return ILUTPResult(L, d, U, perm, swaps, zeros)
     pivoting = permtol > 0 and band > 0
 
     indptr, indices, data = A.indptr, A.indices, A.data
@@ -255,10 +236,6 @@ def ilutp(
             o = np.argsort(U_pos[r])
             U_pos[r], U_vals[r] = U_pos[r][o], U_vals[r][o]
     U = _pack(U_pos, U_vals, n, dtype)
-    if not (np.all(np.isfinite(L.data)) and np.all(np.isfinite(U.data)) and np.all(np.isfinite(dinv))):
-        warnings.warn("ilutp: the factors contain Inf or NaN (the factorization broke down; "
-                      "try a smaller droptol, a larger lfil or a larger permtol)",
-                      RuntimeWarning, stacklevel=2)
     return ILUTPResult(L, dinv, U, col, npiv, nzero)
 
 
@@ -302,7 +279,12 @@ def _factor(n, indptr, indices, data, tnorm, w, mark, col, pos, dinv,
                             heapq.heappush(heap, c)
                         else:
                             upper.append(c)
-                w[q] -= fact * U_vals[j]
+                row = U_vals[j]
+                if dtype.kind == "c":
+                    w.real[q] -= fact.real * row.real - fact.imag * row.imag
+                    w.imag[q] -= fact.real * row.imag + fact.imag * row.real
+                else:
+                    w[q] -= fact * row
             lc.append(j)
             lv.append(fact)
 

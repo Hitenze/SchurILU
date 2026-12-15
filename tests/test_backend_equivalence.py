@@ -212,3 +212,17 @@ def test_fgmres_matches():
         xc, infoc = schurilu.fgmres(A, b, M=schurilu.ilut(A, droptol=1e-2), tol=1e-10)
     assert infor == infoc == 0
     np.testing.assert_allclose(xc, xr, rtol=1e-10)
+
+
+@pytest.mark.parametrize("name", MATRICES)
+@pytest.mark.parametrize("tol, fill, pt, band", [
+    (0.0, 100, 1, None),
+    ((0.01, 0.05), (3, 5), .15, 8),
+    (0.2, (4, 0), 0, 0),
+])
+def test_ilutp_matches(name, tol, fill, pt, band):
+    p, c = _both(schurilu.ilutp, MATRICES[name](), droptol=tol, lfil=fill,
+                 permtol=pt, mband=band)
+    _same_result(p, c)
+    np.testing.assert_array_equal(p.perm, c.perm)
+    assert (p.npivots, p.nzero_pivots) == (c.npivots, c.nzero_pivots)

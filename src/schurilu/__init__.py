@@ -7,6 +7,7 @@ from schurilu.preconditioners import (
     FSAI0Result,
     GeMSLR,
     ILUResult,
+    TwoLevel,
     ILUTPResult,
     SuperLUResult,
     arms,
@@ -33,7 +34,7 @@ from schurilu.reordering import (
     ddpq,
 )
 
-__version__ = "0.1.3"
+__version__ = "0.2.0"
 
 __all__ = [
     "backend",
@@ -47,6 +48,7 @@ __all__ = [
     "ILUTPResult",
     "iluc",
     "ILUResult",
+    "TwoLevel",
     "fsai0",
     "FSAI0Result",
     "superlu",

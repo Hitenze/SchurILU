@@ -12,6 +12,7 @@ from scipy.sparse import csr_matrix, diags
 from scipy.sparse.linalg import LinearOperator
 
 from schurilu import backend as _backend
+from schurilu._operators import csr
 
 
 def _magnitudes(entries):
@@ -145,6 +146,9 @@ class ILUResult:
         Zero-based index of the first replacement, or -1 if none.
     """
 
+    _nonfinite_message = ("ILU factors contain NaN or Inf (zero or tiny pivots); "
+                          "a reordering such as ddpq may help")
+
     def __init__(
         self,
         L: csr_matrix,
@@ -173,11 +177,11 @@ class ILUResult:
         self.nB = nB
 
         self.dtype = L.dtype
+        self.backend = "cpp" if _backend._use_compiled(self.dtype) else "python"
         self.n_pivot_replaced = 0
         self.first_pivot_replaced = -1
         if not (np.isfinite(D).all() and np.isfinite(L.data).all() and np.isfinite(U.data).all()):
-            warnings.warn("ILU factors contain NaN or Inf (zero or tiny pivots); "
-                          "a reordering such as ddpq may help", RuntimeWarning, stacklevel=3)
+            warnings.warn(self._nonfinite_message, RuntimeWarning, stacklevel=3)
 
     def to_complete(self) -> Tuple[csr_matrix, csr_matrix]:
         """Return the ``nB``-by-``nB`` triangular factors with their diagonals.
@@ -228,7 +232,7 @@ class ILUResult:
         b_arr = b_arr.reshape(-1)
         b_arr = b_arr.astype(np.result_type(self.dtype, b_arr.dtype), copy=False)
 
-        if _backend._use_compiled(b_arr.dtype):
+        if self.backend == "cpp" and b_arr.dtype in _backend._SUPPORTED:
             return self._solve_compiled(b_arr)
 
         if self.nB == self.n:
@@ -236,13 +240,22 @@ class ILUResult:
         else:
             return self._solve_partial(b_arr)
 
+    def with_schur_solver(self, solver, *, p=None, q=None):
+        """Complete a partial factorization with an inverse action on S.
+
+        For a factorization of A[p][:, q], supply the new-to-old row and
+        column permutations. If only p is given, use it for both axes.
+        """
+        from ._schur import TwoLevel
+
+        return TwoLevel(self, solver, p=p, q=q)
+
+    def _native(self, dtype):
+        return ("ilu", self.nB, csr(self.L, dtype), csr(self.U, dtype),
+                np.ascontiguousarray(self.D, dtype=dtype))
+
     def _compiled_factors(self, dtype: np.dtype):
-        """Factor arrays in `dtype` for the compiled solve, cached per dtype."""
-        key = (np.dtype(dtype), id(self.L), id(self.U), id(self.D))
-        cache = self.__dict__.setdefault("_compiled_cache", {})
-        hit = cache.get(key[0])
-        if hit is not None and hit[0] == key:
-            return hit[1]
+        """Read the current factors, including edits to the public arrays."""
         L = self.L.tocsr() if not isinstance(self.L, csr_matrix) else self.L
         U = self.U.tocsr() if not isinstance(self.U, csr_matrix) else self.U
         Lp, Lj, La = _backend._csr_args(L)
@@ -250,13 +263,11 @@ class ILUResult:
         if Lp.dtype != Up.dtype:
             Lp, Lj = Lp.astype(np.int64), Lj.astype(np.int64)
             Up, Uj = Up.astype(np.int64), Uj.astype(np.int64)
-        arrays = (
+        return (
             Lp, Lj, np.ascontiguousarray(La, dtype=dtype),
             Up, Uj, np.ascontiguousarray(Ua, dtype=dtype),
             np.ascontiguousarray(np.asarray(self.D).reshape(-1), dtype=dtype),
         )
-        cache[key[0]] = (key, arrays)
-        return arrays
 
     def _solve_compiled(self, b: npt.NDArray[Any]) -> npt.NDArray[Any]:
         """Triangular solves with the compiled kernels."""

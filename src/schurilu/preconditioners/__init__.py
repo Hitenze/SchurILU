@@ -1,6 +1,7 @@
 """Incomplete factorizations and multilevel preconditioners."""
 
 from schurilu.preconditioners._base import ILUResult
+from schurilu.preconditioners._schur import TwoLevel
 from schurilu.preconditioners.ilu0 import ilu0
 from schurilu.preconditioners.iluk import iluk
 from schurilu.preconditioners.ilut import ilut
@@ -19,6 +20,7 @@ __all__ = [
     "ILUTPResult",
     "iluc",
     "ILUResult",
+    "TwoLevel",
     "GeMSLR",
     "arnoldi",
     "fsai0",

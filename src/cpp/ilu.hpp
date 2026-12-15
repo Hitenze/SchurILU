@@ -681,15 +681,8 @@ Factor<T> ilut(idx_t n, idx_t nB, const I *Ap, const I *Aj, const T *Aa,
     return F;
 }
 
-// solves
-// Forward solve with unit-lower L restricted to the leading m x m block, then
-// backward solve with U + diag(1/D) on the same block. Columns >= m are
-// skipped when `restrict_cols` is set (the partial-factorization case).
 template <class T, class I>
-void lu_solve(idx_t n, idx_t m, bool restrict_cols, const I *Lp, const I *Lj,
-              const T *La, const I *Up, const I *Uj, const T *Ua, const T *D,
-              const T *b, T *x) {
-    for (idx_t i = 0; i < n; ++i) x[i] = b[i];
+void lower_solve(idx_t m, bool restrict_cols, const I *Lp, const I *Lj, const T *La, T *x) {
     for (idx_t i = 0; i < m; ++i) {
         T yi = x[i];
         for (idx_t k = Lp[i]; k < idx_t(Lp[i + 1]); ++k) {
@@ -699,6 +692,11 @@ void lu_solve(idx_t n, idx_t m, bool restrict_cols, const I *Lp, const I *Lj,
         }
         x[i] = yi;
     }
+}
+
+template <class T, class I>
+void upper_solve(idx_t m, bool restrict_cols, const I *Up, const I *Uj, const T *Ua,
+                 const T *D, T *x) {
     for (idx_t i = m - 1; i >= 0; --i) {
         T xi = x[i];
         for (idx_t k = Up[i]; k < idx_t(Up[i + 1]); ++k) {
@@ -708,6 +706,15 @@ void lu_solve(idx_t n, idx_t m, bool restrict_cols, const I *Lp, const I *Lj,
         }
         x[i] = mul(xi, D[i]);
     }
+}
+
+template <class T, class I>
+void lu_solve(idx_t n, idx_t m, bool restrict_cols, const I *Lp, const I *Lj,
+              const T *La, const I *Up, const I *Uj, const T *Ua, const T *D,
+              const T *b, T *x) {
+    for (idx_t i = 0; i < n; ++i) x[i] = b[i];
+    lower_solve(m, restrict_cols, Lp, Lj, La, x);
+    upper_solve(m, restrict_cols, Up, Uj, Ua, D, x);
 }
 
 } // namespace schurilu

@@ -1,54 +1,8 @@
-// nanobind bindings for the schurilu C++ kernels (module schurilu._core).
-#include <nanobind/nanobind.h>
-#include <nanobind/ndarray.h>
-#include <nanobind/stl/tuple.h>
-
-#include <memory>
-#include <tuple>
-
+#include "bind_common.hpp"
 #include "ilu.hpp"
 #include "iluc.hpp"
 #include "order.hpp"
 #include "ddpq.hpp"
-
-namespace nb = nanobind;
-using namespace schurilu;
-
-template <class T> using In1 = nb::ndarray<const T, nb::ndim<1>, nb::c_contig, nb::device::cpu>;
-template <class T> using Out1 = nb::ndarray<nb::numpy, T, nb::ndim<1>>;
-
-template <class V> static Out1<typename V::value_type> to_numpy(V &&v) {
-    using E = typename V::value_type;
-    auto *heap = new V(std::move(v));
-    nb::capsule owner(heap, [](void *p) noexcept { delete static_cast<V *>(p); });
-    size_t shape[1] = {heap->size()};
-    return Out1<E>(heap->data(), 1, shape, owner);
-}
-
-template <class T>
-static auto factor_to_tuple(Factor<T> &&F) {
-    return std::make_tuple(to_numpy(std::move(F.L.ptr)), to_numpy(std::move(F.L.idx)),
-                           to_numpy(std::move(F.L.val)), to_numpy(std::move(F.U.ptr)),
-                           to_numpy(std::move(F.U.idx)), to_numpy(std::move(F.U.val)),
-                           to_numpy(std::move(F.S.ptr)), to_numpy(std::move(F.S.idx)),
-                           to_numpy(std::move(F.S.val)), to_numpy(std::move(F.D)),
-                           F.npiv, F.first);
-}
-
-template <class I>
-static void check_csr(idx_t n, idx_t nB, const In1<I> &Ap, const In1<I> &Aj, size_t nval) {
-    if (n < 0 || nB < 0 || nB > n) throw nb::value_error("invalid n or nB");
-    if (Ap.shape(0) != size_t(n + 1)) throw nb::value_error("indptr must have length n + 1");
-    if (Aj.shape(0) != nval) throw nb::value_error("indices and data lengths differ");
-    const I *p = Ap.data();
-    if (p[0] != 0) throw nb::value_error("indptr must start at 0");
-    for (idx_t i = 0; i < n; ++i)
-        if (p[i + 1] < p[i]) throw nb::value_error("indptr must be non-decreasing");
-    if (size_t(p[n]) > nval) throw nb::value_error("indptr exceeds data length");
-    const I *j = Aj.data();
-    for (idx_t k = 0; k < idx_t(p[n]); ++k)
-        if (j[k] < 0 || j[k] >= n) throw nb::value_error("column index out of range");
-}
 
 template <class T, class I> static void bind_type(nb::module_ &m) {
     m.def("ilu0",
@@ -188,7 +142,9 @@ template <class I> static void bind_index(nb::module_ &m) {
 }
 
 NB_MODULE(_core, m) {
-    m.doc() = "Compiled ILU kernels for schurilu";
+    m.doc() = "Compiled kernels for schurilu";
+    bind_operators(m);
+    bind_factors(m);
     bind_index<std::int32_t>(m);
     bind_index<std::int64_t>(m);
     m.def(

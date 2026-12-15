@@ -37,7 +37,11 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
   set(CMAKE_BUILD_TYPE Release CACHE STRING "" FORCE)
 endif()
 
-nanobind_add_module(_core STABLE_ABI NB_STATIC src/cpp/bindings.cpp)
+nanobind_add_module(_core STABLE_ABI NB_STATIC NOMINSIZE
+  src/cpp/bindings.cpp
+  src/cpp/bind_factor.cpp
+  src/cpp/bind_operators.cpp
+)
 target_compile_features(_core PRIVATE cxx_std_17)
 # Keep floating-point evaluation identical to the Python reference: no FMA
 # contraction, no fast-math.

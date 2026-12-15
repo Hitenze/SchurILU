@@ -1,20 +1,9 @@
-"""
-Choose between the compiled C++ kernels and the pure-Python reference code.
-
-schurilu ships optional compiled kernels (``schurilu._core``) for the ILU
-factorizations and the triangular solves. They produce the same factors as
-the pure-Python implementation. When the extension is not available (for
-example on Python < 3.10, or a platform without a prebuilt wheel and no C++
-compiler), schurilu falls back to pure Python automatically.
-
-The backend can be chosen with :func:`set_backend`, the :func:`use_backend`
-context manager, or the ``SCHURILU_BACKEND`` environment variable
-(``auto``, ``cpp`` or ``python``).
-"""
+"""Select C++ or Python kernels for the current thread or async task."""
 
 from __future__ import annotations
 
 import contextlib
+from contextvars import ContextVar
 import os
 from typing import Iterator, Optional
 
@@ -51,12 +40,10 @@ def _initial() -> str:
         key = _normalize(env)
     except ValueError:
         key = "auto"
-    # Keep explicit requests distinct for Python-only operations such as ILUTP.
-    # get_backend() still resolves available kernels for the other methods.
     return key
 
 
-_mode = _initial()
+_mode = ContextVar("schurilu_backend", default=_initial())
 
 
 def compiled_available() -> bool:
@@ -66,7 +53,7 @@ def compiled_available() -> bool:
 
 def get_backend() -> str:
     """Return the backend in effect: ``'cpp'`` or ``'python'``."""
-    if _mode == "python" or _core is None:
+    if _mode.get() == "python" or _core is None:
         return "python"
     return "cpp"
 
@@ -82,25 +69,26 @@ def set_backend(name: str) -> None:
         requires them and raises ImportError if they are missing.
         ``'python'`` always uses the pure-Python reference code.
     """
-    global _mode
+    _mode.set(_validate(name))
+
+
+def _validate(name: str) -> str:
     key = _normalize(name)
     if key == "cpp" and _core is None:
         raise ImportError(
             "schurilu was installed without its compiled kernels"
         ) from _import_error
-    _mode = key
+    return key
 
 
 @contextlib.contextmanager
 def use_backend(name: str) -> Iterator[None]:
     """Context manager that temporarily selects a backend."""
-    global _mode
-    previous = _mode
-    set_backend(name)
+    token = _mode.set(_validate(name))
     try:
         yield
     finally:
-        _mode = previous
+        _mode.reset(token)
 
 
 def _use_compiled(dtype) -> bool:

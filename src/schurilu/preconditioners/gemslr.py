@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Optional, List, Tuple, Callable, Any, Dict, Union
 import warnings
 import numpy as np
+from schurilu._operators import permutation
 import numpy.typing as npt
 from scipy.linalg import eigvals, lapack, schur
 from scipy.sparse import spmatrix
@@ -358,15 +359,8 @@ def arnoldi(
 
 def _check_partition(p, lev_ptr, n):
     """Validate a user-supplied permutation and level pointer."""
-    p = np.asarray(p)
+    p = permutation(p, n)
     lev_ptr = np.asarray(lev_ptr)
-    if p.ndim != 1 or p.shape[0] != n:
-        raise ValueError(f"p must be a 1-D array of length n={n}, got shape {p.shape}")
-    if n and p.dtype.kind not in "iu":
-        raise ValueError("p must hold integers")
-    p = p.astype(np.int64)
-    if n and not np.array_equal(np.sort(p), np.arange(n)):
-        raise ValueError("p must be a permutation of range(n)")
     if lev_ptr.ndim != 1 or lev_ptr.shape[0] < 2:
         raise ValueError("lev_ptr must be a 1-D array with at least 2 entries")
     if lev_ptr.dtype.kind not in "iu":
