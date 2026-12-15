@@ -1,4 +1,4 @@
-"""ilut(drop_fill=True): skips small new fill during elimination."""
+"""Row thresholds, fill dropping and row-sum preservation in ILUT."""
 
 import warnings
 
@@ -137,3 +137,79 @@ def test_complex_threshold_includes_equality(backend_name, nB):
     with backend.use_backend(backend_name):
         M = ilut(A, droptol=tol, nB=nB)
     assert (M.U if nB else M.S)[0, 1] == 1
+
+
+def test_ilut_small_fill_dropped_during_elimination():
+    # Eliminating column 0 creates a 1e-6 entry at (2, 1). The row
+    # threshold is 1e-3 * (1 + 1e-3) / 2, so ILUT discards that entry.
+    A = sparse.csr_matrix(np.array([
+        [1.0, 1e-3, 0.0],
+        [0.0, 1.0, 0.0],
+        [-1e-3, 0.0, 1.0],
+    ]))
+    res = ilut(A, droptol=1e-3, lfil=3)
+    assert res.U.nnz + res.L.nnz <= A.nnz - 3
+
+
+def test_ilut_drop_keeps_exact_factor_at_zero_droptol():
+    A = fd3d(15, 15, 1) + sparse.random(225, 225, density=0.01, random_state=3)
+    A = A.tocsr()
+    res = ilut(A, droptol=0.0, lfil=225)
+    x = res.solve(np.ones(225))
+    np.testing.assert_allclose(A @ x, np.ones(225), atol=1e-10)
+
+
+def test_milu_rowsum_kept_with_elimination_drop():
+    A = fd3d(20, 20, 1)
+    res = ilut(A, droptol=5e-2, lfil=5, modified=True)
+    ones = np.ones(A.shape[0])
+    x = res.solve(A @ ones)
+    # MILU preserves A * ones exactly up to rounding: dropped fill goes on
+    # the diagonal, including fill dropped during elimination.
+    np.testing.assert_allclose(x, ones, rtol=1e-10)
+
+
+def _ilut_threshold_matrix(x, dtype, explicit_zero=False):
+    # Row 1 holds 10 on the diagonal and x at column 2 (plus, optionally, a
+    # stored zero at column 0). With droptol 0.1 the threshold is
+    # 0.1 * (10 + |x|) / nnz_1, far below the 2-norm threshold of about 1.
+    rows, cols, vals = [0, 1, 1, 2], [0, 1, 2, 2], [1.0, 10.0, x, 1.0]
+    if explicit_zero:
+        rows, cols, vals = rows + [1], cols + [0], vals + [0.0]
+    A = sparse.csr_matrix((np.array(vals, dtype=dtype), (rows, cols)), shape=(3, 3))
+    A.sort_indices()
+    return A
+
+
+@pytest.mark.parametrize("backend_name", ["python", "cpp"])
+@pytest.mark.parametrize("dtype", [np.float64, np.float32, np.complex128])
+@pytest.mark.parametrize("x,explicit_zero,kept", [
+    (0.6, False, True),    # 0.6 >= 0.1 * 10.6 / 2 = 0.53 (2-norm rule dropped it)
+    (0.5, False, False),   # 0.5 <  0.1 * 10.5 / 2 = 0.525
+    (0.5, True, True),     # a stored zero counts: 0.5 >= 0.1 * 10.5 / 3 = 0.35
+])
+def test_ilut_row_size_is_mean_abs(backend_name, dtype, x, explicit_zero, kept):
+    if backend_name == "cpp" and not backend.compiled_available():
+        pytest.skip("compiled kernels not built")
+    A = _ilut_threshold_matrix(x, dtype, explicit_zero)
+    with backend.use_backend(backend_name):
+        res = ilut(A, droptol=0.1, lfil=10)
+    U = res.U.tocsr()
+    assert (U[1, 2] != 0) == kept
+
+
+@pytest.mark.parametrize("backend_name", ["python", "cpp"])
+@pytest.mark.parametrize("nB", [4, 2])
+def test_ilut_empty_row_is_safe(backend_name, nB):
+    if backend_name == "cpp" and not backend.compiled_available():
+        pytest.skip("compiled kernels not built")
+    A = sparse.csr_matrix(np.array([[4., 1, 0, 0], [1, 4, 0, 1], [0, 0, 0, 0], [0, 1, 0, 4]]))
+    A.eliminate_zeros()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        with backend.use_backend(backend_name):
+            res = ilut(A, droptol=1e-2, lfil=4, nB=nB)
+    for M in (res.L, res.U, res.E, res.F, res.S):
+        if M is not None:
+            assert np.isfinite(M.data).all()
+    assert np.isfinite(res.D).all()

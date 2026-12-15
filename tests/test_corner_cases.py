@@ -1,5 +1,4 @@
-"""Corner cases for every factorization: each input gives a usable result,
-a clear error, or a RuntimeWarning, and never a crash or silent garbage."""
+"""Edge cases for factorization, pivot replacement and Arnoldi breakdown."""
 
 import base64
 import warnings
@@ -23,11 +22,19 @@ def _cases():
     c["1x1"] = sp.csr_matrix([[3.0]])
     c["1x1_zero"] = sp.csr_matrix([[0.0]])
     c["1x1_empty"] = sp.csr_matrix((1, 1))
-    A = lap.tolil(); A[2, :] = 0; c["zero_row"] = A.tocsr()
-    A = lap.tolil(); A[:, 2] = 0; c["zero_col"] = A.tocsr()
-    A = lap.tolil(); A[2, 2] = 0; c["zero_diag"] = A.tocsr()
+    A = lap.tolil()
+    A[2, :] = 0
+    c["zero_row"] = A.tocsr()
+    A = lap.tolil()
+    A[:, 2] = 0
+    c["zero_col"] = A.tocsr()
+    A = lap.tolil()
+    A[2, 2] = 0
+    c["zero_diag"] = A.tocsr()
     c["perm3"] = sp.csr_matrix(np.array([[0, 1, 0], [0, 0, 1], [1, 0, 0.0]]))
-    A = lap.tolil(); A[0, :] = 1.0; c["dense_row"] = A.tocsr()
+    A = lap.tolil()
+    A[0, :] = 1.0
+    c["dense_row"] = A.tocsr()
     c["complex"] = (lap + 1j * sp.identity(6)).tocsr()
     c["nonsym"] = sp.diags([-2.0, 4.0, -0.5], [-1, 0, 1], shape=(6, 6), format="csr")
     c["singular"] = sp.csr_matrix(np.array([[1, 1, 0], [1, 1, 0], [0, 0, 1.0]]))
@@ -67,7 +74,7 @@ METHODS = {
 # Well-posed inputs: every method must factor them and give a finite result.
 WELL_POSED = ["0x0", "1x1", "dense_row", "complex", "nonsym", "int", "float32",
               "dense_ndarray", "coo", "csc", "csr_array", "unsorted_dup"]
-# Known clear refusals (method, case) -> error type.
+# Expected errors for singular inputs.
 REFUSALS = {
     ("arms", "1x1_zero"): ValueError, ("arms", "1x1_empty"): ValueError,
     ("arms", "zero_row"): ValueError,
@@ -256,7 +263,6 @@ def test_gemslr_with_zero_diagonal_blocks_does_not_crash():
     M.solve(np.ones(n))
 
 
-# ---------------------------------------------------------------- pivots
 # A zero or tiny pivot is replaced as in ITSOL by (1e-4 + droptol) * mean|a_ij|
 # of the original row, keeping the pivot's sign or phase.
 

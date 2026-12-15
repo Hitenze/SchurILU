@@ -10,10 +10,6 @@ from schurilu import fgmres, fgmrez, pcg, planczos, ilu0
 from tests.conftest import fd3d, tridiag
 
 
-# =============================================================================
-# FGMRES Tests
-# =============================================================================
-
 class TestFGMRES:
     """Tests for FGMRES solver."""
 
@@ -103,10 +99,6 @@ class TestFGMRES:
         assert np.all(np.isfinite(x))
 
 
-# =============================================================================
-# FGMREZ Tests (Complex)
-# =============================================================================
-
 class TestFGMREZ:
     """Tests for FGMREZ (complex) solver."""
 
@@ -141,10 +133,6 @@ class TestFGMREZ:
         assert info == 0
         np.testing.assert_allclose(x, x_true, rtol=1e-8)
 
-
-# =============================================================================
-# PCG Tests
-# =============================================================================
 
 class TestPCG:
     """Tests for Preconditioned Conjugate Gradient solver."""
@@ -229,10 +217,6 @@ class TestPCG:
         assert np.all(np.isfinite(x))
 
 
-# =============================================================================
-# Planczos Tests
-# =============================================================================
-
 class TestPlanczos:
     """Tests for Preconditioned Lanczos eigenvalue estimation."""
 
@@ -305,10 +289,6 @@ class TestPlanczos:
 
         assert len(eigs) > 0
 
-
-# =============================================================================
-# Integration Tests (Larger Problems)
-# =============================================================================
 
 class TestIntegration:
     """Integration tests with larger problems."""

@@ -1,16 +1,4 @@
-"""
-Tests for the METIS-style k-way partitioner (schurilu.reordering.kway).
-
-What is checked:
-- small graphs whose best partition is known by hand;
-- invariants on every result: each vertex in exactly one part 0..k-1, the
-  balance bound, the same result for the same seed, int32 and int64 input;
-- the multilevel GeMSLR ordering: permutation, level pointers, the separator
-  property (an interior vertex of a level only touches vertices of its own part
-  or of later levels);
-- GeMSLR still converges with the new ordering;
-- argument checking.
-"""
+"""Balance, edge cuts and separator invariants for k-way partitioning."""
 
 import numpy as np
 import pytest
@@ -59,9 +47,7 @@ def check_partition(A, part, k, ub):
         assert counts.max() <= np.ceil(ub * n / k) + 1e-9, (counts, ub)
 
 
-# ---------------------------------------------------------------------------
 # Small graphs with known answers
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("method", METHODS)
@@ -153,9 +139,7 @@ def test_noncanonical_pattern_keeps_input_intact():
     np.testing.assert_array_equal(A.data, [4., 2., 3., 5.])
 
 
-# ---------------------------------------------------------------------------
 # Invariants on larger graphs
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("method", METHODS)
@@ -228,9 +212,7 @@ def test_edge_cut_helper():
     assert partition_edge_cut(A, [0, 0, 0, 0, 0]) == 0
 
 
-# ---------------------------------------------------------------------------
 # Multilevel ordering for GeMSLR
-# ---------------------------------------------------------------------------
 
 
 def check_ordering(A, p, lev_ptr, nlev, dom_ptr=None, k=None):
@@ -320,9 +302,7 @@ def test_gemslr_with_kway_ordering_converges():
     assert np.linalg.norm(b - A @ x) <= 1e-6 * np.linalg.norm(b)
 
 
-# ---------------------------------------------------------------------------
 # Argument checking
-# ---------------------------------------------------------------------------
 
 
 def test_bad_arguments():
@@ -355,9 +335,7 @@ def test_bad_arguments():
         multilevel_partition_kway(A, k=1)
 
 
-# ---------------------------------------------------------------------------
 # GeMSLR default partitioner
-# ---------------------------------------------------------------------------
 
 
 def test_gemslr_default_partition_is_kway():

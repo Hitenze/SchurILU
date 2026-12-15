@@ -2,17 +2,16 @@
 Tests for reordering module (spectral graph partitioning).
 """
 
+import warnings
+
 import numpy as np
 import pytest
-from scipy.sparse import csr_matrix
+from scipy.sparse import csgraph, csr_matrix
 
 from schurilu import multilevel_partition, spectral_kway, unweighted_laplacian, connected_components
+from schurilu.reordering import spectral
 from tests.conftest import fd3d
 
-
-# =============================================================================
-# Unweighted Laplacian Tests
-# =============================================================================
 
 class TestUnweightedLaplacian:
     """Tests for unweighted Laplacian construction."""
@@ -40,10 +39,6 @@ class TestUnweightedLaplacian:
 
         np.testing.assert_allclose(W.diagonal(), 0, atol=1e-14)
 
-
-# =============================================================================
-# Connected Components Tests
-# =============================================================================
 
 class TestConnectedComponents:
     """Tests for connected components detection."""
@@ -76,10 +71,6 @@ class TestConnectedComponents:
             all_nodes.update(comp)
         assert all_nodes == set(range(6))
 
-
-# =============================================================================
-# Spectral K-way Partition Tests
-# =============================================================================
 
 class TestSpectralKway:
     """Tests for spectral k-way partitioning."""
@@ -123,10 +114,6 @@ class TestSpectralKway:
         with pytest.raises((ValueError, TypeError), match="k"):
             spectral_kway(fd3d(6, 6, 1), k=k)
 
-
-# =============================================================================
-# Multilevel Partition Tests
-# =============================================================================
 
 class TestMultilevelPartition:
     """Tests for multilevel domain decomposition partitioning."""
@@ -186,10 +173,8 @@ class TestMultilevelPartition:
 
         p, lev_ptr, nlev = multilevel_partition(A, nlev=2, k=4)
 
-        # Apply permutation
         Ap = A[p, :][:, p]
 
-        # Extract B and C blocks
         nB = lev_ptr[1]
         B = Ap[:nB, :nB]
         C = Ap[nB:, nB:]
@@ -211,3 +196,59 @@ def test_connectivity_preserves_noncanonical_csr():
     np.testing.assert_array_equal(A.indptr, [0, 3, 4])
     np.testing.assert_array_equal(A.indices, [0, 1, 1, 1])
     np.testing.assert_array_equal(A.data, [4., 2., 3., 5.])
+
+
+def test_partition_deterministic_across_calls():
+    A = fd3d(40, 40, 1)
+    np.random.seed(1)
+    r1 = multilevel_partition(A, nlev=3, k=4)
+    np.random.seed(2)
+    r2 = multilevel_partition(A, nlev=3, k=4)
+    np.testing.assert_array_equal(r1[0], r2[0])
+    np.testing.assert_array_equal(r1[1], r2[1])
+
+
+def test_partition_is_permutation_with_valid_levels():
+    A = fd3d(50, 30, 1)
+    p, lev_ptr, nlev = multilevel_partition(A, nlev=4, k=4)
+    np.testing.assert_array_equal(np.sort(p), np.arange(A.shape[0]))
+    assert lev_ptr[0] == 0 and lev_ptr[-1] == A.shape[0]
+    assert np.all(np.diff(lev_ptr) >= 0) and len(lev_ptr) == nlev + 1
+
+
+def test_partition_levels_decouple():
+    # Interior nodes of a level only touch their own part or later levels.
+    A = fd3d(40, 40, 1)
+    p, lev_ptr, nlev = multilevel_partition(A, nlev=2, k=4)
+    Ap = A[p][:, p].tocsr()
+    nB = lev_ptr[1]
+    B = Ap[:nB, :nB]
+    ncomp, _ = csgraph.connected_components(B, directed=False)
+    assert ncomp >= 4
+
+
+def test_fiedler_vector_large_mesh_converges_without_warning():
+    # Plain Lanczos for the smallest eigenvalues used to run out of
+    # iterations on meshes and fall back to a random split.
+    A = fd3d(100, 60, 1)
+    L, _, _ = spectral.unweighted_laplacian(A)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        v = spectral._fiedler_vector(L, L.shape[0])
+    lam = v @ (L @ v) / (v @ v)
+    lam2_exact = 2 - 2 * np.cos(np.pi / 100)
+    assert abs(lam - lam2_exact) < 1e-8
+    assert abs(v.sum()) < 1e-6 * np.linalg.norm(v) * np.sqrt(v.size)
+
+
+def test_connected_components_order_unchanged():
+    # Components start at the smallest unseen node and follow BFS order.
+    A = csr_matrix(np.array([
+        [0, 0, 0, 1, 0, 0],
+        [0, 0, 0, 0, 1, 0],
+        [0, 0, 0, 0, 0, 0],
+        [1, 0, 0, 0, 0, 1],
+        [0, 1, 0, 0, 0, 0],
+        [0, 0, 0, 1, 0, 0],
+    ]))
+    assert spectral.connected_components(A) == [[0, 3, 5], [1, 4], [2]]

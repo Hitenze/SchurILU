@@ -1,9 +1,4 @@
-"""
-Tests for the ARMS preconditioner with ddPQ ordering.
-
-Comparisons with the original C (ITSOL 2) and MATLAB (armsC) codes are in
-``test_arms_reference.py``.
-"""
+"""ARMS reduction, ddPQ ordering and last-level solver selection."""
 
 import warnings
 
@@ -45,9 +40,6 @@ MATRICES = {
 }
 
 
-# ---------------------------------------------------------------------------
-# exactness: with no dropping ARMS is an exact factorization
-# ---------------------------------------------------------------------------
 class TestExact:
     @pytest.mark.parametrize("name", list(MATRICES))
     @pytest.mark.parametrize("scale", [True, False])
@@ -104,9 +96,6 @@ class TestExact:
         np.testing.assert_allclose(A @ M.solve(np.arange(1.0, 5.0)), np.arange(1.0, 5.0), atol=1e-13)
 
 
-# ---------------------------------------------------------------------------
-# ddPQ ordering
-# ---------------------------------------------------------------------------
 class TestOrdering:
     def test_permutations_valid(self):
         A = _rand(300, 0.02, 5, 0.3)
@@ -162,9 +151,6 @@ class TestOrdering:
             ddpq_ordering(A, 0.5)
 
 
-# ---------------------------------------------------------------------------
-# behaviour that deliberately differs from ITSOL (see port notes)
-# ---------------------------------------------------------------------------
 class TestFixes:
     def test_zero_pivot_in_unpivoted_last_level_is_finite(self):
         # ITSOL ilutD divides by zero here (pivot replaced by a multiple of |0|)
@@ -201,9 +187,6 @@ class TestFixes:
         assert r1 < 1e-10 and r2 > r1
 
 
-# ---------------------------------------------------------------------------
-# solving: shapes, operator, GMRES
-# ---------------------------------------------------------------------------
 class TestSolve:
     def test_multiple_rhs(self):
         A = fd3d(8, 8, 1)
@@ -256,9 +239,6 @@ class TestSolve:
         assert isinstance(M, ARMSResult)
 
 
-# ---------------------------------------------------------------------------
-# edge cases and input validation
-# ---------------------------------------------------------------------------
 class TestEdgeCases:
     def test_empty(self):
         M = arms(sparse.csr_matrix((0, 0)))

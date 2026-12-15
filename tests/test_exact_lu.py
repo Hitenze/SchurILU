@@ -12,8 +12,10 @@ BACKENDS = ["python"] + (["cpp"] if backend.compiled_available() else [])
 
 def _lu(A):
     """Dense LU without pivoting and its symbolic fill pattern."""
-    A = np.array(A); n = A.shape[0]
-    L = np.eye(n, dtype=A.dtype); U = A.copy()
+    A = np.array(A)
+    n = A.shape[0]
+    L = np.eye(n, dtype=A.dtype)
+    U = A.copy()
     P = A != 0
     for k in range(n):
         L[k + 1:, k] = U[k + 1:, k] / U[k, k]
@@ -82,7 +84,9 @@ def test_exact_lu(backend_name, kernel, name):
 @pytest.mark.parametrize("kernel", ["iluk", "ilut"])
 @pytest.mark.parametrize("name", list(MATRICES))
 def test_exact_schur(backend_name, kernel, name):
-    A = sparse.csr_matrix(MATRICES[name]); n = A.shape[0]; nB = n // 2
+    A = sparse.csr_matrix(MATRICES[name])
+    n = A.shape[0]
+    nB = n // 2
     Ad = A.toarray()
     S_ref = Ad[nB:, nB:] - Ad[nB:, :nB] @ np.linalg.solve(Ad[:nB, :nB], Ad[:nB, nB:])
     with backend.use_backend(backend_name):

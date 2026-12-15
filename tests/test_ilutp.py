@@ -1,8 +1,4 @@
-"""Tests for ILUTP (ILUT with column pivoting).
-
-Fast unit and corner-case tests.  Comparisons with ITSOL 2 and Octave live on
-the separate verification branch (``verification/tests/test_ilutp_reference.py``).
-"""
+"""ILUTP column pivoting, factor accuracy and input validation."""
 
 import warnings
 
@@ -14,9 +10,7 @@ import scipy.sparse as sp
 from schurilu import backend, fgmres
 from schurilu.preconditioners.ilutp import ILUTPResult, ilutp
 
-# ---------------------------------------------------------------------------
 # helpers
-# ---------------------------------------------------------------------------
 
 
 @pytest.fixture(autouse=True)
@@ -135,9 +129,7 @@ def test_solve_is_exact_for_complete_factorization():
     np.testing.assert_allclose(op.matvec(b), res.solve(b))
 
 
-# ---------------------------------------------------------------------------
 # rules of the algorithm
-# ---------------------------------------------------------------------------
 
 def test_pivot_rule_threshold():
     # row 0: diag 1, off-diagonal 3. Swap iff 3 * permtol > 1.
@@ -252,9 +244,7 @@ def test_input_not_modified_and_accepts_formats():
         np.testing.assert_array_equal(r.U.data, r1.U.data)
 
 
-# ---------------------------------------------------------------------------
 # corner cases
-# ---------------------------------------------------------------------------
 
 def test_empty_matrix():
     res = ilutp(sp.csr_matrix((0, 0)))
@@ -392,9 +382,7 @@ def test_breakdown_warns():
         ilutp(A, droptol=0.0, lfil=n, permtol=1.0)  # pivoting avoids it
 
 
-# ---------------------------------------------------------------------------
 # parameter checks
-# ---------------------------------------------------------------------------
 
 @pytest.mark.parametrize("kw, exc", [
     (dict(droptol=-1e-3), ValueError),
@@ -446,9 +434,7 @@ def test_solve_rejects_wrong_shape():
             res.solve(b)
 
 
-# ---------------------------------------------------------------------------
 # as a preconditioner
-# ---------------------------------------------------------------------------
 
 def _run_fgmres(A, M, b):
     """Run FGMRES and return (x, info, number of iterations)."""

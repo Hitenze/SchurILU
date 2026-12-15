@@ -8,10 +8,6 @@ import pytest
 from schurilu.utils import fd3d
 
 
-# =============================================================================
-# fd3d Structure Tests
-# =============================================================================
-
 class TestFD3DStructure:
     """Tests for fd3d matrix structure correctness."""
 
@@ -20,17 +16,13 @@ class TestFD3DStructure:
         A = fd3d(5, 1, 1)
         A_dense = A.toarray()
 
-        # Check dimensions
         assert A.shape == (5, 5)
 
-        # Check diagonal = 2
         np.testing.assert_array_equal(np.diag(A_dense), [2, 2, 2, 2, 2])
 
-        # Check off-diagonals = -1
         np.testing.assert_array_equal(np.diag(A_dense, 1), [-1, -1, -1, -1])
         np.testing.assert_array_equal(np.diag(A_dense, -1), [-1, -1, -1, -1])
 
-        # Check sparsity (only 3 diagonals)
         assert A.nnz == 5 + 4 + 4  # diagonal + 2 off-diagonals
 
     def test_2d_laplacian_structure(self):
@@ -40,10 +32,8 @@ class TestFD3DStructure:
         A_dense = A.toarray()
         n = nx * ny
 
-        # Check dimensions
         assert A.shape == (n, n)
 
-        # Check diagonal = 4
         np.testing.assert_array_equal(np.diag(A_dense), 4 * np.ones(n))
 
         # Check x-direction coupling (distance 1)
@@ -64,13 +54,10 @@ class TestFD3DStructure:
         A_dense = A.toarray()
         n = nx * ny * nz
 
-        # Check dimensions
         assert A.shape == (n, n)
 
-        # Check diagonal = 6
         np.testing.assert_array_equal(np.diag(A_dense), 6 * np.ones(n))
 
-        # Check interior point has 6 neighbors with -1
         # Interior point: (1,1,1) -> index = 1 + 1*nx + 1*nx*ny = 1 + 3 + 9 = 13
         interior_idx = 1 + 1 * nx + 1 * nx * ny
         row = A_dense[interior_idx, :]
@@ -81,7 +68,6 @@ class TestFD3DStructure:
         assert row[interior_idx + nx] == -1  # y+
         assert row[interior_idx - nx * ny] == -1  # z-
         assert row[interior_idx + nx * ny] == -1  # z+
-        # Only 7 nonzeros in this row
         assert np.count_nonzero(row) == 7
 
     def test_1d_eigenvalues(self):
@@ -95,10 +81,6 @@ class TestFD3DStructure:
 
         np.testing.assert_allclose(sorted(eigs), sorted(expected), rtol=1e-10)
 
-
-# =============================================================================
-# fd3d Properties Tests
-# =============================================================================
 
 class TestFD3DProperties:
     """Tests for fd3d matrix properties."""
@@ -143,10 +125,6 @@ class TestFD3DProperties:
         assert A.format == 'csr'
 
 
-# =============================================================================
-# fd3d Edge Cases
-# =============================================================================
-
 class TestFD3DEdgeCases:
     """Tests for fd3d edge cases."""
 
@@ -167,7 +145,6 @@ class TestFD3DEdgeCases:
         A = fd3d(5, 5, 1, shift=10.0)  # diagonal 4 - 10 = -6
         eigs = np.linalg.eigvalsh(A.toarray())
         assert np.min(eigs) < 0  # has negative eigenvalues
-
 
 
 def test_csr_conversion_preserves_sparse_family():

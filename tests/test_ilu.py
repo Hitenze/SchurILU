@@ -10,11 +10,6 @@ from schurilu import ilu0, iluk, ilut, ILUResult
 from tests.conftest import fd3d, tridiag
 
 
-# =============================================================================
-# ILU0 Tests
-# =============================================================================
-
-
 class TestILU0:
     """Tests for ILU0 factorization."""
 
@@ -96,11 +91,6 @@ class TestILU0:
         b = np.ones(A.shape[0])
         x = M @ b
         assert x.shape == b.shape
-
-
-# =============================================================================
-# ILUK Tests
-# =============================================================================
 
 
 class TestILUK:
@@ -237,11 +227,6 @@ class TestILUK:
         assert result.dtype == np.complex128
 
 
-# =============================================================================
-# ILUT Tests
-# =============================================================================
-
-
 class TestILUT:
     """Tests for ILUT factorization."""
 
@@ -330,11 +315,6 @@ class TestILUT:
         assert result.dtype == np.complex128
 
 
-# =============================================================================
-# Input Validation Tests
-# =============================================================================
-
-
 class TestInputValidation:
     """Tests for input validation."""
 
@@ -387,11 +367,6 @@ class TestInputValidation:
         assert result.dtype in [np.float64, np.float32]
 
 
-# =============================================================================
-# Numerical Robustness Tests
-# =============================================================================
-
-
 class TestNumericalRobustness:
     """Tests for numerical robustness."""
 
@@ -421,11 +396,6 @@ class TestNumericalRobustness:
 
         result = ilut(A, droptol=0.01, lfil=10)
         assert np.all(np.abs(result.D) > 1e-15)
-
-
-# =============================================================================
-# Larger Problem Tests
-# =============================================================================
 
 
 class TestLargerProblems:
@@ -472,11 +442,6 @@ class TestLargerProblems:
         np.testing.assert_allclose(result.S.toarray(), S_exact, rtol=1e-8, atol=1e-10)
 
 
-# =============================================================================
-# Modified ILU (MILU) Tests
-# =============================================================================
-
-
 class TestModifiedILU:
     """Tests for Modified ILU (MILU) functionality."""
 
@@ -489,13 +454,11 @@ class TestModifiedILU:
 
         result = ilu0(A, modified=True)
 
-        # Reconstruct LU
         L = result.L + speye(n, format="csr")
         D_diag = diags(1.0 / result.D, 0, format="csr")
         U = result.U + D_diag
         LU = L @ U
 
-        # Verify row sums
         A_row_sum = np.array(A.sum(axis=1)).flatten()
         LU_row_sum = np.array(LU.sum(axis=1)).flatten()
 
@@ -547,7 +510,6 @@ class TestModifiedILU:
         n = A.shape[0]
         b = np.ones(n)
 
-        # Standard ILU0
         M0 = ilu0(A, modified=False)
         iter_count_std = [0]
 
@@ -556,7 +518,6 @@ class TestModifiedILU:
 
         x0, info0 = fgmres(A, b, M=M0, tol=1e-8, maxiter=200, callback=callback_std)
 
-        # Modified ILU0
         M1 = ilu0(A, modified=True)
         iter_count_mod = [0]
 
@@ -565,18 +526,12 @@ class TestModifiedILU:
 
         x1, info1 = fgmres(A, b, M=M1, tol=1e-8, maxiter=200, callback=callback_mod)
 
-        # Both should converge
-        assert info0 == 0, f"Standard ILU0 failed to converge"
-        assert info1 == 0, f"Modified ILU0 failed to converge"
+        assert info0 == 0, "Standard ILU0 failed to converge"
+        assert info1 == 0, "Modified ILU0 failed to converge"
 
         # Modified often converges faster for Poisson
         # At minimum, it should not be significantly worse
         assert iter_count_mod[0] <= iter_count_std[0] + 5
-
-
-# =============================================================================
-# List-Form Parameter Tests
-# =============================================================================
 
 
 class TestListFormParameters:
@@ -593,7 +548,6 @@ class TestListFormParameters:
         assert result.L.shape == A.shape
         assert result.S is not None
 
-        # Verify preconditioner works
         b = np.random.randn(A.shape[0])
         x = result.solve(b)
         assert np.isfinite(x).all()
@@ -647,11 +601,6 @@ class TestListFormParameters:
         assert np.isfinite(x).all()
 
 
-# =============================================================================
-# Additional Complex Type Tests
-# =============================================================================
-
-
 class TestComplexTypes:
     """Additional tests for complex data types."""
 
@@ -670,7 +619,6 @@ class TestComplexTypes:
         x = result.solve(b)
 
         assert np.isfinite(x).all()
-        # Check residual
         residual = np.linalg.norm(A @ x - b) / np.linalg.norm(b)
         assert residual < 1.0
 

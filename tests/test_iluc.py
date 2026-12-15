@@ -160,11 +160,6 @@ def convdiff(m, bx=40.0, by=-25.0):
     return (kron(I, T(bx)) + kron(T(by), I)).tocsr()
 
 
-# =============================================================================
-# Exactness and basic properties
-# =============================================================================
-
-
 class TestILUCExact:
     def test_hand_example(self):
         A = np.array([[4.0, -1, 0], [1, 5, 2], [2, 0, 6]])
@@ -258,11 +253,6 @@ class TestILUCExact:
         np.testing.assert_allclose(A @ r.solve(np.ones(16)), np.ones(16), rtol=1e-12)
 
 
-# =============================================================================
-# Zero pivots and edge cases
-# =============================================================================
-
-
 class TestILUCEdgeCases:
     def test_empty(self):
         r = iluc(csr_matrix((0, 0)))
@@ -331,11 +321,6 @@ class TestILUCEdgeCases:
         a, b = iluc(A, lfil=4, drop=4), iluc(A, lfil=4, drop=4)
         assert (a.L != b.L).nnz == 0 and (a.U != b.U).nnz == 0
         np.testing.assert_array_equal(a.D, b.D)
-
-
-# =============================================================================
-# Parameter validation
-# =============================================================================
 
 
 class TestILUCValidation:
