@@ -53,8 +53,8 @@ class ILUTPResult(ILUResult):
     _nonfinite_message = ("ilutp: the factors contain Inf or NaN (the factorization broke down; "
                           "try a smaller droptol, a larger lfil or a larger permtol)")
 
-    def __init__(self, L, D, U, perm, npivots=0, nzero_pivots=0):
-        super().__init__(L, D, U)
+    def __init__(self, L, D, U, perm, npivots=0, nzero_pivots=0, *, backend=None):
+        super().__init__(L, D, U, backend=backend)
         self.perm = perm
         iperm = np.empty_like(perm)
         iperm[perm] = np.arange(perm.size, dtype=perm.dtype)
@@ -140,6 +140,8 @@ def ilutp(
     permtol: float = 0.1,
     mband: Optional[int] = None,
     dtype: Optional[npt.DTypeLike] = None,
+    *,
+    backend: Optional[str] = None,
 ) -> ILUTPResult:
     """
     ILUT with threshold column pivoting (ILUTP).
@@ -200,14 +202,14 @@ def ilutp(
 
     n = A.shape[0]
     band = n if mband is None else mband
-    if _backend._use_compiled(dtype):
+    if _backend._use_compiled(dtype, backend):
         lp, lj, la, up, uj, ua, d, perm, swaps, zeros = _backend._core.ilutp(
             *csr(A, dtype), n, tol_L, tol_U, min(n, lfil_L), min(n, lfil_U),
             permtol, min(n, band),
         )
         L = csr_matrix((la, lj, lp), shape=A.shape)
         U = csr_matrix((ua, uj, up), shape=A.shape)
-        return ILUTPResult(L, d, U, perm, swaps, zeros)
+        return ILUTPResult(L, d, U, perm, swaps, zeros, backend="cpp")
     pivoting = permtol > 0 and band > 0
 
     indptr, indices, data = A.indptr, A.indices, A.data
@@ -236,7 +238,7 @@ def ilutp(
             o = np.argsort(U_pos[r])
             U_pos[r], U_vals[r] = U_pos[r][o], U_vals[r][o]
     U = _pack(U_pos, U_vals, n, dtype)
-    return ILUTPResult(L, dinv, U, col, npiv, nzero)
+    return ILUTPResult(L, dinv, U, col, npiv, nzero, backend="python")
 
 
 def _factor(n, indptr, indices, data, tnorm, w, mark, col, pos, dinv,

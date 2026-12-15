@@ -11,7 +11,7 @@ from scipy.linalg import norm
 from scipy.sparse import spmatrix
 from scipy.sparse.linalg import LinearOperator
 
-from schurilu import backend
+from schurilu import backend as _backend
 
 from ._common import (
     Preconditioner, initial_state, iterate, iteration_limit, operators, rhs, scale_power2, true_residual,
@@ -27,6 +27,8 @@ def pcg(
     maxiter: int = 1000,
     atol: Optional[float] = None,
     callback: Optional[Callable[[float], None]] = None,
+    *,
+    backend: Optional[str] = None,
 ) -> Tuple[npt.NDArray[Any], int]:
     """
     Preconditioned Conjugate Gradient for solving Ax = b.
@@ -72,7 +74,7 @@ def pcg(
     b = rhs(b)
     dtype = np.result_type(b.dtype, getattr(A, "dtype", b.dtype), np.float32)
     x, tolerance = initial_state(b, x0, dtype, tol, atol)
-    if backend._use_compiled(x.dtype):
+    if _backend._use_compiled(x.dtype, backend):
         return iterate(A, M, b, x, tolerance, maxiter, 0, callback)
     matvec, psolve = operators(A, M)
     r, exponent = true_residual(A, b, x)

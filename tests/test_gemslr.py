@@ -44,11 +44,11 @@ class TestGeMSLRConstruction:
 
         monkeypatch.setattr(backend, "_core", None)
         A = fd3d(8, 8, 1)
-        pre = GeMSLR(A, k=3, rank_k=2)
+        pre = GeMSLR(A, k=3, rank_k=2, backend="auto")
         assert pre.partition == "spectral"
         assert np.all(np.isfinite(pre.solve(np.ones(pre.n))))
         with pytest.raises(RuntimeError, match="compiled"):
-            GeMSLR(A, partition="kway")
+            GeMSLR(A, partition="kway", backend="auto")
         with pytest.raises(RuntimeError, match="compiled"):
             kway_partition(A, 3)
         with pytest.warns(RuntimeWarning, match="spectral"):

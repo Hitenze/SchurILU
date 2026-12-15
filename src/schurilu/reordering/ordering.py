@@ -11,7 +11,7 @@ Both AMD and nested dissection have a Python reference implementation.
 
 from __future__ import annotations
 
-from typing import Any, Union
+from typing import Any, Optional, Union
 
 import numpy as np
 import numpy.typing as npt
@@ -30,10 +30,10 @@ def _square_csr(A: Union[spmatrix, npt.ArrayLike]) -> csr_matrix:
     return A
 
 
-def rcm(A: Union[spmatrix, npt.ArrayLike]) -> npt.NDArray[np.int64]:
+def rcm(A: Union[spmatrix, npt.ArrayLike], *, backend: Optional[str] = None) -> npt.NDArray[np.int64]:
     """Reverse Cuthill-McKee ordering of the pattern of ``A + A^T``."""
     A = _square_csr(A)
-    if _backend.get_backend() == "cpp":
+    if _backend._resolve(backend) == "cpp":
         p, j, _ = _backend._csr_args(A)
         return _backend._core.order_rcm(p, j, A.shape[0])
     if A.shape[0] == 0:
@@ -44,7 +44,9 @@ def rcm(A: Union[spmatrix, npt.ArrayLike]) -> npt.NDArray[np.int64]:
     return np.asarray(reverse_cuthill_mckee(S, symmetric_mode=True), dtype=np.int64)
 
 
-def amd(A: Union[spmatrix, npt.ArrayLike], dense: float = 10.0) -> npt.NDArray[np.int64]:
+def amd(
+    A: Union[spmatrix, npt.ArrayLike], dense: float = 10.0, *, backend: Optional[str] = None,
+) -> npt.NDArray[np.int64]:
     """
     Approximate minimum degree ordering of the pattern of ``A + A^T``.
 
@@ -61,14 +63,14 @@ def amd(A: Union[spmatrix, npt.ArrayLike], dense: float = 10.0) -> npt.NDArray[n
     if not np.isfinite(dense):
         raise ValueError("dense must be finite")
     dense = min(max(dense, 0.), A.shape[0])
-    if _backend.get_backend() == "python":
+    if _backend._resolve(backend) == "python":
         return np.asarray(_graph.minimum_degree(_graph.graph(A), dense), dtype=np.int64)
     indptr, indices, _ = _backend._csr_args(A)
     return _backend._core.order_amd(indptr, indices, A.shape[0], dense)
 
 
 def nested_dissection(
-    A: Union[spmatrix, npt.ArrayLike], leaf_size: int = 256
+    A: Union[spmatrix, npt.ArrayLike], leaf_size: int = 256, *, backend: Optional[str] = None,
 ) -> npt.NDArray[np.int64]:
     """
     Nested dissection ordering of the pattern of ``A + A^T``.
@@ -80,7 +82,7 @@ def nested_dissection(
     A = _square_csr(A)
     if int(leaf_size) < 1:
         raise ValueError("leaf_size must be positive")
-    if _backend.get_backend() == "python":
+    if _backend._resolve(backend) == "python":
         return np.asarray(_graph.dissect(_graph.graph(A), int(leaf_size)), dtype=np.int64)
     indptr, indices, _ = _backend._csr_args(A)
     return _backend._core.order_nd(indptr, indices, A.shape[0], int(leaf_size))
@@ -103,9 +105,9 @@ def reorder(A: Union[spmatrix, npt.ArrayLike], method: str = "amd", **kwargs: An
     return f(A, **kwargs)
 
 
-def _blocks(A, p, q, levels):
+def _blocks(A, p, q, levels, backend=None):
     """Yield the reordered matrix followed by each level's B, F, E, C blocks."""
-    if _backend.get_backend() == "cpp":
+    if _backend._resolve(backend) == "cpp":
         ptr, col, _ = _backend._csr_args(A)
         blocks = _backend._core.reorder_blocks(ptr, col, p, q, levels)
 
@@ -127,9 +129,11 @@ def _blocks(A, p, q, levels):
                matrix[end:, start:end], matrix[end:, end:])
 
 
-def permute(A: Union[spmatrix, npt.ArrayLike], perm: npt.ArrayLike, q=None) -> csr_matrix:
+def permute(
+    A: Union[spmatrix, npt.ArrayLike], perm: npt.ArrayLike, q=None, *, backend: Optional[str] = None,
+) -> csr_matrix:
     """Return A[perm][:, q] in CSR format. Use perm for both axes if q is omitted."""
     A = _square_csr(A)
     p = permutation(perm, A.shape[0], "perm")
     q = p if q is None else permutation(q, A.shape[0], "q")
-    return next(_blocks(A, p, q, np.empty(0, dtype=np.int64)))
+    return next(_blocks(A, p, q, np.empty(0, dtype=np.int64), backend))

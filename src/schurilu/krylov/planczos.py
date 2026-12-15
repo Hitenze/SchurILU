@@ -11,7 +11,7 @@ from scipy.linalg import eigh_tridiagonal, norm
 from scipy.sparse import spmatrix
 from scipy.sparse.linalg import LinearOperator
 
-from schurilu import backend
+from schurilu import backend as _backend
 from schurilu._operators import native
 
 from ._common import Preconditioner, iteration_limit, operators, rhs
@@ -22,6 +22,8 @@ def planczos(
     v0: npt.NDArray[Any],
     M: Optional[Preconditioner] = None,
     m: int = 50,
+    *,
+    backend: Optional[str] = None,
 ) -> npt.NDArray[Any]:
     """
     Preconditioned Lanczos for estimating eigenvalues of M^{-1} * A.
@@ -63,13 +65,14 @@ def planczos(
     """
     v0 = rhs(v0)
     m = min(iteration_limit(m, "m", 0), len(v0))
-    if m == 0:
-        return np.empty(0, dtype=np.result_type(v0.real.dtype, np.float32))
     dtype = np.result_type(v0.dtype, getattr(A, "dtype", v0.dtype),
                            getattr(M, "dtype", v0.dtype), np.float32)
-    if backend._use_compiled(dtype):
+    compiled = _backend._use_compiled(dtype, backend)
+    if m == 0:
+        return np.empty(0, dtype=np.result_type(v0.real.dtype, np.float32))
+    if compiled:
         n = len(v0)
-        d, e = backend._core.planczos(native(A, n, dtype, inverse=False), native(M, n, dtype),
+        d, e = _backend._core.planczos(native(A, n, dtype, inverse=False), native(M, n, dtype),
                                       np.ascontiguousarray(v0, dtype=dtype), m)
         return d if len(d) == 1 else eigh_tridiagonal(d, e, eigvals_only=True)
 

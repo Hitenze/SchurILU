@@ -148,7 +148,7 @@ def test_permute_and_ilu_on_reordered_matrix():
 def test_without_extension(monkeypatch):
     monkeypatch.setattr(backend, "_core", None)
     for method in ("rcm", "amd", "nd"):
-        assert is_perm(reorder(lap2d(3), method), 9)
+        assert is_perm(reorder(lap2d(3), method, backend="auto"), 9)
 
 
 @compiled

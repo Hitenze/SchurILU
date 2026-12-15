@@ -6,7 +6,7 @@ for diagonal dominance", SISC 2005; the PQ routine of the ARMS codes).
 
 from __future__ import annotations
 
-from typing import Tuple, Union
+from typing import Optional, Tuple, Union
 
 import numpy as np
 import numpy.typing as npt
@@ -16,7 +16,8 @@ from schurilu import backend as _backend
 
 
 def ddpq(
-    A: Union[spmatrix, npt.ArrayLike], tol: float = 0.1, *, scan: str = "matlab"
+    A: Union[spmatrix, npt.ArrayLike], tol: float = 0.1, *, scan: str = "matlab",
+    backend: Optional[str] = None,
 ) -> Tuple[npt.NDArray[np.int64], npt.NDArray[np.int64], int]:
     """
     ddPQ ordering.
@@ -71,7 +72,7 @@ def ddpq(
     else:
         mag = np.abs(A.data.astype(np.float64, copy=False))
 
-    if _backend.get_backend() == "cpp" and _backend._core is not None:
+    if _backend._resolve(backend) == "cpp":
         P, Q, nB = _backend._core.ddpq(indptr, indices, mag, n, float(tol), scan == "c")
     else:
         P, Q, nB = _ddpq_python(indptr, indices, mag, n, float(tol), scan == "c")

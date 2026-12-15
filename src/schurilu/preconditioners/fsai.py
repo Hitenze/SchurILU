@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import warnings
+from typing import Optional
 
 import numpy as np
 from scipy.linalg import LinAlgError, cholesky, eigvalsh, solve_triangular
@@ -15,11 +16,11 @@ from schurilu.utils._helpers import ensure_csr, get_dtype
 
 
 class FSAI0Result:
-    def __init__(self, L: csr_matrix) -> None:
+    def __init__(self, L: csr_matrix, *, backend: Optional[str] = None) -> None:
         self.L = L.tocsr()
         self.n = L.shape[0]
         self.dtype = L.dtype
-        self.backend = "cpp" if _backend._use_compiled(self.dtype) else "python"
+        self.backend = _backend._resolve(backend, self.dtype)
 
     def _native(self, dtype):
         return ("fsai", csr(self.L, dtype))
@@ -102,15 +103,16 @@ def _is_positive_definite(A, diag, off, radii):
     return smallest > 64 * np.finfo(np.float64).eps
 
 
-def _factor(A):
+def _factor(A, backend=None):
+    backend = _backend._resolve(backend, A.dtype)
     """Compute the last row of the inverse Cholesky factor of each local block."""
     n = A.shape[0]
-    if _backend._use_compiled(A.dtype):
+    if backend == "cpp":
         try:
             p, j, a = _backend._core.fsai0(*csr(A, A.dtype), n)
         except ValueError as exc:
             raise LinAlgError(str(exc)) from exc
-        return FSAI0Result(csr_matrix((a, j, p), shape=A.shape))
+        return FSAI0Result(csr_matrix((a, j, p), shape=A.shape), backend=backend)
 
     indptr = np.empty(n + 1, dtype=np.int64)
     indices_list: list[int] = []
@@ -140,10 +142,10 @@ def _factor(A):
     if not np.isfinite(data).all():
         raise LinAlgError("fsai0 obtained a non-finite factor")
     L = csr_matrix((data, np.asarray(indices_list, dtype=np.int64), indptr), shape=A.shape)
-    return FSAI0Result(L)
+    return FSAI0Result(L, backend=backend)
 
 
-def fsai0(A: csr_matrix, *, repair: bool = False) -> FSAI0Result:
+def fsai0(A: csr_matrix, *, repair: bool = False, backend: Optional[str] = None) -> FSAI0Result:
     """
     Build the classic lower-triangular FSAI(0) factor for a Hermitian
     positive definite matrix A.
@@ -190,7 +192,7 @@ def fsai0(A: csr_matrix, *, repair: bool = False) -> FSAI0Result:
         if not _is_positive_definite(A, diag, off, radii):
             kind = "Hermitian" if np.iscomplexobj(A) else "symmetric"
             raise LinAlgError(f"fsai0 needs a {kind} positive definite matrix")
-        return _factor(A)
+        return _factor(A, backend)
     except LinAlgError:
         if not repair:
             raise
@@ -211,6 +213,6 @@ def fsai0(A: csr_matrix, *, repair: bool = False) -> FSAI0Result:
     if not np.isfinite(A.data).all():
         raise LinAlgError("fsai0 diagonal shift overflowed")
     try:
-        return _factor(A)
+        return _factor(A, backend)
     except LinAlgError as exc:
         raise LinAlgError(f"fsai0 failed after diagonal shift of {shift:g}: {exc}") from None

@@ -583,7 +583,7 @@ def test_ambiguous_third_positional_option_is_rejected():
 
 def test_armsc_extended_complex_last_level():
     A = np.diag(np.array([2+3j, 1-1j], dtype=np.clongdouble))
-    M = arms(A, variant="armsc", nlev=0, droptol_last=0)
+    M = arms(A, variant="armsc", nlev=0, droptol_last=0, backend="auto")
     assert M.last_solver == "splu"
     np.testing.assert_allclose(M.solve(A @ np.ones(2)), np.ones(2))
 

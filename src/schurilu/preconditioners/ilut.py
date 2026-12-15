@@ -41,6 +41,8 @@ def ilut(
     modified: bool = False,
     dtype: Optional[npt.DTypeLike] = None,
     drop_fill: bool = True,
+    *,
+    backend: Optional[str] = None,
 ) -> ILUResult:
     """
     Compute the ILUT factorization with optional Schur complement.
@@ -102,7 +104,7 @@ def ilut(
     if A.dtype != dtype:
         A = A.astype(dtype)
 
-    if _backend._use_compiled(dtype):
+    if _backend._use_compiled(dtype, backend):
         indptr, indices, data = _backend._csr_args(A)
         arrays = _backend._core.ilut(
             indptr, indices, data, n, int(nB),
@@ -414,7 +416,7 @@ def ilut(
         F = None
         S = None
 
-    result = ILUResult(L, D, U, E=E, F=F, S=S, n=n, nB=nB)
+    result = ILUResult(L, D, U, E=E, F=F, S=S, n=n, nB=nB, backend="python")
     result.n_pivot_replaced = n_pivot_replaced
     result.first_pivot_replaced = first_pivot_replaced
     _warn_replaced_pivots(n_pivot_replaced, first_pivot_replaced, "ilut")

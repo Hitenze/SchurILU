@@ -10,7 +10,7 @@ import numpy.typing as npt
 from scipy.linalg import eigvals, lapack, schur
 from scipy.sparse import issparse
 
-from schurilu import backend
+from schurilu import backend as _backend
 from schurilu._operators import action, native
 from schurilu.preconditioners._params import check_int, check_real
 
@@ -200,6 +200,7 @@ def arnoldi(
     dtype: npt.DTypeLike = np.float64,
     v0: Optional[npt.ArrayLike] = None,
     seed: Optional[int] = 0,
+    backend: Optional[str] = None,
 ) -> Tuple[npt.NDArray[Any], npt.NDArray[Any], int, int]:
     """
     Thick-restart Arnoldi iteration for the dominant eigenvalues.
@@ -265,6 +266,7 @@ def arnoldi(
     dtype = np.dtype(dtype)
     if dtype.kind not in "fc":
         dtype = np.result_type(dtype, np.float64)
+    compiled = _backend._use_compiled(dtype, backend)
     is_complex = dtype.kind == "c"
     orthtol = max(orthtol, float(np.finfo(dtype).eps))
 
@@ -277,8 +279,8 @@ def arnoldi(
     neig_keep = min(neig_keep, n)
 
     start = _start_vector(n, dtype, v0, seed)
-    if backend._use_compiled(dtype):
-        V, H, r, steps, failed = backend._core.arnoldi(
+    if compiled:
+        V, H, r, steps, failed = _backend._core.arnoldi(
             _arnoldi_action(matvec, n, dtype), np.ascontiguousarray(start), neig, neig_keep,
             tol, orthtol, maxiter, maxits or 0, _project,
         )

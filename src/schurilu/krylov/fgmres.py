@@ -11,7 +11,7 @@ from scipy.linalg import get_lapack_funcs, lstsq, norm, solve_triangular
 from scipy.sparse import spmatrix
 from scipy.sparse.linalg import LinearOperator
 
-from schurilu import backend
+from schurilu import backend as _backend
 
 from ._common import (
     Preconditioner, initial_state, iterate, iteration_limit, operators, rhs, scale_power2, true_residual,
@@ -28,6 +28,8 @@ def fgmres(
     restart: int = 20,
     atol: Optional[float] = None,
     callback: Optional[Callable[[float], None]] = None,
+    *,
+    backend: Optional[str] = None,
 ) -> Tuple[npt.NDArray[Any], int]:
     """
     Flexible GMRES for solving Ax = b (real arithmetic).
@@ -70,7 +72,7 @@ def fgmres(
         >0: did not converge, info = iterations used (1 for a zero budget)
     """
     return _fgmres(A, b, x0, M, tol, maxiter, restart, atol, callback,
-                   complex_work=False)
+                   complex_work=False, backend=backend)
 
 
 def _check_real_work(v, dtype, name):
@@ -82,14 +84,14 @@ def _check_real_work(v, dtype, name):
         )
 
 
-def _fgmres(A, b, x0, M, tol, maxiter, restart, atol, callback, *, complex_work):
+def _fgmres(A, b, x0, M, tol, maxiter, restart, atol, callback, *, complex_work, backend):
     restart = iteration_limit(restart, "restart", 1)
     maxiter = iteration_limit(maxiter, "maxiter", 0)
     b = rhs(b)
     complex_basis = complex_work or np.iscomplexobj(A) or np.iscomplexobj(x0)
     dtype = np.result_type(b.dtype, np.complex128 if complex_basis else np.float32)
     x, tolerance = initial_state(b, x0, dtype, tol, atol)
-    if backend._use_compiled(x.dtype):
+    if _backend._use_compiled(x.dtype, backend):
         return iterate(A, M, b, x, tolerance, maxiter, restart, callback)
     matvec, psolve = operators(A, M)
     eps = np.finfo(dtype).eps

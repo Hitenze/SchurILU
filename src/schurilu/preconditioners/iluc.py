@@ -163,6 +163,7 @@ def iluc(
     dtype: Optional[npt.DTypeLike] = None,
     *,
     symmetrize_pattern: bool = False,
+    backend: Optional[str] = None,
 ) -> ILUResult:
     """
     Compute the Crout ILU (ILUC) factorization with dual dropping.
@@ -247,7 +248,7 @@ def iluc(
     # ILUResult warns once for non-finite factors. A zero inverse pivot
     # also signals overflow, even if all stored values are finite.
     with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
-        if _backend._use_compiled(work_dtype):
+        if _backend._use_compiled(dtype, backend):
             arrays = _backend._core.iluc(*_backend._csr_args(A), n, droptol, limit, rule)
             result = _result_from_arrays(arrays, n, n, dtype)
         else:
@@ -392,4 +393,4 @@ def _to_result(n, L_idx, L_val, U_idx, U_val, inv_piv, dtype) -> ILUResult:
     U = csr_matrix(stack(U_idx, U_val), shape=(n, n), dtype=dtype)
     L = sparse.csc_matrix(stack(L_idx, L_val), shape=(n, n), dtype=dtype).tocsr()
     L.sort_indices()
-    return ILUResult(L, np.array(inv_piv, dtype=dtype), U, n=n, nB=n)
+    return ILUResult(L, np.array(inv_piv, dtype=dtype), U, n=n, nB=n, backend="python")

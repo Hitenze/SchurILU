@@ -122,7 +122,7 @@ def _result_from_arrays(arrays, n: int, nB: int, dtype) -> "ILUResult":
         F = U[:nB, nB:].tocsr()
     else:
         E = F = S = None
-    result = ILUResult(L, D.astype(dtype, copy=False), U, E=E, F=F, S=S, n=n, nB=nB)
+    result = ILUResult(L, D.astype(dtype, copy=False), U, E=E, F=F, S=S, n=n, nB=nB, backend="cpp")
     result.n_pivot_replaced = int(npiv)
     result.first_pivot_replaced = int(first)
     return result
@@ -169,6 +169,8 @@ class ILUResult:
         S: Optional[csr_matrix] = None,
         n: Optional[int] = None,
         nB: Optional[int] = None,
+        *,
+        backend: Optional[str] = None,
     ) -> None:
         """Infer n from L and default to a full factorization when nB is omitted."""
         self.L = L
@@ -187,7 +189,7 @@ class ILUResult:
         self.nB = nB
 
         self.dtype = L.dtype
-        self.backend = "cpp" if _backend._use_compiled(self.dtype) else "python"
+        self.backend = _backend._resolve(backend, self.dtype)
         self.n_pivot_replaced = 0
         self.first_pivot_replaced = -1
         if not (np.isfinite(D).all() and np.isfinite(L.data).all() and np.isfinite(U.data).all()):

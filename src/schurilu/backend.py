@@ -1,4 +1,4 @@
-"""Select C++ or Python kernels for the current thread or async task."""
+"""Select C++ or Python kernels for a call, a context or the process."""
 
 from __future__ import annotations
 
@@ -34,16 +34,8 @@ def _normalize(name: str) -> str:
     return key
 
 
-def _initial() -> str:
-    env = os.environ.get("SCHURILU_BACKEND", "auto")
-    try:
-        key = _normalize(env)
-    except ValueError:
-        key = "auto"
-    return key
-
-
-_mode = ContextVar("schurilu_backend", default=_initial())
+_default = os.environ.get("SCHURILU_BACKEND", "auto")
+_mode = ContextVar("schurilu_backend", default=None)
 
 
 def compiled_available() -> bool:
@@ -53,14 +45,25 @@ def compiled_available() -> bool:
 
 def get_backend() -> str:
     """Return the backend in effect: ``'cpp'`` or ``'python'``."""
-    if _mode.get() == "python" or _core is None:
+    return _resolve()
+
+
+def _resolve(name=None, dtype=None) -> str:
+    if name is None:
+        name = _mode.get() or _default
+    key = _validate(name)
+    if key == "python" or _core is None:
         return "python"
-    return "cpp"
+    if dtype is None or np.dtype(dtype) in _SUPPORTED:
+        return "cpp"
+    if key == "cpp":
+        raise TypeError(f"C++ kernels do not support dtype {dtype}")
+    return "python"
 
 
 def set_backend(name: str) -> None:
     """
-    Select the backend for subsequent calls.
+    Set the process default. Temporary and per-call settings take priority.
 
     Parameters
     ----------
@@ -69,7 +72,8 @@ def set_backend(name: str) -> None:
         requires them and raises ImportError if they are missing.
         ``'python'`` always uses the pure-Python reference code.
     """
-    _mode.set(_validate(name))
+    global _default
+    _default = _validate(name)
 
 
 def _validate(name: str) -> str:
@@ -83,7 +87,7 @@ def _validate(name: str) -> str:
 
 @contextlib.contextmanager
 def use_backend(name: str) -> Iterator[None]:
-    """Context manager that temporarily selects a backend."""
+    """Temporarily select a backend in this thread or async task."""
     token = _mode.set(_validate(name))
     try:
         yield
@@ -91,8 +95,8 @@ def use_backend(name: str) -> Iterator[None]:
         _mode.reset(token)
 
 
-def _use_compiled(dtype) -> bool:
-    return get_backend() == "cpp" and np.dtype(dtype) in _SUPPORTED
+def _use_compiled(dtype, name=None) -> bool:
+    return _resolve(name, dtype) == "cpp"
 
 
 def _csr_args(A):

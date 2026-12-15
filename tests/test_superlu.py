@@ -75,5 +75,6 @@ def test_given_perm_and_errors():
 def test_uses_python_nd_without_extension(monkeypatch):
     monkeypatch.setattr(backend, "_core", None)
     A = lap2d(8)
-    M = schurilu.superlu(A, droptol=None, ordering="nd")
-    assert np.array_equal(M.perm, schurilu.nested_dissection(A))
+    with backend.use_backend("auto"):
+        M = schurilu.superlu(A, droptol=None, ordering="nd")
+        assert np.array_equal(M.perm, schurilu.nested_dissection(A))

@@ -23,6 +23,8 @@ def fgmrez(
     restart: int = 20,
     atol: Optional[float] = None,
     callback: Optional[Callable[[float], None]] = None,
+    *,
+    backend: Optional[str] = None,
 ) -> Tuple[npt.NDArray[Any], int]:
     """
     Flexible GMRES for solving Ax = b (complex arithmetic).
@@ -66,4 +68,4 @@ def fgmrez(
         >0: did not converge, info = iterations used (1 for a zero budget)
     """
     return _fgmres(A, b, x0, M, tol, maxiter, restart, atol, callback,
-                   complex_work=True)
+                   complex_work=True, backend=backend)

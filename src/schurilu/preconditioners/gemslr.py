@@ -158,6 +158,8 @@ class GeMSLR:
         arnoldi_rand_init: bool = True,
         arnoldi_seed: Optional[int] = 0,
         partition: str = "auto",
+        *,
+        backend: Optional[str] = None,
     ) -> None:
         A = ensure_csr(A, finite=True)
         if A.ndim != 2 or A.shape[0] != A.shape[1]:
@@ -168,7 +170,7 @@ class GeMSLR:
         self.A_orig = A
         self.n = A.shape[0]
         self.dtype = A.dtype
-        self.backend = "cpp" if _backend._use_compiled(A.dtype) else "python"
+        self.backend = _backend._resolve(backend, A.dtype)
 
         ilu_key = str(ilu_type).strip().lower() if isinstance(ilu_type, str) else ilu_type
         if ilu_key not in ("ilut", "iluk"):
@@ -223,14 +225,14 @@ class GeMSLR:
         self.p_inv = np.zeros(self.n, dtype=np.int64)
         self.p_inv[self.p] = np.arange(self.n)
 
-        blocks = _blocks(self.A_orig, self.p, self.p, self.lev_ptr)
+        blocks = _blocks(self.A_orig, self.p, self.p, self.lev_ptr, self.backend)
         self.A = next(blocks)
         self._setup(blocks)
 
     def _factor_block(self, block):
         if self.ilu_type == "iluk":
-            return iluk(block, lfil=self.level_k)
-        return ilut(block, droptol=self.droptol, lfil=self.lfil)
+            return iluk(block, lfil=self.level_k, backend=self.backend)
+        return ilut(block, droptol=self.droptol, lfil=self.lfil, backend=self.backend)
 
     def _setup(self, blocks) -> None:
         """Build the multilevel ILU and low-rank corrections."""
@@ -312,6 +314,7 @@ class GeMSLR:
                 dtype=work_dtype,
                 v0=None if self.arnoldi_rand_init else np.ones(nC, dtype=work_dtype),
                 seed=self.arnoldi_seed,
+                backend=self.backend,
             )
 
         if m == 0:

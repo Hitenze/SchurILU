@@ -22,6 +22,8 @@ def iluk(
     nB: Optional[int] = None,
     modified: bool = False,
     dtype: Optional[npt.DTypeLike] = None,
+    *,
+    backend: Optional[str] = None,
 ) -> ILUResult:
     """
     Compute ILU(k) with an optional Schur complement.
@@ -75,7 +77,7 @@ def iluk(
     if A.dtype != dtype:
         A = A.astype(dtype)
 
-    if _backend._use_compiled(dtype):
+    if _backend._use_compiled(dtype, backend):
         indptr, indices, data = _backend._csr_args(A)
         arrays = _backend._core.iluk(
             indptr, indices, data, n, int(nB),
@@ -492,7 +494,7 @@ def iluk(
         F = None
         S = None
 
-    result = ILUResult(L, D, U, E=E, F=F, S=S, n=n, nB=nB)
+    result = ILUResult(L, D, U, E=E, F=F, S=S, n=n, nB=nB, backend="python")
     result.n_pivot_replaced = n_pivot_replaced
     result.first_pivot_replaced = first_pivot_replaced
     _warn_replaced_pivots(n_pivot_replaced, first_pivot_replaced, "iluk")

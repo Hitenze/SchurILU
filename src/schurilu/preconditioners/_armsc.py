@@ -15,7 +15,6 @@ from schurilu.preconditioners.arms import ARMSResult
 from schurilu.preconditioners.ilut import ilut
 from schurilu.reordering.ddpq import ddpq
 from schurilu.reordering.ordering import permute
-from schurilu.utils import ensure_csr
 
 
 def _triple(value, name, check):
@@ -124,7 +123,6 @@ def _armsc(
     drop_fill: bool = False,
     pq_scan: str = "matlab",
 ) -> ARMSResult:
-    A = ensure_csr(A, finite=True)
     n = A.shape[0]
     if A.ndim != 2 or A.shape[1] != n:
         raise ValueError("Matrix A must be square")

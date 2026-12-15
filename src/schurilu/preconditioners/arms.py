@@ -582,7 +582,7 @@ class ARMSResult:
         self.params = params
         self.variant = params["variant"]
         self.last_solver = last_solver
-        self.backend = "cpp" if _backend._use_compiled(dtype) else "python"
+        self.backend = _backend._resolve(dtype=dtype)
 
     @property
     def nlev(self) -> int:
@@ -719,6 +719,7 @@ def arms(
     droptol: Union[float, Sequence[float], None] = None,
     lfil: Union[int, Sequence[int], None] = None,
     variant: str = "itsol",
+    backend: Optional[str] = None,
     **options: Any,
 ) -> ARMSResult:
     """
@@ -827,13 +828,17 @@ def arms(
     >>> M = arms(A)
     >>> x, info = fgmres(A, np.ones(A.shape[0]), M=M, tol=1e-8)
     """
-    if not isinstance(variant, str):
-        raise ValueError("variant must be 'itsol' or 'armsc'")
+    if not isinstance(variant, str) or variant not in ("itsol", "armsc"):
+        raise ValueError(f"variant must be 'itsol' or 'armsc', got {variant!r}")
+    A = ensure_csr(A, finite=True)
     if variant == "itsol":
-        return _arms_itsol(A, 10 if nlev is None else nlev, droptol, lfil, **options)
-    if variant == "armsc":
-        from schurilu.preconditioners._armsc import _armsc
+        dtype = get_dtype(A, options.get("dtype"))
+        with _backend.use_backend(_backend._resolve(backend, dtype)):
+            return _arms_itsol(A, 10 if nlev is None else nlev, droptol, lfil, **options)
 
+    from schurilu.preconditioners._armsc import _armsc
+
+    with _backend.use_backend(_backend._resolve(backend, np.result_type(A.dtype, np.float64))):
         return _armsc(
             A,
             4 if nlev is None else nlev,
@@ -841,7 +846,6 @@ def arms(
             100 if lfil is None else lfil,
             **options,
         )
-    raise ValueError(f"variant must be 'itsol' or 'armsc', got {variant!r}")
 
 
 def _native_itsol(A, params, bsize, last_solver):
@@ -896,7 +900,6 @@ def _arms_itsol(
 ) -> ARMSResult:
     if dtype is not None and np.dtype(dtype).kind not in "fc":
         raise TypeError(f"dtype must be a floating or complex type, got {dtype}")
-    A = ensure_csr(A, finite=True)
     if A.ndim != 2 or A.shape[0] != A.shape[1]:
         raise ValueError(f"A must be square, got shape {A.shape}")
     dt = np.dtype(get_dtype(A, dtype))

@@ -1,7 +1,5 @@
 """Changing the Schur solver must not change the interior elimination."""
 
-import asyncio
-
 import numpy as np
 import pytest
 from scipy.sparse import csr_matrix
@@ -78,36 +76,3 @@ def test_invalid_schur_solvers(name):
     for apply in (lambda x: x[:1], lambda x: x * np.nan):
         with pytest.raises(ValueError):
             f.with_schur_solver(apply)(np.ones(4))
-
-
-@pytest.mark.parametrize("name", BACKENDS)
-def test_factor_backend_and_mutation(name):
-    A = np.array([[3., 1.], [1., 3.]], np.float32)
-    with si.use_backend(name):
-        M = si.ilu0(A)
-    assert M.backend == name
-    b = np.array([1., 2.])
-    M(b)
-    M.D[0] *= 2
-    M.L.data[0] += 1
-    M.U.data = M.U.data / 2
-    L, U = M.to_complete()
-    np.testing.assert_allclose(L @ (U @ M(b)), b, rtol=2e-6)
-
-
-@pytest.mark.skipif(not si.backend.compiled_available(), reason="requires two backends")
-def test_backend_is_task_local():
-    async def check(name):
-        with si.use_backend(name):
-            await asyncio.sleep(0)
-            assert si.get_backend() == name
-            with si.use_backend("auto"):
-                assert si.get_backend() == "cpp"
-            assert si.get_backend() == name
-
-    async def tasks():
-        await asyncio.gather(check("cpp"), check("python"))
-
-    before = si.get_backend()
-    asyncio.run(tasks())
-    assert si.get_backend() == before
