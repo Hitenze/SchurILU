@@ -17,7 +17,7 @@ import subprocess
 import sys
 import time
 
-KERNELS = ["ilu0", "iluk1", "ilut", "iluc", "iluc_itsol", "superlu", "fsai0", "ddpq", "gemslr"]
+KERNELS = ["ilu0", "iluk1", "ilut", "iluc", "iluc_itsol", "superlu", "fsai0", "ddpq", "arms", "gemslr"]
 
 
 def build(spec):
@@ -68,6 +68,8 @@ def run_case(spec, kernel, backend_name):
         elif kernel == "ddpq":
             M = None
             s.ddpq(A, tol=0.1)
+        elif kernel == "arms":
+            M = s.arms(A, nlev=4, tol_ind=0.2, droptol=1e-2, lfil=20)
         elif kernel == "gemslr":
             M = s.GeMSLR(A, nlev=2, k=4, rank_k=5) if n >= 64 else None
     setup = time.perf_counter() - t0
