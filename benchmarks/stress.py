@@ -91,6 +91,13 @@ def run_case(spec, kernel, backend_name):
     return dict(n=n, nnz=int(A.nnz), setup=setup, solve=solve, its=its, peak_mib=peak)
 
 
+def _size(spec):
+    if spec["kind"] == "mtx":
+        from scipy.io import mminfo
+        return mminfo(spec["path"])[0]
+    return spec["n"] ** _dim(spec)
+
+
 def _dim(spec):
     return {"lap3d": 3, "tiny": 1, "mtx": 0}.get(spec["kind"], 2)
 
@@ -141,7 +148,7 @@ def main():
         for spec in specs:
             label = spec.get("name") or f"{spec['kind']}({spec['n']})"
             for kernel in a.kernels.split(","):
-                if kernel in ("gemslr", "fsai0") and spec.get("n", 0) ** _dim(spec) > a.slow_max_n:
+                if kernel in ("gemslr", "fsai0") and _size(spec) > a.slow_max_n:
                     continue
                 for b in backends:
                     t0 = time.perf_counter()
@@ -164,8 +171,8 @@ def main():
                     print(f"{label:22s} {kernel:11s} {b:6s} {rec['status']:8s} "
                           f"setup {rec.get('setup', 0):8.3f}s its {str(rec.get('its')):>5s} "
                           f"peak {rec.get('peak_mib', 0):7.0f} MiB {rec.get('message', '')}", flush=True)
-                    if b == "cpp" and rec["status"] == "ok" and rec.get("n", 0) > a.python_max_n:
-                        break  # skip the Python backend at this size
+                    if b == "cpp" and (_size(spec) > a.python_max_n or rec["status"] == "timeout"):
+                        break  # skip the Python backend: too large, or C++ already timed out
 
 
 if __name__ == "__main__":
