@@ -40,9 +40,10 @@ EXACT = {
 }
 
 
-def _iterations(A, M, *, check_backward=False):
+def _iterations(A, M, *, b=None, check_backward=False):
     history = []
-    b = np.ones(A.shape[0], dtype=np.result_type(A.dtype, np.float64))
+    if b is None:
+        b = np.ones(A.shape[0], dtype=np.result_type(A.dtype, np.float64))
     solver = fgmrez if np.iscomplexobj(A) else fgmres
     x, info = solver(A, b, M=M, tol=1e-10, maxiter=20, callback=history.append)
     r = b - A @ x
@@ -135,8 +136,15 @@ def test_suitesparse_exact_one_step(backend_name, name):
     A = sparse.csr_matrix(mmread(path, **options))
     # A complete LU can reach roundoff before the requested tolerance.
     sensitive = name in ("saylr4", "fs_760_3")
+    rng = np.random.default_rng(352)
+    truth = rng.standard_normal(A.shape[0])
+    if np.iscomplexobj(A):
+        truth = truth + 1j * rng.standard_normal(A.shape[0])
+    b = A @ truth
     with backend.use_backend(backend_name):
         for factor in (EXACT["superlu"], EXACT["iluc"]):
-            steps = _iterations(A, factor(A), check_backward=sensitive)
+            M = factor(A)
+            assert _iterations(A, M, b=b) == 1
+            steps = _iterations(A, M, check_backward=sensitive)
             if not sensitive:
                 assert steps == 1
