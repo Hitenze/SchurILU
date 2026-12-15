@@ -27,8 +27,9 @@ def _factor_input(A, dtype, *, double_work=False):
     if A.dtype.kind == "c" and dtype.kind != "c":
         raise ValueError(f"A is complex but dtype {dtype} is real")
     work = (np.complex128 if dtype.kind == "c" else np.float64) if double_work else dtype
-    with np.errstate(over="ignore"):
-        A = A.astype(work, copy=False)
+    if A.dtype != work:
+        with np.errstate(over="ignore"):
+            A = A.astype(work, copy=False)
     if not np.isfinite(A.data).all():
         raise ValueError("Matrix A contains NaN or Inf entries in the working precision")
     return A, dtype
@@ -145,16 +146,26 @@ def _warn_replaced_pivots(count: int, first: int, name: str, floor_only: bool = 
         )
 
 
+_INT32_MAX = np.iinfo(np.int32).max
+
+
+def _factor_csr(ptr, cols, values, n, dtype):
+    # For internally generated factors, n and nnz bound every index and offset.
+    if max(n, cols.size) <= _INT32_MAX:
+        ptr = ptr.astype(np.int32, copy=False)
+        cols = cols.astype(np.int32, copy=False)
+    return csr_matrix((values, cols, ptr), shape=(n, n), dtype=dtype)
+
+
 def _result_from_arrays(arrays, n: int, nB: int, dtype, *, backend="cpp") -> "ILUResult":
     """Build an ILUResult from CSR arrays and reciprocal pivots."""
     Lp, Lj, La, Up, Uj, Ua, Sp, Sj, Sa, D, npiv, first = arrays
-    L = csr_matrix((La, Lj, Lp), shape=(n, n), dtype=dtype)
-    U = csr_matrix((Ua, Uj, Up), shape=(n, n), dtype=dtype)
+    L = _factor_csr(Lp, Lj, La, n, dtype)
+    U = _factor_csr(Up, Uj, Ua, n, dtype)
     if nB < n:
-        nS = n - nB
-        S = csr_matrix((Sa, Sj, Sp), shape=(nS, nS), dtype=dtype)
-        E = L[nB:, :nB].tocsr()
-        F = U[:nB, nB:].tocsr()
+        S = _factor_csr(Sp, Sj, Sa, n - nB, dtype)
+        E = L[nB:, :nB]
+        F = U[:nB, nB:]
     else:
         E = F = S = None
     result = ILUResult(L, D.astype(dtype, copy=False), U, E=E, F=F, S=S, n=n, nB=nB, backend=backend)
@@ -272,7 +283,9 @@ class ILUResult:
             If b does not hold exactly one vector of length n.
         """
         b = vector(b, self.n)
-        dtype = np.result_type(self.dtype, b.dtype)
+        dtype = self.dtype
+        if b.dtype != dtype or not dtype.isnative:
+            dtype = np.result_type(dtype, b.dtype)
         if self.backend == "cpp" and dtype in _backend._SUPPORTED:
             return self._solve_compiled(np.ascontiguousarray(b, dtype=dtype))
 
@@ -297,17 +310,17 @@ class ILUResult:
 
     def _compiled_factors(self, dtype: np.dtype):
         """Read the current factors, including edits to the public arrays."""
-        L = self.L.tocsr() if not isinstance(self.L, csr_matrix) else self.L
-        U = self.U.tocsr() if not isinstance(self.U, csr_matrix) else self.U
-        Lp, Lj, La = _backend._csr_args(L)
-        Up, Uj, Ua = _backend._csr_args(U)
-        if Lp.dtype != Up.dtype:
-            Lp, Lj = Lp.astype(np.int64), Lj.astype(np.int64)
-            Up, Uj = Up.astype(np.int64), Uj.astype(np.int64)
+        L, U = self.L.tocsr(), self.U.tocsr()
+        Lp, Lj = L.indptr, L.indices
+        Up, Uj = U.indptr, U.indices
+        index = np.int32 if Lp.dtype == Lj.dtype == Up.dtype == Uj.dtype == np.int32 else np.int64
+        D = np.ascontiguousarray(self.D, dtype)
         return (
-            Lp, Lj, np.ascontiguousarray(La, dtype=dtype),
-            Up, Uj, np.ascontiguousarray(Ua, dtype=dtype),
-            np.ascontiguousarray(np.asarray(self.D).reshape(-1), dtype=dtype),
+            np.ascontiguousarray(Lp, index), np.ascontiguousarray(Lj, index),
+            np.ascontiguousarray(L.data, dtype),
+            np.ascontiguousarray(Up, index), np.ascontiguousarray(Uj, index),
+            np.ascontiguousarray(U.data, dtype),
+            D if D.ndim == 1 else D.reshape(-1),
         )
 
     def _solve_compiled(self, b: npt.NDArray[Any]) -> npt.NDArray[Any]:

@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import pytest
+from scipy.sparse import csr_matrix
 
 import schurilu as si
 from schurilu.utils import fd3d
@@ -25,6 +26,33 @@ def test_factor_backend_and_mutation(name):
     M.U.data = M.U.data / 2
     L, U = M.to_complete()
     np.testing.assert_allclose(L @ (U @ M(b)), b, rtol=2e-6)
+
+
+@pytest.mark.parametrize("name", BACKENDS)
+def test_partial_factors_from_wide_indices(name):
+    A = fd3d(4, 4, 1)
+    A.indptr = A.indptr.astype(np.int64)
+    A.indices = A.indices.astype(np.int64)
+    M = si.ilut(A, nB=10, dtype=np.float32, backend=name)
+    for block in (M.L, M.U, M.S, M.E, M.F):
+        block.check_format(full_check=True)
+        assert block.dtype == np.float32
+        assert block.indptr.dtype == block.indices.dtype == np.int32
+    np.testing.assert_array_equal(M.E.toarray(), M.L[10:, :10].toarray())
+    np.testing.assert_array_equal(M.F.toarray(), M.U[:10, 10:].toarray())
+    assert A.indices.dtype == A.indptr.dtype == np.int64
+
+
+def test_factor_storage_respects_scipy_dtype_support():
+    A = csr_matrix(np.eye(2))
+    A.data = A.data.astype(np.float16)
+    try:
+        csr_matrix((A.data, A.indices, A.indptr), shape=A.shape, dtype=A.dtype)
+    except ValueError:
+        with pytest.raises(ValueError, match="float16"):
+            si.ilu0(A, backend="python")
+    else:
+        assert si.ilu0(A, backend="python").dtype == A.dtype
 
 
 @pytest.mark.skipif(not si.backend.compiled_available(), reason="requires two backends")
@@ -119,8 +147,6 @@ def test_extended_precision_backend():
 @pytest.mark.skipif(not si.backend.compiled_available(), reason="requires compiled factors")
 @pytest.mark.parametrize("indices", [[1, 0, 1], [0, 0, 1]])
 def test_factor_input_canonicalization(indices):
-    from scipy.sparse import csr_matrix
-
     p = np.array([0, 2, 3], np.int32)
     j = np.array(indices, np.int32)
     a = np.array([2., 1., 3.])

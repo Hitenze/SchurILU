@@ -160,3 +160,45 @@ def test_invalid_factor_row_pointer():
         M.solve(np.ones(3))
     with pytest.raises(ValueError, match="indptr"):
         si.fgmres(np.eye(3), np.ones(3), M=M, backend="cpp")
+
+
+def test_solve_mixed_index_widths_and_strided_data():
+    M = si.ilu0(fd3d(4, 4, 1).astype(np.float32), backend="cpp")
+    b = np.arange(32, dtype=np.complex128)[::2] + 1j
+    expected = M.solve(b)
+    M.L.indices = M.L.indices.astype(np.int64)
+    M.U.indptr = M.U.indptr.astype(np.int64)
+    M.L.data = np.repeat(M.L.data, 2)[::2]
+    M.D = M.D[:, None]
+    actual = M.solve(b[:, None])
+    assert actual.dtype == np.complex128
+    np.testing.assert_array_equal(actual, expected)
+
+    M.L.indices[0] += 2**32
+    with pytest.raises(ValueError, match="column index"):
+        M.solve(b)
+
+
+@pytest.mark.parametrize("index", [np.int32, np.int64])
+def test_solve_rechecks_active_csr_entries(index):
+    n = 36
+    b = np.ones(n)
+    M = si.ilu0(fd3d(n, 1, 1), backend="cpp")
+    for block in (M.L, M.U):
+        block.indptr = block.indptr.astype(index)
+        block.indices = block.indices.astype(index)
+    expected = M.solve(b)
+    M.L.indices = np.append(M.L.indices, index(-1))
+    M.L.data = np.append(M.L.data, 0.)
+    np.testing.assert_array_equal(M.solve(b), expected)
+
+    for pos, bad in [(0, -1), (15, n), (-1, np.iinfo(index).max)]:
+        old = M.U.indices[pos]
+        M.U.indices[pos] = bad
+        with pytest.raises(ValueError, match="column index"):
+            M.solve(b)
+        M.U.indices[pos] = old
+
+    M.L.indptr[16] = M.L.indptr[15] - 1
+    with pytest.raises(ValueError, match="indptr"):
+        M.solve(b)

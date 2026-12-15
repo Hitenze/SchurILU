@@ -42,8 +42,10 @@ static void check_csr(idx_t n, idx_t nB, const In1<I> &Ap, const In1<I> &Aj, siz
     if (Aj.shape(0) != nval) throw nb::value_error("indices and data lengths differ");
     const I *p = Ap.data();
     if (p[0] != 0) throw nb::value_error("indptr must start at 0");
+    I decreasing = 0;
     for (idx_t i = 0; i < n; ++i)
-        if (p[i + 1] < p[i]) throw nb::value_error("indptr must be non-decreasing");
+        decreasing |= I(p[i + 1] < p[i]);
+    if (decreasing) throw nb::value_error("indptr must be non-decreasing");
     if (size_t(p[n]) > nval) throw nb::value_error("indptr exceeds data length");
     const I *j = Aj.data();
     if constexpr (Canonical) {
@@ -56,8 +58,11 @@ static void check_csr(idx_t n, idx_t nB, const In1<I> &Ap, const In1<I> &Aj, siz
             }
         }
     } else {
+        const I last = I(std::min<idx_t>(cols - 1, std::numeric_limits<I>::max()));
+        I invalid = 0;
         for (idx_t k = 0; k < idx_t(p[n]); ++k)
-            if (j[k] < 0 || j[k] >= cols) throw nb::value_error("column index out of range");
+            invalid |= I(j[k] < 0) | I(j[k] > last);
+        if (invalid) throw nb::value_error("column index out of range");
     }
 }
 

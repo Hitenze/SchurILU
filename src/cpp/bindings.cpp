@@ -5,17 +5,18 @@
 #include "reorder.hpp"
 #include "ddpq.hpp"
 
+template <class Kernel, class... Args>
+static auto run_factor(Kernel kernel, Args... args) {
+    nb::gil_scoped_release release;
+    return kernel(args...);
+}
+
 template <class T, class I> static void bind_type(nb::module_ &m) {
     m.def("ilu0",
           [](In1<I> Ap, In1<I> Aj, In1<T> Aa, idx_t n, idx_t nB, bool modified) {
               check_csr<true>(n, nB, Ap, Aj, Aa.shape(0));
-              std::unique_ptr<Factor<T>> F;
-              {
-                  nb::gil_scoped_release release;
-                  F = std::make_unique<Factor<T>>(
-                      ilu0<T, I>(n, nB, Ap.data(), Aj.data(), Aa.data(), modified));
-              }
-              return factor_to_tuple(std::move(*F));
+              auto F = run_factor(ilu0<T, I>, n, nB, Ap.data(), Aj.data(), Aa.data(), modified);
+              return factor_to_tuple(std::move(F));
           },
           nb::arg("indptr"), nb::arg("indices"), nb::arg("data"), nb::arg("n"),
           nb::arg("nB"), nb::arg("modified"));
@@ -23,13 +24,9 @@ template <class T, class I> static void bind_type(nb::module_ &m) {
           [](In1<I> Ap, In1<I> Aj, In1<T> Aa, idx_t n, idx_t nB, idx_t lb, idx_t lef,
              idx_t ls, bool modified) {
               check_csr<true>(n, nB, Ap, Aj, Aa.shape(0));
-              std::unique_ptr<Factor<T>> F;
-              {
-                  nb::gil_scoped_release release;
-                  F = std::make_unique<Factor<T>>(iluk<T, I>(
-                      n, nB, Ap.data(), Aj.data(), Aa.data(), lb, lef, ls, modified));
-              }
-              return factor_to_tuple(std::move(*F));
+              auto F = run_factor(iluk<T, I>, n, nB, Ap.data(), Aj.data(), Aa.data(),
+                                  lb, lef, ls, modified);
+              return factor_to_tuple(std::move(F));
           },
           nb::arg("indptr"), nb::arg("indices"), nb::arg("data"), nb::arg("n"),
           nb::arg("nB"), nb::arg("lfilb"), nb::arg("lfilef"), nb::arg("lfils"),
@@ -39,15 +36,9 @@ template <class T, class I> static void bind_type(nb::module_ &m) {
              double ds, idx_t lb, idx_t lef, idx_t ls, bool modified, bool drop_fill,
              bool drop_row, bool l2) {
               check_csr<true>(n, nB, Ap, Aj, Aa.shape(0));
-              std::unique_ptr<Factor<T>> F;
-              {
-                  nb::gil_scoped_release release;
-                  F = std::make_unique<Factor<T>>(ilut<T, I>(n, nB, Ap.data(), Aj.data(),
-                                                             Aa.data(), db, def, ds, lb,
-                                                             lef, ls, modified, drop_fill,
-                                                             drop_row, l2));
-              }
-              return factor_to_tuple(std::move(*F));
+              auto F = run_factor(ilut<T, I>, n, nB, Ap.data(), Aj.data(), Aa.data(),
+                                  db, def, ds, lb, lef, ls, modified, drop_fill, drop_row, l2);
+              return factor_to_tuple(std::move(F));
           },
           nb::arg("indptr"), nb::arg("indices"), nb::arg("data"), nb::arg("n"),
           nb::arg("nB"), nb::arg("drolb"), nb::arg("drolef"), nb::arg("drols"),
@@ -58,13 +49,9 @@ template <class T, class I> static void bind_type(nb::module_ &m) {
              int drop) {
               check_csr<true>(n, n, Ap, Aj, Aa.shape(0));
               if (drop < -1 || drop > 4) throw nb::value_error("invalid iluc drop rule");
-              std::unique_ptr<Factor<T>> F;
-              {
-                  nb::gil_scoped_release release;
-                  F = std::make_unique<Factor<T>>(
-                      iluc<T, I>(n, Ap.data(), Aj.data(), Aa.data(), droptol, lfil, drop));
-              }
-              return factor_to_tuple(std::move(*F));
+              auto F = run_factor(iluc<T, I>, n, Ap.data(), Aj.data(), Aa.data(),
+                                  droptol, lfil, drop);
+              return factor_to_tuple(std::move(F));
           },
           nb::arg("indptr"), nb::arg("indices"), nb::arg("data"), nb::arg("n"),
           nb::arg("droptol"), nb::arg("lfil"), nb::arg("drop") = 0);

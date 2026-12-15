@@ -22,7 +22,7 @@ def vector(v, n, name="b"):
         raise ValueError(f"{name} must have shape ({n},) or ({n}, 1), got {a.shape}")
     if a.dtype.kind not in "biufc":
         raise TypeError(f"{name} must be numeric")
-    return a.reshape(-1)
+    return a if a.ndim == 1 else a.reshape(-1)
 
 
 def action(op, inverse=True):
