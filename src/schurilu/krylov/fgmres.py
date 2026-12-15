@@ -11,7 +11,11 @@ from scipy.linalg import get_lapack_funcs, lstsq, norm, solve_triangular
 from scipy.sparse import spmatrix
 from scipy.sparse.linalg import LinearOperator
 
-from ._common import Preconditioner, initial_state, iteration_limit, operators, scale_power2, true_residual
+from schurilu import backend
+
+from ._common import (
+    Preconditioner, initial_state, iterate, iteration_limit, operators, rhs, scale_power2, true_residual,
+)
 
 
 def fgmres(
@@ -81,11 +85,13 @@ def _check_real_work(v, dtype, name):
 def _fgmres(A, b, x0, M, tol, maxiter, restart, atol, callback, *, complex_work):
     restart = iteration_limit(restart, "restart", 1)
     maxiter = iteration_limit(maxiter, "maxiter", 0)
-    matvec, psolve = operators(A, M)
-    b = np.asarray(b)
+    b = rhs(b)
     complex_basis = complex_work or np.iscomplexobj(A) or np.iscomplexobj(x0)
     dtype = np.result_type(b.dtype, np.complex128 if complex_basis else np.float32)
     x, tolerance = initial_state(b, x0, dtype, tol, atol)
+    if backend._use_compiled(x.dtype):
+        return iterate(A, M, b, x, tolerance, maxiter, restart, callback)
+    matvec, psolve = operators(A, M)
     eps = np.finfo(dtype).eps
     lartg = get_lapack_funcs("lartg", (x,))
     used = 0

@@ -50,5 +50,6 @@ static void check_csr(idx_t n, idx_t nB, const In1<I> &Ap, const In1<I> &Aj, siz
         if (j[k] < 0 || j[k] >= cols) throw nb::value_error("column index out of range");
 }
 
+void bind_krylov(nb::module_ &m);
 void bind_factors(nb::module_ &m);
 void bind_operators(nb::module_ &m);

@@ -11,7 +11,11 @@ from scipy.linalg import norm
 from scipy.sparse import spmatrix
 from scipy.sparse.linalg import LinearOperator
 
-from ._common import Preconditioner, initial_state, iteration_limit, operators, scale_power2, true_residual
+from schurilu import backend
+
+from ._common import (
+    Preconditioner, initial_state, iterate, iteration_limit, operators, rhs, scale_power2, true_residual,
+)
 
 
 def pcg(
@@ -65,10 +69,12 @@ def pcg(
         product, e.g. an indefinite A or M) at iteration -info
     """
     maxiter = iteration_limit(maxiter, "maxiter", 0)
-    matvec, psolve = operators(A, M)
-    b = np.asarray(b)
+    b = rhs(b)
     dtype = np.result_type(b.dtype, getattr(A, "dtype", b.dtype), np.float32)
     x, tolerance = initial_state(b, x0, dtype, tol, atol)
+    if backend._use_compiled(x.dtype):
+        return iterate(A, M, b, x, tolerance, maxiter, 0, callback)
+    matvec, psolve = operators(A, M)
     r, exponent = true_residual(A, b, x)
     threshold = tolerance(exponent)
     if norm(r) <= threshold:

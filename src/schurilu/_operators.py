@@ -56,7 +56,7 @@ def checked(op, n, dtype, inverse=True):
         if not np.isfinite(y).all():
             raise ValueError(f"{what} returned NaN or Inf")
         if np.iscomplexobj(y) and np.dtype(dtype).kind != "c":
-            raise TypeError(f"{what} returned complex values in a real solve")
+            raise TypeError(f"{what} returned complex values in a real solve; use fgmrez")
         return np.ascontiguousarray(y, dtype=dtype)
 
     return call
@@ -75,6 +75,8 @@ def native(op, n, dtype, inverse=True):
         return ("identity",)
     if getattr(op, "shape", (n, n)) != (n, n) or getattr(op, "n", n) != n:
         raise ValueError(f"operator must have shape ({n}, {n})")
+    if np.iscomplexobj(op) and np.dtype(dtype).kind != "c":
+        raise TypeError("complex operator in a real solve; use fgmrez")
     if inverse and getattr(op, "backend", None) == "cpp" and hasattr(op, "_native"):
         return op._native(dtype)
     if issparse(op):

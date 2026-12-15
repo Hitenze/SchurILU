@@ -11,7 +11,10 @@ from scipy.linalg import eigh_tridiagonal, norm
 from scipy.sparse import spmatrix
 from scipy.sparse.linalg import LinearOperator
 
-from ._common import Preconditioner, iteration_limit, operators
+from schurilu import backend
+from schurilu._operators import native
+
+from ._common import Preconditioner, iteration_limit, operators, rhs
 
 
 def planczos(
@@ -58,11 +61,19 @@ def planczos(
     For SPD matrices, the eigenvalues are real and positive. The extreme
     eigenvalues (largest and smallest) converge fastest.
     """
-    matvec, psolve = operators(A, M)
-    v0 = np.asarray(v0)
+    v0 = rhs(v0)
     m = min(iteration_limit(m, "m", 0), len(v0))
     if m == 0:
         return np.empty(0, dtype=np.result_type(v0.real.dtype, np.float32))
+    dtype = np.result_type(v0.dtype, getattr(A, "dtype", v0.dtype),
+                           getattr(M, "dtype", v0.dtype), np.float32)
+    if backend._use_compiled(dtype):
+        n = len(v0)
+        d, e = backend._core.planczos(native(A, n, dtype, inverse=False), native(M, n, dtype),
+                                      np.ascontiguousarray(v0, dtype=dtype), m)
+        return d if len(d) == 1 else eigh_tridiagonal(d, e, eigvals_only=True)
+
+    matvec, psolve = operators(A, M)
     length = norm(v0)
     if length == 0:
         raise ValueError("v0 must be nonzero")
