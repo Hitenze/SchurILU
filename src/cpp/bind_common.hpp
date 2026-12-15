@@ -33,7 +33,7 @@ static auto factor_to_tuple(Factor<T> &&F) {
                            F.npiv, F.first);
 }
 
-template <class I>
+template <bool Canonical = false, class I>
 static void check_csr(idx_t n, idx_t nB, const In1<I> &Ap, const In1<I> &Aj, size_t nval,
                       idx_t cols = -1) {
     if (n < 0 || nB < 0 || nB > n) throw nb::value_error("invalid n or nB");
@@ -46,8 +46,19 @@ static void check_csr(idx_t n, idx_t nB, const In1<I> &Ap, const In1<I> &Aj, siz
         if (p[i + 1] < p[i]) throw nb::value_error("indptr must be non-decreasing");
     if (size_t(p[n]) > nval) throw nb::value_error("indptr exceeds data length");
     const I *j = Aj.data();
-    for (idx_t k = 0; k < idx_t(p[n]); ++k)
-        if (j[k] < 0 || j[k] >= cols) throw nb::value_error("column index out of range");
+    if constexpr (Canonical) {
+        for (idx_t i = 0; i < n; ++i) {
+            idx_t previous = -1;
+            for (idx_t k = p[i]; k < p[i + 1]; ++k) {
+                if (j[k] < 0 || j[k] >= cols) throw nb::value_error("column index out of range");
+                if (j[k] <= previous) throw nb::value_error("factorization requires canonical CSR rows");
+                previous = j[k];
+            }
+        }
+    } else {
+        for (idx_t k = 0; k < idx_t(p[n]); ++k)
+            if (j[k] < 0 || j[k] >= cols) throw nb::value_error("column index out of range");
+    }
 }
 
 void bind_arms(nb::module_ &m);

@@ -4,7 +4,7 @@
 
 template <class T> static void bind_factor(nb::module_ &m) {
     m.def("fsai0", [](In1<idx_t> p, In1<idx_t> j, In1<T> a, idx_t n) {
-        check_csr(n, n, p, j, a.shape(0));
+        check_csr<true>(n, n, p, j, a.shape(0));
         auto L = [&] {
             nb::gil_scoped_release release;
             return fsai0(n, p.data(), j.data(), a.data());
@@ -14,7 +14,7 @@ template <class T> static void bind_factor(nb::module_ &m) {
     });
     m.def("ilutp", [](In1<idx_t> p, In1<idx_t> j, In1<T> a, idx_t n,
                       double tl, double tu, idx_t ll, idx_t lu, double pt, idx_t band) {
-        check_csr(n, n, p, j, a.shape(0));
+        check_csr<true>(n, n, p, j, a.shape(0));
         if (ll < 0 || lu < 0 || band < 0) throw nb::value_error("negative ILUTP limit");
         auto f = [&] {
             nb::gil_scoped_release release;

@@ -1,11 +1,4 @@
-// ILU(0), ILU(k) and ILUT kernels with Schur-complement support.
-//
-// Data layout follows pargemslr's IluClass (dense work arrays indexed by
-// column, CSR storage of U for the row combinations, geometric growth of the
-// factor arrays), while the numerical rules (what is dropped, in which order
-// updates are applied, how pivots are guarded) are exactly those of the
-// pure-Python schurilu reference implementation, so both give the same
-// factors.
+// ILU kernels on canonical CSR rows, with optional partial elimination.
 #pragma once
 
 #include <functional>
@@ -15,430 +8,119 @@
 
 namespace schurilu {
 
-// ILU(0)
-template <class T, class I>
-Factor<T> ilu0(idx_t n, idx_t nB, const I *Ap, const I *Aj, const T *Aa,
-               bool modified) {
-    const idx_t nnz = n > 0 ? idx_t(Ap[n]) : 0;
-    Factor<T> F(n, nB, std::max<idx_t>(nB + nnz / 2, 1));
-    auto &L = F.L;
-    auto &U = F.U;
-    auto &S = F.S;
-    auto &D = F.D;
+using PivotQueue = std::priority_queue<idx_t, std::vector<idx_t>, std::greater<idx_t>>;
 
-    std::vector<idx_t> iw(n, -1), iL(n), iU(n), order;
-    std::vector<T> wL(n), wU(n);
-    std::vector<std::pair<idx_t, T>> tmp;
+template <bool Levels, class T, class I>
+Factor<T> fixed_pattern(idx_t n, idx_t nB, const I *ptr, const I *col, const T *val,
+                        idx_t fillB, idx_t fillEF, idx_t fillS, bool modified) {
+    Factor<T> f(n, nB, nB + ptr[n] / 2);
+    auto &U = f.U;
+    std::vector<T> row(n);
+    std::vector<idx_t> level(n, -1), upper_level, lower, upper;
+    PivotQueue pending;
+    if constexpr (Levels) upper_level.reserve(U.idx.capacity());
 
-    auto sort_lower = [&](idx_t lenl) {
-        tmp.resize(lenl);
-        for (idx_t j = 0; j < lenl; ++j) tmp[j] = {iL[j], wL[j]};
-        std::sort(tmp.begin(), tmp.end(),
-                  [](const auto &a, const auto &b) { return a.first < b.first; });
-        for (idx_t j = 0; j < lenl; ++j) {
-            iL[j] = tmp[j].first;
-            wL[j] = tmp[j].second;
-            iw[iL[j]] = j;
-        }
-    };
-
-    auto eliminate_by_search = [&](idx_t jpiv, T dpiv, idx_t j, idx_t lenl,
-                                   idx_t lenu, idx_t i, T &dd) {
-        const idx_t us = U.ptr[jpiv];
-        const idx_t *ub = U.idx.data() + us, *ue = U.idx.data() + U.ptr[jpiv + 1];
-        auto update = [&](idx_t col, T &w) {
-            const idx_t *p = std::lower_bound(ub, ue, col);
-            if (p != ue && *p == col) w = w + mul(-U.val[us + (p - ub)], dpiv);
-        };
-        for (idx_t jj = j + 1; jj < lenl; ++jj) update(iL[jj], wL[jj]);
-        update(i, dd);
-        for (idx_t jj = 0; jj < lenu; ++jj) update(iU[jj], wU[jj]);
-    };
-
-    // B part
-    for (idx_t i = 0; i < nB; ++i) {
-        const idx_t rs = Ap[i], re = Ap[i + 1];
-        T drop = T(0), dd = T(0);
-        idx_t lenl = 0, lenu = 0;
-        iw[i] = i;
-        for (idx_t k = rs; k < re; ++k) {
-            const idx_t col = Aj[k];
-            const T val = Aa[k];
-            if (col < i) {
-                iw[col] = lenl;
-                iL[lenl] = col;
-                wL[lenl] = val;
-                ++lenl;
-            } else if (col > i) {
-                iw[col] = lenu;
-                iU[lenu] = col;
-                wU[lenu] = val;
-                ++lenu;
-            } else {
-                dd = val;
+    for (idx_t i = 0; i < n; ++i) {
+        const idx_t start = ptr[i], end = ptr[i + 1], split = std::min(i, nB);
+        lower.clear();
+        upper.clear();
+        row[i] = T(0);
+        level[i] = 0;
+        for (idx_t k = start; k < end; ++k) {
+            const idx_t j = col[k];
+            row[j] = val[k];
+            level[j] = 0;
+            if (j < split) {
+                if constexpr (Levels) pending.push(j);
+                else lower.push_back(j);
+            } else if (j != i) {
+                upper.push_back(j);
             }
         }
-        if (lenl > 0) sort_lower(lenl);
-        for (idx_t j = 0; j < lenl; ++j) {
-            const idx_t jpiv = iL[j];
-            const T dpiv = mul(wL[j], D[jpiv]);
-            wL[j] = dpiv;
-            iw[jpiv] = -1;
-            // Long U row (e.g. a dense row): search it for the few
-            // entries of row i instead of scanning it. Same updates.
-            if (!modified && U.ptr[jpiv + 1] - U.ptr[jpiv] > 8 * (lenl - j + lenu)) {
-                eliminate_by_search(jpiv, dpiv, j, lenl, lenu, i, dd);
-                continue;
-            }
-            for (idx_t k = U.ptr[jpiv]; k < U.ptr[jpiv + 1]; ++k) {
-                const idx_t col = U.idx[k];
-                const idx_t jpos = iw[col];
-                if (jpos < 0) {
-                    drop = drop - mul(U.val[k], dpiv);
-                    continue;
+
+        if constexpr (Levels) {
+            const idx_t left = i < nB ? fillB : fillEF;
+            const idx_t right = i < nB ? fillEF : fillS;
+            // All paths to a pivot go through smaller columns. Its level
+            // is final when popped, so each column enters the heap once.
+            while (!pending.empty()) {
+                const idx_t j = pending.top();
+                pending.pop();
+                lower.push_back(j);
+                for (idx_t k = U.ptr[j]; k < U.ptr[j + 1]; ++k) {
+                    const idx_t c = U.idx[k], next = level[j] + upper_level[k] + 1;
+                    if (next > (c < nB ? left : right)) continue;
+                    if (level[c] < 0) {
+                        level[c] = next;
+                        row[c] = T(0);
+                        if (c < split) pending.push(c);
+                        else upper.push_back(c);
+                    } else {
+                        level[c] = std::min(level[c], next);
+                    }
                 }
-                const T lxu = mul(-U.val[k], dpiv);
-                if (col < i)
-                    wL[jpos] = wL[jpos] + lxu;
-                else if (col > i)
-                    wU[jpos] = wU[jpos] + lxu;
-                else
-                    dd = dd + lxu;
+            }
+            if (i < nB) std::sort(upper.begin(), upper.end());
+        }
+
+        T dropped = 0;
+        for (auto it = lower.begin(); it != lower.end(); ++it) {
+            const idx_t j = *it, begin = U.ptr[j], stop = U.ptr[j + 1];
+            const T multiplier = mul(row[j], f.D[j]);
+            f.L.push(j, multiplier);
+            level[j] = -1;
+
+            // For a dense pivot row it is cheaper to look up our few
+            // target columns. MILU needs every discarded update.
+            if (!modified && stop - begin > 8 * (lower.end() - it + idx_t(upper.size()))) {
+                auto update = [&](idx_t c) {
+                    auto p = std::lower_bound(U.idx.begin() + begin, U.idx.begin() + stop, c);
+                    if (p != U.idx.begin() + stop && *p == c)
+                        row[c] += mul(-U.val[p - U.idx.begin()], multiplier);
+                };
+                for (auto p = it + 1; p != lower.end(); ++p) update(*p);
+                update(i);
+                for (idx_t c : upper) update(c);
+            } else {
+                for (idx_t k = begin; k < stop; ++k) {
+                    const idx_t c = U.idx[k];
+                    if (level[c] >= 0) row[c] += mul(-U.val[k], multiplier);
+                    else if (modified) dropped -= mul(U.val[k], multiplier);
+                }
             }
         }
-        iw[i] = -1;
-        for (idx_t j = 0; j < lenu; ++j) iw[iU[j]] = -1;
-        for (idx_t j = 0; j < lenl; ++j) L.push(iL[j], wL[j]);
-        L.ptr[i + 1] = idx_t(L.idx.size());
-        if (modified) dd = dd + drop;
-        bool replaced;
-        D[i] = inverse_pivot(dd, Aa + rs, re - rs, 0.0, replaced, modified);
-        F.note_pivot(replaced, i);
-        for (idx_t j = 0; j < lenu; ++j) U.push(iU[j], wU[j]);
+        f.L.ptr[i + 1] = idx_t(f.L.idx.size());
+        if (modified) row[i] += dropped;
+        if (i < nB) {
+            bool replaced;
+            f.D[i] = inverse_pivot(row[i], val + start, end - start, 0., replaced,
+                                   modified && !Levels);
+            f.note_pivot(replaced, i);
+            for (idx_t c : upper) {
+                U.push(c, row[c]);
+                if constexpr (Levels) upper_level.push_back(level[c]);
+            }
+        } else {
+            f.S.push(i - nB, row[i]);
+            for (idx_t c : upper) f.S.push(c - nB, row[c]);
+            f.S.ptr[i - nB + 1] = idx_t(f.S.idx.size());
+        }
         U.ptr[i + 1] = idx_t(U.idx.size());
+        level[i] = -1;
+        for (idx_t c : upper) level[c] = -1;
     }
-
-    // Schur part
-    for (idx_t i = nB; i < n; ++i) {
-        const idx_t rs = Ap[i], re = Ap[i + 1];
-        T drop = T(0), dd = T(0);
-        idx_t lenl = 0, lenu = 0;
-        iw[i] = nB;
-        for (idx_t k = rs; k < re; ++k) {
-            const idx_t col = Aj[k];
-            const T val = Aa[k];
-            if (col < nB) {
-                iw[col] = lenl;
-                iL[lenl] = col;
-                wL[lenl] = val;
-                ++lenl;
-            } else if (col != i) {
-                iw[col] = lenu;
-                iU[lenu] = col;
-                wU[lenu] = val;
-                ++lenu;
-            } else {
-                dd = val;
-            }
-        }
-        if (lenl > 0) sort_lower(lenl);
-        for (idx_t j = 0; j < lenl; ++j) {
-            const idx_t jpiv = iL[j];
-            const T dpiv = mul(wL[j], D[jpiv]);
-            wL[j] = dpiv;
-            iw[jpiv] = -1;
-            // Long U row (e.g. a dense row): search it for the few
-            // entries of row i instead of scanning it. Same updates.
-            if (!modified && U.ptr[jpiv + 1] - U.ptr[jpiv] > 8 * (lenl - j + lenu)) {
-                eliminate_by_search(jpiv, dpiv, j, lenl, lenu, i, dd);
-                continue;
-            }
-            for (idx_t k = U.ptr[jpiv]; k < U.ptr[jpiv + 1]; ++k) {
-                const idx_t col = U.idx[k];
-                const idx_t jpos = iw[col];
-                if (jpos < 0) {
-                    drop = drop - mul(U.val[k], dpiv);
-                    continue;
-                }
-                const T lxu = mul(-U.val[k], dpiv);
-                if (col < nB)
-                    wL[jpos] = wL[jpos] + lxu;
-                else if (col != i)
-                    wU[jpos] = wU[jpos] + lxu;
-                else
-                    dd = dd + lxu;
-            }
-        }
-        if (modified) dd = dd + drop;
-        iw[i] = -1;
-        for (idx_t j = 0; j < lenu; ++j) iw[iU[j]] = -1;
-        for (idx_t j = 0; j < lenl; ++j) L.push(iL[j], wL[j]);
-        L.ptr[i + 1] = idx_t(L.idx.size());
-        const idx_t si = i - nB;
-        S.push(si, dd);
-        for (idx_t j = 0; j < lenu; ++j) S.push(iU[j] - nB, wU[j]);
-        S.ptr[si + 1] = idx_t(S.idx.size());
-    }
-    for (idx_t i = nB; i < n; ++i) U.ptr[i + 1] = U.ptr[nB];
-    return F;
+    return f;
 }
 
-// ILU(k)
-//
-// Level of fill as in Saad, Alg. 10.5: lev(i,j) = min(lev(i,j),
-// lev(i,k) + lev(k,j) + 1), with lev(k,j) the level of the stored U entry.
 template <class T, class I>
-Factor<T> iluk(idx_t n, idx_t nB, const I *Ap, const I *Aj, const T *Aa,
-               idx_t lfilb, idx_t lfilef, idx_t lfils, bool modified) {
-    const idx_t nnz = n > 0 ? idx_t(Ap[n]) : 0;
-    Factor<T> F(n, nB, std::max<idx_t>(nB + nnz / 2, 1));
-    auto &L = F.L;
-    auto &U = F.U;
-    auto &S = F.S;
-    auto &D = F.D;
-    std::vector<idx_t> Ulev;  // level of each stored U entry
+Factor<T> ilu0(idx_t n, idx_t nB, const I *ptr, const I *col, const T *val, bool modified) {
+    return fixed_pattern<false>(n, nB, ptr, col, val, 0, 0, 0, modified);
+}
 
-    std::vector<idx_t> iw(n, -1), iL(n), iU(n), levl(n, -1), levu(n, -1);
-    std::vector<idx_t> processed(n, -1);
-    std::vector<T> wL(n), wU(n);
-    std::vector<std::pair<idx_t, T>> tmp;
-    std::vector<idx_t> lU(n);
-    std::vector<std::pair<idx_t, idx_t>> perm;
-    using HeapItem = std::pair<idx_t, idx_t>;  // (column, level)
-    std::priority_queue<HeapItem, std::vector<HeapItem>, std::greater<HeapItem>> heap;
-
-    auto sort_lower = [&](idx_t lenl) {
-        tmp.resize(lenl);
-        for (idx_t j = 0; j < lenl; ++j) tmp[j] = {iL[j], wL[j]};
-        std::sort(tmp.begin(), tmp.end(),
-                  [](const auto &a, const auto &b) { return a.first < b.first; });
-        for (idx_t j = 0; j < lenl; ++j) {
-            iL[j] = tmp[j].first;
-            wL[j] = tmp[j].second;
-            iw[iL[j]] = j;
-        }
-    };
-
-    // Symbolic level pass shared by both parts. `lower_limit(col)` tells
-    // whether a column belongs to the L/E side, `lfil_low` is its level cap,
-    // and `upper_cap(col)` gives the level cap for the U/S side.
-    auto symbolic = [&](idx_t i, idx_t &lenl, idx_t &lenu, idx_t lfil_low,
-                        auto is_lower, auto upper_cap) {
-        for (idx_t j = 0; j < lenl; ++j) heap.push({iL[j], 0});
-        while (!heap.empty()) {
-            const auto [jpiv, lev_jpiv] = heap.top();
-            heap.pop();
-            if (processed[jpiv] == i) continue;
-            if (lev_jpiv > lfil_low) {
-                levl[jpiv] = -1;
-                continue;
-            }
-            processed[jpiv] = i;
-            for (idx_t k = U.ptr[jpiv]; k < U.ptr[jpiv + 1]; ++k) {
-                const idx_t ucol = U.idx[k];
-                const idx_t new_lev = lev_jpiv + Ulev[k] + 1;
-                if (is_lower(ucol)) {
-                    if (new_lev <= lfil_low) {
-                        if (iw[ucol] < 0) {
-                            iw[ucol] = lenl;
-                            levl[ucol] = new_lev;
-                            iL[lenl] = ucol;
-                            wL[lenl] = T(0);
-                            ++lenl;
-                            heap.push({ucol, new_lev});
-                        } else if (levl[ucol] > new_lev) {
-                            levl[ucol] = new_lev;
-                            heap.push({ucol, new_lev});
-                        }
-                    }
-                } else if (ucol != i) {
-                    if (new_lev <= upper_cap(ucol)) {
-                        if (iw[ucol] < 0) {
-                            iw[ucol] = lenu;
-                            levu[ucol] = new_lev;
-                            iU[lenu] = ucol;
-                            wU[lenu] = T(0);
-                            ++lenu;
-                        } else if (levu[ucol] > new_lev) {
-                            levu[ucol] = new_lev;
-                        }
-                    }
-                }
-            }
-        }
-    };
-
-    // Numeric elimination shared by both parts.
-    auto numeric = [&](idx_t i, idx_t lenl, idx_t lfil_low, T &dd, T &drop,
-                       auto is_lower) {
-        for (idx_t j = 0; j < lenl; ++j) {
-            const idx_t jpiv = iL[j];
-            if (levl[jpiv] < 0 || levl[jpiv] > lfil_low) continue;
-            const T dpiv = mul(wL[j], D[jpiv]);
-            wL[j] = dpiv;
-            for (idx_t k = U.ptr[jpiv]; k < U.ptr[jpiv + 1]; ++k) {
-                const idx_t ucol = U.idx[k];
-                const idx_t jpos = iw[ucol];
-                if (jpos < 0) {
-                    drop = drop - mul(U.val[k], dpiv);
-                    continue;
-                }
-                const T lxu = mul(-U.val[k], dpiv);
-                if (is_lower(ucol))
-                    wL[jpos] = wL[jpos] + lxu;
-                else if (ucol != i)
-                    wU[jpos] = wU[jpos] + lxu;
-                else
-                    dd = dd + lxu;
-            }
-        }
-    };
-
-    // B part
-    for (idx_t i = 0; i < nB; ++i) {
-        const idx_t rs = Ap[i], re = Ap[i + 1];
-        T drop = T(0), dd = T(0);
-        idx_t lenl = 0, lenu = 0;
-        iw[i] = i;
-        for (idx_t k = rs; k < re; ++k) {
-            const idx_t col = Aj[k];
-            const T val = Aa[k];
-            if (col < i) {
-                iw[col] = lenl;
-                levl[col] = 0;
-                iL[lenl] = col;
-                wL[lenl] = val;
-                ++lenl;
-            } else if (col > i) {
-                iw[col] = lenu;
-                levu[col] = 0;
-                iU[lenu] = col;
-                wU[lenu] = val;
-                ++lenu;
-            } else {
-                dd = val;
-            }
-        }
-        auto is_lower = [i](idx_t c) { return c < i; };
-        auto ucap = [&](idx_t c) { return c < nB ? lfilb : lfilef; };
-        symbolic(i, lenl, lenu, lfilb, is_lower, ucap);
-        if (lenl > 0) sort_lower(lenl);
-        numeric(i, lenl, lfilb, dd, drop, is_lower);
-        iw[i] = -1;
-
-        idx_t keep = 0;
-        for (idx_t j = 0; j < lenl; ++j) {
-            const idx_t col = iL[j];
-            if (levl[col] >= 0 && levl[col] <= lfilb) {
-                iL[keep] = col;
-                wL[keep] = wL[j];
-                ++keep;
-            }
-            iw[col] = -1;
-            levl[col] = -1;
-        }
-        lenl = keep;
-        keep = 0;
-        for (idx_t j = 0; j < lenu; ++j) {
-            const idx_t col = iU[j];
-            const idx_t cap = col < nB ? lfilb : lfilef;
-            if (levu[col] >= 0 && levu[col] <= cap) {
-                iU[keep] = col;
-                wU[keep] = wU[j];
-                lU[keep] = levu[col];
-                ++keep;
-            }
-            iw[col] = -1;
-            levu[col] = -1;
-        }
-        lenu = keep;
-
-        // L entries are already in column order.
-        for (idx_t j = 0; j < lenl; ++j) L.push(iL[j], wL[j]);
-        L.ptr[i + 1] = idx_t(L.idx.size());
-        if (modified) dd = dd + drop;
-        bool replaced;
-        D[i] = inverse_pivot(dd, Aa + rs, re - rs, 0.0, replaced);
-        F.note_pivot(replaced, i);
-        perm.resize(lenu);
-        for (idx_t j = 0; j < lenu; ++j) perm[j] = {iU[j], j};
-        std::sort(perm.begin(), perm.end());
-        for (idx_t j = 0; j < lenu; ++j) {
-            const idx_t p = perm[j].second;
-            U.push(iU[p], wU[p]);
-            Ulev.push_back(lU[p]);
-        }
-        U.ptr[i + 1] = idx_t(U.idx.size());
-    }
-
-    // Schur part
-    for (idx_t i = nB; i < n; ++i) {
-        const idx_t rs = Ap[i], re = Ap[i + 1];
-        T drop = T(0), dd = T(0);
-        idx_t lenl = 0, lenu = 0;
-        iw[i] = nB;
-        for (idx_t k = rs; k < re; ++k) {
-            const idx_t col = Aj[k];
-            const T val = Aa[k];
-            if (col < nB) {
-                iw[col] = lenl;
-                levl[col] = 0;
-                iL[lenl] = col;
-                wL[lenl] = val;
-                ++lenl;
-            } else if (col != i) {
-                iw[col] = lenu;
-                levu[col] = 0;
-                iU[lenu] = col;
-                wU[lenu] = val;
-                ++lenu;
-            } else {
-                dd = val;
-            }
-        }
-        auto is_lower = [nB](idx_t c) { return c < nB; };
-        auto ucap = [&](idx_t) { return lfils; };
-        symbolic(i, lenl, lenu, lfilef, is_lower, ucap);
-        if (lenl > 0) sort_lower(lenl);
-        numeric(i, lenl, lfilef, dd, drop, is_lower);
-        if (modified) dd = dd + drop;
-        iw[i] = -1;
-
-        idx_t keep = 0;
-        for (idx_t j = 0; j < lenl; ++j) {
-            const idx_t col = iL[j];
-            if (levl[col] >= 0 && levl[col] <= lfilef) {
-                iL[keep] = col;
-                wL[keep] = wL[j];
-                ++keep;
-            }
-            iw[col] = -1;
-            levl[col] = -1;
-        }
-        lenl = keep;
-        keep = 0;
-        for (idx_t j = 0; j < lenu; ++j) {
-            const idx_t col = iU[j];
-            if (levu[col] >= 0 && levu[col] <= lfils) {
-                iU[keep] = col;
-                wU[keep] = wU[j];
-                ++keep;
-            }
-            iw[col] = -1;
-            levu[col] = -1;
-        }
-        lenu = keep;
-
-        for (idx_t j = 0; j < lenl; ++j) L.push(iL[j], wL[j]);
-        L.ptr[i + 1] = idx_t(L.idx.size());
-        const idx_t si = i - nB;
-        S.push(si, dd);
-        // The reference keeps Schur rows in discovery order (not sorted).
-        for (idx_t j = 0; j < lenu; ++j) S.push(iU[j] - nB, wU[j]);
-        S.ptr[si + 1] = idx_t(S.idx.size());
-    }
-    for (idx_t i = nB; i < n; ++i) U.ptr[i + 1] = U.ptr[nB];
-    return F;
+template <class T, class I>
+Factor<T> iluk(idx_t n, idx_t nB, const I *ptr, const I *col, const T *val,
+               idx_t fillB, idx_t fillEF, idx_t fillS, bool modified) {
+    return fixed_pattern<true>(n, nB, ptr, col, val, fillB, fillEF, fillS, modified);
 }
 
 // ILUT
@@ -495,7 +177,7 @@ Factor<T> ilut(idx_t n, idx_t nB, const I *Ap, const I *Aj, const T *Aa,
     if (modified) urs.assign(nB, T(0));
     std::vector<KeepEntry<T>> lkeep, ukeep, ukeep2;
     std::vector<char> kept(n, 0);
-    std::priority_queue<idx_t, std::vector<idx_t>, std::greater<idx_t>> heap;
+    PivotQueue heap;
 
     // Python's sum() over the dropped entries, in discovery order.
     auto discarded_sum = [&](const idx_t *cols, idx_t ncols,

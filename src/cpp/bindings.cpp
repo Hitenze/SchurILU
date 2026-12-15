@@ -8,7 +8,7 @@
 template <class T, class I> static void bind_type(nb::module_ &m) {
     m.def("ilu0",
           [](In1<I> Ap, In1<I> Aj, In1<T> Aa, idx_t n, idx_t nB, bool modified) {
-              check_csr(n, nB, Ap, Aj, Aa.shape(0));
+              check_csr<true>(n, nB, Ap, Aj, Aa.shape(0));
               std::unique_ptr<Factor<T>> F;
               {
                   nb::gil_scoped_release release;
@@ -22,7 +22,7 @@ template <class T, class I> static void bind_type(nb::module_ &m) {
     m.def("iluk",
           [](In1<I> Ap, In1<I> Aj, In1<T> Aa, idx_t n, idx_t nB, idx_t lb, idx_t lef,
              idx_t ls, bool modified) {
-              check_csr(n, nB, Ap, Aj, Aa.shape(0));
+              check_csr<true>(n, nB, Ap, Aj, Aa.shape(0));
               std::unique_ptr<Factor<T>> F;
               {
                   nb::gil_scoped_release release;
@@ -38,7 +38,7 @@ template <class T, class I> static void bind_type(nb::module_ &m) {
           [](In1<I> Ap, In1<I> Aj, In1<T> Aa, idx_t n, idx_t nB, double db, double def,
              double ds, idx_t lb, idx_t lef, idx_t ls, bool modified, bool drop_fill,
              bool drop_row, bool l2) {
-              check_csr(n, nB, Ap, Aj, Aa.shape(0));
+              check_csr<true>(n, nB, Ap, Aj, Aa.shape(0));
               std::unique_ptr<Factor<T>> F;
               {
                   nb::gil_scoped_release release;
@@ -56,7 +56,7 @@ template <class T, class I> static void bind_type(nb::module_ &m) {
     m.def("iluc",
           [](In1<I> Ap, In1<I> Aj, In1<T> Aa, idx_t n, double droptol, idx_t lfil,
              int drop) {
-              check_csr(n, n, Ap, Aj, Aa.shape(0));
+              check_csr<true>(n, n, Ap, Aj, Aa.shape(0));
               if (drop < -1 || drop > 4) throw nb::value_error("invalid iluc drop rule");
               std::unique_ptr<Factor<T>> F;
               {

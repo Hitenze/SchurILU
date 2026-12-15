@@ -114,3 +114,18 @@ def test_extended_precision_backend():
     if si.backend.compiled_available():
         with pytest.raises(TypeError, match="dtype"):
             si.ilu0(A, backend="cpp")
+
+
+@pytest.mark.skipif(not si.backend.compiled_available(), reason="requires compiled factors")
+@pytest.mark.parametrize("indices", [[1, 0, 1], [0, 0, 1]])
+def test_factor_input_canonicalization(indices):
+    from scipy.sparse import csr_matrix
+
+    p = np.array([0, 2, 3], np.int32)
+    j = np.array(indices, np.int32)
+    a = np.array([2., 1., 3.])
+    A = csr_matrix((a, j, p), shape=(2, 2))
+    M = si.ilu0(A, backend="cpp")
+    np.testing.assert_allclose(M.solve(np.ones(2)), np.linalg.solve(A.toarray(), np.ones(2)))
+    with pytest.raises(ValueError, match="canonical"):
+        si.backend._core.ilu0(p, j, a, 2, 2, False)

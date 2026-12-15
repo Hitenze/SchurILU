@@ -24,7 +24,7 @@ template <class T> void bind_arms_type(nb::module_ &m) {
                      std::array<double, 7> drop, std::array<idx_t, 7> fill, idx_t levels,
                      idx_t bsize, double tol, double pt, bool scale, bool order,
                      bool pivot, bool scan_c) {
-        check_csr(n, 0, p, col, a.shape(0));
+        check_csr<true>(n, 0, p, col, a.shape(0));
         if (!n || fill[1] < 1 || fill[4] < 1 || fill[6] < 1 ||
             *std::min_element(fill.begin(), fill.end()) < 0)
             throw nb::value_error("invalid ARMS dimensions or fill limits");
