@@ -95,7 +95,7 @@ template <class T, class I> static void bind_type(nb::module_ &m) {
           nb::arg("indptr"), nb::arg("indices"), nb::arg("data"), nb::arg("n"),
           nb::arg("nB"), nb::arg("drolb"), nb::arg("drolef"), nb::arg("drols"),
           nb::arg("lfilb"), nb::arg("lfilef"), nb::arg("lfils"), nb::arg("modified"),
-          nb::arg("drop_fill") = false);
+          nb::arg("drop_fill") = true);
     m.def("iluc",
           [](In1<I> Ap, In1<I> Aj, In1<T> Aa, idx_t n, double droptol, idx_t lfil,
              bool itsol) {

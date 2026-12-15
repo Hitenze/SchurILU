@@ -476,7 +476,7 @@ void keep_entries(const idx_t *cols, idx_t ncols, const std::vector<T> &w,
 template <class T, class I>
 Factor<T> ilut(idx_t n, idx_t nB, const I *Ap, const I *Aj, const T *Aa,
                double drolb, double drolef, double drols, idx_t lfilb,
-               idx_t lfilef, idx_t lfils, bool modified, bool drop_fill = false) {
+               idx_t lfilef, idx_t lfils, bool modified, bool drop_fill = true) {
     using R = real_t<T>;
     const idx_t nS = n - nB;
     const idx_t nnz = n > 0 ? idx_t(Ap[n]) : 0;
@@ -523,7 +523,7 @@ Factor<T> ilut(idx_t n, idx_t nB, const I *Ap, const I *Aj, const T *Aa,
         const idx_t rs = Ap[i], re = Ap[i + 1];
         T dd = T(0);
         idx_t lenl = 0, lenu = 0;
-        const R rnorm = (re > rs) ? row_norm2(Aa + rs, re - rs) : R(0);
+        const R rnorm = row_mean_abs(Aa + rs, re - rs);
         for (idx_t k = rs; k < re; ++k) {
             const idx_t col = Aj[k];
             const T val = Aa[k];
@@ -541,7 +541,6 @@ Factor<T> ilut(idx_t n, idx_t nB, const I *Ap, const I *Aj, const T *Aa,
         }
         const R thr_b = R(drolb) * rnorm;
         const R thr_ef = R(drolef) * rnorm;
-        T skip = T(0);
         for (idx_t j = 0; j < lenl; ++j) heap.push(iL[j]);
         while (!heap.empty()) {
             const idx_t jpiv = heap.top();
@@ -555,25 +554,19 @@ Factor<T> ilut(idx_t n, idx_t nB, const I *Ap, const I *Aj, const T *Aa,
                     w[ucol] = w[ucol] - mul(uval, dpiv);
                 } else if (ucol == i) {
                     dd = dd - mul(uval, dpiv);
+                } else if (drop_fill && absval(mul(uval, dpiv)) < (ucol >= nB ? thr_ef : thr_b)) {
+                    // Fill rejected before elimination contributes its raw
+                    // value to the row sum, even in the lower triangle.
+                    if (modified) dd = dd - mul(uval, dpiv);
                 } else if (ucol < i) {
-                    const T v = mul(-uval, dpiv);
-                    if (drop_fill && absval(v) < thr_b) {
-                        if (modified) skip = skip + mul(mul(v, D[ucol]), urs[ucol]);
-                        continue;
-                    }
                     iw[ucol] = lenl;
                     iL[lenl++] = ucol;
                     w[ucol] = mul(-uval, dpiv);
                     heap.push(ucol);
                 } else {
-                    const T v = mul(-uval, dpiv);
-                    if (drop_fill && absval(v) < (ucol < nB ? thr_b : thr_ef)) {
-                        if (modified) skip = skip + v;
-                        continue;
-                    }
                     iw[ucol] = lenu;
                     iU[lenu++] = ucol;
-                    w[ucol] = v;
+                    w[ucol] = mul(-uval, dpiv);
                 }
             }
         }
@@ -586,9 +579,10 @@ Factor<T> ilut(idx_t n, idx_t nB, const I *Ap, const I *Aj, const T *Aa,
         if (modified) {
             dd = dd + discarded_sum(iL.data(), lenl, lkeep, nullptr, true);
             dd = dd + discarded_sum(iU.data(), lenu, ukeep, &ukeep2, false);
-            if (drop_fill) dd = dd + skip;
         }
-        D[i] = inverse_pivot(dd, Aa + rs, re - rs);
+        bool replaced;
+        D[i] = inverse_pivot(dd, Aa + rs, re - rs, drolb, replaced);
+        F.note_pivot(replaced, i);
         if (modified) {
             T s = T(0);
             bool first = true;
@@ -616,7 +610,7 @@ Factor<T> ilut(idx_t n, idx_t nB, const I *Ap, const I *Aj, const T *Aa,
         const idx_t rs = Ap[i], re = Ap[i + 1];
         T dd = T(0);
         idx_t lenl = 0, lenu = 0;
-        const R rnorm = (re > rs) ? row_norm2(Aa + rs, re - rs) : R(0);
+        const R rnorm = row_mean_abs(Aa + rs, re - rs);
         for (idx_t k = rs; k < re; ++k) {
             const idx_t col = Aj[k];
             const T val = Aa[k];
@@ -634,7 +628,6 @@ Factor<T> ilut(idx_t n, idx_t nB, const I *Ap, const I *Aj, const T *Aa,
         }
         const R thr_l = R(drolef) * rnorm;
         const R thr_s = R(drols) * rnorm;
-        T skip = T(0);
         for (idx_t j = 0; j < lenl; ++j) heap.push(iL[j]);
         while (!heap.empty()) {
             const idx_t jpiv = heap.top();
@@ -648,25 +641,18 @@ Factor<T> ilut(idx_t n, idx_t nB, const I *Ap, const I *Aj, const T *Aa,
                     w[ucol] = w[ucol] - mul(uval, dpiv);
                 } else if (ucol == i) {
                     dd = dd - mul(uval, dpiv);
+                } else if (drop_fill && absval(mul(uval, dpiv)) < (ucol < nB ? thr_l : thr_s)) {
+                    // Small fill-in is dropped as it is created
+                    if (modified) dd = dd - mul(uval, dpiv);
                 } else if (ucol < nB) {
-                    const T v = mul(-uval, dpiv);
-                    if (drop_fill && absval(v) < thr_l) {
-                        if (modified) skip = skip + mul(mul(v, D[ucol]), urs[ucol]);
-                        continue;
-                    }
                     iw[ucol] = lenl;
                     iL[lenl++] = ucol;
                     w[ucol] = mul(-uval, dpiv);
                     heap.push(ucol);
                 } else {
-                    const T v = mul(-uval, dpiv);
-                    if (drop_fill && absval(v) < thr_s) {
-                        if (modified) skip = skip + v;
-                        continue;
-                    }
                     iw[ucol] = lenu;
                     iU[lenu++] = ucol;
-                    w[ucol] = v;
+                    w[ucol] = mul(-uval, dpiv);
                 }
             }
         }
@@ -675,7 +661,6 @@ Factor<T> ilut(idx_t n, idx_t nB, const I *Ap, const I *Aj, const T *Aa,
         if (modified) {
             dd = dd + discarded_sum(iL.data(), lenl, lkeep, nullptr, true);
             dd = dd + discarded_sum(iU.data(), lenu, ukeep, nullptr, false);
-            if (drop_fill) dd = dd + skip;
         }
         for (const auto &e : lkeep) L.push(e.col, w[e.col]);
         L.ptr[i + 1] = idx_t(L.idx.size());

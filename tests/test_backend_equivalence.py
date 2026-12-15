@@ -129,7 +129,7 @@ def test_iluk_matches(name, lfil, modified):
         (1e-2, 2),
         (1e-4, 5),
         ([1e-2, 1e-1, 1e-3], [5, 3, 4]),
-        (1e-2, -1),
+        (1e-2, 0),
     ],
 )
 @pytest.mark.parametrize("modified", [False, True])
@@ -145,6 +145,17 @@ def test_ilut_matches(name, droptol, lfil, modified):
 def test_iluc_matches(name, droptol, lfil, drop):
     A = MATRICES[name]()
     _same_result(*_both(iluc, A, droptol=droptol, lfil=lfil, drop=drop))
+
+
+@pytest.mark.parametrize("func,kw", [(iluk, {"lfil": -1}), (ilut, {"droptol": 1e-2, "lfil": -1})])
+@pytest.mark.parametrize("name", ["cpp", "python"])
+def test_negative_lfil_rejected_by_both_backends(func, kw, name):
+    # A negative fill limit used to give a Python negative slice (ILUT) or a
+    # diagonal-only factor (ILU(k)); both backends now reject it up front.
+    A = MATRICES["lap2d"]()
+    with backend.use_backend(name):
+        with pytest.raises(ValueError, match="lfil"):
+            func(A, **kw)
 
 
 def test_real_factors_are_bit_identical():

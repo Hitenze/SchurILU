@@ -7,32 +7,15 @@ from __future__ import annotations
 from typing import Optional, Union, List, Tuple
 import numpy as np
 import numpy.typing as npt
-from scipy.linalg import norm
 from scipy.sparse import csr_matrix, spmatrix
 import heapq
 
 from schurilu import backend as _backend
-from schurilu.preconditioners._base import ILUResult, _inverse_pivot, _result_from_arrays
-from operator import index
-
+from schurilu.preconditioners._base import (
+    ILUResult, _inverse_pivot, _result_from_arrays, _row_mean_abs, _warn_replaced_pivots,
+)
+from schurilu.preconditioners._params import check_droptols, check_fill_limits, check_nB
 from schurilu.utils._helpers import ensure_csr, get_dtype
-
-def _all_int(*values):
-    try:
-        for v in values:
-            index(v)
-    except TypeError:
-        return False
-    return True
-
-
-def _all_real(*values):
-    return all(
-        isinstance(v, (int, float, np.integer, np.floating))
-        and not isinstance(v, bool)
-        for v in values
-    )
-
 
 
 def _keep_entries(columns, work, threshold, limit, strict=False):
@@ -47,8 +30,8 @@ def _discarded_sum(columns, kept, work, upper_row_sums=None):
     kept_cols = {col for col, _, _ in kept}
     dropped = (col for col in columns if col not in kept_cols)
     if upper_row_sums is None:
-        return sum(work[col] for col in dropped)
-    return sum(work[col] * upper_row_sums[col] for col in dropped)
+        return sum((work[col] for col in dropped), work.dtype.type(0))
+    return sum((work[col] * upper_row_sums[col] for col in dropped), work.dtype.type(0))
 
 
 def ilut(
@@ -58,38 +41,38 @@ def ilut(
     nB: Optional[int] = None,
     modified: bool = False,
     dtype: Optional[npt.DTypeLike] = None,
-    drop_fill: bool = False,
+    drop_fill: bool = True,
 ) -> ILUResult:
     """
     Compute the ILUT factorization with optional Schur complement.
 
-    ILUT computes an incomplete LU factorization using threshold-based dropping.
-    Entries with |value| < droptol * ||row|| are dropped, and the number of
-    entries per row is limited by lfil.
+    Entries smaller in magnitude than ``droptol * r_i`` are dropped.
+    Here ``r_i`` is the mean magnitude of the stored entries in the original
+    row of A, including explicit zeros. Empty rows have size zero.
 
     Parameters
     ----------
     A : sparse matrix
         Input matrix (will be converted to CSR format).
     droptol : float or list, optional
-        Drop tolerance. Entries with |value| < droptol * ||row|| are dropped.
-        Can be:
-        - float: Same tolerance for all parts (default 1e-2)
-        - [drolb, drolef, drols]: Different tolerances for B, E/F, and S parts
+        Finite non-negative drop tolerance. A scalar applies to all parts
+        (default 1e-2). A sequence of three gives separate values for B,
+        E/F, and S. With two values, S uses the B tolerance.
     lfil : int or list, optional
-        Maximum fill per row. Can be:
-        - int: Same limit for all parts (default 100)
-        - [lfilb, lfilef, lfils]: Different limits for B, E/F, and S parts
+        Maximum fill per row, a non-negative integer (default 100).
+        Sequences follow the same convention as ``droptol``.
     nB : int, optional
-        Size of the B block. Default is n (full factorization).
+        Size of the B block, an integer with 0 <= nB <= n.
+        Default is n (full factorization).
     modified : bool, optional
         If True, use modified ILU (dropped entries added to diagonal).
         Default is False.
     dtype : numpy dtype, optional
         Data type for computation. Default is A's dtype.
     drop_fill : bool, optional
-        If True, skip new fill smaller than the drop threshold during
-        elimination, as pargemslr does. Faster; results differ. Default False.
+        If True (default), discard small fill as it is created during
+        elimination. If False, allow it to affect later updates before
+        applying the same threshold to the completed row.
 
     Returns
     -------
@@ -98,6 +81,12 @@ def ilut(
 
     Notes
     -----
+    A zero or tiny pivot is replaced using ``(1e-4 + droptol_B) * r_i``,
+    keeping its sign or complex phase and taking a positive real value for
+    exact zeros. Both ILUT and modified ILUT warn once if any pivots were
+    replaced. The result reports ``n_pivot_replaced`` and the zero-based
+    ``first_pivot_replaced`` (-1 if none).
+
     The factorization is stored as:
     - L: Lower triangular without diagonal (unit diagonal implied)
     - D: Inverse of diagonal of U (1/d_ii)
@@ -113,33 +102,12 @@ def ilut(
     if A.shape[0] != A.shape[1]:
         raise ValueError("Matrix A must be square")
 
-    if nB is None:
-        nB = n
+    nB = check_nB(nB, n)
 
-    if nB < 0 or nB > n:
-        raise ValueError(f"nB must be between 0 and n={n}, got {nB}")
-
-    # Parse droptol
-    if isinstance(droptol, (list, tuple)):
-        if len(droptol) >= 3:
-            drolb, drolef, drols = droptol[0], droptol[1], droptol[2]
-        elif len(droptol) == 2:
-            drolb, drolef, drols = droptol[0], droptol[1], droptol[0]
-        else:
-            drolb = drolef = drols = droptol[0]
-    else:
-        drolb = drolef = drols = droptol
-
-    # Parse lfil
-    if isinstance(lfil, (list, tuple)):
-        if len(lfil) >= 3:
-            lfilb, lfilef, lfils = lfil[0], lfil[1], lfil[2]
-        elif len(lfil) == 2:
-            lfilb, lfilef, lfils = lfil[0], lfil[1], lfil[0]
-        else:
-            lfilb = lfilef = lfils = lfil[0]
-    else:
-        lfilb = lfilef = lfils = lfil
+    # Drop tolerances (finite, >= 0) and per-row fill limits (integers >= 0)
+    # for the B, E/F and S parts
+    drolb, drolef, drols = check_droptols(droptol)
+    lfilb, lfilef, lfils = check_fill_limits(lfil)
 
     # Determine dtype
     dtype = get_dtype(A, dtype)
@@ -148,21 +116,18 @@ def ilut(
     if A.dtype != dtype:
         A = A.astype(dtype)
 
-    if (
-        _backend._use_compiled(dtype)
-        and _all_int(lfilb, lfilef, lfils)
-        and _all_real(drolb, drolef, drols)
-    ):
+    if _backend._use_compiled(dtype):
         indptr, indices, data = _backend._csr_args(A)
         arrays = _backend._core.ilut(
             indptr, indices, data, n, int(nB),
-            float(drolb), float(drolef), float(drols),
-            index(lfilb), index(lfilef), index(lfils), bool(modified),
-            bool(drop_fill),
+            drolb, drolef, drols, lfilb, lfilef, lfils, bool(modified), bool(drop_fill),
         )
-        return _result_from_arrays(arrays, n, nB, dtype)
+        result = _result_from_arrays(arrays, n, nB, dtype)
+        _warn_replaced_pivots(result.n_pivot_replaced, result.first_pivot_replaced, "ilut")
+        return result
 
     nS = n - nB
+    real = np.finfo(dtype).dtype.type
 
     # Get CSR data
     A_indptr = A.indptr
@@ -207,7 +172,13 @@ def ilut(
     U_ptr = 0
     S_ptr = 0
 
+    # Column lists of the current row, allocated once and reused: only the
+    # first lenl / lenu entries are ever read.
+    iL = np.zeros(n, dtype=np.int64)
+    iU = np.zeros(n, dtype=np.int64)
+
     # ===== B part factorization (rows 0 to nB-1) =====
+    n_pivot_replaced, first_pivot_replaced = 0, -1
     for i in range(nB):
         row_start = A_indptr[i]
         row_end = A_indptr[i + 1]
@@ -216,14 +187,10 @@ def ilut(
         lenl = 0
         lenu = 0
 
-        # Compute row norm for dropping
-        row_norm = norm(A_data[row_start:row_end]) if row_end > row_start else 0.0
-        skip = np.zeros(1, dtype=dtype)[0]
+        # Row size for the drop threshold: mean |a_ij| of the stored entries
+        row_norm = _row_mean_abs(A_data[row_start:row_end])
 
-        # Copy row entries to working arrays
-        iL = np.zeros(n, dtype=np.int64)
-        iU = np.zeros(n, dtype=np.int64)
-
+        # Copy row entries to working arrays (iL, iU are reused across rows)
         for k in range(row_start, row_end):
             col = A_indices[k]
             val = A_data[k]
@@ -240,6 +207,9 @@ def ilut(
                 lenu += 1
             else:
                 dd = val
+
+        thr_b = real(drolb) * row_norm
+        thr_ef = real(drolef) * row_norm
 
         # Use heap to process L entries in column order
         l_heap = list(iL[:lenl])
@@ -263,12 +233,13 @@ def ilut(
                     w[ucol] -= uval * dpiv
                 elif ucol == i:
                     dd -= uval * dpiv
+                elif drop_fill and abs(uval * dpiv) < (thr_ef if ucol >= nB else thr_b):
+                    # Fill rejected before elimination contributes its raw
+                    # value to the row sum, even in the lower triangle.
+                    if modified:
+                        dd -= uval * dpiv
                 elif ucol < i:
                     # Fill-in in L
-                    if drop_fill and abs(-uval * dpiv) < drolb * row_norm:
-                        if modified:
-                            skip = skip + -uval * dpiv * D[ucol] * upper_row_sums[ucol]
-                        continue
                     iw[ucol] = lenl
                     iL[lenl] = ucol
                     w[ucol] = -uval * dpiv
@@ -276,10 +247,6 @@ def ilut(
                     heapq.heappush(l_heap, ucol)
                 else:
                     # Fill-in in U (ucol > i)
-                    if drop_fill and abs(-uval * dpiv) < (drolb if ucol < nB else drolef) * row_norm:
-                        if modified:
-                            skip = skip + -uval * dpiv
-                        continue
                     iw[ucol] = lenu
                     iU[lenu] = ucol
                     w[ucol] = -uval * dpiv
@@ -287,17 +254,21 @@ def ilut(
 
         lower = iL[:lenl]
         upper = iU[:lenu]
-        l_entries = _keep_entries(lower, w, drolb * row_norm, lfilb)
-        u_entries = _keep_entries(upper[upper < nB], w, drolb * row_norm, lfilb)
-        u_entries += _keep_entries(upper[upper >= nB], w, drolef * row_norm, lfilef)
+        l_entries = _keep_entries(lower, w, thr_b, lfilb)
+        u_entries = _keep_entries(upper[upper < nB], w, thr_b, lfilb)
+        u_entries += _keep_entries(upper[upper >= nB], w, thr_ef, lfilef)
         if modified:
             dd += _discarded_sum(lower, l_entries, w, upper_row_sums)
             dd += _discarded_sum(upper, u_entries, w)
-            if drop_fill:
-                dd = dd + skip
-        D[i] = _inverse_pivot(dd, A_data[row_start:row_end], floor_only=True)[0]
+        D[i], replaced = _inverse_pivot(dd, A_data[row_start:row_end], drolb)
+        if replaced:
+            if n_pivot_replaced == 0:
+                first_pivot_replaced = i
+            n_pivot_replaced += 1
         if modified:
-            upper_row_sums[i] = 1 / D[i] + sum(val for _, val, _ in u_entries)
+            upper_row_sums[i] = dtype.type(1) / D[i] + sum(
+                (val for _, val, _ in u_entries), dtype.type(0)
+            )
 
         # Store L entries
         final_lenl = len(l_entries)
@@ -349,14 +320,10 @@ def ilut(
         lenl = 0  # E part (cols < nB)
         lenu = 0  # S part off-diagonals
 
-        # Compute row norm for dropping
-        row_norm = norm(A_data[row_start:row_end]) if row_end > row_start else 0.0
-        skip = np.zeros(1, dtype=dtype)[0]
+        # Row size for the drop threshold: mean |a_ij| of the stored entries
+        row_norm = _row_mean_abs(A_data[row_start:row_end])
 
-        iL = np.zeros(n, dtype=np.int64)
-        iU = np.zeros(n, dtype=np.int64)
-
-        # Copy row entries to working arrays
+        # Copy row entries to working arrays (iL, iU are reused across rows)
         for k in range(row_start, row_end):
             col = A_indices[k]
             val = A_data[k]
@@ -376,6 +343,9 @@ def ilut(
             else:
                 # Diagonal of S
                 dd = val
+
+        thr_l = real(drolef) * row_norm
+        thr_s = real(drols) * row_norm
 
         # Use heap to process L entries in column order
         l_heap = list(iL[:lenl])
@@ -397,12 +367,12 @@ def ilut(
                     w[ucol] -= uval * dpiv
                 elif ucol == i:
                     dd -= uval * dpiv
+                elif drop_fill and abs(uval * dpiv) < (thr_l if ucol < nB else thr_s):
+                    # Small fill-in is dropped as it is created
+                    if modified:
+                        dd -= uval * dpiv
                 elif ucol < nB:
                     # Fill-in in E part
-                    if drop_fill and abs(-uval * dpiv) < drolef * row_norm:
-                        if modified:
-                            skip = skip + -uval * dpiv * D[ucol] * upper_row_sums[ucol]
-                        continue
                     iw[ucol] = lenl
                     iL[lenl] = ucol
                     w[ucol] = -uval * dpiv
@@ -410,10 +380,6 @@ def ilut(
                     heapq.heappush(l_heap, ucol)
                 elif ucol != i:
                     # Fill-in in S part
-                    if drop_fill and abs(-uval * dpiv) < drols * row_norm:
-                        if modified:
-                            skip = skip + -uval * dpiv
-                        continue
                     iw[ucol] = lenu
                     iU[lenu] = ucol
                     w[ucol] = -uval * dpiv
@@ -421,13 +387,11 @@ def ilut(
 
         lower = iL[:lenl]
         upper = iU[:lenu]
-        l_entries = _keep_entries(lower, w, drolef * row_norm, lfilef)
-        s_entries = _keep_entries(upper, w, drols * row_norm, lfils)
+        l_entries = _keep_entries(lower, w, thr_l, lfilef)
+        s_entries = _keep_entries(upper, w, thr_s, lfils)
         if modified:
             dd += _discarded_sum(lower, l_entries, w, upper_row_sums)
             dd += _discarded_sum(upper, s_entries, w)
-            if drop_fill:
-                dd = dd + skip
 
         final_lenl = len(l_entries)
         if final_lenl > 0:
@@ -506,4 +470,8 @@ def ilut(
         F = None
         S = None
 
-    return ILUResult(L, D, U, E=E, F=F, S=S, n=n, nB=nB)
+    result = ILUResult(L, D, U, E=E, F=F, S=S, n=n, nB=nB)
+    result.n_pivot_replaced = n_pivot_replaced
+    result.first_pivot_replaced = first_pivot_replaced
+    _warn_replaced_pivots(n_pivot_replaced, first_pivot_replaced, "ilut")
+    return result
