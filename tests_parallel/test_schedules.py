@@ -1,3 +1,5 @@
+from concurrent.futures import ThreadPoolExecutor
+
 import numpy as np
 import pytest
 import torch
@@ -171,3 +173,41 @@ def test_ilutp_column_pivot():
     M = parallel.prepare(f)
     np.testing.assert_array_equal(M(b), f(b))
     np.testing.assert_allclose(A @ M(b), b, atol=1e-15, rtol=1e-15)
+
+
+@pytest.mark.parametrize("shape", [(32, 48, 24), (512, 128)])
+def test_concurrent_wavefronts(shape):
+    A = fd3d(*shape)
+    n = A.shape[0]
+    rng = np.random.default_rng(77)
+    row = rng.integers(n // 2, n - 1, size=215)
+    col = rng.integers(1, n // 3, size=row.size)
+    A = A + sparse.csr_matrix((rng.normal(size=row.size) * .01, (row, col)), shape=A.shape)
+    A.data = A.data + .01j * rng.normal(size=A.nnz)
+    ref = si.ilu0(A, modified=True, backend="cpp")
+    M = parallel.ilu0(A, modified=True)
+    same_arrays(M.factor._native(M.dtype), ref._native(M.dtype))
+    B = rng.normal(size=(6, n)) + 1j * rng.normal(size=(6, n))
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        for x, b in zip(pool.map(M.solve, B), B):
+            np.testing.assert_array_equal(x, ref(b))
+
+
+@pytest.mark.parametrize("coupling", [.5, .5j])
+def test_ilut_fill_across_pivot_groups(coupling):
+    pivots = np.array([0, 2, 31, 32, 63, 64, 65, 127, 128, 4095, 4096, 4158])
+    n = 4160
+    seeds = [0, 63, 4095]
+    A = sparse.eye(n, format="lil", dtype=np.result_type(coupling))
+    A[pivots[:-1], pivots[1:]] = -coupling
+    A[n - 1, seeds] = 1.
+    A = A.tocsr()
+    expected = []
+    value = 0.
+    for j in pivots:
+        value = float(j in seeds) + value * coupling
+        expected.append(value)
+    for M in (si.ilut(A, droptol=0), parallel.ilut(A, droptol=0).factor):
+        row = M.L.getrow(n - 1)
+        np.testing.assert_array_equal(row.indices, pivots)
+        np.testing.assert_array_equal(row.data, expected)

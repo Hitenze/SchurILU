@@ -1,4 +1,4 @@
-"""CPU preconditioners using PyTorch's intra-op threads."""
+"""CPU sparse operators using PyTorch's intra-op threads."""
 
 from __future__ import annotations
 
@@ -13,9 +13,9 @@ from scipy.sparse.linalg import LinearOperator
 
 import schurilu as si
 from schurilu import backend as _backend
-from schurilu._operators import checked, csr, permutation
+from schurilu._operators import _ParallelPlan, checked, csr, permutation
 from schurilu._params import check_int, check_nB
-from schurilu.utils._helpers import _canonical_csr
+from schurilu.utils._helpers import _canonical_csr, ensure_csr, get_dtype
 
 if not _backend.compiled_available():
     raise ImportError("schurilu.parallel requires a native SchurILU wheel") from _backend._import_error
@@ -27,7 +27,7 @@ except ModuleNotFoundError as exc:
         raise
     raise ImportError("Install schurilu[parallel] to use the parallel backend") from exc
 
-__all__ = ["GeMSLR", "Prepared", "arms", "fsai0", "ilu0", "iluk", "ilut", "prepare"]
+__all__ = ["GeMSLR", "Prepared", "SpMV", "arms", "fsai0", "ilu0", "iluk", "ilut", "prepare"]
 
 _Matrix = Union[spmatrix, npt.ArrayLike, torch.Tensor]
 _DType = Union[npt.DTypeLike, torch.dtype, None]
@@ -96,7 +96,67 @@ def _snapshot(value, dtype=None):
     return value
 
 
-class Prepared:
+class _Plan(_ParallelPlan):
+    _executor = _runtime
+
+    def __init__(self, shape, dtype) -> None:
+        self.shape = shape
+        self.dtype = np.dtype(dtype)
+        self._plans: dict[Any, Any] = {}
+        self._plan(self.dtype)
+
+    def _build(self, dtype):
+        raise NotImplementedError
+
+    def _plan(self, dtype):
+        if dtype not in self._plans:
+            _backend._resolve("cpp", dtype)
+            self._plans[dtype] = self._build(dtype)
+        return self._plans[dtype]
+
+    def _apply(self, b):
+        rhs = np.asarray(_array(b))
+        rows, cols = self.shape
+        if rhs.ndim not in (1, 2) or rhs.shape[0] != cols:
+            raise ValueError(f"b must have shape ({cols},) or ({cols}, k)")
+        if rhs.dtype.kind not in "biufc":
+            raise TypeError("b must be numeric")
+        dtype = np.result_type(self.dtype, rhs.dtype)
+        apply = self._plan(dtype)
+        x = apply(np.asfortranarray(rhs, dtype=dtype)).reshape((rows, *rhs.shape[1:]), order="F")
+        return torch.from_numpy(x) if isinstance(b, torch.Tensor) else x
+
+    def to_linear_operator(self) -> LinearOperator:
+        return LinearOperator(self.shape, matvec=self, matmat=self, dtype=self.dtype)
+
+
+class SpMV(_Plan):
+    """Reusable CSR matrix product, including rectangular matrices."""
+
+    def __init__(self, A: _Matrix) -> None:
+        matrix = ensure_csr(_array(A, matrix=True), finite=True)
+        if matrix.ndim != 2:
+            raise ValueError("expected a 2-D matrix")
+        self._matrix = matrix.astype(get_dtype(matrix), copy=True)
+        super().__init__(self._matrix.shape, self._matrix.dtype)
+
+    def _build(self, dtype):
+        op = ("csr", csr(self._matrix, dtype, compact=True))
+        return _runtime.prepare(op, np.empty(self.shape[0], dtype), self.shape[1])
+
+    @overload
+    def __call__(self, b: npt.NDArray[Any] | Sequence[Any]) -> npt.NDArray[Any]: ...
+
+    @overload
+    def __call__(self, b: torch.Tensor) -> torch.Tensor: ...
+
+    def __call__(self, b):
+        return self._apply(b)
+
+    __matmul__ = __call__
+
+
+class Prepared(_Plan):
     """Reusable solve plan for a snapshot of the factors."""
 
     backend = "parallel"
@@ -106,7 +166,6 @@ class Prepared:
             raise TypeError("expected SchurILU factors with a native solve")
         self.factor = factor
         self.n = factor.n
-        self.shape = (self.n, self.n)
         self.dtype = np.dtype(factor.dtype)
         if isinstance(factor, si.ARMSResult):
             self.dtype = np.result_type(self.dtype, np.float64)
@@ -119,8 +178,7 @@ class Prepared:
         if p is not None:
             desc = ("permute", self.p, self.p, desc)
         self._op = _snapshot(desc)
-        self._plans: dict[Any, Any] = {}
-        self._plan(self.dtype)
+        super().__init__((self.n, self.n), self.dtype)
 
     def _descriptor(self, dtype):
         return self._op if dtype == self.dtype else _snapshot(self._op, dtype)
@@ -130,11 +188,8 @@ class Prepared:
             return ("callback", checked(self, self.n, dtype))
         return ("parallel", _runtime, self._descriptor(dtype))
 
-    def _plan(self, dtype):
-        if dtype not in self._plans:
-            _backend._resolve("cpp", dtype)
-            self._plans[dtype] = _runtime.prepare(self._descriptor(dtype), np.empty(self.n, dtype))
-        return self._plans[dtype]
+    def _build(self, dtype):
+        return _runtime.prepare(self._descriptor(dtype), np.empty(self.n, dtype))
 
     @overload
     def solve(self, b: npt.NDArray[Any] | Sequence[Any]) -> npt.NDArray[Any]: ...
@@ -143,24 +198,9 @@ class Prepared:
     def solve(self, b: torch.Tensor) -> torch.Tensor: ...
 
     def solve(self, b):
-        rhs = np.asarray(_array(b))
-        if rhs.ndim not in (1, 2) or rhs.shape[0] != self.n:
-            raise ValueError(f"b must have shape ({self.n},) or ({self.n}, k)")
-        if rhs.dtype.kind not in "biufc":
-            raise TypeError("b must be numeric")
-        dtype = np.result_type(self.dtype, rhs.dtype)
-        if not np.isfinite(rhs).all():
-            raise ValueError("b contains NaN or Inf")
-        apply = self._plan(dtype)
-        x = apply(np.asfortranarray(rhs, dtype=dtype)).reshape(rhs.shape, order="F")
-        if not np.isfinite(x).all():
-            raise ValueError("preconditioner returned NaN or Inf")
-        return torch.from_numpy(x) if isinstance(b, torch.Tensor) else x
+        return self._apply(b)
 
     __call__ = solve
-
-    def to_linear_operator(self) -> LinearOperator:
-        return LinearOperator(self.shape, matvec=self.solve, matmat=self.solve, dtype=self.dtype)
 
 
 class _PreparedILU(Prepared):

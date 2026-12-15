@@ -1,10 +1,21 @@
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 import numpy as np
-from scipy.sparse import issparse
+from scipy.sparse import csr_matrix, issparse
 from scipy.sparse.linalg import SuperLU
 
+from schurilu import backend as _backend
 from schurilu.utils._helpers import _canonical_csr
+
+if TYPE_CHECKING:
+    from schurilu._core import _Executor
+
+
+class _ParallelPlan:
+    _executor: _Executor
+    _matrix: csr_matrix | None = None
 
 
 def permutation(p, n, name="p"):
@@ -83,15 +94,18 @@ def checked(op, n, dtype, inverse=True):
     return call
 
 
-def csr(A, dtype) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+def csr(A, dtype, *, compact=False) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     if A.format != "csr":
         A = _canonical_csr(A, dtype)
+    if compact:
+        ptr, col, values = _backend._csr_args(A)
+        return ptr, col, values.astype(dtype, copy=False)
     return (np.ascontiguousarray(A.indptr, dtype=np.int64),
             np.ascontiguousarray(A.indices, dtype=np.int64),
             np.ascontiguousarray(A.data, dtype=dtype))
 
 
-def native(op, n, dtype, inverse=True):
+def native(op, n, dtype, inverse=True, *, compact=False):
     if op is None and inverse:
         return ("identity",)
     if getattr(op, "shape", (n, n)) != (n, n) or getattr(op, "n", n) != n:
@@ -101,7 +115,7 @@ def native(op, n, dtype, inverse=True):
     if inverse and getattr(op, "backend", None) in ("cpp", "parallel") and hasattr(op, "_native"):
         return op._native(dtype)
     if issparse(op):
-        return ("csr", csr(op, dtype))
+        return ("csr", csr(op, dtype, compact=compact))
     if isinstance(op, np.ndarray) and op.ndim == 2:
         return ("dense", np.ascontiguousarray(op, dtype=dtype).ravel())
     return ("callback", checked(op, n, dtype, inverse))

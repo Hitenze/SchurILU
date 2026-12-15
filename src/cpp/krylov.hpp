@@ -21,11 +21,6 @@ template <class T> inline T add_scaled(T x, T step, int exponent, real_t<T> fact
     return x + delta;
 }
 
-template <class T> inline void check(const T *x, idx_t n, const char *message) {
-    for (idx_t i = 0; i < n; ++i)
-        if (!finite(x[i])) throw std::invalid_argument(message);
-}
-
 template <class W, class Term> inline W sum_terms(idx_t n, Term term) {
     W sums[4] = {};
     idx_t i = 0;
@@ -36,20 +31,31 @@ template <class W, class Term> inline W sum_terms(idx_t n, Term term) {
     return sum;
 }
 
-template <class T> inline T dot(const T *x, const T *y, idx_t n) {
+template <class T> inline Wide<T> dot_sum(const T *x, const T *y, idx_t n) {
     using W = Wide<T>;
-    return T(sum_terms<W>(n, [&](idx_t i) { return mul(conjv(W(x[i])), W(y[i])); }));
+    return sum_terms<W>(n, [&](idx_t i) { return mul(conjv(W(x[i])), W(y[i])); });
 }
 
-template <class T> inline double length(const T *x, idx_t n) {
-    double sum = sum_terms<double>(n, [&](idx_t i) {
+template <class T> inline T dot(const T *x, const T *y, idx_t n) {
+    return T(dot_sum(x, y, n));
+}
+
+template <class T> inline double squares(const T *x, idx_t n) {
+    return sum_terms<double>(n, [&](idx_t i) {
         double a = std::real(x[i]), b = std::imag(x[i]);
         return a * a + b * b;
     });
+}
+
+template <class T> inline double norm_from_sum(double sum, const T *x, idx_t n) {
     if (std::isnan(sum)) return sum;
     if (sum >= std::numeric_limits<double>::min() && std::isfinite(sum))
         return std::sqrt(sum);
     return row_norm2(x, n);
+}
+
+template <class T> inline double length(const T *x, idx_t n) {
+    return norm_from_sum(squares(x, n), x, n);
 }
 
 template <class T> inline void axpy(T *y, T a, const T *x, idx_t n) {
@@ -57,9 +63,10 @@ template <class T> inline void axpy(T *y, T a, const T *x, idx_t n) {
 }
 
 template <class T>
-inline void precondition(const Action<T> &M, const T *x, T *y, idx_t n) {
-    M(x, y);
-    check(y, n, "preconditioner returned NaN or Inf");
+inline void precondition(const Action<T> &M, const T *x, T *y, idx_t n, Executor exec = {}) {
+    if (M) M(x, y);
+    else if (x != y) std::copy_n(x, n, y);
+    check_finite(y, n, "preconditioner returned NaN or Inf", exec);
 }
 
 struct Tolerance {
@@ -80,6 +87,7 @@ template <class T> struct System {
     Tolerance tolerance;
     std::function<void(double)> callback;
     int matrix_shift;
+    Executor exec{};
 
     void report(double norm, int exponent) const {
         if (callback) callback(std::ldexp(norm, exponent));
@@ -221,6 +229,54 @@ void coefficients(const T *R, idx_t ld, T *g, idx_t k, bool breakdown) {
     solve(g, k);
 }
 
+template <class T> class Projection {
+    using W = Wide<T>;
+    static constexpr idx_t tile = 8192;
+    idx_t n;
+    Executor exec;
+    std::vector<W> partial;
+
+    template <class F> W reduce(F f) {
+        if (partial.empty()) return f(0, n);
+        exec.rows(partial.size(), 1, [&](idx_t block) {
+            const idx_t first = block * tile;
+            partial[block] = f(first, std::min(tile, n - first));
+        });
+        return std::accumulate(partial.begin(), partial.end(), W(0));
+    }
+
+public:
+    Projection(idx_t n, Executor runtime) : n(n) {
+        if (runtime && n >= 65536) {
+            partial.resize((n + tile - 1) / tile);
+            if (n >= tile * runtime.threads()) exec = runtime;
+        }
+    }
+
+    double norm(const T *w) {
+        W sum = reduce([&](idx_t first, idx_t size) {
+            return squares(w + first, size);
+        });
+        return norm_from_sum(std::real(sum), w, n);
+    }
+
+    double operator()(const T *V, T *w, T *h, idx_t count) {
+        // Keep the reduction order fixed while applying the preceding update tile by tile.
+        for (idx_t i = 0; i < count; ++i) {
+            const T *q = V + i * n;
+            h[i] = T(reduce([&](idx_t first, idx_t size) {
+                if (i) axpy(w + first, -h[i - 1], q - n + first, size);
+                return dot_sum(q + first, w + first, size);
+            }));
+        }
+        W sum = reduce([&](idx_t first, idx_t size) {
+            axpy(w + first, -h[count - 1], V + (count - 1) * n + first, size);
+            return squares(w + first, size);
+        });
+        return norm_from_sum(std::real(sum), w, n);
+    }
+};
+
 template <class T>
 idx_t fgmres(const System<T> &sys, T *x, idx_t restart, idx_t limit) {
     using R = real_t<T>;
@@ -230,26 +286,24 @@ idx_t fgmres(const System<T> &sys, T *x, idx_t restart, idx_t limit) {
     double beta = sys.residual(x, r.data(), e);
     if (beta <= sys.tolerance(e)) return 0;
     if (!m) return 1;
-    std::vector<T> V((m + 1) * n), Z(m * n), H(m * m), g(m + 1), dx(n);
+    std::vector<T> V((m + 1) * n), H(m * m), g(m + 1), dx(n);
+    std::vector<T> directions(sys.M ? m * n : 0);
+    T *Z = sys.M ? directions.data() : V.data();
     std::vector<Rotation<T>> rotations(m);
+    Projection<T> project(n, sys.exec);
     idx_t used = 0;
     while (used < limit) {
         for (idx_t i = 0; i < n; ++i) V[i] = r[i] / R(beta);
         std::fill(g.begin(), g.end(), T(0));
         g[0] = T(1);
         for (idx_t j = 0; j < m; ++j) {
-            T *z = Z.data() + j * n, *w = V.data() + (j + 1) * n;
+            T *z = Z + j * n, *w = V.data() + (j + 1) * n;
             T *h = H.data() + j * m;
-            precondition(sys.M, V.data() + j * n, z, n);
+            precondition(sys.M, V.data() + j * n, z, n, sys.exec);
             sys.A(z, w);
-            check(w, n, "operator returned NaN or Inf");
-            double before = length(w, n);
-            for (idx_t i = 0; i <= j; ++i) {
-                const T *q = V.data() + i * n;
-                h[i] = dot(q, w, n);
-                axpy(w, -h[i], q, n);
-            }
-            R sub = R(length(w, n));
+            double before = project.norm(w);
+            if (!std::isfinite(before)) check_finite(w, n, "operator returned NaN or Inf");
+            R sub = R(project(V.data(), w, h, j + 1));
             bool breakdown = sub <= std::numeric_limits<R>::epsilon() * before;
             for (idx_t i = 0; i < j; ++i) rotations[i].apply(h[i], h[i + 1]);
             h[j] = rotations[j].make(h[j], sub);
@@ -259,17 +313,23 @@ idx_t fgmres(const System<T> &sys, T *x, idx_t restart, idx_t limit) {
             double estimate = absval(g[k]) * beta;
             if (breakdown || estimate <= sys.tolerance(e) || k == m || used == limit) {
                 coefficients(H.data(), m, g.data(), k, breakdown);
-                std::fill(dx.begin(), dx.end(), T(0));
-                for (idx_t i = 0; i < k; ++i) axpy(dx.data(), g[i], Z.data() + i * n, n);
                 const int step_exp = e - sys.matrix_shift;
                 const R factor = std::ldexp(R(1), step_exp);
-                for (idx_t i = 0; i < n; ++i) x[i] = add_scaled(x[i], dx[i] * R(beta), step_exp, factor);
+                sys.exec.ranges(n, Executor::vector_grain, [&](idx_t first, idx_t last) {
+                    std::fill(dx.begin() + first, dx.begin() + last, T(0));
+                    for (idx_t i = 0; i < k; ++i)
+                        axpy(dx.data() + first, g[i], Z + i * n + first, last - first);
+                    for (idx_t i = first; i < last; ++i)
+                        x[i] = add_scaled(x[i], dx[i] * R(beta), step_exp, factor);
+                });
                 beta = sys.residual(x, r.data(), e);
                 sys.report(beta, e);
                 if (beta <= sys.tolerance(e)) return 0;
                 break;
             }
-            for (idx_t i = 0; i < n; ++i) w[i] /= sub;
+            sys.exec.ranges(n, 32768, [&](idx_t first, idx_t last) {
+                for (idx_t i = first; i < last; ++i) w[i] /= sub;
+            });
             sys.report(estimate, e);
         }
     }
@@ -319,7 +379,7 @@ auto planczos(const Action<T> &A, const Action<T> &M, const T *v, idx_t n, idx_t
         T *q = Q.data() + j * n, *z = Z.data() + j * n;
         T *w = j + 1 < m ? q + n : scratch.data();
         A(z, w);
-        check(w, n, "operator returned NaN or Inf");
+        check_finite(w, n, "operator returned NaN or Inf");
         if (j) axpy(w, T(-off.back()), q - n, n);
         R alpha = std::real(dot(z, w, n));
         d.push_back(alpha);

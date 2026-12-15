@@ -41,9 +41,9 @@ def pcg(
     maxiter = iteration_limit(maxiter, "maxiter", 0)
     right = rhs(b)
     dtype = working_dtype(A, right, M)
-    A, right, x, tolerance, callback = initial_state(A, right, x0, dtype, tol, atol, callback)
+    A, right, x, tolerance, callback, runtime = initial_state(A, right, x0, dtype, tol, atol, callback)
     if _backend._use_compiled(x.dtype, backend):
-        return iterate(A, M, right, x, tolerance, maxiter, 0, callback)
+        return iterate(A, M, right, x, tolerance, maxiter, 0, callback, runtime)
     A_work, matrix_shift = iteration_matrix(A, x.dtype)
     matvec, psolve = operators(A_work, M, len(right), x.dtype)
     r, exponent = true_residual(A, right, x)

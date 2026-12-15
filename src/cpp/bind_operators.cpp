@@ -46,6 +46,14 @@ template <class T> Triangles<T> triangles(nb::handle obj, idx_t n, Executor exec
     return {n, k, csr<T>(t[2], n, n, exec), csr<T>(t[3], n, n, exec), d.data()};
 }
 
+template <class T, class I>
+Action<T> product(nb::tuple t, idx_t rows, idx_t cols, Executor exec, In1<I> p) {
+    auto j = nb::cast<In1<I>>(t[1], false);
+    auto a = nb::cast<In1<T>>(t[2], false);
+    check_csr(rows, 0, p, j, a.shape(0), cols);
+    return Csr<T, I>{rows, p.data(), j.data(), a.data(), exec};
+}
+
 template <class T> void bind_apply(nb::module_ &m) {
     m.def("materialize", [](nb::tuple op, In1<T> v) {
         idx_t n = v.shape(0);
@@ -77,6 +85,26 @@ template <class T> void bind_apply(nb::module_ &m) {
 }
 
 } // namespace
+
+template <class T>
+Action<T> parse_product(nb::handle desc, idx_t rows, idx_t cols, Executor exec) {
+    auto t = nb::cast<nb::tuple>(desc, false);
+    if (t.size() != 2 || nb::cast<std::string>(t[0]) != "csr") {
+        if (cols >= 0) throw nb::value_error("expected a CSR product");
+        return parse_action<T>(desc, rows);
+    }
+    if (cols < 0) cols = rows;
+    auto args = fields(t[1], 3);
+    In1<std::int32_t> p;
+    if (nb::try_cast(args[0], p, false))
+        return product<T>(args, rows, cols, exec, p);
+    return product<T>(args, rows, cols, exec, nb::cast<In1<idx_t>>(args[0], false));
+}
+
+template Action<double> parse_product<double>(nb::handle, idx_t, idx_t, Executor);
+template Action<float> parse_product<float>(nb::handle, idx_t, idx_t, Executor);
+template Action<std::complex<double>> parse_product<std::complex<double>>(nb::handle, idx_t, idx_t, Executor);
+template Action<std::complex<float>> parse_product<std::complex<float>>(nb::handle, idx_t, idx_t, Executor);
 
 template <class T> Action<T> parse_action(nb::handle desc, idx_t n, Executor exec) {
     auto t = nb::cast<nb::tuple>(desc, false);

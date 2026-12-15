@@ -7,7 +7,7 @@ from scipy.sparse import issparse, spmatrix
 from scipy.sparse.linalg import LinearOperator
 
 from schurilu import backend
-from schurilu._operators import checked, native, scale_power2, vector
+from schurilu._operators import _ParallelPlan, checked, native, scale_power2, vector
 from schurilu._params import check_int
 
 
@@ -137,6 +137,10 @@ def add_scaled(x, step, exponent):
 
 
 def initial_state(A, b, x0, dtype, tol, atol, callback):
+    runtime = None
+    if isinstance(A, _ParallelPlan) and A._matrix is not None:
+        runtime = A._executor
+        A = A._matrix
     tol = float(tol)
     absolute = 0. if atol is None else float(atol)
     if not isfinite(tol) or tol < 0:
@@ -166,13 +170,16 @@ def initial_state(A, b, x0, dtype, tol, atol, callback):
             def report(value):
                 callback(np.ldexp(value, shift))
     tolerance = Tolerance(absolute, tol_fraction * b_norm, tol_exp + b_exp - shift)
-    return A, b, x, tolerance, report
+    return A, b, x, tolerance, report, runtime
 
 
-def iterate(A, M, b, x, tolerance: Tolerance, maxiter, restart, callback):
+def iterate(A, M, b, x, tolerance: Tolerance, maxiter, restart, callback, runtime):
     n, dtype = len(b), x.dtype
     A_work, shift = iteration_matrix(A, dtype)
-    matvec = native(A_work, n, dtype, inverse=False)
+    precond = None if M is None else native(M, n, dtype)
+    if isinstance(M, _ParallelPlan):
+        runtime = M._executor
+    matvec = native(A_work, n, dtype, inverse=False, compact=runtime is not None)
     wide = np.result_type(dtype, np.float64)
     verify = None
     if dtype != wide or shift:
@@ -180,10 +187,10 @@ def iterate(A, M, b, x, tolerance: Tolerance, maxiter, restart, callback):
             apply = checked(A, n, wide, inverse=False)
             verify = ("callback", lambda v: apply(v.astype(dtype)))
         else:
-            verify = native(A, n, wide, inverse=False)
+            verify = native(A, n, wide, inverse=False, compact=runtime is not None)
     return backend._core.iterate(
-        matvec, native(M, n, dtype), verify, np.ascontiguousarray(b, dtype=dtype),
-        x, maxiter, restart, *tolerance, callback, shift,
+        matvec, precond, verify, np.ascontiguousarray(b, dtype=dtype),
+        x, maxiter, restart, *tolerance, callback, shift, runtime,
     )
 
 

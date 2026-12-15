@@ -2,6 +2,7 @@
 #include "fsai.hpp"
 #include "parallel_factor.hpp"
 
+#include <memory>
 #include <set>
 #include <thread>
 
@@ -86,33 +87,43 @@ template <class T> void bind_type(nb::class_<Executor> &cls) {
     });
 
     using Columns = nb::ndarray<const T, nb::f_contig, nb::device::cpu>;
-    cls.def("prepare", [](Executor exec, nb::tuple op, In1<T> prototype) {
+    cls.def("prepare", [](Executor exec, nb::tuple op, In1<T> prototype, idx_t cols) {
         idx_t n = prototype.shape(0);
-        auto wave = parse_action<T>(op, n, exec);
-        auto serial = parse_action<T>(op, n);
+        auto wave = cols < 0 ? parse_action<T>(op, n, exec) : parse_product<T>(op, n, cols, exec);
+        auto serial = cols < 0 ? parse_action<T>(op, n) : parse_product<T>(op, n, cols, {});
+        const char *error = cols < 0 ? "preconditioner returned NaN or Inf" : "operator returned NaN or Inf";
+        if (cols < 0) cols = n;
         return nb::cpp_function(
-            [n, exec, owner = std::move(op), wave = std::move(wave), serial = std::move(serial)]
+            [n, cols, exec, error, owner = std::move(op), wave = std::move(wave), serial = std::move(serial)]
             (Columns b) {
-                if ((b.ndim() != 1 && b.ndim() != 2) || idx_t(b.shape(0)) != n)
+                if ((b.ndim() != 1 && b.ndim() != 2) || idx_t(b.shape(0)) != cols)
                     throw nb::value_error("expected a vector or a matrix with n rows");
                 const idx_t count = b.ndim() == 1 ? 1 : b.shape(1);
-                std::vector<T> x(b.size());
-                if (n && count) {
+                if (count && n > std::numeric_limits<idx_t>::max() / count)
+                    throw nb::value_error("output is too large");
+                const idx_t size = n * count;
+                std::unique_ptr<T[]> x(new T[size]);
+                {
                     nb::gil_scoped_release release;
-                    if (count == 1) {
+                    check_finite(b.data(), b.size(), "b contains NaN or Inf", exec);
+                    if (!size || !cols) {
+                        std::fill_n(x.get(), size, T(0));
+                    } else if (count == 1) {
                         auto apply = wave;
-                        apply(b.data(), x.data());
+                        apply(b.data(), x.get());
                     } else {
                         exec.ranges(count, 1, [&](idx_t first, idx_t last) {
                             auto apply = serial;
                             for (idx_t i = first; i < last; ++i)
-                                apply(b.data() + i * n, x.data() + i * n);
+                                apply(b.data() + i * cols, x.get() + i * n);
                         });
                     }
+                    check_finite(x.get(), size, error, exec);
                 }
-                return to_numpy(std::move(x));
+                nb::capsule output(x.get(), [](void *p) noexcept { delete[] static_cast<T *>(p); });
+                return Out1<T>(x.release(), {size_t(size)}, output);
             }, nb::arg("b").noconvert());
-    }, nb::arg("op"), nb::arg("prototype").noconvert());
+    }, nb::arg("op"), nb::arg("prototype").noconvert(), nb::arg("cols") = -1);
 }
 
 } // namespace

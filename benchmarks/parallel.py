@@ -49,14 +49,21 @@ def main():
     A = fd3d(args.size, args.size, args.size)
     B = np.asfortranarray(np.random.default_rng(42).standard_normal((A.shape[0], args.rhs)))
     b = B[:, 0]
+    product = parallel.SpMV(A)
+    expected = np.zeros_like(b)
+    np.add.at(expected, np.repeat(np.arange(len(b)), np.diff(A.indptr)), A.data * b[A.indices])
     out = csv.writer(sys.stdout, lineterminator="\n")
     out.writerow(["method", "n", "threads", "rhs", "setup_ms", "vector_ms", "batch_ms",
-                  "fgmres_ms", "iterations", "relative_residual"])
+                  "fgmres_ms", "iterations", "relative_residual", "spmv_ms", "workers"])
     for name in args.methods:
         method, options = CASES[name]
         reference = None
+        first_solve = None
         for threads in args.threads:
             torch.set_num_threads(threads)
+            workers = parallel._runtime.team_size()
+            np.testing.assert_array_equal(product(b), expected)
+            spmv = milliseconds(product, 3 * args.repeats, b)
             M = method(A, **options)
             X = M(B)
             if reference is None:
@@ -72,9 +79,14 @@ def main():
             residual = np.linalg.norm(b - A @ x) / np.linalg.norm(b)
             if info or not residual <= 1e-8:
                 raise RuntimeError(f"{name} failed with info={info}, residual={residual}")
+            if first_solve is None:
+                first_solve = x, history
+            else:
+                np.testing.assert_array_equal(x, first_solve[0])
+                np.testing.assert_array_equal(history, first_solve[1])
             elapsed = milliseconds(si.fgmres, args.repeats, A, b, **params)
             out.writerow([name, A.shape[0], threads, args.rhs, setup, vector, batch,
-                          elapsed, len(history), residual])
+                          elapsed, len(history), residual, spmv, workers])
             sys.stdout.flush()
 
 

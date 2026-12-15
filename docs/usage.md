@@ -72,6 +72,24 @@ X = M.solve(B)
 x, info = si.fgmres(A, np.ones(A.shape[0]), M=M, tol=1e-8)
 ```
 
+With a parallel preconditioner, the native `pcg`, `fgmres` and `fgmrez` solvers
+also use the thread pool for sparse products with `A`, including residual
+checks. To use the same kernel without a preconditioner, pass a
+`parallel.SpMV` object. It takes a snapshot of the matrix. Products support
+rectangular matrices, and the solvers require a square system.
+
+```python
+op = parallel.SpMV(A)
+Y = op @ B
+x, info = si.fgmres(op, np.ones(A.shape[0]), tol=1e-8)
+```
+
+For large vectors, parallel FGMRES uses fixed blocks for modified Gram–Schmidt
+and combines partial sums in block order. Changing the thread count keeps
+this order fixed. The last bits can differ from the serial backend.
+Without a preconditioner, native FGMRES stores a single Krylov basis.
+Small products and triangular sweeps with little parallel work run serially.
+
 `parallel.ilu0`, `parallel.iluk` and `parallel.ilut` take the usual factor
 options and one of three orderings.
 
@@ -88,11 +106,12 @@ in the original order. Changing the order can change fill and convergence.
 The default keeps the arithmetic order within each row. Level schedules
 account for fill dependencies. Independent subtrees can run together.
 ILU(0) and triangular solves can group contiguous rows into a single task.
-Narrow sweeps use a serial loop. Multiple right-hand sides are distributed
-by column. To compare thread counts, keep the ordering and drop settings
-fixed and measure setup separately from repeated solves. Run
+On long wavefronts, each task waits only for blocks it reads.
+Multiple right-hand sides are distributed by column. To compare thread
+counts, keep the ordering and drop settings fixed and measure setup separately
+from repeated solves. Run
 `python benchmarks/parallel.py --size 24 --threads 1 4` for a 3D Poisson
-example with single and batched solves and a true FGMRES residual check.
+example with SpMV, single and batched solves, and a true FGMRES residual check.
 
 `parallel.fsai0` builds local factors independently and applies both sparse
 products by row. `parallel.arms` and `parallel.GeMSLR` keep the hierarchy

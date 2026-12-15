@@ -2,6 +2,9 @@
 
 #include <functional>
 #include <queue>
+#ifdef _MSC_VER
+#include <intrin.h>
+#endif
 
 #include "common.hpp"
 
@@ -195,16 +198,49 @@ void keep_entries(const idx_t *cols, idx_t ncols, const std::vector<T> &w,
               [](const KeepEntry<T> &a, const KeepEntry<T> &b) { return a.col < b.col; });
 }
 
+// One heap entry per nonempty word, with bits for the pending pivots in that word.
+class PivotSet {
+    using Mask = unsigned long;
+    static constexpr idx_t width = std::numeric_limits<Mask>::digits;
+    std::vector<Mask> bits;
+    PivotQueue active;
+
+public:
+    explicit PivotSet(idx_t n) : bits((n + width - 1) / width) {}
+
+    bool empty() const { return active.empty(); }
+
+    void push(idx_t j) {
+        const idx_t group = j / width;
+        if (!bits[group]) active.push(group);
+        bits[group] |= Mask(1) << (j % width);
+    }
+
+    idx_t pop_min() {
+        const idx_t group = active.top();
+        Mask &word = bits[group];
+#ifdef _MSC_VER
+        unsigned long bit;
+        _BitScanForward(&bit, word);
+#else
+        const int bit = __builtin_ctzl(word);
+#endif
+        word &= word - 1;
+        if (!word) active.pop();
+        return group * width + bit;
+    }
+};
+
 template <class T> struct ThresholdWork {
     using R = real_t<T>;
     std::vector<T> row;
     std::vector<R> lower_magnitude;
     std::vector<idx_t> mark, lower, upper, interior, coupling;
     std::vector<KeepEntry<T>> kept_l, kept_u, kept_f;
-    PivotQueue pending;
+    PivotSet pending;
 
     ThresholdWork(idx_t n, idx_t nB, bool track_magnitude)
-        : row(n), lower_magnitude(track_magnitude ? nB : 0), mark(n, -1) {}
+        : row(n), lower_magnitude(track_magnitude ? nB : 0), mark(n, -1), pending(nB) {}
 
     template <class I, class Output>
     void factor(idx_t i, idx_t n, idx_t nB, const I *ptr, const I *col, const T *val,
@@ -247,8 +283,7 @@ template <class T> struct ThresholdWork {
         for (idx_t k = start; k < end; ++k) insert(col[k], val[k]);
 
         while (!pending.empty()) {
-            const idx_t j = pending.top();
-            pending.pop();
+            const idx_t j = pending.pop_min();
             if (!lower_magnitude.empty()) lower_magnitude[j] = absval(row[j] * weight);
             const T multiplier = scalar_mul(row[j], out.D[j]);
             row[j] = multiplier;

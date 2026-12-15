@@ -9,20 +9,48 @@ namespace schurilu {
 
 template <class T> using Action = std::function<void(const T *, T *)>;
 
-template <class T> struct Csr {
+template <class T>
+inline void check_finite(const T *x, idx_t n, const char *message, Executor exec = {}) {
+    exec.ranges(n, 32768, [&](idx_t first, idx_t last) {
+        bool valid = true;
+        for (idx_t i = first; i < last; ++i) valid &= finite(x[i]);
+        if (!valid) throw std::invalid_argument(message);
+    });
+}
+
+template <class T, class I = idx_t> struct Csr {
     idx_t rows;
-    const idx_t *ptr, *col;
+    const I *ptr, *col;
     const T *val;
     Executor exec{};
 
-    void operator()(const T *x, T *y, bool subtract = false) const {
-        const idx_t grain = exec && rows
-            ? std::max<idx_t>(128, Executor::grain(1 + ptr[rows] / rows)) : rows;
-        exec.rows(rows, grain, [&](idx_t i) {
+    void multiply(const T *x, T *y, bool subtract, idx_t begin, idx_t end) const {
+        for (idx_t i = begin; i < end; ++i) {
             T sum = 0;
             for (idx_t j = ptr[i]; j < ptr[i + 1]; ++j)
                 sum += mul(val[j], x[col[j]]);
             y[i] = subtract ? y[i] - sum : sum;
+        }
+    }
+
+    idx_t boundary(idx_t work) const {
+        idx_t lo = 0, hi = rows;
+        while (lo < hi) {
+            const idx_t mid = lo + (hi - lo) / 2;
+            if (ptr[mid] + mid < work) lo = mid + 1;
+            else hi = mid;
+        }
+        return lo;
+    }
+
+    void operator()(const T *x, T *y, bool subtract = false) const {
+        if (!rows) return;
+        const idx_t work = rows + ptr[rows];
+        if (!exec || work < 65536 || rows < 2 || work < 16384 * exec.threads())
+            return multiply(x, y, subtract, 0, rows);
+        // Partition the combined row and nonzero counts at whole-row boundaries.
+        exec.ranges(work, 32768, [&](idx_t a, idx_t b) {
+            multiply(x, y, subtract, a ? boundary(a) : 0, b == work ? rows : boundary(b));
         });
     }
 };
@@ -40,7 +68,8 @@ template <class T> struct Triangles {
         if (L.exec) {
             lower = triangular_sweep(k, L.ptr, L.col, true);
             upper = triangular_sweep(k, U.ptr, U.col, false);
-            if (k >= 4096 && (!lower || !upper || lower->levels.ptr.size() > 8)) {
+            if (k >= 4096 && (!lower || !upper ||
+                              (lower->levels.ptr.size() > 8 && lower->levels.pred.empty()))) {
                 domains = subdomains(elimination_tree(k, L.ptr, L.col, U.ptr, U.col));
                 if (domains) {
                     lower.reset();
@@ -52,7 +81,8 @@ template <class T> struct Triangles {
 
     template <bool Forward> void solve(T *y) const {
         const auto &wave = Forward ? lower : upper;
-        if ((!domains && !wave) || L.exec.threads() == 1) {
+        const idx_t threads = domains || wave ? L.exec.threads() : 1;
+        if (threads == 1) {
             if constexpr (Forward) lower_solve(k, k < n, L.ptr, L.col, L.val, y);
             else upper_solve(k, k < n, U.ptr, U.col, U.val, D, y);
             return;
@@ -73,6 +103,12 @@ template <class T> struct Triangles {
             if constexpr (!Forward) block(0);
             L.exec.rows(domains->ptr.size() - 2, 1, [&](idx_t i) { block(i + 1); });
             if constexpr (Forward) block(0);
+            return;
+        }
+        if (!wave->levels.pred.empty()) {
+            wave->levels.template tasks<Forward>(L.exec, threads, [&](idx_t, idx_t g) {
+                wave->levels.template visit<Forward>(g, row);
+            });
             return;
         }
         wave->levels.each([&](const idx_t *order, idx_t count) {

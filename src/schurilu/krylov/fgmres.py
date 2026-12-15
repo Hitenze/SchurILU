@@ -47,9 +47,9 @@ def _fgmres(A, b, x0, M, tol, maxiter, restart, atol, callback, *, complex_work,
     b = rhs(b)
     complex_basis = complex_work or any(np.iscomplexobj(v) for v in (A, M, x0))
     dtype = np.result_type(b.dtype, np.complex128 if complex_basis else np.float32)
-    A, b, x, tolerance, callback = initial_state(A, b, x0, dtype, tol, atol, callback)
+    A, b, x, tolerance, callback, runtime = initial_state(A, b, x0, dtype, tol, atol, callback)
     if _backend._use_compiled(x.dtype, backend):
-        return iterate(A, M, b, x, tolerance, maxiter, restart, callback)
+        return iterate(A, M, b, x, tolerance, maxiter, restart, callback, runtime)
     dtype = x.dtype
     A_work, matrix_shift = iteration_matrix(A, dtype)
     matvec, psolve = operators(A_work, M, len(b), dtype)

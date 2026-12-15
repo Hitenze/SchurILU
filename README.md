@@ -32,8 +32,8 @@ including nanobind. To build without a compiler on Linux or macOS, use
 For optional CPU parallelism, install `python -m pip install ".[parallel]"`
 from this checkout on Python 3.10+ and import `from schurilu import parallel`.
 The [parallel interface](docs/usage.md#parallel-cpu-preconditioners) uses
-PyTorch's CPU threads for ILU, FSAI, ARMS and GeMSLR. The base install
-keeps its NumPy and SciPy dependencies.
+PyTorch's CPU threads for sparse products, Krylov solvers, ILU, FSAI,
+ARMS and GeMSLR. The base install keeps its NumPy and SciPy dependencies.
 
 ## Usage
 
