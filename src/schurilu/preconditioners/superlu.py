@@ -17,6 +17,7 @@ import numpy as np
 import numpy.typing as npt
 from scipy.sparse import csc_matrix, issparse, spmatrix
 from scipy.sparse.linalg import splu, spilu
+from scipy.sparse.csgraph import structural_rank
 
 from schurilu.preconditioners._params import check_finite_matrix, check_real
 from schurilu.reordering import ordering as _ordering
@@ -137,6 +138,9 @@ def superlu(
         check_finite_matrix(B)
         if np.any(np.diff(B.indptr) == 0) or np.bincount(B.indices, minlength=n).min() == 0:
             raise RuntimeError("Factor is exactly singular (empty row or column)")
+        # A complete diagonal already certifies full structural rank.
+        if np.any(B.diagonal() == 0) and structural_rank(B) < n:
+            raise RuntimeError("Factor is exactly singular (structural rank deficient)")
     opts = {}
     if diag_pivot_thresh is not None:
         opts["diag_pivot_thresh"] = check_real(diag_pivot_thresh, "diag_pivot_thresh")

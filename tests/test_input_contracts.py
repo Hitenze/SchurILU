@@ -69,3 +69,16 @@ def test_superlu_nonfinite_matrix(value):
 def test_superlu_structurally_singular():
     with pytest.raises(RuntimeError, match="singular"):
         superlu(sp.csr_matrix([[1j, 1], [0, 0]]), ordering="natural")
+
+
+@pytest.mark.parametrize("dtype", [float, complex])
+@pytest.mark.parametrize("droptol", [0, 1.e-3])
+def test_structural_rank_before_superlu(monkeypatch, dtype, droptol):
+    import importlib
+    module = importlib.import_module("schurilu.preconditioners.superlu")
+    # No empty rows or columns, yet the first two rows share a single column.
+    matrix = sp.csc_matrix([[1, 0, 0], [2, 0, 0], [0, 1, 1]], dtype=dtype)
+    for name in ("spilu", "splu"):
+        monkeypatch.setattr(module, name, lambda *a, **k: pytest.fail("native call"))
+    with pytest.raises(RuntimeError, match="structural rank"):
+        superlu(matrix, ordering="natural", droptol=droptol)
