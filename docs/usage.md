@@ -112,6 +112,7 @@ counts, keep the ordering and drop settings fixed and measure setup separately
 from repeated solves. Run
 `python benchmarks/parallel.py --size 24 --threads 1 4` for a 3D Poisson
 example with SpMV, single and batched solves, and a true FGMRES residual check.
+Use `--methods plain ilu0` to compare FGMRES with and without ILU(0).
 
 `parallel.fsai0` builds local factors independently and applies both sparse
 products by row. `parallel.arms` and `parallel.GeMSLR` keep the hierarchy

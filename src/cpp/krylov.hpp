@@ -282,22 +282,23 @@ idx_t fgmres(const System<T> &sys, T *x, idx_t restart, idx_t limit) {
     using R = real_t<T>;
     idx_t n = sys.n, m = std::min({n, restart, limit});
     int e;
-    std::vector<T> r(n);
-    double beta = sys.residual(x, r.data(), e);
+    std::vector<T> work(n);
+    T *w = work.data();
+    double beta = sys.residual(x, w, e);
     if (beta <= sys.tolerance(e)) return 0;
     if (!m) return 1;
-    std::vector<T> V((m + 1) * n), H(m * m), g(m + 1), dx(n);
+    std::vector<T> V(m * n), H(m * m), g(m + 1);
     std::vector<T> directions(sys.M ? m * n : 0);
     T *Z = sys.M ? directions.data() : V.data();
     std::vector<Rotation<T>> rotations(m);
     Projection<T> project(n, sys.exec);
     idx_t used = 0;
     while (used < limit) {
-        for (idx_t i = 0; i < n; ++i) V[i] = r[i] / R(beta);
+        for (idx_t i = 0; i < n; ++i) V[i] = w[i] / R(beta);
         std::fill(g.begin(), g.end(), T(0));
         g[0] = T(1);
         for (idx_t j = 0; j < m; ++j) {
-            T *z = Z + j * n, *w = V.data() + (j + 1) * n;
+            T *z = Z + j * n;
             T *h = H.data() + j * m;
             precondition(sys.M, V.data() + j * n, z, n, sys.exec);
             sys.A(z, w);
@@ -316,19 +317,20 @@ idx_t fgmres(const System<T> &sys, T *x, idx_t restart, idx_t limit) {
                 const int step_exp = e - sys.matrix_shift;
                 const R factor = std::ldexp(R(1), step_exp);
                 sys.exec.ranges(n, Executor::vector_grain, [&](idx_t first, idx_t last) {
-                    std::fill(dx.begin() + first, dx.begin() + last, T(0));
+                    std::fill(w + first, w + last, T(0));
                     for (idx_t i = 0; i < k; ++i)
-                        axpy(dx.data() + first, g[i], Z + i * n + first, last - first);
+                        axpy(w + first, g[i], Z + i * n + first, last - first);
                     for (idx_t i = first; i < last; ++i)
-                        x[i] = add_scaled(x[i], dx[i] * R(beta), step_exp, factor);
+                        x[i] = add_scaled(x[i], w[i] * R(beta), step_exp, factor);
                 });
-                beta = sys.residual(x, r.data(), e);
+                beta = sys.residual(x, w, e);
                 sys.report(beta, e);
                 if (beta <= sys.tolerance(e)) return 0;
                 break;
             }
+            T *next = V.data() + k * n;
             sys.exec.ranges(n, 32768, [&](idx_t first, idx_t last) {
-                for (idx_t i = first; i < last; ++i) w[i] /= sub;
+                for (idx_t i = first; i < last; ++i) next[i] = w[i] / sub;
             });
             sys.report(estimate, e);
         }

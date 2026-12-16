@@ -217,6 +217,20 @@ def test_unpreconditioned_restart_matches_explicit_identity(solver):
     assert np.linalg.norm(b - A @ x) <= 1e-10 * np.linalg.norm(b)
 
 
+def test_single_step_restarts():
+    n = 64**3
+    diagonal = np.ones(n)
+    diagonal[3::4] = 3
+    A = parallel.SpMV(sparse.diags(diagonal, format="csr"))
+    b = diagonal + 1
+    history: list[float] = []
+    x, info = si.fgmres(A, b, x0=np.ones(n), restart=1, maxiter=5,
+                        tol=1e-12, callback=history.append)
+    assert info == 5
+    np.testing.assert_allclose(history, np.sqrt(n) * .5 ** np.arange(1, 6), rtol=2e-14)
+    np.testing.assert_allclose(b - diagonal * x, (1 - .5 * diagonal) ** 5, rtol=2e-14)
+
+
 @pytest.mark.parametrize("kind", ["operator", "preconditioner"])
 def test_nonfinite_batch_then_reuse(kind):
     n = 65539

@@ -41,7 +41,7 @@ def main():
     parser.add_argument("--rhs", type=int, default=8)
     parser.add_argument("--threads", type=int, nargs="+", default=[1, 4])
     parser.add_argument("--repeats", type=int, default=5)
-    parser.add_argument("--methods", choices=CASES, nargs="+", default=list(CASES))
+    parser.add_argument("--methods", choices=[*CASES, "plain"], nargs="+", default=list(CASES))
     args = parser.parse_args()
     if min(args.size, args.rhs, args.repeats, *args.threads) < 1:
         parser.error("sizes, repeats and thread counts must be positive")
@@ -56,7 +56,6 @@ def main():
     out.writerow(["method", "n", "threads", "rhs", "setup_ms", "vector_ms", "batch_ms",
                   "fgmres_ms", "iterations", "relative_residual", "spmv_ms", "workers"])
     for name in args.methods:
-        method, options = CASES[name]
         reference = None
         first_solve = None
         for threads in args.threads:
@@ -64,18 +63,25 @@ def main():
             workers = parallel._runtime.team_size()
             np.testing.assert_array_equal(product(b), expected)
             spmv = milliseconds(product, 3 * args.repeats, b)
-            M = method(A, **options)
-            X = M(B)
-            if reference is None:
-                reference = X
-            np.testing.assert_array_equal(X, reference)
-            np.testing.assert_array_equal(M(b), X[:, 0])
-            setup = milliseconds(method, args.repeats, A, **options)
-            vector = milliseconds(M, 3 * args.repeats, b)
-            batch = milliseconds(M, args.repeats, B)
+            M = None
+            setup = vector = batch = None
+            if name != "plain":
+                method, options = CASES[name]
+                M = method(A, **options)
+                X = M(B)
+                if reference is None:
+                    reference = X
+                np.testing.assert_array_equal(X, reference)
+                np.testing.assert_array_equal(M(b), X[:, 0])
+                setup = milliseconds(method, args.repeats, A, **options)
+                vector = milliseconds(M, 3 * args.repeats, b)
+                batch = milliseconds(M, args.repeats, B)
+            system = product if M is None else A
             history: list[float] = []
-            params: dict[str, Any] = {"M": M, "restart": 30, "maxiter": 300, "tol": 1e-8}
-            x, info = si.fgmres(A, b, callback=history.append, **params)
+            params: dict[str, Any] = {
+                "M": M, "restart": 30, "maxiter": 1000 if M is None else 300, "tol": 1e-8,
+            }
+            x, info = si.fgmres(system, b, callback=history.append, **params)
             residual = np.linalg.norm(b - A @ x) / np.linalg.norm(b)
             if info or not residual <= 1e-8:
                 raise RuntimeError(f"{name} failed with info={info}, residual={residual}")
@@ -84,7 +90,7 @@ def main():
             else:
                 np.testing.assert_array_equal(x, first_solve[0])
                 np.testing.assert_array_equal(history, first_solve[1])
-            elapsed = milliseconds(si.fgmres, args.repeats, A, b, **params)
+            elapsed = milliseconds(si.fgmres, args.repeats, system, b, **params)
             out.writerow([name, A.shape[0], threads, args.rhs, setup, vector, batch,
                           elapsed, len(history), residual, spmv, workers])
             sys.stdout.flush()
