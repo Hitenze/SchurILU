@@ -1,0 +1,82 @@
+"""NaN/Inf input follows scipy.linalg: ``check_finite=True`` raises, ``False`` skips."""
+
+import re
+import warnings
+
+import numpy as np
+import pytest
+from scipy import sparse
+
+import schurilu as si
+from schurilu import backend
+
+BACKENDS = ["python"] + (["cpp"] if backend.compiled_available() else [])
+MESSAGE = "^" + re.escape("array must not contain infs or NaNs") + "$"
+FACTORIZATIONS = {
+    "ilu0": si.ilu0,
+    "iluk": si.iluk,
+    "ilut": si.ilut,
+    "iluc": si.iluc,
+    "ilutp": si.ilutp,
+    "fsai0": si.fsai0,
+    "arms": si.arms,
+    "arms_armsc": lambda A, **kw: si.arms(A, variant="armsc", **kw),
+    "GeMSLR": si.GeMSLR,
+}
+ILU = ("ilu0", "iluk", "ilut", "iluc", "ilutp")
+
+
+def _matrix(bad, dtype=float):
+    A = sparse.diags([-1.0, 4.0, -1.0], [-1, 0, 1], shape=(40, 40), format="csr", dtype=dtype)
+    A.data[7] = bad
+    return A
+
+
+@pytest.mark.parametrize("backend_name", BACKENDS)
+@pytest.mark.parametrize("name", list(FACTORIZATIONS))
+@pytest.mark.parametrize("bad", [np.nan, np.inf, -np.inf, complex(np.nan, 1)])
+def test_default_rejects_nonfinite(backend_name, name, bad):
+    A = _matrix(bad, complex if isinstance(bad, complex) else float)
+    with pytest.raises(ValueError, match=MESSAGE):
+        FACTORIZATIONS[name](A, backend=backend_name)
+    with pytest.raises(ValueError, match=MESSAGE):
+        FACTORIZATIONS[name](A, backend=backend_name, check_finite=True)
+
+
+@pytest.mark.parametrize("bad", [np.nan, np.inf])
+def test_superlu_default_rejects_nonfinite(bad):
+    with pytest.raises(ValueError, match=MESSAGE):
+        si.superlu(_matrix(bad))
+
+
+@pytest.mark.parametrize("backend_name", BACKENDS)
+@pytest.mark.parametrize("name", ILU)
+def test_skipping_the_check_factors_anyway(backend_name, name):
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        result = FACTORIZATIONS[name](_matrix(np.nan), backend=backend_name, check_finite=False)
+    assert result.n == 40
+
+
+@pytest.mark.parametrize("backend_name", BACKENDS)
+@pytest.mark.parametrize("name", list(FACTORIZATIONS))
+def test_skipping_the_check_keeps_finite_results(backend_name, name):
+    A = sparse.diags([-1.0, 4.0, -1.0], [-1, 0, 1], shape=(300, 300), format="csr")
+    b = np.arange(1.0, 301.0)
+    checked = FACTORIZATIONS[name](A, backend=backend_name)
+    skipped = FACTORIZATIONS[name](A, backend=backend_name, check_finite=False)
+    np.testing.assert_array_equal(skipped.solve(b), checked.solve(b))
+
+
+def test_superlu_skipping_the_check():
+    with pytest.raises(RuntimeError, match="singular"):
+        si.superlu(_matrix(np.nan), check_finite=False)
+
+
+@pytest.mark.parametrize("name", ["ilu0", "iluk", "ilut", "ilutp"])
+def test_overflow_in_working_precision(name):
+    with pytest.raises(ValueError, match="infs or NaNs after conversion to float32"):
+        FACTORIZATIONS[name]([[1e100]], dtype=np.float32)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        FACTORIZATIONS[name]([[1e100]], dtype=np.float32, check_finite=False)

@@ -16,7 +16,7 @@ from schurilu._operators import csr
 from schurilu._params import check_int, check_real
 from schurilu.preconditioners._base import _magnitudes, _reciprocal, _subtract_scaled
 from schurilu.reordering.ddpq import ddpq
-from schurilu.utils._helpers import _canonical_csr, ensure_csr, get_dtype
+from schurilu.utils._helpers import _canonical_csr, _check_finite, ensure_csr, get_dtype
 
 __all__ = ["ARMSLastLevel", "ARMSLevel", "ARMSResult", "arms", "ddpq_ordering"]
 
@@ -634,6 +634,7 @@ def arms(
     lfil: Union[int, Sequence[int], None] = None,
     variant: str = "itsol",
     backend: Optional[str] = None,
+    check_finite: bool = True,
     **options: Any,
 ) -> ARMSResult:
     """Build a multilevel ARMS preconditioner using ITSOL or armsC ordering."""
@@ -641,13 +642,16 @@ def arms(
         raise ValueError(f"variant must be 'itsol' or 'armsc', got {variant!r}")
     if variant == "itsol":
         A = _canonical_csr(A, options.get("dtype"))
+        if check_finite:
+            _check_finite(A.data)
         dtype = get_dtype(A, options.get("dtype"))
         with _backend.use_backend(_backend._resolve(backend, dtype)):
-            return _arms_itsol(A, 10 if nlev is None else nlev, droptol, lfil, **options)
+            return _arms_itsol(A, 10 if nlev is None else nlev, droptol, lfil,
+                               check_finite=check_finite, **options)
 
     from schurilu.preconditioners._armsc import _armsc
 
-    A = ensure_csr(A, finite=True)
+    A = ensure_csr(A, finite=check_finite)
 
     with _backend.use_backend(_backend._resolve(backend, np.result_type(A.dtype, np.float64))):
         return _armsc(
@@ -655,6 +659,7 @@ def arms(
             4 if nlev is None else nlev,
             1e-2 if droptol is None else droptol,
             100 if lfil is None else lfil,
+            check_finite=check_finite,
             **options,
         )
 
@@ -710,6 +715,7 @@ def _arms_itsol(
     permtol: float = 0.99,
     pq_scan: str = "c",
     dtype: Optional[npt.DTypeLike] = None,
+    check_finite: bool = True,
 ) -> ARMSResult:
     if dtype is not None and np.dtype(dtype).kind not in "fc":
         raise TypeError(f"dtype must be a floating or complex type, got {dtype}")
@@ -724,8 +730,8 @@ def _arms_itsol(
     A.eliminate_zeros()
     A.sort_indices()
     n = A.shape[0]
-    if not np.all(np.isfinite(A.data)):
-        raise ValueError("A contains non-finite values")
+    if check_finite:
+        _check_finite(A.data, dt)
     nlev = check_int(nlev, "nlev")
     bsize = check_int(bsize, "bsize")
     tol_dd = check_real(tol_dd, "tol_dd")

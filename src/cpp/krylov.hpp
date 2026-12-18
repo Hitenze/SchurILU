@@ -129,32 +129,85 @@ template <class T> struct System {
     }
 };
 
+// Splits a vector into fixed tiles of 8192 entries when n >= 65536, like
+// Projection below. Reductions add the tile sums in tile order, so serial and
+// parallel runs give the same bits at any thread count.
+class Tiles {
+    static constexpr idx_t tile = 8192;
+    idx_t n, count = 0;
+    Executor exec;
+
+public:
+    Tiles(idx_t n, Executor runtime) : n(n) {
+        if (n >= 65536) {
+            count = (n + tile - 1) / tile;
+            if (runtime && n >= tile * runtime.threads()) exec = runtime;
+        }
+    }
+
+    template <class F> void each(const F &f) const {
+        if (!count) return f(0, n);
+        exec.rows(count, 1, [&](idx_t block) {
+            const idx_t first = block * tile;
+            f(first, std::min(tile, n - first));
+        });
+    }
+
+    template <class R, class F, class C> R reduce(const F &f, C combine) const {
+        if (!count) return f(0, n);
+        std::vector<R> partial(count);
+        each([&](idx_t first, idx_t size) { partial[first / tile] = f(first, size); });
+        R total = R(0);
+        for (const R &v : partial) total = combine(total, v);
+        return total;
+    }
+
+    template <class R, class F> R sum(const F &f) const {
+        return reduce<R>(f, [](R x, R y) { return x + y; });
+    }
+};
+
 template <class T>
 idx_t pcg(const System<T> &sys, T *x, idx_t limit) {
+    using W = Wide<T>;
+    using R = real_t<T>;
     const idx_t n = sys.n;
     std::vector<T> r(n), p(n), z(n), Ap(n);
+    const Tiles tiles(n, sys.exec);
     int e;
     const double initial = sys.residual(x, r.data(), e);
     if (initial <= sys.tolerance(e)) return 0;
     T prev = 0;
     int shift = 0;
     for (idx_t k = 1; k <= limit; ++k) {
-        precondition(sys.M, r.data(), z.data(), n);
+        precondition(sys.M, r.data(), z.data(), n, sys.exec);
         if (prev == T(0)) {
-            real_t<T> largest = 0;
-            for (T v : z)
-                largest = std::max({largest, std::abs(std::real(v)), std::abs(std::imag(v))});
+            R largest = tiles.reduce<R>([&](idx_t first, idx_t size) {
+                R m = 0;
+                for (idx_t i = first; i < first + size; ++i)
+                    m = std::max({m, std::abs(std::real(z[i])), std::abs(std::imag(z[i]))});
+                return m;
+            }, [](R a, R b) { return std::max(a, b); });
             std::frexp(largest, &shift);
-            if (std::abs(shift) <= std::numeric_limits<real_t<T>>::max_exponent / 4)
+            if (std::abs(shift) <= std::numeric_limits<R>::max_exponent / 4)
                 shift = 0;
         }
-        if (shift)
-            for (T &v : z) v = scale(v, -shift);
-        T rho = dot(r.data(), z.data(), n);
-        if (prev != T(0)) axpy(z.data(), div(rho, prev), p.data(), n);
+        T rho = T(tiles.sum<W>([&](idx_t first, idx_t size) {
+            if (shift)
+                for (idx_t i = first; i < first + size; ++i) z[i] = scale(z[i], -shift);
+            return dot_sum(r.data() + first, z.data() + first, size);
+        }));
+        if (prev != T(0)) {
+            const T step = div(rho, prev);
+            tiles.each([&](idx_t first, idx_t size) {
+                axpy(z.data() + first, step, p.data() + first, size);
+            });
+        }
         p.swap(z);
         sys.A(p.data(), Ap.data());
-        T curvature = dot(p.data(), Ap.data(), n);
+        T curvature = T(tiles.sum<W>([&](idx_t first, idx_t size) {
+            return dot_sum(p.data() + first, Ap.data() + first, size);
+        }));
         if (!finite(rho) || !finite(curvature) || std::real(rho) <= 0 || std::real(curvature) <= 0) {
             if (sys.callback) {
                 double verified = sys.residual(x, r.data(), e);
@@ -164,13 +217,16 @@ idx_t pcg(const System<T> &sys, T *x, idx_t limit) {
         }
         T alpha = div(rho, curvature);
         const int step_exp = e - sys.matrix_shift;
-        real_t<T> factor = std::ldexp(real_t<T>(1), step_exp);
-        for (idx_t i = 0; i < n; ++i) {
-            x[i] = add_scaled(x[i], mul(alpha, p[i]), step_exp, factor);
-            r[i] -= mul(alpha, Ap[i]);
-        }
+        R factor = std::ldexp(R(1), step_exp);
+        double sum = tiles.sum<double>([&](idx_t first, idx_t size) {
+            for (idx_t i = first; i < first + size; ++i) {
+                x[i] = add_scaled(x[i], mul(alpha, p[i]), step_exp, factor);
+                r[i] -= mul(alpha, Ap[i]);
+            }
+            return squares(r.data() + first, size);
+        });
         prev = rho;
-        double norm = length(r.data(), n);
+        double norm = norm_from_sum(sum, r.data(), n);
         if (norm <= sys.tolerance(e) || k == limit) {
             norm = sys.residual(x, r.data(), e);
             prev = 0;
@@ -247,9 +303,11 @@ template <class T> class Projection {
 
 public:
     Projection(idx_t n, Executor runtime) : n(n) {
-        if (runtime && n >= 65536) {
+        // Tiled sums for n >= 65536 whether or not a runtime is present, so the
+        // serial build and the parallel module agree bitwise.
+        if (n >= 65536) {
             partial.resize((n + tile - 1) / tile);
-            if (n >= tile * runtime.threads()) exec = runtime;
+            if (runtime && n >= tile * runtime.threads()) exec = runtime;
         }
     }
 

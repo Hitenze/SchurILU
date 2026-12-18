@@ -11,13 +11,16 @@ from scipy.sparse.linalg import LinearOperator
 
 from schurilu import backend as _backend
 from schurilu._operators import csr, vector
-from schurilu.utils._helpers import _canonical_csr, get_dtype
+from schurilu.utils._helpers import _canonical_csr, _check_finite, get_dtype
 
 from ._schur import TwoLevel
 
 
-def _factor_input(A, dtype, *, double_work=False) -> Tuple[csr_matrix, np.dtype]:
+def _factor_input(A, dtype, *, double_work=False,
+                  check_finite=True) -> Tuple[csr_matrix, np.dtype]:
     A = _canonical_csr(A, dtype)
+    if check_finite:
+        _check_finite(A.data)
     if A.ndim != 2 or A.shape[0] != A.shape[1]:
         raise ValueError(f"Matrix A must be square, got shape {A.shape}")
     dtype = get_dtype(A, dtype)
@@ -29,8 +32,8 @@ def _factor_input(A, dtype, *, double_work=False) -> Tuple[csr_matrix, np.dtype]
     if A.dtype != work:
         with np.errstate(over="ignore"):
             A = A.astype(work, copy=False)
-    if not np.isfinite(A.data).all():
-        raise ValueError("Matrix A contains NaN or Inf entries in the working precision")
+        if check_finite:
+            _check_finite(A.data, work)
     return A, dtype
 
 
@@ -149,6 +152,13 @@ _INT32_MAX = np.iinfo(np.int32).max
 
 
 def _factor_csr(ptr, cols, values, n, dtype):
+    if _backend._runtime() is not None and ptr.dtype == cols.dtype == np.int64:
+        # The parallel solve reads 64-bit indices, so keep the kernel's arrays
+        # instead of narrowing them here and widening them again for the plan.
+        matrix = csr_matrix((n, n), dtype=dtype)
+        matrix.indptr, matrix.indices = ptr, cols
+        matrix.data = values.astype(dtype, copy=False)
+        return matrix
     if max(n, cols.size) <= _INT32_MAX:
         ptr = ptr.astype(np.int32, copy=False)
         cols = cols.astype(np.int32, copy=False)

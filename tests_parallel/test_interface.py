@@ -48,10 +48,24 @@ def test_partial_extremes(name, ordering):
 def test_prepare_snapshot(name):
     A = fd3d(10, 10)
     f = getattr(si, name)(A)
-    M = parallel.prepare(f)
+    M = parallel.prepare(f, readonly=False)
     rhs = np.arange(f.n, dtype=float)
     expected = f(rhs)
     f.L.data[:] = 0
+    np.testing.assert_array_equal(M(rhs), expected)
+    np.testing.assert_array_equal(M(1j * rhs), 1j * expected)
+
+
+@pytest.mark.parametrize("name", ["iluc", "ilutp", "ilu0", "fsai0"])
+def test_prepare_readonly(name):
+    A = fd3d(10, 10)
+    f = getattr(si, name)(A)
+    M = parallel.prepare(f)
+    rhs = np.arange(f.n, dtype=float)
+    expected = f(rhs)
+    with pytest.raises(ValueError, match="read-only"):
+        f.L.data[:] = 0
+    np.testing.assert_array_equal(f(rhs), expected)
     np.testing.assert_array_equal(M(rhs), expected)
     np.testing.assert_array_equal(M(1j * rhs), 1j * expected)
 
@@ -119,6 +133,7 @@ def test_bad_inputs():
         M(torch.empty(12, device="meta"))
 
 
+@pytest.mark.usefixtures("two_threads")
 def test_multicolor_uses_structure_in_both_directions():
     A = sparse.csr_matrix([[4., 1., 0., 0.], [-1., 4., 0., 1.],
                            [2., 0., 4., 0.], [0., 0., 0., 4.]])
@@ -129,6 +144,7 @@ def test_multicolor_uses_structure_in_both_directions():
     assert np.all((rows == cols) | ((rows < 2) != (cols < 2)))
 
 
+@pytest.mark.usefixtures("two_threads")
 def test_wide_wavefront():
     A = fd3d(192, 192)
     M = parallel.ilu0(A, ordering="multicolor")

@@ -149,6 +149,7 @@ def test_original_system_residual(solver):
     assert np.linalg.norm(b - A @ x) <= 1e-10 * np.linalg.norm(b)
 
 
+@pytest.mark.usefixtures("two_threads")
 def test_block_wavefront():
     width, pieces = 37, 1027
     n = width * pieces

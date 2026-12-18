@@ -69,6 +69,7 @@ def test_factor_and_solve(name, ordering, dtype, partial):
     np.testing.assert_array_equal(M(B[:, 0])[p], X[:, 0])
 
 
+@pytest.mark.usefixtures("two_threads")
 @pytest.mark.parametrize("method", ["iluk", "ilut"])
 def test_fill_creates_a_new_predecessor(method):
     block = sparse.csr_matrix([[4., 2., 0.], [1., 3., 1.], [2., 0., 4.]])
@@ -115,10 +116,44 @@ def test_fsai(dtype):
 def test_multilevel(name, kw):
     A = poisson(25)
     ref = getattr(si, name)(A, backend="cpp", **kw)
-    M = getattr(parallel, name)(A, **kw)
-    assert M.factor.nlev > 1
     b = np.linspace(0, 2, A.shape[0])
-    np.testing.assert_allclose(M.solve(b), ref.solve(b), rtol=2e-13, atol=2e-13)
+    expected = ref.solve(b)
+    before = torch.get_num_threads()
+    try:
+        for threads in (1, 2, 4):
+            torch.set_num_threads(threads)
+            M = getattr(parallel, name)(A, **kw)
+            assert M.factor.nlev > 1
+            np.testing.assert_array_equal(M.solve(b), expected)
+    finally:
+        torch.set_num_threads(before)
     x, info = si.fgmres(A, b, M=M, tol=1e-9, maxiter=100)
     assert info == 0
     assert np.linalg.norm(A @ x - b) <= 1e-9 * np.linalg.norm(b)
+
+
+MULTILEVEL = [
+    ("GeMSLR", {"nlev": 3, "rank_k": 3, "theta": .5, "ilu_type": "iluk", "partition": "auto"}),
+    ("GeMSLR", {"nlev": 2, "rank_k": 2, "ilu_type": "ilut"}),
+    ("arms", {"variant": "itsol", "nlev": 3, "bsize": 10}),
+    ("arms", {"variant": "armsc", "nlev": 3, "last": "ilut", "tol_ind": .8}),
+]
+
+
+@pytest.mark.parametrize("name,kw", MULTILEVEL)
+@pytest.mark.parametrize("dtype", [np.float32, np.float64, np.complex64, np.complex128])
+def test_multilevel_every_dtype(name, kw, dtype):
+    A = si.utils.fd3d(11, 12, 10, dtype=dtype)  # n = 1320
+    if np.issubdtype(dtype, np.complexfloating):
+        A.data[::4] += .1j
+    b = np.linspace(-1, 2, A.shape[0]).astype(dtype)
+    expected = getattr(si, name)(A, backend="cpp", **kw).solve(b)
+    before = torch.get_num_threads()
+    try:
+        for threads in (1, 4):
+            torch.set_num_threads(threads)
+            M = getattr(parallel, name)(A, **kw)
+            assert M.factor.nlev >= 1  # at least one reduction level
+            np.testing.assert_array_equal(M.solve(b), expected)
+    finally:
+        torch.set_num_threads(before)

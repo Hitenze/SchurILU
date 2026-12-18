@@ -2,20 +2,21 @@
 
 from __future__ import annotations
 
+import functools
 import sys
 from pathlib import Path
 from typing import Any, Sequence, Union, overload
 
 import numpy as np
 import numpy.typing as npt
-from scipy.sparse import csr_matrix, spmatrix
+from scipy.sparse import csr_matrix, issparse, spmatrix
 from scipy.sparse.linalg import LinearOperator
 
 import schurilu as si
 from schurilu import backend as _backend
 from schurilu._operators import _ParallelPlan, checked, csr, permutation
 from schurilu._params import check_int, check_nB
-from schurilu.utils._helpers import _canonical_csr, ensure_csr, get_dtype
+from schurilu.utils._helpers import _canonical_csr, _check_finite, ensure_csr, get_dtype
 
 if not _backend.compiled_available():
     raise ImportError("schurilu.parallel requires a native SchurILU wheel") from _backend._import_error
@@ -61,6 +62,18 @@ def _array(x, *, matrix=False):
     raise TypeError("expected a dense CPU tensor or a 2-D CSR coefficient matrix")
 
 
+def _no_backend(function):
+    """Reject ``backend=``: the parallel functions always run the C++ kernels."""
+
+    @functools.wraps(function)
+    def wrapper(*args, **kwargs):
+        if "backend" in kwargs:
+            raise TypeError("schurilu.parallel always uses the C++ backend; remove backend=")
+        return function(*args, **kwargs)
+
+    return wrapper
+
+
 class _Setup:
     runtime = _runtime
 
@@ -94,6 +107,54 @@ def _snapshot(value, dtype=None):
                 return (*value[:-1], _snapshot(value[-1], dtype))
         return tuple(_snapshot(item, dtype) for item in value)
     return value
+
+
+def _unwrap(value):
+    # Same structure as _snapshot(value), without copying any array.
+    if isinstance(value, tuple):
+        if value and isinstance(value[0], str) and value[0] == "parallel":
+            return _unwrap(value[2])
+        return tuple(_unwrap(item) for item in value)
+    return value
+
+
+def _descriptor_arrays(value):
+    if isinstance(value, np.ndarray):
+        yield value
+    elif isinstance(value, tuple):
+        for item in value:
+            yield from _descriptor_arrays(item)
+
+
+def _factor_arrays(value, seen):
+    if id(value) in seen:
+        return
+    seen.add(id(value))
+    if isinstance(value, np.ndarray):
+        yield value
+    elif issparse(value):
+        yield from (a for a in vars(value).values() if isinstance(a, np.ndarray))
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            yield from _factor_arrays(item, seen)
+    elif isinstance(value, dict):
+        for item in value.values():
+            yield from _factor_arrays(item, seen)
+    elif type(value).__module__.startswith("schurilu.") and hasattr(value, "__dict__"):
+        for item in vars(value).values():
+            yield from _factor_arrays(item, seen)
+
+
+def _freeze(desc, factor):
+    """Mark the arrays a plan reads, and the factor arrays that hold them, read-only."""
+    desc = _unwrap(desc)
+    arrays = list(_descriptor_arrays(desc))
+    for array in _factor_arrays(factor, set()):
+        if array.flags.writeable and any(np.may_share_memory(array, a) for a in arrays):
+            array.flags.writeable = False
+    for array in arrays:
+        array.flags.writeable = False
+    return desc
 
 
 class _Plan(_ParallelPlan):
@@ -133,6 +194,7 @@ class _Plan(_ParallelPlan):
 class SpMV(_Plan):
     """Reusable CSR matrix product, including rectangular matrices."""
 
+    @_no_backend
     def __init__(self, A: _Matrix) -> None:
         matrix = ensure_csr(_array(A, matrix=True), finite=True)
         if matrix.ndim != 2:
@@ -157,11 +219,16 @@ class SpMV(_Plan):
 
 
 class Prepared(_Plan):
-    """Reusable solve plan for a snapshot of the factors."""
+    """Reusable solve plan for the factors.
+
+    With ``readonly=True`` (the default) the plan reads the factor arrays in
+    place and marks them read-only. With ``readonly=False`` it copies them and
+    leaves ``factor`` writable; later changes to ``factor`` do not reach the plan.
+    """
 
     backend = "parallel"
 
-    def __init__(self, factor, *, ordering="wavefront", p=None, widths=()):
+    def __init__(self, factor, *, ordering="wavefront", p=None, widths=(), readonly=True):
         if not hasattr(factor, "_native"):
             raise TypeError("expected SchurILU factors with a native solve")
         self.factor = factor
@@ -177,7 +244,10 @@ class Prepared(_Plan):
         desc = factor._native(self.dtype)
         if p is not None:
             desc = ("permute", self.p, self.p, desc)
-        self._op = _snapshot(desc)
+        if not isinstance(readonly, (bool, np.bool_)):
+            raise TypeError("readonly must be True or False")
+        self.readonly = bool(readonly)
+        self._op = _freeze(desc, factor) if self.readonly else _snapshot(desc)
         super().__init__((self.n, self.n), self.dtype)
 
     def _descriptor(self, dtype):
@@ -207,18 +277,21 @@ class _PreparedILU(Prepared):
     def with_schur_solver(self, solver, *, p=None, q=None) -> Prepared:
         rows = self.p if p is None else permutation(p, self.n)[self.p]
         cols = rows if q is None else permutation(q, self.n, "q")[self.p]
-        return prepare(self.factor.with_schur_solver(solver, p=rows, q=cols))
+        return prepare(self.factor.with_schur_solver(solver, p=rows, q=cols), readonly=self.readonly)
 
 
-def prepare(factor) -> Prepared:
+@_no_backend
+def prepare(factor, *, readonly: bool = True) -> Prepared:
     if isinstance(factor, si.ILUResult):
-        return _PreparedILU(factor)
-    return Prepared(factor)
+        return _PreparedILU(factor, readonly=readonly)
+    return Prepared(factor, readonly=readonly)
 
 
-def _ilu(method, A, nB, ordering, leaf_size, **options):
+def _ilu(method, A, nB, ordering, leaf_size, readonly, check_finite, **options):
     options["dtype"] = _dtype(options.get("dtype"))
     A = _canonical_csr(_array(A, matrix=True), options["dtype"])
+    if check_finite:
+        _check_finite(A.data)
     n = A.shape[0]
     if A.shape != (n, n):
         raise ValueError("Matrix A must be square")
@@ -238,45 +311,60 @@ def _ilu(method, A, nB, ordering, leaf_size, **options):
     elif ordering != "wavefront":
         raise ValueError("ordering must be 'wavefront', 'multicolor' or 'nd'")
     setup = _Setup()
-    factor = setup.build(method, A, nB=nB, **options)
-    return _PreparedILU(factor, ordering=ordering, p=p, widths=setup.widths)
+    factor = setup.build(method, A, nB=nB, check_finite=check_finite, **options)
+    return _PreparedILU(factor, ordering=ordering, p=p, widths=setup.widths, readonly=readonly)
 
 
+@_no_backend
 def ilu0(A: _Matrix, nB: int | None = None, modified: bool = False, dtype: _DType = None,
-         *, ordering: str = "wavefront", leaf_size: int = 64) -> _PreparedILU:
-    return _ilu(si.ilu0, A, nB, ordering, leaf_size, modified=modified, dtype=dtype)
+         *, ordering: str = "wavefront", leaf_size: int = 64, readonly: bool = True,
+         check_finite: bool = True) -> _PreparedILU:
+    return _ilu(si.ilu0, A, nB, ordering, leaf_size, readonly, check_finite, modified=modified,
+                dtype=dtype)
 
 
+@_no_backend
 def iluk(A: _Matrix, lfil: int | Sequence[int] = 1, nB: int | None = None,
          modified: bool = False, dtype: _DType = None, *, ordering: str = "wavefront",
-         leaf_size: int = 64) -> _PreparedILU:
-    return _ilu(si.iluk, A, nB, ordering, leaf_size, lfil=lfil, modified=modified, dtype=dtype)
+         leaf_size: int = 64, readonly: bool = True,
+         check_finite: bool = True) -> _PreparedILU:
+    return _ilu(si.iluk, A, nB, ordering, leaf_size, readonly, check_finite, lfil=lfil,
+                modified=modified, dtype=dtype)
 
 
+@_no_backend
 def ilut(A: _Matrix, droptol: float | Sequence[float] = 1e-2, lfil: int | Sequence[int] = 100,
          nB: int | None = None, modified: bool = False, dtype: _DType = None,
          drop_fill: bool = True, *, drop_row: bool = True, row_scale: str = "mean",
          drop_lower: str = "multiplier", ordering: str = "wavefront",
-         leaf_size: int = 64) -> _PreparedILU:
-    return _ilu(si.ilut, A, nB, ordering, leaf_size, droptol=droptol, lfil=lfil,
-                modified=modified, dtype=dtype, drop_fill=drop_fill, drop_row=drop_row,
-                row_scale=row_scale, drop_lower=drop_lower)
+         leaf_size: int = 64, readonly: bool = True,
+         check_finite: bool = True) -> _PreparedILU:
+    return _ilu(si.ilut, A, nB, ordering, leaf_size, readonly, check_finite, droptol=droptol,
+                lfil=lfil, modified=modified, dtype=dtype, drop_fill=drop_fill,
+                drop_row=drop_row, row_scale=row_scale, drop_lower=drop_lower)
 
 
-def fsai0(A: _Matrix, *, repair: bool = False) -> Prepared:
-    return Prepared(_Setup().build(si.fsai0, _array(A, matrix=True), repair=repair))
+@_no_backend
+def fsai0(A: _Matrix, *, repair: bool = False, readonly: bool = True,
+          check_finite: bool = True) -> Prepared:
+    factor = _Setup().build(si.fsai0, _array(A, matrix=True), repair=repair,
+                            check_finite=check_finite)
+    return Prepared(factor, readonly=readonly)
 
 
-def arms(A: _Matrix, nlev: int | None = None, **options: Any) -> Prepared:
+@_no_backend
+def arms(A: _Matrix, nlev: int | None = None, *, readonly: bool = True,
+         **options: Any) -> Prepared:
     if "dtype" in options:
         options["dtype"] = _dtype(options["dtype"])
     setup = _Setup()
     factor = setup.build(si.arms, _array(A, matrix=True), nlev=nlev, **options)
-    return Prepared(factor, widths=setup.widths)
+    return Prepared(factor, widths=setup.widths, readonly=readonly)
 
 
 class GeMSLR(Prepared):
-    def __init__(self, A: _Matrix, *args: Any, **options: Any) -> None:
+    @_no_backend
+    def __init__(self, A: _Matrix, *args: Any, readonly: bool = True, **options: Any) -> None:
         setup = _Setup()
         factor = setup.build(si.GeMSLR, _array(A, matrix=True), *args, **options)
-        super().__init__(factor, widths=setup.widths)
+        super().__init__(factor, widths=setup.widths, readonly=readonly)

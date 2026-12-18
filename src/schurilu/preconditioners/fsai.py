@@ -12,7 +12,7 @@ from scipy.sparse.linalg import ArpackError, LinearOperator, eigsh
 
 from schurilu import backend as _backend
 from schurilu._operators import csr, vector
-from schurilu.preconditioners._base import _magnitudes
+from schurilu.preconditioners._base import _factor_csr, _magnitudes
 from schurilu.utils._helpers import ensure_csr, get_dtype
 
 
@@ -121,7 +121,7 @@ def _factor(A, backend=None):
             p, j, a = kernels.fsai0(*csr(A, A.dtype), n)
         except ValueError as exc:
             raise LinAlgError(str(exc)) from exc
-        return FSAI0Result(csr_matrix((a, j, p), shape=A.shape), backend=backend)
+        return FSAI0Result(_factor_csr(p, j, a, n, a.dtype), backend=backend)
 
     indptr = np.empty(n + 1, dtype=np.int64)
     indices_list: list[int] = []
@@ -154,11 +154,11 @@ def _factor(A, backend=None):
 
 
 def fsai0(A: Union[spmatrix, npt.ArrayLike], *, repair: bool = False,
-          backend: Optional[str] = None) -> FSAI0Result:
+          backend: Optional[str] = None, check_finite: bool = True) -> FSAI0Result:
     """Build an FSAI(0) inverse for a Hermitian positive definite matrix."""
     if not isinstance(repair, (bool, np.bool_)):
         raise TypeError("repair must be a boolean")
-    A = ensure_csr(A, finite=True)
+    A = ensure_csr(A, finite=check_finite)
     if A.ndim != 2 or A.shape[0] != A.shape[1]:
         raise ValueError(f"Matrix A must be square, got shape {A.shape}")
     A = A.astype(get_dtype(A), copy=False)

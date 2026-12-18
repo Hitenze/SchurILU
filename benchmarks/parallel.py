@@ -11,18 +11,18 @@ import numpy as np
 import torch
 
 import schurilu as si
-from schurilu import parallel
+import schurilu.parallel as sip
 from schurilu.utils import fd3d
 
-CASES: dict[str, tuple[Callable[..., parallel.Prepared], dict[str, Any]]] = {
-    "ilu0": (parallel.ilu0, {}),
-    "multicolor": (parallel.ilu0, {"ordering": "multicolor"}),
-    "iluk": (parallel.iluk, {"ordering": "nd", "lfil": 1}),
-    "ilut": (parallel.ilut, {"ordering": "nd", "droptol": .01, "lfil": 8}),
-    "fsai0": (parallel.fsai0, {}),
-    "arms": (parallel.arms, {"nlev": 3, "lfil": 10}),
-    "armsc": (parallel.arms, {"nlev": 3, "variant": "armsc", "tol_ind": .85, "last": "ilut"}),
-    "gemslr": (parallel.GeMSLR, {"nlev": 3, "rank_k": 4, "lfil": 10}),
+CASES: dict[str, tuple[Callable[..., sip.Prepared], dict[str, Any]]] = {
+    "ilu0": (sip.ilu0, {}),
+    "multicolor": (sip.ilu0, {"ordering": "multicolor"}),
+    "iluk": (sip.iluk, {"ordering": "nd", "lfil": 1}),
+    "ilut": (sip.ilut, {"ordering": "nd", "droptol": .01, "lfil": 8}),
+    "fsai0": (sip.fsai0, {}),
+    "arms": (sip.arms, {"nlev": 3, "lfil": 10}),
+    "armsc": (sip.arms, {"nlev": 3, "variant": "armsc", "tol_ind": .85, "last": "ilut"}),
+    "gemslr": (sip.GeMSLR, {"nlev": 3, "rank_k": 4, "lfil": 10}),
 }
 
 
@@ -41,7 +41,9 @@ def main():
     parser.add_argument("--rhs", type=int, default=8)
     parser.add_argument("--threads", type=int, nargs="+", default=[1, 4])
     parser.add_argument("--repeats", type=int, default=5)
-    parser.add_argument("--methods", choices=[*CASES, "plain"], nargs="+", default=list(CASES))
+    # armsc ends in a long dependency chain, so its setup is slow even serially; run it on request.
+    parser.add_argument("--methods", choices=[*CASES, "plain"], nargs="+",
+                        default=[name for name in CASES if name != "armsc"])
     args = parser.parse_args()
     if min(args.size, args.rhs, args.repeats, *args.threads) < 1:
         parser.error("sizes, repeats and thread counts must be positive")
@@ -49,7 +51,7 @@ def main():
     A = fd3d(args.size, args.size, args.size)
     B = np.asfortranarray(np.random.default_rng(42).standard_normal((A.shape[0], args.rhs)))
     b = B[:, 0]
-    product = parallel.SpMV(A)
+    product = sip.SpMV(A)
     expected = np.zeros_like(b)
     np.add.at(expected, np.repeat(np.arange(len(b)), np.diff(A.indptr)), A.data * b[A.indices])
     out = csv.writer(sys.stdout, lineterminator="\n")
@@ -60,7 +62,7 @@ def main():
         first_solve = None
         for threads in args.threads:
             torch.set_num_threads(threads)
-            workers = parallel._runtime.team_size()
+            workers = sip._runtime.team_size()
             np.testing.assert_array_equal(product(b), expected)
             spmv = milliseconds(product, 3 * args.repeats, b)
             M = None

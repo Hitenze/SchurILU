@@ -245,3 +245,22 @@ def test_nonfinite_batch_then_reuse(kind):
         op(b)
     b[-1, -1] = 1.
     np.testing.assert_array_equal(op(b), 2. * b)
+
+
+def test_planczos_with_parallel_operators(monkeypatch):
+    A = fd3d(12, 12, 12)
+    v = np.linspace(1, 2, A.shape[0])
+    ref = si.planczos(A, v, M=si.ilu0(A, backend="cpp"), m=12, backend="cpp")
+    op = parallel.SpMV(A)
+    monkeypatch.setattr(type(op), "_apply", lambda *args: pytest.fail("product left native code"))
+    M = parallel.ilu0(A)
+    before = torch.get_num_threads()
+    try:
+        for threads in (1, 2, 4):
+            torch.set_num_threads(threads)
+            np.testing.assert_array_equal(si.planczos(op, v, M=M, m=12), ref)
+            np.testing.assert_array_equal(si.planczos(A, v, M=M, m=12), ref)
+    finally:
+        torch.set_num_threads(before)
+    np.testing.assert_allclose(si.planczos(op, v, m=12, backend="python"),
+                               si.planczos(A, v, m=12, backend="python"), rtol=1e-12)

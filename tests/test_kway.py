@@ -301,7 +301,7 @@ def test_bad_arguments():
         kway_partition(A, 2, seed=-1)
     with pytest.raises(ValueError):
         kway_partition(csr_matrix((3, 4)), 2)
-    with pytest.raises(ValueError, match="Inf"):
+    with pytest.raises(ValueError, match="infs or NaNs"):
         kway_partition(np.diag([1.0, np.inf]), 2)
     with pytest.raises(ValueError, match="label"):
         partition_edge_cut(A, [[0, 1]])

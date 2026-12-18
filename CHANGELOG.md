@@ -1,0 +1,17 @@
+# Changelog
+
+## Unreleased
+
+- Add `schurilu.parallel` (import it as `sip`), which runs the C++ kernels on
+  PyTorch's CPU threads. Install PyTorch first, then `schurilu[parallel]`.
+- `schurilu.parallel` reads factor arrays in place by default (`readonly=True`)
+  and marks them read-only, including the arrays of a factorization passed to
+  `sip.prepare(f)`. Pass `readonly=False` to work on a writable copy instead.
+- Factorizations take `check_finite=True` and raise
+  `ValueError("array must not contain infs or NaNs")` for NaN or Inf input, as
+  `scipy.linalg` does. The message replaces the earlier "Matrix A contains NaN
+  or Inf entries" and "A contains non-finite values". `check_finite=False`
+  skips the check.
+- For systems with 65,536 unknowns or more, the C++ `fgmres`, `fgmrez` and
+  `pcg` add inner products in fixed blocks of 8,192 entries. Their results can
+  differ from v0.2.0 in the last bits. The Python backend is unchanged.

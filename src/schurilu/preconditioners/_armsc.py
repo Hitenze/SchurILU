@@ -129,6 +129,7 @@ def _armsc(
     last: str = "superlu",
     drop_fill: bool = False,
     pq_scan: str = "matlab",
+    check_finite: bool = True,
 ) -> ARMSResult:
     n = A.shape[0]
     if A.ndim != 2 or A.shape[1] != n:
@@ -170,7 +171,8 @@ def _armsc(
         if nB >= m or nB == 0 or nB < min_block:
             break
         A1 = permute(S, p, q)
-        r = ilut(A1, droptol=droptol, lfil=lfil, nB=nB, drop_fill=drop_fill)
+        r = ilut(A1, droptol=droptol, lfil=lfil, nB=nB, drop_fill=drop_fill,
+                 check_finite=check_finite)
         LB = r.L[:nB, :nB].tocsr()
         UB = r.U[:nB, :nB].tocsr()
         empty = csr_matrix((nB, nB), dtype=dtype)

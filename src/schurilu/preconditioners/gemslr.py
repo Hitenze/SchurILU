@@ -87,8 +87,10 @@ class GeMSLR:
         partition: str = "auto",
         *,
         backend: Optional[str] = None,
+        check_finite: bool = True,
     ) -> None:
-        A = ensure_csr(A, finite=True)
+        A = ensure_csr(A, finite=check_finite)
+        self.check_finite = bool(check_finite)
         if A.ndim != 2 or A.shape[0] != A.shape[1]:
             raise ValueError(f"Matrix A must be square, got shape {A.shape}")
 
@@ -159,8 +161,10 @@ class GeMSLR:
 
     def _factor_block(self, block):
         if self.ilu_type == "iluk":
-            return iluk(block, lfil=self.level_k, backend=self.backend)
-        return ilut(block, droptol=self.droptol, lfil=self.lfil, backend=self.backend)
+            return iluk(block, lfil=self.level_k, backend=self.backend,
+                        check_finite=self.check_finite)
+        return ilut(block, droptol=self.droptol, lfil=self.lfil, backend=self.backend,
+                    check_finite=self.check_finite)
 
     def _setup(self, blocks) -> None:
         n = self.n

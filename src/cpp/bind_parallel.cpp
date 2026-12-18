@@ -18,25 +18,80 @@
 using LibraryPath = std::wstring;
 #else
 #include <dlfcn.h>
+#include <pthread.h>
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#else
+#include <link.h>
+#endif
 #include <nanobind/stl/string.h>
 using LibraryPath = std::string;
 #endif
 
 namespace {
 
+template <class Path> Path file_name(const Path &path) {
+    auto slash = path.find_last_of(Path(1, '/') + Path(1, '\\'));
+    return slash == Path::npos ? path : path.substr(slash + 1);
+}
+
+#ifndef _WIN32
+bool ends_with_file(const char *path, const std::string &name) {
+    if (!path) return false;
+    std::string p(path);
+    return p.size() >= name.size() && p.compare(p.size() - name.size(), name.size(), name) == 0 &&
+           (p.size() == name.size() || p[p.size() - name.size() - 1] == '/');
+}
+
+// Finds the PyTorch CPU library among the loaded images when it is not at the
+// expected path, for example in conda layouts that keep it in $PREFIX/lib.
+void *loaded_library(const std::string &path) {
+    if (auto handle = dlopen(path.c_str(), RTLD_LAZY | RTLD_NOLOAD)) return handle;
+    const auto name = file_name(path);
+    std::string found;
+#ifdef __APPLE__
+    for (uint32_t i = 0, n = _dyld_image_count(); i < n && found.empty(); ++i) {
+        if (ends_with_file(_dyld_get_image_name(i), name)) found = _dyld_get_image_name(i);
+    }
+#else
+    struct Search { const std::string *name; std::string *found; } search{&name, &found};
+    dl_iterate_phdr([](dl_phdr_info *info, size_t, void *data) {
+        auto *s = static_cast<Search *>(data);
+        if (!ends_with_file(info->dlpi_name, *s->name)) return 0;
+        *s->found = info->dlpi_name;
+        return 1;
+    }, &search);
+#endif
+    if (!found.empty()) {
+        if (auto handle = dlopen(found.c_str(), RTLD_LAZY | RTLD_NOLOAD)) return handle;
+    }
+    // Last resort: symbols that are already global in this process.
+    if (!dlsym(RTLD_DEFAULT, "torch_parallel_for")) return nullptr;
+#ifdef __APPLE__
+    return RTLD_DEFAULT;
+#else
+    return dlopen(nullptr, RTLD_LAZY);  // RTLD_DEFAULT is a null pointer on glibc
+#endif
+}
+#endif
+
 Executor torch_executor(const LibraryPath &lib) {
     // Resolve only the stable C API of the CPU library already loaded by torch.
 #ifdef _WIN32
     auto handle = GetModuleHandleW(lib.c_str());
+    if (!handle) handle = GetModuleHandleW(file_name(lib).c_str());
     if (!handle) throw nb::import_error("PyTorch CPU library is not loaded");
     auto symbol = [handle](const char *name) { return GetProcAddress(handle, name); };
 #else
-    static auto handle = [&] {
-        auto loaded = dlopen(lib.c_str(), RTLD_LAZY | RTLD_NOLOAD);
-        if (!loaded) throw nb::import_error("PyTorch CPU library is not loaded");
-        return loaded;
+    auto handle = loaded_library(lib);
+    if (!handle) throw nb::import_error("PyTorch CPU library is not loaded");
+    auto symbol = [handle](const char *name) { return dlsym(handle, name); };
+    static const bool fork_handler = [] {
+        if (pthread_atfork(nullptr, nullptr, [] { forked_process().store(true); }))
+            throw std::runtime_error("pthread_atfork failed");
+        return true;
     }();
-    auto symbol = [](const char *name) { return dlsym(handle, name); };
+    (void)fork_handler;
 #endif
     auto run = reinterpret_cast<Executor::ParallelFor>(symbol("torch_parallel_for"));
     auto count = reinterpret_cast<Executor::NumThreads>(symbol("torch_get_num_threads"));
@@ -50,7 +105,10 @@ auto factor(Executor exec, In1<idx_t> p, In1<idx_t> j, In1<T> a, idx_t n, idx_t 
     check_csr<true>(n, nB, p, j, a.shape(0));
     auto result = [&] {
         nb::gil_scoped_release release;
-        auto levels = factor_levels(n, nB, p.data(), j.data(), fill);
+        // One thread runs the serial kernel, so skip the level schedule; an
+        // empty schedule makes every parallel kernel take its serial branch.
+        auto levels = exec.threads() == 1 ? FactorSchedule(Levels(std::vector<idx_t>{}), {})
+                                          : factor_levels(n, nB, p.data(), j.data(), fill);
         auto f = kernel(exec, levels, n, nB, p.data(), j.data(), a.data(), args...);
         if (levels.block > 1) {
             for (auto &offset : levels.ptr) offset *= levels.block;
@@ -90,15 +148,20 @@ template <class T> void bind_type(nb::class_<Executor> &cls) {
     cls.def("prepare", [](Executor exec, nb::tuple op, In1<T> prototype, idx_t cols) {
         idx_t n = prototype.shape(0);
         auto wave = cols < 0 ? parse_action<T>(op, n, exec) : parse_product<T>(op, n, cols, exec);
-        auto serial = cols < 0 ? parse_action<T>(op, n) : parse_product<T>(op, n, cols, {});
-        const char *error = cols < 0 ? "preconditioner returned NaN or Inf" : "operator returned NaN or Inf";
+        const bool action = cols < 0;
+        const char *error = action ? "preconditioner returned NaN or Inf" : "operator returned NaN or Inf";
         if (cols < 0) cols = n;
+        // The serial copy is only for several right-hand sides, so parse it on
+        // first use; the GIL is held here, which serializes the check.
+        auto serial = std::make_shared<Action<T>>();
         return nb::cpp_function(
-            [n, cols, exec, error, owner = std::move(op), wave = std::move(wave), serial = std::move(serial)]
+            [n, cols, exec, error, action, owner = std::move(op), wave = std::move(wave), serial]
             (Columns b) {
                 if ((b.ndim() != 1 && b.ndim() != 2) || idx_t(b.shape(0)) != cols)
                     throw nb::value_error("expected a vector or a matrix with n rows");
                 const idx_t count = b.ndim() == 1 ? 1 : b.shape(1);
+                if (count > 1 && !*serial)
+                    *serial = action ? parse_action<T>(owner, n) : parse_product<T>(owner, n, cols, {});
                 if (count && n > std::numeric_limits<idx_t>::max() / count)
                     throw nb::value_error("output is too large");
                 const idx_t size = n * count;
@@ -113,7 +176,7 @@ template <class T> void bind_type(nb::class_<Executor> &cls) {
                         apply(b.data(), x.get());
                     } else {
                         exec.ranges(count, 1, [&](idx_t first, idx_t last) {
-                            auto apply = serial;
+                            auto apply = *serial;
                             for (idx_t i = first; i < last; ++i)
                                 apply(b.data() + i * cols, x.get() + i * n);
                         });
@@ -131,6 +194,7 @@ template <class T> void bind_type(nb::class_<Executor> &cls) {
 void bind_parallel(nb::module_ &m) {
     nb::class_<Executor> cls(m, "_Executor");
     m.def("_torch_executor", &torch_executor);
+    cls.def("forked", [](Executor) { return forked_process().load(); });
     cls.def("team_size", [](Executor exec) {
         nb::gil_scoped_release release;
         std::vector<std::thread::id> ids(exec.threads());

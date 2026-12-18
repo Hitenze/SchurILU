@@ -9,8 +9,8 @@ from scipy.sparse.csgraph import structural_rank
 from scipy.sparse.linalg import spilu, splu
 
 from schurilu._operators import permutation, superlu_solve
-from schurilu.utils._helpers import ensure_csr
-from schurilu._params import check_finite_matrix, check_real
+from schurilu.utils._helpers import _check_finite, ensure_csr
+from schurilu._params import check_real
 from schurilu.reordering import ordering as _ordering
 
 
@@ -49,10 +49,11 @@ def superlu(
     ordering: str = "nd",
     perm: Optional[npt.ArrayLike] = None,
     diag_pivot_thresh: Optional[float] = None,
+    *,
+    check_finite: bool = True,
 ) -> SuperLUResult:
     """Factor a permuted matrix with SuperLU. Set droptol to zero for full LU."""
-    A = ensure_csr(A)
-    check_finite_matrix(A)
+    A = ensure_csr(A, finite=check_finite)
     n = A.shape[0]
     if A.shape[0] != A.shape[1]:
         raise ValueError(f"matrix must be square, got shape {A.shape}")
@@ -73,7 +74,8 @@ def superlu(
         B = B.copy()
         B.sum_duplicates()
         B.eliminate_zeros()
-        check_finite_matrix(B)
+        if check_finite:
+            _check_finite(B.data, dtype)
         if np.any(np.diff(B.indptr) == 0) or np.bincount(B.indices, minlength=n).min() == 0:
             raise RuntimeError("Factor is exactly singular (empty row or column)")
         if np.any(B.diagonal() == 0) and structural_rank(B) < n:

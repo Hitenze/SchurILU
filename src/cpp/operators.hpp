@@ -4,6 +4,7 @@
 #include "levels.hpp"
 #include <functional>
 #include <memory>
+#include <mutex>
 
 namespace schurilu {
 
@@ -60,28 +61,43 @@ template <class T> struct Triangles {
     Csr<T> L, U;
     const T *D;
 
-    std::shared_ptr<const Sweep> lower, upper;
-    std::shared_ptr<const Levels> domains;
+    // Level schedules for the parallel sweeps, built on the first solve that
+    // runs on more than one thread and shared by every copy of this operator.
+    struct Schedule {
+        std::once_flag once;
+        std::shared_ptr<const Sweep> lower, upper;
+        std::shared_ptr<const Levels> domains;
+    };
+    std::shared_ptr<Schedule> schedule;
 
     Triangles(idx_t n, idx_t k, Csr<T> l, Csr<T> u, const T *d)
         : n(n), k(k), L(l), U(u), D(d) {
-        if (L.exec) {
-            lower = triangular_sweep(k, L.ptr, L.col, true);
-            upper = triangular_sweep(k, U.ptr, U.col, false);
-            if (k >= 4096 && (!lower || !upper ||
-                              (lower->levels.ptr.size() > 8 && lower->levels.pred.empty()))) {
-                domains = subdomains(elimination_tree(k, L.ptr, L.col, U.ptr, U.col));
-                if (domains) {
-                    lower.reset();
-                    upper.reset();
+        if (L.exec) schedule = std::make_shared<Schedule>();
+    }
+
+    const Schedule &plan() const {
+        std::call_once(schedule->once, [this] {
+            auto &s = *schedule;
+            s.lower = triangular_sweep(k, L.ptr, L.col, true);
+            s.upper = triangular_sweep(k, U.ptr, U.col, false);
+            if (k >= 4096 && (!s.lower || !s.upper ||
+                              (s.lower->levels.ptr.size() > 8 && s.lower->levels.pred.empty()))) {
+                s.domains = subdomains(elimination_tree(k, L.ptr, L.col, U.ptr, U.col));
+                if (s.domains) {
+                    s.lower.reset();
+                    s.upper.reset();
                 }
             }
-        }
+        });
+        return *schedule;
     }
 
     template <bool Forward> void solve(T *y) const {
-        const auto &wave = Forward ? lower : upper;
-        const idx_t threads = domains || wave ? L.exec.threads() : 1;
+        idx_t threads = schedule ? L.exec.threads() : 1;
+        const Schedule *s = threads > 1 ? &plan() : nullptr;
+        const auto *wave = s ? (Forward ? s->lower : s->upper).get() : nullptr;
+        const auto *domains = s ? s->domains.get() : nullptr;
+        if (!domains && !wave) threads = 1;
         if (threads == 1) {
             if constexpr (Forward) lower_solve(k, k < n, L.ptr, L.col, L.val, y);
             else upper_solve(k, k < n, U.ptr, U.col, U.val, D, y);

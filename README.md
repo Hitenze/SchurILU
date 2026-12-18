@@ -29,9 +29,18 @@ Tools with `xcode-select --install`. Pip installs the build dependencies,
 including nanobind. To build without a compiler on Linux or macOS, use
 `SCHURILU_PURE_PYTHON=1 python -m pip install .`.
 
-For optional CPU parallelism, install `python -m pip install ".[parallel]"`
-from this checkout on Python 3.10+ and import `from schurilu import parallel`.
-The [parallel interface](docs/usage.md#parallel-cpu-preconditioners) uses
+For optional CPU parallelism on Python 3.10+, install PyTorch first, then
+the extra. If you don't need a GPU, use the CPU build:
+
+```bash
+python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+python -m pip install "schurilu[parallel]"
+```
+
+From this checkout, use `".[parallel]"` in the second line. For a GPU or
+another build, install PyTorch from pytorch.org first. On Linux x86-64, the
+second line alone would pull the CUDA build from PyPI, about 5 GB. Then use
+`import schurilu.parallel as sip`. The [parallel interface](docs/usage.md#parallel-cpu-preconditioners) uses
 PyTorch's CPU threads for sparse products, Krylov solvers, ILU, FSAI,
 ARMS and GeMSLR. The base install keeps its NumPy and SciPy dependencies.
 

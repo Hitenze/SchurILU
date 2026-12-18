@@ -10,11 +10,22 @@ from scipy import sparse
 from scipy.sparse import csr_matrix, diags, eye, kron, spmatrix
 
 
+_NONFINITE = "array must not contain infs or NaNs"
+
+
+def _check_finite(data, converted_to=None) -> None:
+    """Raise SciPy's ``check_finite`` error when ``data`` holds NaN or Inf."""
+    if data.dtype.kind in "fc" and not np.isfinite(data).all():
+        if converted_to is None:
+            raise ValueError(_NONFINITE)
+        raise ValueError(f"{_NONFINITE} after conversion to {np.dtype(converted_to)}")
+
+
 def ensure_csr(A: Union[spmatrix, npt.ArrayLike], finite: bool = False) -> csr_matrix:
     """Return canonical CSR storage without modifying the input."""
     matrix = _canonical_csr(A)
-    if finite and matrix.dtype.kind in "fc" and not np.isfinite(matrix.data).all():
-        raise ValueError("Matrix A contains NaN or Inf entries")
+    if finite:
+        _check_finite(matrix.data)
     return matrix
 
 

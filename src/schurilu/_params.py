@@ -76,9 +76,3 @@ def check_droptols(droptol: Any) -> Tuple[float, float, float]:
     b, ef, s = split_three(droptol, "droptol")
     return (check_real(b, "droptol (B part)"), check_real(ef, "droptol (E/F part)"),
             check_real(s, "droptol (S part)"))
-
-
-def check_finite_matrix(A: Any, name: str = "A") -> None:
-    data = A.data if hasattr(A, "data") and hasattr(A, "nnz") else np.asarray(A)
-    if data.dtype.kind in "fc" and data.size and not np.all(np.isfinite(data)):
-        raise ValueError(f"{name} contains NaN or Inf entries")

@@ -1,11 +1,21 @@
 #pragma once
 
 #include "common.hpp"
+#include <atomic>
 #include <exception>
 #include <mutex>
 #include <stdexcept>
 
 namespace schurilu {
+
+// Set in a child process created by fork(). The parent's worker threads do not
+// exist there, and PyTorch's pool can hang, so every Executor runs serially.
+// The serial path gives the same results, because nothing depends on the
+// thread count.
+inline std::atomic<bool> &forked_process() {
+    static std::atomic<bool> flag{false};
+    return flag;
+}
 
 struct Executor {
     using Callback = void (*)(idx_t, idx_t, void *);
@@ -25,6 +35,7 @@ struct Executor {
 
     idx_t threads() const {
         std::uint32_t count = 1;
+        if (forked_process().load(std::memory_order_relaxed)) return 1;
         if (num_threads && (num_threads(&count) || !count))
             throw std::runtime_error("torch_get_num_threads failed");
         return count;
@@ -33,7 +44,7 @@ struct Executor {
     template <class F>
     void ranges(idx_t n, idx_t grain, const F &f) const {
         if (n <= 0) return;
-        if (!parallel_for || n <= grain) {
+        if (!parallel_for || n <= grain || forked_process().load(std::memory_order_relaxed)) {
             f(0, n);
             return;
         }

@@ -7,6 +7,8 @@
 #include "ilutp.hpp"
 #include "operators.hpp"
 #include <array>
+#include <atomic>
+#include <limits>
 #include <stdexcept>
 #include <string>
 
@@ -19,6 +21,18 @@ struct Options {
     double tol, permtol;
     bool scale, order_last, pivot, scan_c;
     Executor exec{};
+};
+
+
+// Keeps the smallest code reported from rows checked in parallel, so an
+// error names the same row whatever the thread count.
+struct FirstFailure {
+    std::atomic<idx_t> code{std::numeric_limits<idx_t>::max()};
+    void note(idx_t value) {
+        idx_t current = code.load(std::memory_order_relaxed);
+        while (value < current && !code.compare_exchange_weak(current, value)) {}
+    }
+    bool failed() const { return code.load() != std::numeric_limits<idx_t>::max(); }
 };
 
 template <class T> using Scaled = std::conditional_t<is_complex<T>::value, std::complex<double>, double>;
@@ -72,12 +86,13 @@ auto prepare(Csr<T> A, const Options &opt, bool last) {
     idx_t k = 0;
     if (!last || opt.order_last) {
         std::vector<double> mag(values.size());
+        enum { empty_row, nonfinite, zero_row };
+        FirstFailure failure;
         opt.exec.rows(n, 128, [&](idx_t i) {
-            if (A.ptr[i] == A.ptr[i + 1])
-                throw std::invalid_argument("ddpq_ordering: matrix has an empty row");
+            if (A.ptr[i] == A.ptr[i + 1]) return failure.note(3 * i + empty_row);
             bool nonzero = false;
             for (idx_t j = A.ptr[i]; j < A.ptr[i + 1]; ++j) {
-                if (!finite(values[j])) throw std::invalid_argument("matrix contains NaN or Inf");
+                if (!finite(values[j])) return failure.note(3 * i + nonfinite);
                 mag[j] = absval(values[j]);
                 nonzero |= mag[j] > 0;
             }
@@ -90,8 +105,15 @@ auto prepare(Csr<T> A, const Options &opt, bool last) {
                     break;
                 }
             }
-            if (!nonzero) throw std::invalid_argument("ddpq_ordering: matrix has a zero row");
+            if (!nonzero) failure.note(3 * i + zero_row);
         });
+        if (failure.failed()) {
+            switch (failure.code.load() % 3) {
+            case empty_row: throw std::invalid_argument("ddpq_ordering: matrix has an empty row");
+            case nonfinite: throw std::invalid_argument("array must not contain infs or NaNs");
+            default: throw std::invalid_argument("ddpq_ordering: matrix has a zero row");
+            }
+        }
         std::tie(order.p, order.q, k) = ddpq(n, A.ptr, A.col, mag.data(),
                                                last ? 0. : opt.tol, opt.scan_c);
     }
@@ -202,6 +224,7 @@ CsrBuilder<T> reduce(const CsrBuilder<Scaled<T>> &A, Level<T> &level, const Opti
         explicit Work(idx_t n) : values(n), mark(n, -1) {}
     };
 
+    FirstFailure zero_b_row;
     auto eliminate = [&](idx_t i, Work &work) {
         auto &w = work.values;
         auto &stamp = work.mark;
@@ -235,8 +258,7 @@ CsrBuilder<T> reduce(const CsrBuilder<Scaled<T>> &A, Level<T> &level, const Opti
             w[c] = T(A.val[j]);
             if (c < k && w[c] != T(0)) has_b = true;
         }
-        if (interior && !has_b)
-            throw std::invalid_argument("arms: zero row " + std::to_string(i) + " in a B block");
+        if (interior && !has_b) zero_b_row.note(i);
 
         while (!lower.empty()) {
             idx_t j = lower.top();
@@ -307,6 +329,9 @@ CsrBuilder<T> reduce(const CsrBuilder<Scaled<T>> &A, Level<T> &level, const Opti
         Work work(n);
         for (idx_t i = 0; i < n; ++i) eliminate(i, work);
     }
+    if (zero_b_row.failed())
+        throw std::invalid_argument("arms: zero row " + std::to_string(zero_b_row.code.load()) +
+                                    " in a B block");
     return schur;
 }
 
@@ -326,16 +351,19 @@ template <class T> Hierarchy<T> setup(Csr<T> A, const Options &opt) {
     const idx_t n = A.rows;
     std::vector<double> means(n);
     std::vector<T> a(P.val.size());
+    FirstFailure zero_row;
     opt.exec.rows(n, 128, [&](idx_t i) {
         double sum = 0;
         for (idx_t j = P.ptr[i]; j < P.ptr[i + 1]; ++j) {
             a[j] = T(P.val[j]);
             sum = opt.scale ? sum + absval(P.val[j]) : real_t<T>(sum + absval(a[j]));
         }
-        if (!sum) throw std::invalid_argument("arms: zero row " + std::to_string(i) +
-                                              " in the last Schur complement");
+        if (!sum) return zero_row.note(i);
         means[i] = sum / double(P.ptr[i + 1] - P.ptr[i]);
     });
+    if (zero_row.failed())
+        throw std::invalid_argument("arms: zero row " + std::to_string(zero_row.code.load()) +
+                                    " in the last Schur complement");
     result.last = std::move(last);
     result.factors = ilutp(n, P.ptr.data(), P.idx.data(), a.data(), opt.drop[5], opt.drop[6],
                            opt.fill[5], opt.fill[6] - 1, opt.pivot ? opt.permtol : 0, n,

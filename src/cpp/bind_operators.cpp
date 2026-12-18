@@ -2,6 +2,7 @@
 #include "arms_solve.hpp"
 #include "gemslr.hpp"
 #include <nanobind/stl/string.h>
+#include <mutex>
 
 namespace {
 
@@ -26,6 +27,17 @@ const idx_t *permutation(nb::handle obj, idx_t n) {
         seen[p[i]] = true;
     }
     return p;
+}
+
+template <class T> void fsai_apply(const Csr<T> &L, idx_t n, const T *x, T *y) {
+    std::fill_n(y, n, T(0));
+    for (idx_t i = 0; i < n; ++i) {
+        T v = 0;
+        for (idx_t k = L.ptr[i]; k < L.ptr[i + 1]; ++k)
+            v += mul(L.val[k], x[L.col[k]]);
+        for (idx_t k = L.ptr[i]; k < L.ptr[i + 1]; ++k)
+            y[L.col[k]] += mul(conjv(L.val[k]), v);
+    }
 }
 
 template <class T> Csr<T> csr(nb::handle obj, idx_t rows, idx_t cols, Executor exec) {
@@ -130,36 +142,41 @@ template <class T> Action<T> parse_action(nb::handle desc, idx_t n, Executor exe
     if (tag == "fsai") {
         auto L = csr<T>(fields(t, 2)[1], n, n, exec);
         if (exec) {
-            auto adjoint = std::make_shared<CsrBuilder<T>>(n);
-            for (idx_t j = 0; j < L.ptr[n]; ++j) ++adjoint->ptr[L.col[j] + 1];
-            std::partial_sum(adjoint->ptr.begin(), adjoint->ptr.end(), adjoint->ptr.begin());
-            adjoint->idx.resize(L.ptr[n]);
-            adjoint->val.resize(L.ptr[n]);
-            auto offset = adjoint->ptr;
-            for (idx_t i = 0; i < n; ++i) {
-                for (idx_t j = L.ptr[i]; j < L.ptr[i + 1]; ++j) {
-                    const idx_t dst = offset[L.col[j]]++;
-                    adjoint->idx[dst] = i;
-                    adjoint->val[dst] = conjv(L.val[j]);
+            // The conjugate transpose is built on the first apply that runs on
+            // more than one thread; one thread uses the serial scatter below.
+            struct Adjoint {
+                std::once_flag once;
+                CsrBuilder<T> H;
+                explicit Adjoint(idx_t n) : H(n) {}
+            };
+            auto adjoint = std::make_shared<Adjoint>(n);
+            return [L, n, adjoint, tmp = std::vector<T>(n)](const T *x, T *y) mutable {
+                if (L.exec.threads() == 1) {
+                    fsai_apply(L, n, x, y);
+                    return;
                 }
-            }
-            return [L, adjoint, tmp = std::vector<T>(n)](const T *x, T *y) mutable {
+                std::call_once(adjoint->once, [&] {
+                    auto &H = adjoint->H;
+                    for (idx_t j = 0; j < L.ptr[n]; ++j) ++H.ptr[L.col[j] + 1];
+                    std::partial_sum(H.ptr.begin(), H.ptr.end(), H.ptr.begin());
+                    H.idx.resize(L.ptr[n]);
+                    H.val.resize(L.ptr[n]);
+                    auto offset = H.ptr;
+                    for (idx_t i = 0; i < n; ++i) {
+                        for (idx_t j = L.ptr[i]; j < L.ptr[i + 1]; ++j) {
+                            const idx_t dst = offset[L.col[j]]++;
+                            H.idx[dst] = i;
+                            H.val[dst] = conjv(L.val[j]);
+                        }
+                    }
+                });
                 L(x, tmp.data());
-                Csr<T> H{L.rows, adjoint->ptr.data(), adjoint->idx.data(),
-                         adjoint->val.data(), L.exec};
-                H(tmp.data(), y);
+                const auto &H = adjoint->H;
+                Csr<T> A{L.rows, H.ptr.data(), H.idx.data(), H.val.data(), L.exec};
+                A(tmp.data(), y);
             };
         }
-        return [L, n](const T *x, T *y) {
-            std::fill_n(y, n, T(0));
-            for (idx_t i = 0; i < n; ++i) {
-                T v = 0;
-                for (idx_t k = L.ptr[i]; k < L.ptr[i + 1]; ++k)
-                    v += mul(L.val[k], x[L.col[k]]);
-                for (idx_t k = L.ptr[i]; k < L.ptr[i + 1]; ++k)
-                    y[L.col[k]] += mul(conjv(L.val[k]), v);
-            }
-        };
+        return [L, n](const T *x, T *y) { fsai_apply(L, n, x, y); };
     }
     if (tag == "ilu") return triangles<T>(t, n, exec);
     if (tag == "schur") {

@@ -46,51 +46,81 @@ Python on each application.
 
 ## Parallel CPU preconditioners
 
-On Python 3.10 or newer, install the native build with
-`python -m pip install ".[parallel]"` from the checkout. This adds PyTorch
-2.10 or newer. The base install needs only NumPy and SciPy at runtime.
-Importing `schurilu` leaves PyTorch unloaded. Import `schurilu.parallel`
-to use its CPU thread pool. SchurILU ships no OpenMP runtime and leaves
-the process thread count unchanged.
+The parallel module needs Python 3.10 or newer and PyTorch 2.10 or newer.
+Install PyTorch first, then the extra. If you don't need a GPU, use the
+CPU build:
 
-For CPU-only PyTorch on Linux or Windows, you can install
-`python -m pip install --index-url https://download.pytorch.org/whl/cpu "torch>=2.10"`
-before installing the extra. On macOS no separate OpenMP install is needed.
+```bash
+python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+python -m pip install "schurilu[parallel]"
+```
+
+From a checkout, use `".[parallel]"` in the second line. For a GPU or
+another build, install PyTorch as described on pytorch.org first. Pip
+keeps the PyTorch you installed. Without the first step, pip on Linux
+x86-64 installs the default CUDA build from PyPI, about 5 GB, though the
+parallel module uses only the CPU. On macOS, the PyPI build is already
+CPU-only.
+
+The base install needs only NumPy and SciPy at runtime. Importing
+`schurilu` leaves PyTorch unloaded. Import `schurilu.parallel` to use its
+CPU thread pool. SchurILU ships no OpenMP runtime and leaves the process
+thread count unchanged. The parallel functions always run the C++ kernels,
+so they reject a `backend=` argument with `TypeError`.
 
 ```python
 import numpy as np
 import torch
 import schurilu as si
-from schurilu import parallel
+import schurilu.parallel as sip
 from schurilu.utils import fd3d
 
 torch.set_num_threads(4)
 A = fd3d(24, 24, 24)
-M = parallel.ilut(A, droptol=1e-2, lfil=10, ordering="nd")
+M = sip.ilut(A, droptol=1e-2, lfil=10, ordering="nd")
 B = torch.ones((A.shape[0], 8), dtype=torch.float64)
 X = M.solve(B)
 x, info = si.fgmres(A, np.ones(A.shape[0]), M=M, tol=1e-8)
 ```
 
+Set the thread count to at most the number of physical cores. Sparse
+products and triangular solves are limited by memory traffic, and two
+hardware threads on one core share its caches and bandwidth, so extra
+threads beyond the physical cores usually add overhead.
+
 With a parallel preconditioner, the native `pcg`, `fgmres` and `fgmrez` solvers
 also use the thread pool for sparse products with `A`, including residual
 checks. To use the same kernel without a preconditioner, pass a
-`parallel.SpMV` object. It takes a snapshot of the matrix. Products support
+`sip.SpMV` object. It takes a snapshot of the matrix. Products support
 rectangular matrices, and the solvers require a square system.
 
 ```python
-op = parallel.SpMV(A)
+op = sip.SpMV(A)
 Y = op @ B
 x, info = si.fgmres(op, np.ones(A.shape[0]), tol=1e-8)
 ```
 
-For large vectors, parallel FGMRES uses fixed blocks for modified Gram–Schmidt
-and combines partial sums in block order. Changing the thread count keeps
-this order fixed. The last bits can differ from the serial backend.
+`si.planczos` also keeps a `sip.SpMV` operator and a parallel preconditioner
+in C++.
+
+For large vectors (65,536 entries or more), the C++ FGMRES, FGMREZ and PCG
+split vectors into fixed blocks of 8,192 entries for inner products and
+norms, and combine the partial sums in block order. The serial C++ backend
+and the parallel module use the same blocks, so they give the same bits at
+any thread count. The Python backend sums in another order, so its last
+bits can differ.
 Without a preconditioner, native FGMRES stores a single Krylov basis.
 Small products and triangular sweeps with little parallel work run serially.
+With one thread, the factorizations call the serial kernels directly and
+`M.setup_widths` is empty. Triangular-solve schedules are built on the first
+solve that uses more than one thread.
 
-`parallel.ilu0`, `parallel.iluk` and `parallel.ilut` take the usual factor
+In a child process created with `fork`, PyTorch's thread pool cannot be used.
+`schurilu.parallel` then runs every operation serially in the child, with the
+same results. To use threads in worker processes, start them with
+`multiprocessing.get_context("spawn")` or `"forkserver"`.
+
+`sip.ilu0`, `sip.iluk` and `sip.ilut` take the usual factor
 options and one of three orderings.
 
 | `ordering` | Factorization order |
@@ -114,16 +144,26 @@ from repeated solves. Run
 example with SpMV, single and batched solves, and a true FGMRES residual check.
 Use `--methods plain ilu0` to compare FGMRES with and without ILU(0).
 
-`parallel.fsai0` builds local factors independently and applies both sparse
-products by row. `parallel.arms` and `parallel.GeMSLR` keep the hierarchy
+`sip.fsai0` builds local factors independently and applies both sparse
+products by row. `sip.arms` and `sip.GeMSLR` keep the hierarchy
 ordered and parallelize work inside levels. DD-PQ selection, column pivots
 and successive Arnoldi iterations retain their dependencies.
 
-Use `parallel.prepare(factor)` to reuse existing native factors, including
-ILUC and ILUTP. Preparation takes a snapshot. Rebuild the plan after changing
-the factors. A partial plan accepts a native Schur solver through
-`M.with_schur_solver(parallel.ilut(M.factor.S))`. Use
+Use `sip.prepare(factor)` to reuse existing native factors, including
+ILUC and ILUTP. A partial plan accepts a native Schur solver through
+`M.with_schur_solver(sip.ilut(M.factor.S))`. Use
 `M.to_linear_operator()` for SciPy.
+
+By default, a plan reads the factor arrays in place and marks the arrays it
+uses read-only, so `M.factor` cannot change under it. Writing to one of them
+raises `ValueError`. This applies to `sip.prepare(factor)` too, so arrays of
+`factor` that the plan uses become read-only. Pass `readonly=False` to
+`ilu0`, `iluk`, `ilut`, `fsai0`, `arms`, `GeMSLR` or `prepare` to copy the
+factors instead. `M.factor` then stays writable, and later changes to it do
+not affect `M`. Results are the same either way. Copying costs extra setup
+time and memory, about 7 ms for ILU(0) of a 64³ Poisson matrix. Arrays that
+you already hold views of before calling `prepare` stay writable, so keep
+those views unchanged or use `readonly=False`.
 
 Coefficient matrices can be SciPy sparse matrices, NumPy arrays, or dense
 or CSR CPU tensors. Dense right-hand sides have shape `(n,)` or `(n, k)`.
@@ -133,6 +173,17 @@ use at least double precision. Tensor inputs must be on the CPU with
 `requires_grad=False`. The plans have no autograd rule.
 
 ## ILU factorizations
+
+Every factorization (`ilu0`, `iluk`, `ilut`, `iluc`, `ilutp`, `fsai0`,
+`arms`, `GeMSLR` and `superlu`, and the `sip` versions) first checks `A`
+for NaN and Inf, as `scipy.linalg` does. It raises
+`ValueError("array must not contain infs or NaNs")`. A finite value that
+overflows a requested `float32` or `complex64` dtype raises the same message
+with "after conversion to" and the dtype. Pass `check_finite=False` to skip
+the check when you know `A` is finite. This saves one pass over the
+entries. With NaN or Inf entries, results are then undefined. ILU factors
+can contain NaN (with a `RuntimeWarning`), and the ARMS and GeMSLR ordering
+steps still reject them.
 
 Use a square matrix with finite entries. The ILU routines accept SciPy sparse
 matrices and dense arrays. They support `float32`, `float64`, `complex64` and

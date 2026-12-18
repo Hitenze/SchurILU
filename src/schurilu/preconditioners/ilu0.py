@@ -23,9 +23,10 @@ def ilu0(
     dtype: Optional[npt.DTypeLike] = None,
     *,
     backend: Optional[str] = None,
+    check_finite: bool = True,
 ) -> ILUResult:
     """Compute a full or partial ILU(0) factorization."""
-    A, dtype = _factor_input(A, dtype)
+    A, dtype = _factor_input(A, dtype, check_finite=check_finite)
     n = A.shape[0]
     nB = check_nB(nB, n)
 
