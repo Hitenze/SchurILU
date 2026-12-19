@@ -629,3 +629,34 @@ def test_schur_threshold_range():
 def test_reject_complex_to_real():
     with pytest.raises(ValueError, match="complex"):
         arms([[1 + 1j]], dtype=float)
+
+
+def _deep_tridiagonal(n):
+    return sparse.diags([-1.0, 3.0, -1.0], [-1, 0, 1], shape=(n, n), format="csr")
+
+
+@pytest.mark.parametrize("variant", ["itsol", "armsc"])
+def test_deep_hierarchy_solves_on_a_small_stack(variant):
+    # About 1100 levels: more than Python's recursion limit, and a nested
+    # native solve would overflow the 256 KiB thread stack used here.
+    import threading
+
+    n = 2200
+    A = _deep_tridiagonal(n)
+    if variant == "itsol":
+        options = dict(nlev=10**6, bsize=1, tol_dd=1.0, scale=False)
+    else:
+        options = dict(variant="armsc", nlev=10**6, droptol=0.0, lfil=n, tol_ind=0.9, last="ilut")
+    M = arms(A, backend=BACKENDS[-1], **options)
+    assert M.nlev > 1000
+    b = np.arange(1.0, n + 1)
+    out = {}
+    old = threading.stack_size(256 * 1024)
+    try:
+        t = threading.Thread(target=lambda: out.update(x=M.solve(b)))
+        t.start()
+        t.join()
+    finally:
+        threading.stack_size(old)
+    np.testing.assert_array_equal(out["x"], M._solve_reference(b))
+    assert np.linalg.norm(A @ out["x"] - b) <= 1e-12 * np.linalg.norm(b)

@@ -53,24 +53,26 @@ class _ArmsCResult(ARMSResult):
 
     def _apply(self, x):
         if x.ndim == 1:
-            return self._solve(x, 0)
+            return self._solve(x)
         for column in x.T:
-            column[:] = self._solve(column, 0)
+            column[:] = self._solve(column)
         return x
 
-    def _solve(self, b, lev):
-        if lev == self.nlev:
-            return self.last.solve(b)
-        lv = self.levels[lev]
-        nB = lv.nB
-        y = b[lv.p]
-        y1 = lv.lower.solve(y[:nB])
-        y2 = y[nB:] - _coupling(lv.E, y1)
-        x2 = self._solve(y2, lev + 1)
-        x1 = lv.upper.solve(y1 - _coupling(lv.F, x2))
-        x = np.empty_like(y)
-        x[lv.q] = np.concatenate([x1, x2])
-        return x
+    def _solve(self, b):
+        # Loops, not recursion, so any number of levels works.
+        saved = []
+        for lv in self.levels:
+            y = b[lv.p]
+            y1 = lv.lower.solve(y[: lv.nB])
+            saved.append((y1, y.dtype))
+            b = y[lv.nB :] - _coupling(lv.E, y1)
+        x2 = self.last.solve(b)
+        for lv, (y1, dtype) in zip(reversed(self.levels), reversed(saved)):
+            x1 = lv.upper.solve(y1 - _coupling(lv.F, x2))
+            x = np.empty(lv.n, dtype=dtype)
+            x[lv.q] = np.concatenate([x1, x2])
+            x2 = x
+        return x2
 
 
 def _last_level(S, last, droptol, lfil, drop_fill):
