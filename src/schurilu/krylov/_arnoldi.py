@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import warnings
-from typing import Any, Optional, Tuple
+from typing import Any, Optional, Tuple, cast
 
 import numpy as np
 import numpy.typing as npt
@@ -157,7 +157,7 @@ def arnoldi(
         dtype = np.result_type(dtype, np.float64)
     compiled = _backend._use_compiled(dtype, backend)
     is_complex = dtype.kind == "c"
-    orthtol = max(orthtol, float(np.finfo(dtype).eps))
+    orthtol = max(orthtol, float(np.finfo(cast(Any, dtype)).eps))
 
     neig_keep = min(neig_keep, neig)
 
