@@ -16,6 +16,11 @@ Factor<T> fixed_pattern(idx_t n, idx_t nB, const I *ptr, const I *col, const T *
     auto &U = f.U;
     std::vector<T> row(n);
     std::vector<idx_t> level(n, -1), upper_level, lower, upper;
+    // Row sums of U (for the modified variant) and the smallest level in each U row
+    // (for skipping rows that cannot add fill within the level limit).
+    std::vector<T> row_sum(modified ? nB : 0);
+    std::vector<idx_t> min_level(Levels ? nB : 0);
+    std::vector<std::pair<idx_t, T>> kept_entries;
     PivotQueue pending;
     if constexpr (Levels) upper_level.reserve(U.idx.capacity());
 
@@ -44,6 +49,7 @@ Factor<T> fixed_pattern(idx_t n, idx_t nB, const I *ptr, const I *col, const T *
                 const idx_t j = pending.top();
                 pending.pop();
                 lower.push_back(j);
+                if (level[j] + min_level[j] + 1 > std::max(left, right)) continue;
                 for (idx_t k = U.ptr[j]; k < U.ptr[j + 1]; ++k) {
                     const idx_t c = U.idx[k], next = level[j] + upper_level[k] + 1;
                     if (next > (c < nB ? left : right)) continue;
@@ -67,15 +73,30 @@ Factor<T> fixed_pattern(idx_t n, idx_t nB, const I *ptr, const I *col, const T *
             f.L.push(j, multiplier);
             level[j] = -1;
 
-            if (!modified && stop - begin > 8 * (lower.end() - it + idx_t(upper.size()))) {
+            if (stop - begin > 8 * (lower.end() - it + idx_t(upper.size()))) {
+                // Long pivot row: look up the columns of row i instead of scanning row j.
+                // The modified variant gets the dropped sum as the row sum minus the kept
+                // entries, added in ascending column order (as the Python backend does).
+                kept_entries.clear();
                 auto update = [&](idx_t c) {
                     auto p = std::lower_bound(U.idx.begin() + begin, U.idx.begin() + stop, c);
-                    if (p != U.idx.begin() + stop && *p == c)
-                        row[c] += scalar_mul(-U.val[p - U.idx.begin()], multiplier);
+                    if (p != U.idx.begin() + stop && *p == c) {
+                        const T u = U.val[p - U.idx.begin()];
+                        row[c] += scalar_mul(-u, multiplier);
+                        if (modified) kept_entries.emplace_back(c, u);
+                    }
                 };
                 for (auto p = it + 1; p != lower.end(); ++p) update(*p);
                 update(i);
                 for (idx_t c : upper) update(c);
+                if (modified) {
+                    if (i >= nB)
+                        std::sort(kept_entries.begin(), kept_entries.end(),
+                                  [](const auto &a, const auto &b) { return a.first < b.first; });
+                    T kept = 0;
+                    for (const auto &entry : kept_entries) kept += entry.second;
+                    dropped -= scalar_mul(row_sum[j] - kept, multiplier);
+                }
             } else {
                 for (idx_t k = begin; k < stop; ++k) {
                     const idx_t c = U.idx[k];
@@ -91,10 +112,18 @@ Factor<T> fixed_pattern(idx_t n, idx_t nB, const I *ptr, const I *col, const T *
             f.D[i] = inverse_pivot(row[i], val + start, end - start, 0., replaced,
                                    modified && !Levels);
             f.note_pivot(replaced, i);
+            T sum = 0;
+            idx_t smallest = std::numeric_limits<idx_t>::max() / 4;
             for (idx_t c : upper) {
                 U.push(c, row[c]);
-                if constexpr (Levels) upper_level.push_back(level[c]);
+                if (modified) sum += row[c];
+                if constexpr (Levels) {
+                    upper_level.push_back(level[c]);
+                    smallest = std::min(smallest, level[c]);
+                }
             }
+            if (modified) row_sum[i] = sum;
+            if constexpr (Levels) min_level[i] = smallest;
         } else {
             f.S.push(i - nB, row[i]);
             for (idx_t c : upper) f.S.push(c - nB, row[c]);

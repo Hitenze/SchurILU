@@ -13,6 +13,7 @@ from schurilu.preconditioners._base import (
     _factor_input,
     _result_from_arrays,
     _warn_replaced_pivots,
+    _warn_unstable_solve,
 )
 from schurilu.preconditioners._rows import fixed_pattern
 
@@ -44,6 +45,7 @@ def iluk(
         symbolic = _symbolic_rows(nB, *levels, dtype.type(0))
         result = fixed_pattern(A, nB, modified, symbolic)
     _warn_replaced_pivots(result.n_pivot_replaced, result.first_pivot_replaced, "iluk")
+    _warn_unstable_solve(result, "iluk")
     return result
 
 

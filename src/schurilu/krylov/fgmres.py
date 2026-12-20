@@ -4,9 +4,9 @@ from typing import Any, Callable, Optional, Tuple
 
 import numpy as np
 import numpy.typing as npt
-from scipy.linalg import get_lapack_funcs, lstsq, norm, solve_triangular
 
 from schurilu import backend as _backend
+from schurilu._arith import _div, _div_real, _dot, _length, _mul, _scale
 
 from ._common import (
     Operator,
@@ -18,9 +18,50 @@ from ._common import (
     iteration_matrix,
     operators,
     rhs,
-    scale_power2,
     true_residual,
 )
+
+
+def _rotation(a, b):
+    """Givens rotation zeroing the real b below a: return (c, s, r)."""
+    mag = abs(a)
+    h = np.hypot(mag, b)
+    phase = a.dtype.type(1) if mag == 0 else _div_real(a, mag)
+    c = mag.dtype.type(1) if h == 0 else mag / h
+    s = a.dtype.type(0) if h == 0 else _scale(phase, b / h)
+    return c, s, _scale(phase, h)
+
+
+def _rotate(c, s, x, y):
+    return _scale(x, c) + _mul(s, y), _scale(y, c) - _mul(s.conj(), x)
+
+
+def _back_substitute(R, rhs, count):
+    for j in range(count - 1, -1, -1):
+        rhs[j] = _div(rhs[j], R[j, j])
+        rhs[:j] += _mul(-rhs[j], R[:j, j])
+    return rhs
+
+
+def _coefficients(R, g, k, breakdown, eps):
+    """Least-squares coefficients of the Arnoldi cycle, as the compiled backend computes them.
+
+    After a breakdown whose last pivot is below k * eps times the largest one, return the
+    minimum-norm solution with that pivot treated as zero (a rank-one correction of the
+    leading block's solution); otherwise back-substitute.
+    """
+    y = g[:k].copy()
+    if breakdown:
+        largest = np.max(np.abs(R.diagonal()[:k]))
+        if abs(R[k - 1, k - 1]) <= k * eps * largest:
+            u = R[:k - 1, k - 1].copy()
+            _back_substitute(R, u, k - 1)
+            _back_substitute(R, y, k - 1)
+            t = _div(_dot(u, y[:k - 1]), 1 + _dot(u, u))
+            y[:k - 1] += _mul(-t, u)
+            y[k - 1] = t
+            return y
+    return _back_substitute(R, y, k)
 
 
 def fgmres(
@@ -54,11 +95,11 @@ def _fgmres(A, b, x0, M, tol, maxiter, restart, atol, callback, *, complex_work,
     A_work, matrix_shift = iteration_matrix(A, dtype)
     matvec, psolve = operators(A_work, M, len(b), dtype)
     eps = np.finfo(dtype).eps
-    lartg = get_lapack_funcs("lartg", (x,))
+    real = np.finfo(dtype).dtype.type
     used = 0
     r, exponent = true_residual(A, b, x)
     threshold = tolerance(exponent)
-    beta = norm(r)
+    beta = _length(r)
     if beta <= threshold:
         return x, 0
 
@@ -67,50 +108,41 @@ def _fgmres(A, b, x0, M, tol, maxiter, restart, atol, callback, *, complex_work,
         V = np.empty((m + 1, len(b)), dtype=dtype)
         Z = np.empty((m, len(b)), dtype=dtype)
         R = np.zeros((m + 1, m), dtype=dtype)
-        cs = np.empty(m, dtype=dtype)
+        cs = np.empty(m, dtype=real)
         sn = np.empty(m, dtype=dtype)
         g = np.zeros(m + 1, dtype=dtype)
         g[0] = 1
-        V[0] = r / beta
+        V[0] = _div_real(r.astype(dtype, copy=False), real(beta))
 
         for j in range(m):
             Z[j] = psolve(V[j])
             w = matvec(Z[j]).copy()
-            tmp = np.empty_like(w)
-            col_norm = norm(w)
+            col_norm = _length(w)
             for i in range(j + 1):
-                R[i, j] = np.vdot(V[i], w)
-                np.multiply(V[i], R[i, j], out=tmp)
-                w -= tmp
-            subdiag = norm(w)
+                R[i, j] = _dot(V[i], w)
+                w += _mul(-R[i, j], V[i])
+            subdiag = real(_length(w))
             breakdown = subdiag <= eps * col_norm
             if not breakdown:
-                V[j + 1] = w / subdiag
+                V[j + 1] = _div_real(w, subdiag)
 
             for i in range(j):
-                a, d = R[i:i + 2, j]
-                R[i, j] = cs[i] * a + sn[i] * d
-                R[i + 1, j] = -sn[i].conj() * a + cs[i] * d
+                R[i, j], R[i + 1, j] = _rotate(cs[i], sn[i], R[i, j], R[i + 1, j])
 
-            cs[j], sn[j], R[j, j] = lartg(R[j, j], subdiag)
-            g[j + 1] = -sn[j].conj() * g[j]
-            g[j] *= cs[j]
+            cs[j], sn[j], R[j, j] = _rotation(R[j, j], subdiag)
+            g[j], g[j + 1] = _rotate(cs[j], sn[j], g[j], g[j + 1])
             used += 1
             estimate = abs(g[j + 1]) * beta
             k = j + 1
             if breakdown or estimate <= threshold or k == m:
-                if breakdown:
-                    y = lstsq(R[:k, :k], g[:k], cond=k * eps)[0]
-                elif np.iscomplexobj(R):
-                    powers = np.frexp(np.abs(R.diagonal()[:k]))[1]
-                    scaled = scale_power2(R[:k, :k], -powers)
-                    y = scale_power2(solve_triangular(scaled, g[:k]), -powers)
-                else:
-                    y = solve_triangular(R[:k, :k], g[:k])
-                x = add_scaled(x, (Z[:k].T @ y) * beta, exponent - matrix_shift)
+                y = _coefficients(R, g, k, breakdown, eps)
+                dx = np.zeros(len(b), dtype=dtype)
+                for i in range(k):
+                    dx += _mul(y[i], Z[i])
+                x = add_scaled(x, _scale(dx, real(beta)), exponent - matrix_shift)
                 r, exponent = true_residual(A, b, x)
                 threshold = tolerance(exponent)
-                beta = norm(r)
+                beta = _length(r)
                 if callback is not None:
                     callback(np.ldexp(beta, exponent))
                 if beta <= threshold:

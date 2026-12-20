@@ -5,11 +5,12 @@ from typing import Any, Dict, List, Optional, Union
 
 import numpy as np
 import numpy.typing as npt
-from scipy.linalg import inv
+from scipy.linalg import inv, schur
 from scipy.sparse import spmatrix
 from scipy.sparse.linalg import LinearOperator
 
 from schurilu import backend as _backend
+from schurilu._arith import _axpy, _dot, _mul
 from schurilu._operators import csr, native, permutation, vector
 from schurilu._params import (
     check_droptols,
@@ -40,6 +41,24 @@ def _check_partition(p, lev_ptr, n):
     if np.any(np.diff(lev_ptr) < 0):
         raise ValueError("lev_ptr must be non-decreasing")
     return p, lev_ptr
+
+
+def _drop_unit_eigenvalues(V, H, tol):
+    """Remove the Schur directions of H whose eigenvalue lies within tol of 1."""
+    m = len(H)
+    if m == 0:
+        return V, H, 0
+    values = np.linalg.eigvals(H)
+    scale = max(1.0, float(np.max(np.abs(values))))
+    if not np.any(np.abs(1 - values) <= tol * scale):
+        return V, H, 0
+    cutoff = tol * scale
+    if np.iscomplexobj(H):
+        T, Q, keep = schur(H, output="complex", sort=lambda z: abs(1 - z) > cutoff)
+    else:
+        T, Q, keep = schur(H, output="real",
+                           sort=lambda re, im: np.hypot(1 - re, im) > cutoff)
+    return V @ Q[:, :keep], T[:keep, :keep], m - keep
 
 
 class _SchurError:
@@ -211,6 +230,7 @@ class GeMSLR:
 
         schur_error = _SchurError(self, levi)
         work_dtype = np.result_type(self.dtype, np.float64)
+        self._unit_tol = float(np.sqrt(np.finfo(work_dtype).eps))
         if rank_k == nC and self.arnoldi_maxiter >= nC:
             m = nC
             V = np.eye(nC, dtype=work_dtype)
@@ -242,6 +262,20 @@ class GeMSLR:
             level["Z"] = np.zeros((nC, 0))
             level["G"] = np.zeros((0, 0))
             return
+
+        V, H, dropped = _drop_unit_eigenvalues(V, H, self._unit_tol)
+        if dropped:
+            warnings.warn(
+                f"GeMSLR: dropped {dropped} low-rank direction(s) with eigenvalue "
+                "within sqrt(eps) of 1 (near-singular Schur complement)",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+            m = len(H)
+            if m == 0:
+                level["Z"] = np.zeros((nC, 0))
+                level["G"] = np.zeros((0, 0))
+                return
 
         try:
             G = inv(np.eye(m) - H)
@@ -292,23 +326,41 @@ class GeMSLR:
         zB = level["ilu_B"].solve(xB)
         zC = xC - level["E"] @ zB
 
-        Z = level["Z"]
-        if Z.shape[1]:
-            ZH = Z.conj().T
-            coefficients = ZH @ zC
-            corrected = Z @ (level["G"] @ coefficients)
-            if Z.shape[1] < len(zC):
-                omitted = zC - Z @ coefficients
-                if self._schur_scale != 1:
-                    omitted -= Z @ (ZH @ omitted)
-                corrected += self._schur_scale * omitted
-        else:
-            corrected = self._schur_scale * zC
+        corrected = self._correct(level, zC)
 
         yC = self._solve_level(corrected, levi + 1)
         yB = zB - level["ilu_B"].solve(level["F"] @ yC)
 
         return np.concatenate([yB, yC])
+
+    def _correct(self, level, x):
+        """Apply Z G Z^H x + shift (I - Z Z^H) x in the compiled backend's order."""
+        Z, G = level["Z"], level["G"]
+        rank = Z.shape[1]
+        if rank == 0:
+            return self._schur_scale * x
+        dtype = x.dtype
+        Z = Z.astype(dtype, copy=False)
+        G = G.astype(dtype, copy=False)
+        coefficients = np.array([_dot(Z[:, j], x) for j in range(rank)], dtype=dtype)
+        y = np.zeros_like(x)
+        for j in range(rank):
+            a = dtype.type(0)
+            for k in range(rank):
+                a += _mul(G[j, k], coefficients[k])
+            _axpy(y, a, Z[:, j])
+        if rank == len(x):
+            return y
+        omitted = x.copy()
+        for j in range(rank):
+            _axpy(omitted, -coefficients[j], Z[:, j])
+        if self._schur_scale != 1:
+            for j in range(rank):
+                coefficients[j] = _dot(Z[:, j], omitted)
+            for j in range(rank):
+                _axpy(omitted, -coefficients[j], Z[:, j])
+        _axpy(y, dtype.type(self._schur_scale), omitted)
+        return y
 
     def solve(self, b: npt.ArrayLike) -> npt.NDArray[Any]:
         rhs = vector(b, self.n)
