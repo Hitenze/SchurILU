@@ -1,3 +1,5 @@
+from typing import Any
+
 import numpy as np
 import pytest
 import torch
@@ -96,7 +98,7 @@ def test_readonly_must_be_bool(value):
         sip.ilu0(fd3d(4, 4), readonly=value)
 
 
-EDGE_BUILDERS = {
+EDGE_BUILDERS: dict[str, tuple[Any, Any]] = {
     "ilu0": (sip.ilu0, si.ilu0),
     "iluk": (sip.iluk, si.iluk),
     "ilut": (sip.ilut, si.ilut),

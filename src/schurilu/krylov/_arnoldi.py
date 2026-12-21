@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import warnings
-from typing import Any, Optional, Tuple
+from typing import Any, Optional, Tuple, cast
 
 import numpy as np
 import numpy.typing as npt
@@ -9,6 +9,7 @@ from scipy.linalg import get_lapack_funcs, schur
 from scipy.sparse import issparse
 
 from schurilu import backend as _backend
+from schurilu._arith import _axpy, _div_real, _dot, _length
 from schurilu._operators import action, native
 from schurilu._params import check_int, check_real
 from schurilu.krylov._common import Operator, scaled_vector
@@ -156,7 +157,7 @@ def arnoldi(
         dtype = np.result_type(dtype, np.float64)
     compiled = _backend._use_compiled(dtype, backend)
     is_complex = dtype.kind == "c"
-    orthtol = max(orthtol, float(np.finfo(dtype).eps))
+    orthtol = max(orthtol, float(np.finfo(cast(Any, dtype)).eps))
 
     neig_keep = min(neig_keep, neig)
 
@@ -176,90 +177,106 @@ def arnoldi(
             _warn_arnoldi_stop(failed)
         return V.reshape(r, n).T, H.reshape(r, r), r, steps
 
+    return _arnoldi_python(matvec, n, start, neig, neig_keep, tol, orthtol, maxiter,
+                           maxits or 0, dtype, is_complex)
+
+
+def _arnoldi_python(matvec, n, start, target, keep, tol, orthtol, limit, max_cycles,
+                    dtype, is_complex):
+    """Restarted Arnoldi in the same floating-point order as the compiled backend."""
     matvec = action(matvec, inverse=False)
-    m = min(neig + 10, n, maxiter)
+    real = np.finfo(dtype).dtype.type
+    m = min(target + 10, n, limit)
     V = np.zeros((m + 1, n), dtype=dtype)
     H = np.zeros((m + 1, m), dtype=dtype)
     V[0] = start
+    steps = 0
+    carried = 0
 
-    alpha = 1.0 / np.sqrt(2.0)
-    matvec_count = 0
-    cycles = 1
-    check_interval = 10
-    k = 0
+    def apply(x):
+        w = np.asarray(matvec(x))
+        if np.iscomplexobj(w) and not is_complex:
+            raise TypeError(
+                "matvec returned complex values but the Arnoldi basis is "
+                "real; pass a complex dtype"
+            )
+        w = np.array(w, dtype=dtype).reshape(-1)
+        if w.size != n:
+            raise ValueError(f"matvec must return a vector of length {n}, got {w.size}")
+        return w
 
-    def result(j):
-        T, Q = _dominant_schur(H[:j, :j], neig_keep)
-        return V[:j].T.dot(Q), T, len(T), matvec_count
+    def schur(j, rank):
+        T, Q = _project(np.ascontiguousarray(H[:j, :j]).ravel(), j, rank)
+        r = int(round(np.sqrt(T.size)))
+        return T.reshape(r, r), Q.reshape(j, r), r
 
+    def combine(j, Q, r):
+        Y = np.zeros((r, n), dtype=dtype)
+        for i in range(r):
+            for k in range(j):
+                _axpy(Y[i], Q[k, i], V[k])
+        return Y
+
+    def residual(j, Q, r):
+        b = np.zeros(r, dtype=dtype)
+        for k in range(j):
+            _axpy(b, H[j, k], Q[k])
+        return b
+
+    def finish(j, failed=False):
+        if j and keep:
+            T, Q, r = schur(j, keep)
+        else:
+            T, Q, r = np.zeros((0, 0), dtype=dtype), np.zeros((j, 0), dtype=dtype), 0
+        if failed:
+            _warn_arnoldi_stop(j)
+        return combine(j, Q, r).T, T, r, steps
+
+    cycle = 1
     while True:
-        j = k
-        for i in range(k, m):
-            if matvec_count >= maxiter:
-                break
-            matvec_count += 1
-
-            w = np.asarray(matvec(V[i]))
-            if np.iscomplexobj(w) and not is_complex:
-                raise TypeError(
-                    "matvec returned complex values but the Arnoldi basis is "
-                    "real; pass a complex dtype"
-                )
-            w = np.array(w, dtype=dtype).reshape(-1)
-            if w.size != n:
-                raise ValueError(f"matvec must return a vector of length {n}, got {w.size}")
-            normv = _safe_norm(w)
-            if not np.isfinite(normv):
-                H[:, i:] = 0
-                _warn_arnoldi_stop(i)
-                return result(i) if i > 0 else (V[:0].T, H[:0, :0], 0, matvec_count)
-
-            for jj in range(i + 1):
-                h = np.vdot(V[jj], w)
-                H[jj, i] = h
-                w -= h * V[jj]
-
-            t = _safe_norm(w)
-            while t >= orthtol and t < alpha * normv:
-                normv = t
-                for jj in range(i + 1):
-                    h = np.vdot(V[jj], w)
-                    H[jj, i] += h
-                    w -= h * V[jj]
-                t = _safe_norm(w)
-
-            if not (np.isfinite(t) and np.all(np.isfinite(H[: i + 1, i]))):
-                H[:, i:] = 0
-                _warn_arnoldi_stop(i)
-                return result(i) if i > 0 else (V[:0].T, H[:0, :0], 0, matvec_count)
-
-            H[i + 1, i] = t
+        for i in range(carried, m):
+            V[i + 1] = apply(V[i])
+            w = V[i + 1]
+            steps += 1
+            before = _length(w)
+            if not np.isfinite(before):
+                return finish(i, True)
+            while True:
+                for k in range(i + 1):
+                    h = _dot(V[k], w)
+                    H[k, i] += h
+                    if not np.isfinite(H[k, i]):
+                        return finish(i, True)
+                    _axpy(w, -h, V[k])
+                t = _length(w)
+                if not np.isfinite(t):
+                    return finish(i, True)
+                if t < orthtol or t >= before / np.sqrt(2.0):
+                    break
+                before = t
             j = i + 1
+            H[j, i] = real(t)
+            if t <= orthtol or steps == limit:
+                return finish(j)
+            V[j] = _div_real(w, real(t))
+            if (j % 10 == 0 and j >= target) or j == m:
+                T, Q, r = schur(j, target)
+                if _length(residual(j, Q, r)) <= tol:
+                    if target == keep:
+                        return combine(j, Q, r).T, T, r, steps
+                    return finish(j)
+        if m == n or cycle == max_cycles:
+            return finish(m)
 
-            if t <= orthtol:
-                H[j, :j] = 0
-                return result(j)
-            V[j] = w / t
-
-            if (j % check_interval == 0 and j >= neig) or j == m:
-                _, Q = _dominant_schur(H[:j, :j], neig)
-                if np.linalg.norm(H[j, :j].dot(Q)) <= tol:
-                    return result(j)
-
-        out_of_budget = matvec_count >= maxiter or (maxits is not None and cycles >= maxits)
-        if j < m or out_of_budget or m == n:
-            return result(j) if j > 0 else (V[:0].T, H[:0, :0], 0, matvec_count)
-
-        keep = min(max(neig, (m + neig) // 2), m - 2)
-        T, Q = _dominant_schur(H[:m, :m], keep)
-        p = len(T)
-        if p == 0 or p >= m:
-            return result(m)
-        V[:p] = V[:m].T.dot(Q).T
-        V[p] = V[m]
-        b = H[m, :m].dot(Q)
+        T, Q, r = schur(m, min((m + target) // 2, m - 2))
+        carried = r
+        if not carried or carried >= m:
+            return finish(m)
+        Y = combine(m, Q, r)
+        b = residual(m, Q, r)
+        V[:carried] = Y
+        V[carried] = V[m]
         H[:] = 0
-        H[:p, :p] = T
-        H[p, :p] = b
-        k = p
-        cycles += 1
+        H[:carried, :carried] = T
+        H[carried, :carried] = b
+        cycle += 1

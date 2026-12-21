@@ -7,6 +7,7 @@ from scipy import sparse
 
 import schurilu as si
 from schurilu import parallel
+from schurilu.utils import fd3d
 
 
 def poisson(m, dtype=np.float64):
@@ -143,7 +144,7 @@ MULTILEVEL = [
 @pytest.mark.parametrize("name,kw", MULTILEVEL)
 @pytest.mark.parametrize("dtype", [np.float32, np.float64, np.complex64, np.complex128])
 def test_multilevel_every_dtype(name, kw, dtype):
-    A = si.utils.fd3d(11, 12, 10, dtype=dtype)  # n = 1320
+    A = fd3d(11, 12, 10, dtype=dtype)  # n = 1320
     if np.issubdtype(dtype, np.complexfloating):
         A.data[::4] += .1j
     b = np.linspace(-1, 2, A.shape[0]).astype(dtype)

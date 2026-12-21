@@ -15,6 +15,7 @@ from schurilu import backend as _backend
 from schurilu._operators import csr
 from schurilu.preconditioners._base import (
     ILUResult, _factor_input, _magnitudes, _reciprocal, _subtract_scaled,
+    _warn_replaced_pivots, _warn_unstable_solve,
 )
 
 __all__ = ["ilutp", "ILUTPResult"]
@@ -130,7 +131,10 @@ def ilutp(
         )
         L = csr_matrix((la, lj, lp), shape=A.shape)
         U = csr_matrix((ua, uj, up), shape=A.shape)
-        return ILUTPResult(L, d, U, perm, swaps, zeros, backend="cpp", first_zero=first)
+        result = ILUTPResult(L, d, U, perm, swaps, zeros, backend="cpp", first_zero=first)
+        _warn_replaced_pivots(result.n_pivot_replaced, result.first_pivot_replaced, "ilutp")
+        _warn_unstable_solve(result, "ilutp")
+        return result
     pivoting = permtol > 0 and band > 0
 
     indptr, indices, data = A.indptr, A.indices, A.data
@@ -159,7 +163,10 @@ def ilutp(
             o = np.argsort(U_pos[r])
             U_pos[r], U_vals[r] = U_pos[r][o], U_vals[r][o]
     U = _pack(U_pos, U_vals, n, dtype)
-    return ILUTPResult(L, dinv, U, col, npiv, nzero, backend="python", first_zero=first)
+    result = ILUTPResult(L, dinv, U, col, npiv, nzero, backend="python", first_zero=first)
+    _warn_replaced_pivots(result.n_pivot_replaced, result.first_pivot_replaced, "ilutp")
+    _warn_unstable_solve(result, "ilutp")
+    return result
 
 
 def _factor(n, indptr, indices, data, tnorm, w, mark, col, pos, dinv,

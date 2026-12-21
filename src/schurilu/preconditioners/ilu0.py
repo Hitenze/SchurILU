@@ -12,6 +12,7 @@ from schurilu.preconditioners._base import (
     _factor_input,
     _result_from_arrays,
     _warn_replaced_pivots,
+    _warn_unstable_solve,
 )
 from schurilu.preconditioners._rows import fixed_pattern
 
@@ -36,4 +37,5 @@ def ilu0(
     else:
         result = fixed_pattern(A, nB, modified)
     _warn_replaced_pivots(result.n_pivot_replaced, result.first_pivot_replaced, "ilu0")
+    _warn_unstable_solve(result, "ilu0")
     return result

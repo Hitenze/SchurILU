@@ -19,6 +19,8 @@ from schurilu.preconditioners._base import (
     _reciprocal,
     _result_from_arrays,
     _row_norm2,
+    _warn_replaced_pivots,
+    _warn_unstable_solve,
 )
 
 _BLEND = 0.1
@@ -149,6 +151,8 @@ def iluc(
             RuntimeWarning,
             stacklevel=2,
         )
+    _warn_replaced_pivots(result.n_pivot_replaced, result.first_pivot_replaced, "iluc")
+    _warn_unstable_solve(result, "iluc")
     return result
 
 

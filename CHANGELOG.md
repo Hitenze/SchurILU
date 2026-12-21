@@ -14,4 +14,5 @@
   skips the check.
 - For systems with 65,536 unknowns or more, the C++ `fgmres`, `fgmrez` and
   `pcg` add inner products in fixed blocks of 8,192 entries. Their results can
-  differ from v0.2.0 in the last bits. The Python backend is unchanged.
+  differ from v0.2.0 in the last bits. The Python `fgmres` and `fgmrez` use the
+  same blocks, so both backends still agree bit for bit.

@@ -5,7 +5,7 @@
 
 namespace schurilu {
 
-template <class T> struct ParallelRows {
+template <class T> struct ParallelRows : RowSummary<T> {
     struct Row {
         std::vector<idx_t> col;
         std::vector<T> val;
@@ -81,7 +81,7 @@ template <class T> struct ParallelRows {
     }
 };
 
-template <class T> struct FixedRows {
+template <class T> struct FixedRows : RowSummary<T> {
     Factor<T> &f;
     std::vector<T> &D;
     std::vector<idx_t> left, right;
@@ -142,6 +142,7 @@ Factor<T> parallel_ilu0(Executor exec, const FactorSchedule &levels, idx_t n, id
         return ilu0(n, nB, p, j, a, modified);
     Factor<T> f(n, nB, 0);
     FixedRows<T> out(f, n, nB, p, j);
+    out.size_for(nB, modified, false);
     factor_by_level(exec, levels, grain, [=] { return FixedWork<false, T>(n); },
                     [&](idx_t i, auto &work) {
                         work.factor(i, nB, p, j, a, 0, 0, 0, modified, out);
@@ -157,6 +158,7 @@ Factor<T> parallel_iluk(Executor exec, const FactorSchedule &levels, idx_t n, id
     if ((!levels.domains && levels.max_width() <= 16) || exec.threads() == 1)
         return iluk(n, nB, p, j, a, b, ef, s, modified);
     ParallelRows<T> out(n, true);
+    out.size_for(nB, modified, true);
     factor_by_level(exec, levels, 16, [=] { return FixedWork<true, T>(n); },
                     [&](idx_t i, auto &work) {
                         work.factor(i, nB, p, j, a, b, ef, s, modified, out);

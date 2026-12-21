@@ -19,7 +19,20 @@ template <class T> struct UpperRow {
     idx_t size;
 };
 
-template <class T> struct SerialRows {
+// Per-row data kept by the fixed-pattern factorizations: the sum of the stored U row
+// (modified variant) and the smallest level in each U row (ILU(k)). Row i writes its own
+// entry once; later rows read it only after row i is done.
+template <class T> struct RowSummary {
+    std::vector<T> row_sum;
+    std::vector<idx_t> min_level;
+
+    void size_for(idx_t nB, bool modified, bool levels) {
+        row_sum.assign(modified ? nB : 0, T(0));
+        min_level.assign(levels ? nB : 0, 0);
+    }
+};
+
+template <class T> struct SerialRows : RowSummary<T> {
     Factor<T> &f;
     std::vector<T> &D;
     std::vector<idx_t> levels;
@@ -51,6 +64,7 @@ template <class T> struct SerialRows {
 template <bool WithLevels, class T> struct FixedWork {
     std::vector<T> row;
     std::vector<idx_t> level, lower, upper;
+    std::vector<std::pair<idx_t, T>> kept_entries;
     PivotQueue pending;
 
     explicit FixedWork(idx_t n) : row(n), level(n, -1) {}
@@ -82,6 +96,8 @@ template <bool WithLevels, class T> struct FixedWork {
                 const idx_t j = pending.top();
                 pending.pop();
                 lower.push_back(j);
+                // Every entry of U row j has level >= min_level[j], so none can add fill.
+                if (level[j] + out.min_level[j] + 1 > std::max(left, right)) continue;
                 auto U = out.upper_row(j);
                 for (idx_t k = 0; k < U.size; ++k) {
                     const idx_t c = U.idx[k], next = level[j] + U.level[k] + 1;
@@ -108,15 +124,30 @@ template <bool WithLevels, class T> struct FixedWork {
             out.lower(i, j, multiplier);
             level[j] = -1;
 
-            if (!modified && U.size > 8 * (lower.end() - it + idx_t(upper.size()))) {
+            if (U.size > 8 * (lower.end() - it + idx_t(upper.size()))) {
+                // Long pivot row: look up the columns of row i instead of scanning row j.
+                // The modified variant gets the dropped sum as the row sum minus the kept
+                // entries, added in ascending column order (as the Python backend does).
+                kept_entries.clear();
                 auto update = [&](idx_t c) {
                     auto p = std::lower_bound(U.idx, U.idx + U.size, c);
-                    if (p != U.idx + U.size && *p == c)
-                        row[c] += scalar_mul(-U.val[p - U.idx], multiplier);
+                    if (p != U.idx + U.size && *p == c) {
+                        const T u = U.val[p - U.idx];
+                        row[c] += scalar_mul(-u, multiplier);
+                        if (modified) kept_entries.emplace_back(c, u);
+                    }
                 };
                 for (auto p = it + 1; p != lower.end(); ++p) update(*p);
                 update(i);
                 for (idx_t c : upper) update(c);
+                if (modified) {
+                    if (i >= nB)
+                        std::sort(kept_entries.begin(), kept_entries.end(),
+                                  [](const auto &a, const auto &b) { return a.first < b.first; });
+                    T kept = 0;
+                    for (const auto &entry : kept_entries) kept += entry.second;
+                    dropped -= scalar_mul(out.row_sum[j] - kept, multiplier);
+                }
             } else {
                 for (idx_t k = 0; k < U.size; ++k) {
                     const idx_t c = U.idx[k];
@@ -131,9 +162,15 @@ template <bool WithLevels, class T> struct FixedWork {
             out.D[i] = inverse_pivot(row[i], val + start, end - start, 0., replaced,
                                    modified && !WithLevels);
             out.pivot(i, replaced);
+            T sum = 0;
+            idx_t smallest = std::numeric_limits<idx_t>::max() / 4;
             for (idx_t c : upper) {
                 out.upper(i, c, row[c], WithLevels ? level[c] : -1);
+                if (modified) sum += row[c];
+                if constexpr (WithLevels) smallest = std::min(smallest, level[c]);
             }
+            if (modified) out.row_sum[i] = sum;
+            if constexpr (WithLevels) out.min_level[i] = smallest;
         } else {
             out.schur(i, i - nB, row[i]);
             for (idx_t c : upper) out.schur(i, c - nB, row[c]);
@@ -149,6 +186,7 @@ Factor<T> fixed_pattern(idx_t n, idx_t nB, const I *ptr, const I *col, const T *
                         idx_t fillB, idx_t fillEF, idx_t fillS, bool modified) {
     Factor<T> f(n, nB, nB + ptr[n] / 2);
     SerialRows<T> out(f);
+    out.size_for(nB, modified, WithLevels);
     if constexpr (WithLevels) out.levels.reserve(f.U.idx.capacity());
     FixedWork<WithLevels, T> work(n);
     for (idx_t i = 0; i < n; ++i)

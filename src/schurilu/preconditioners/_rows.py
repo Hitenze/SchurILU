@@ -24,11 +24,16 @@ class RowFactors:
         self.D = np.zeros(A.shape[0], dtype=A.dtype)
         self.replaced = 0
         self.first = -1
+        self.row_sum = {}
 
     def append(self, i, row, lower, upper, original, tol=0.0, floor_only=False):
         self.L.append({j: row[j] for j in lower})
         if i < self.nB:
             self.U.append({j: row[j] for j in upper})
+            total = self.D.dtype.type(0)
+            for j in upper:
+                total += row[j]
+            self.row_sum[i] = total
             self.D[i], replaced = _inverse_pivot(row[i], original, tol, floor_only)
             if replaced:
                 if not self.replaced:
@@ -58,11 +63,24 @@ def fixed_pattern(A, nB, modified, symbolic=None):
 
         split = min(i, nB)
         lower = sorted(j for j in row if j < split)
+        upper_cols = [j for j in row if j >= split and j != i] if modified else ()
         dropped = zero
-        for j in lower:
+        for position, j in enumerate(lower):
             multiplier = row[j] * factors.D[j]
             row[j] = multiplier
-            for col, u in factors.U[j].items():
+            pivot_row = factors.U[j]
+            if modified and len(pivot_row) > 8 * (len(lower) - position + len(upper_cols)):
+                # Long pivot row: the dropped sum is the row sum minus the kept entries,
+                # added in ascending column order (the compiled backend does the same).
+                kept = zero
+                for col in sorted(chain(lower[position + 1:], (i,), upper_cols)):
+                    u = pivot_row.get(col)
+                    if u is not None:
+                        row[col] += -u * multiplier
+                        kept += u
+                dropped -= (factors.row_sum[j] - kept) * multiplier
+                continue
+            for col, u in pivot_row.items():
                 if col in row:
                     row[col] += -u * multiplier
                 elif modified:

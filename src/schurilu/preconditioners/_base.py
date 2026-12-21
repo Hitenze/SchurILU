@@ -148,6 +148,35 @@ def _warn_replaced_pivots(count: int, first: int, name: str) -> None:
         )
 
 
+def _warn_unstable_solve(result, name: str) -> None:
+    """Warn when finite factors still overflow in the triangular solves (pivot growth)."""
+    n = result.n
+    if n == 0:
+        return
+    D = np.asarray(result.D)
+    if not (np.isfinite(D).all() and np.isfinite(result.L.data).all()
+            and np.isfinite(result.U.data).all()):
+        return
+    dtype = result.dtype
+    y = np.ones(n, dtype=dtype)
+    with np.errstate(all="ignore"):
+        if result.backend == "cpp" and dtype in _backend._SUPPORTED:
+            y = result._solve_compiled(y)
+        else:
+            result._forward(y)
+            result._backward(y)
+    limit = np.sqrt(np.finfo(y.dtype).max)
+    with np.errstate(all="ignore"):
+        bad = not np.isfinite(y).all() or float(np.max(_magnitudes(y))) > limit
+    if bad:
+        warnings.warn(
+            f"{name}: the factors are finite but the triangular solves overflow "
+            "(unstable factorization: pivot growth)",
+            RuntimeWarning,
+            stacklevel=3,
+        )
+
+
 _INT32_MAX = np.iinfo(np.int32).max
 
 
