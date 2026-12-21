@@ -22,6 +22,23 @@ namespace part {
 
 using order::vid;
 
+// Parallel loop used by the deterministic steps (contraction, induced subgraphs) on the
+// calling thread. Set it with UsePar around a call; worker threads see none, so nothing
+// nests. The random steps (matching, initial bisection, refinement) always run serially
+// in the same order, so the partition is the same with or without it.
+inline const order::Par*& current_par() {
+    static thread_local const order::Par* par = nullptr;
+    return par;
+}
+
+struct UsePar {
+    const order::Par* saved;
+    explicit UsePar(const order::Par* par) : saved(current_par()) { current_par() = par; }
+    ~UsePar() { current_par() = saved; }
+    UsePar(const UsePar&) = delete;
+    UsePar& operator=(const UsePar&) = delete;
+};
+
 class Rng {
   public:
     explicit Rng(std::uint64_t seed) : s_(seed ^ 0x6A09E667F3BCC909ULL) {}
@@ -67,24 +84,66 @@ inline WGraph unit_weights(const order::Graph& g) {
 }
 
 inline WGraph induced(const WGraph& g, const std::vector<vid>& verts, std::vector<vid>& loc) {
+    // All vertices in their own order: the subgraph is g itself.
+    if (static_cast<vid>(verts.size()) == g.n) {
+        vid i = 0;
+        while (i < g.n && verts[i] == i) ++i;
+        if (i == g.n) return g;
+    }
     WGraph s;
     s.n = static_cast<vid>(verts.size());
     for (vid i = 0; i < s.n; ++i) loc[verts[i]] = i;
     s.ptr.assign(s.n + 1, 0);
     s.vw.resize(s.n);
     s.tvw = 0;
-    for (vid i = 0; i < s.n; ++i) {
-        vid v = verts[i];
-        s.vw[i] = g.vw[v];
-        s.tvw += g.vw[v];
-        for (vid e = g.ptr[v]; e < g.ptr[v + 1]; ++e) {
-            vid u = loc[g.adj[e]];
-            if (u >= 0) {
-                s.adj.push_back(u);
-                s.ew.push_back(g.ew[e]);
+    const order::Par* par = current_par();
+    const vid pieces = par && s.n >= 16384 ? par->pieces(s.n, 4096) : 1;
+    if (pieces == 1) {
+        for (vid i = 0; i < s.n; ++i) {
+            vid v = verts[i];
+            s.vw[i] = g.vw[v];
+            s.tvw += g.vw[v];
+            for (vid e = g.ptr[v]; e < g.ptr[v + 1]; ++e) {
+                vid u = loc[g.adj[e]];
+                if (u >= 0) {
+                    s.adj.push_back(u);
+                    s.ew.push_back(g.ew[e]);
+                }
             }
+            s.ptr[i + 1] = static_cast<vid>(s.adj.size());
         }
-        s.ptr[i + 1] = static_cast<vid>(s.adj.size());
+    } else {
+        // Two passes over contiguous ranges: count each row, then fill it at its final
+        // place. Rows and their order are the serial ones.
+        par->run(pieces, [&](vid t) {
+            for (vid i = s.n * t / pieces; i < s.n * (t + 1) / pieces; ++i) {
+                const vid v = verts[i];
+                s.vw[i] = g.vw[v];
+                vid cnt = 0;
+                for (vid e = g.ptr[v]; e < g.ptr[v + 1]; ++e) cnt += loc[g.adj[e]] >= 0;
+                s.ptr[i + 1] = cnt;
+            }
+        });
+        for (vid i = 0; i < s.n; ++i) {
+            s.tvw += s.vw[i];
+            s.ptr[i + 1] += s.ptr[i];
+        }
+        s.adj.resize(static_cast<size_t>(s.ptr[s.n]));
+        s.ew.resize(static_cast<size_t>(s.ptr[s.n]));
+        par->run(pieces, [&](vid t) {
+            for (vid i = s.n * t / pieces; i < s.n * (t + 1) / pieces; ++i) {
+                const vid v = verts[i];
+                vid q = s.ptr[i];
+                for (vid e = g.ptr[v]; e < g.ptr[v + 1]; ++e) {
+                    const vid u = loc[g.adj[e]];
+                    if (u >= 0) {
+                        s.adj[q] = u;
+                        s.ew[q] = g.ew[e];
+                        ++q;
+                    }
+                }
+            }
+        });
     }
     for (vid v : verts) loc[v] = -1;
     return s;
@@ -309,31 +368,77 @@ inline WGraph contract(const WGraph& g, const std::vector<vid>& match, std::vect
     c.tvw = g.tvw;
     c.ptr.assign(static_cast<size_t>(cn) + 1, 0);
     c.vw.assign(static_cast<size_t>(cn), 0);
-    c.adj.reserve(g.adj.size() / 2 + 1);
-    c.ew.reserve(g.adj.size() / 2 + 1);
-    std::vector<vid> slot(static_cast<size_t>(cn), -1);
-    for (vid v = 0; v < n; ++v) {
-        const vid u = match[v];
-        if (v > u) continue;
-        const vid cv = cmap[v];
-        const vid start = static_cast<vid>(c.adj.size());
-        c.vw[cv] = g.vw[v] + (u != v ? g.vw[u] : 0);
-        for (int t = 0; t < (u != v ? 2 : 1); ++t) {
-            const vid w = t == 0 ? v : u;
-            for (vid e = g.ptr[w]; e < g.ptr[w + 1]; ++e) {
-                const vid cx = cmap[g.adj[e]];
-                if (cx == cv) continue;
-                if (slot[cx] >= start) {
-                    c.ew[slot[cx]] += g.ew[e];
-                } else {
-                    slot[cx] = static_cast<vid>(c.adj.size());
-                    c.adj.push_back(cx);
-                    c.ew.push_back(g.ew[e]);
+    const order::Par* par = current_par();
+    const vid pieces = par && cn >= 16384 ? par->pieces(cn, 4096) : 1;
+    // Builds the coarse rows [first, last) into adj/ew; ptr gets each row's end relative
+    // to the start of the piece. Within a row, neighbours keep their first-seen order and
+    // their weights are added in the order the fine edges are met. A short row finds its
+    // entries by a linear scan; a long one uses a slot array, made once per piece on first
+    // use. Both give the same row.
+    auto rows = [&](const std::vector<vid>& rep, vid first, vid last, std::vector<vid>& adj,
+                    std::vector<vid>& ew) {
+        std::vector<vid> slot;
+        for (vid cv = first; cv < last; ++cv) {
+            const vid v = rep[cv], u = match[v];
+            const vid start = static_cast<vid>(adj.size());
+            c.vw[cv] = g.vw[v] + (u != v ? g.vw[u] : 0);
+            const vid width = g.deg(v) + (u != v ? g.deg(u) : 0);
+            const bool scan = width <= 32;
+            if (!scan && slot.empty()) slot.assign(static_cast<size_t>(cn), -1);
+            for (int t = 0; t < (u != v ? 2 : 1); ++t) {
+                const vid w = t == 0 ? v : u;
+                for (vid e = g.ptr[w]; e < g.ptr[w + 1]; ++e) {
+                    const vid cx = cmap[g.adj[e]];
+                    if (cx == cv) continue;
+                    vid at = -1;
+                    if (scan) {
+                        for (vid q = start; q < static_cast<vid>(adj.size()); ++q)
+                            if (adj[q] == cx) { at = q; break; }
+                    } else if (slot[cx] >= start) {
+                        at = slot[cx];
+                    }
+                    if (at >= 0) {
+                        ew[at] += g.ew[e];
+                    } else {
+                        if (!scan) slot[cx] = static_cast<vid>(adj.size());
+                        adj.push_back(cx);
+                        ew.push_back(g.ew[e]);
+                    }
                 }
             }
+            c.ptr[cv + 1] = static_cast<vid>(adj.size());
         }
-        c.ptr[cv + 1] = static_cast<vid>(c.adj.size());
+    };
+    std::vector<vid> rep(static_cast<size_t>(cn));
+    for (vid v = 0; v < n; ++v)
+        if (v <= match[v]) rep[cmap[v]] = v;
+    if (pieces == 1) {
+        c.adj.reserve(g.adj.size() / 2 + 1);
+        c.ew.reserve(g.adj.size() / 2 + 1);
+        rows(rep, 0, cn, c.adj, c.ew);
+        return c;
     }
+    std::vector<std::vector<vid>> adj(pieces), ew(pieces);
+    par->run(pieces, [&](vid t) {
+        const vid first = cn * t / pieces, last = cn * (t + 1) / pieces;
+        size_t bound = 0;
+        for (vid cv = first; cv < last; ++cv) {
+            const vid v = rep[cv], u = match[v];
+            bound += static_cast<size_t>(g.deg(v) + (u != v ? g.deg(u) : 0));
+        }
+        adj[t].reserve(bound);
+        ew[t].reserve(bound);
+        rows(rep, first, last, adj[t], ew[t]);
+    });
+    std::vector<vid> offset(pieces + 1, 0);
+    for (vid t = 0; t < pieces; ++t) offset[t + 1] = offset[t] + static_cast<vid>(adj[t].size());
+    c.adj.resize(static_cast<size_t>(offset[pieces]));
+    c.ew.resize(static_cast<size_t>(offset[pieces]));
+    par->run(pieces, [&](vid t) {
+        for (vid cv = cn * t / pieces; cv < cn * (t + 1) / pieces; ++cv) c.ptr[cv + 1] += offset[t];
+        std::copy(adj[t].begin(), adj[t].end(), c.adj.begin() + offset[t]);
+        std::copy(ew[t].begin(), ew[t].end(), c.ew.begin() + offset[t]);
+    });
     return c;
 }
 

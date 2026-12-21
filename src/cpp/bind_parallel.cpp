@@ -1,6 +1,7 @@
 #include "bind_operators.hpp"
 #include "fsai.hpp"
 #include "parallel_factor.hpp"
+#include "bind_partition.hpp"
 
 #include <memory>
 #include <set>
@@ -97,6 +98,13 @@ Executor torch_executor(const LibraryPath &lib) {
     auto count = reinterpret_cast<Executor::NumThreads>(symbol("torch_get_num_threads"));
     if (!run || !count) throw nb::import_error("schurilu.parallel requires PyTorch >= 2.10");
     return {run, count};
+}
+
+static order::Par order_par(Executor exec) {
+    order::Par par;
+    par.threads = exec.threads();
+    par.each = [exec](idx_t count, const std::function<void(idx_t)> &f) { exec.rows(count, 1, f); };
+    return par;
 }
 
 template <class T, class Kernel, class... Args>
@@ -251,11 +259,35 @@ void bind_parallel(nb::module_ &m) {
         return nb::make_tuple(idx_t(d.ptr.size()) - 2, idx_t(d.separator.chain_ptr.size()) - 1,
                               idx_t(d.separator.height_ptr.size()) - 1, idx_t(d.separator.rows.size()));
     });
+    // Same partition as the serial multilevel_kway; only its deterministic steps
+    // (building the graph, contraction, induced subgraphs) use the threads.
+    cls.def("multilevel_kway", [](Executor exec, In1<idx_t> Ap, In1<idx_t> Aj, idx_t n, idx_t nlev,
+                                  idx_t k, idx_t minsep, int method, double ufactor, idx_t niter,
+                                  idx_t ncuts, std::uint64_t seed, bool contig) {
+        namespace bp = schurilu_bind_partition;
+        check_csr(n, 0, Ap, Aj, Aj.shape(0));
+        if (nlev < 1) throw nb::value_error("nlev must be >= 1");
+        if (k < 2) throw nb::value_error("k must be >= 2");
+        if (minsep < 0) throw nb::value_error("minsep must be >= 0");
+        auto opt = bp::make_options(ufactor, niter, ncuts, seed, contig);
+        auto meth = bp::make_method(method);
+        schurilu::part::MultilevelOrder r;
+        {
+            nb::gil_scoped_release release;
+            const order::Par par = order_par(exec);
+            schurilu::part::UsePar use(&par);
+            auto g = order::symmetric_pattern(n, Ap.data(), Aj.data(), &par);
+            r = schurilu::part::multilevel_order(g, nlev, k, minsep, meth, opt);
+        }
+        return std::make_tuple(to_numpy(std::move(r.perm)), to_numpy(std::move(r.lev_ptr)),
+                               to_numpy(std::move(r.dom_ptr)));
+    });
     cls.def("nested_dissection", [](Executor exec, In1<idx_t> p, In1<idx_t> j, idx_t n, idx_t leaf) {
         check_csr(n, 0, p, j, j.shape(0));
         auto perm = [&] {
             nb::gil_scoped_release release;
-            auto g = order::symmetric_pattern(n, p.data(), j.data());
+            const order::Par par = order_par(exec);
+            auto g = order::symmetric_pattern(n, p.data(), j.data(), &par);
             return order::NestedDissection::run(g, leaf, exec.threads(), [&](idx_t count, auto &&f) {
                 exec.rows(count, 1, f);
             });

@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <numeric>
 #include <utility>
 #include <vector>
@@ -23,6 +24,30 @@ struct Graph {
     std::vector<vid> ptr, adj;
     vid degree(vid i) const { return ptr[i + 1] - ptr[i]; }
 };
+
+// Optional parallel loop for the ordering and partitioning code: each(count, f) calls
+// f(i) once for every i in [0, count), possibly on several threads. Without one (or with
+// one thread) everything runs serially. Every use splits work into pieces whose results
+// are combined in a fixed order, so the output never depends on the thread count.
+struct Par {
+    std::function<void(vid, const std::function<void(vid)>&)> each;
+    vid threads = 1;
+
+    bool active() const { return each && threads > 1; }
+    template <class F> void run(vid count, const F& f) const {
+        if (active() && count > 1) each(count, std::function<void(vid)>(f));
+        else
+            for (vid i = 0; i < count; ++i) f(i);
+    }
+    // Number of contiguous pieces to split `n` items into, at least `grain` items each.
+    vid pieces(vid n, vid grain) const {
+        if (!active()) return 1;
+        return std::max<vid>(1, std::min<vid>(4 * threads, n / std::max<vid>(grain, 1)));
+    }
+};
+
+template <class I>
+Graph symmetric_pattern(vid n, const I* Ap, const I* Aj, const Par* par);
 
 template <class I>
 Graph symmetric_pattern(vid n, const I* Ap, const I* Aj) {
@@ -60,6 +85,52 @@ Graph symmetric_pattern(vid n, const I* Ap, const I* Aj) {
         std::sort(g.adj.begin() + static_cast<std::ptrdiff_t>(g.ptr[i]), g.adj.end());
         g.ptr[i + 1] = static_cast<vid>(g.adj.size());
     }
+    return g;
+}
+
+// Same graph as the serial version: each row's neighbours, without duplicates or the
+// diagonal, in ascending order. The rows are sorted and deduplicated in parallel.
+template <class I>
+Graph symmetric_pattern(vid n, const I* Ap, const I* Aj, const Par* par) {
+    if (!par || !par->active() || n < 16384) return symmetric_pattern<I>(n, Ap, Aj);
+    std::vector<vid> count(n + 1, 0);
+    for (vid i = 0; i < n; ++i)
+        for (I k = Ap[i]; k < Ap[i + 1]; ++k) {
+            vid j = static_cast<vid>(Aj[k]);
+            if (j == i || j < 0 || j >= n) continue;
+            ++count[i + 1];
+            ++count[j + 1];
+        }
+    for (vid i = 0; i < n; ++i) count[i + 1] += count[i];
+    std::vector<vid> raw(count[n]);
+    std::vector<vid> pos(count.begin(), count.end() - 1);
+    for (vid i = 0; i < n; ++i)
+        for (I k = Ap[i]; k < Ap[i + 1]; ++k) {
+            vid j = static_cast<vid>(Aj[k]);
+            if (j == i || j < 0 || j >= n) continue;
+            raw[pos[i]++] = j;
+            raw[pos[j]++] = i;
+        }
+    std::vector<vid> length(n);
+    const vid pieces = par->pieces(n, 4096);
+    par->run(pieces, [&](vid t) {
+        for (vid i = n * t / pieces; i < n * (t + 1) / pieces; ++i) {
+            auto first = raw.begin() + static_cast<std::ptrdiff_t>(count[i]);
+            auto last = raw.begin() + static_cast<std::ptrdiff_t>(count[i + 1]);
+            std::sort(first, last);
+            length[i] = static_cast<vid>(std::unique(first, last) - first);
+        }
+    });
+    Graph g;
+    g.n = n;
+    g.ptr.assign(n + 1, 0);
+    for (vid i = 0; i < n; ++i) g.ptr[i + 1] = g.ptr[i] + length[i];
+    g.adj.resize(static_cast<size_t>(g.ptr[n]));
+    par->run(pieces, [&](vid t) {
+        for (vid i = n * t / pieces; i < n * (t + 1) / pieces; ++i)
+            std::copy_n(raw.begin() + static_cast<std::ptrdiff_t>(count[i]), length[i],
+                        g.adj.begin() + static_cast<std::ptrdiff_t>(g.ptr[i]));
+    });
     return g;
 }
 

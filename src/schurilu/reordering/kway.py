@@ -123,9 +123,17 @@ def multilevel_partition_kway(
 
         return multilevel_partition(A, nlev=nlev, k=k, minsep=minsep)
     indptr, indices, n = _pattern(A)
-    p, lev_ptr, dom_ptr = _backend._core.multilevel_kway(
-        indptr, indices, n, nlev, k, minsep, code, ufactor, niter, ncuts, seed, bool(contig)
-    )
+    runtime = _backend._runtime()
+    if runtime is not None:
+        # Inside schurilu.parallel: same partition, built with the runtime's threads.
+        p, lev_ptr, dom_ptr = runtime.multilevel_kway(
+            np.ascontiguousarray(indptr, dtype=np.int64), np.ascontiguousarray(indices, dtype=np.int64),
+            n, nlev, k, minsep, code, ufactor, niter, ncuts, seed, bool(contig)
+        )
+    else:
+        p, lev_ptr, dom_ptr = _backend._core.multilevel_kway(
+            indptr, indices, n, nlev, k, minsep, code, ufactor, niter, ncuts, seed, bool(contig)
+        )
     p = np.asarray(p, dtype=np.int64)
     lev_ptr = np.asarray(lev_ptr, dtype=np.int64)
     if return_domains:
