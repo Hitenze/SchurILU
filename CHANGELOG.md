@@ -16,3 +16,10 @@
   `pcg` add inner products in fixed blocks of 8,192 entries. Their results can
   differ from v0.2.0 in the last bits. The Python `fgmres` and `fgmrez` use the
   same blocks, so both backends still agree bit for bit.
+- `schurilu.parallel` with `ordering="nd"` now computes the nested dissection,
+  the symmetric permutation, the separator rows of ILU(k)/ILUT/ARMS and the
+  triangular solves on several threads. Results do not depend on the thread
+  count; the ordering equals `nested_dissection(..., backend="cpp")`.
+- Fill factorizations whose elimination tree has many thin levels run serially
+  instead of slowing down with more threads, and independent diagonal blocks
+  are factored in parallel (this made `sip.GeMSLR` setup faster at 4 threads).

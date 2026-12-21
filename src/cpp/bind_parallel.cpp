@@ -119,6 +119,38 @@ auto factor(Executor exec, In1<idx_t> p, In1<idx_t> j, In1<T> a, idx_t n, idx_t 
 }
 
 template <class T> void bind_type(nb::class_<Executor> &cls) {
+    // B = A[p][:, p] with sorted rows; rows are independent, so they are built in parallel.
+    cls.def("permute", [](Executor exec, In1<idx_t> ap, In1<idx_t> aj, In1<T> a, idx_t n,
+                          In1<idx_t> perm) {
+        check_csr(n, 0, ap, aj, a.shape(0));
+        if (idx_t(perm.shape(0)) != n) throw std::invalid_argument("permutation has the wrong length");
+        std::vector<idx_t> bp(n + 1), bj, inverse(n, -1);
+        std::vector<T> bv;
+        {
+            nb::gil_scoped_release release;
+            for (idx_t i = 0; i < n; ++i) {
+                const idx_t k = perm(i);
+                if (k < 0 || k >= n || inverse[k] >= 0) throw std::invalid_argument("invalid permutation");
+                inverse[k] = i;
+                bp[i + 1] = bp[i] + ap(k + 1) - ap(k);
+            }
+            bj.resize(bp[n]);
+            bv.resize(bp[n]);
+            exec.rows(n, 256, [&](idx_t i) {
+                const idx_t k = perm(i), first = bp[i], count = bp[i + 1] - first;
+                std::vector<std::pair<idx_t, T>> row(count);
+                for (idx_t t = 0; t < count; ++t)
+                    row[t] = {inverse[aj(ap(k) + t)], a(ap(k) + t)};
+                std::sort(row.begin(), row.end(),
+                          [](const auto &x, const auto &y) { return x.first < y.first; });
+                for (idx_t t = 0; t < count; ++t) {
+                    bj[first + t] = row[t].first;
+                    bv[first + t] = row[t].second;
+                }
+            });
+        }
+        return nb::make_tuple(to_numpy(std::move(bp)), to_numpy(std::move(bj)), to_numpy(std::move(bv)));
+    });
     cls.def("ilu0", [](Executor exec, In1<idx_t> p, In1<idx_t> j, In1<T> a, idx_t n,
                        idx_t nB, bool modified) {
         return factor(exec, p, j, a, n, nB, false, parallel_ilu0<T>, modified);
@@ -208,6 +240,27 @@ void bind_parallel(nb::module_ &m) {
             return multicolor(order::symmetric_pattern(n, p.data(), j.data()));
         }();
         return nb::make_tuple(to_numpy(std::move(colors.order)), to_numpy(std::move(colors.ptr)));
+    });
+    // For tests: the subdomain schedule the fill factorizations use, as
+    // (groups, separator chains, chain heights, separator rows); zeros without one.
+    cls.def("_subdomains", [](Executor, In1<idx_t> p, In1<idx_t> j, idx_t n, idx_t nB) {
+        check_csr<true>(n, nB, p, j, j.shape(0));
+        auto s = factor_levels(n, nB, p.data(), j.data(), true);
+        if (!s.domains) return nb::make_tuple(0, 0, 0, 0);
+        const auto &d = *s.domains;
+        return nb::make_tuple(idx_t(d.ptr.size()) - 2, idx_t(d.separator.chain_ptr.size()) - 1,
+                              idx_t(d.separator.height_ptr.size()) - 1, idx_t(d.separator.rows.size()));
+    });
+    cls.def("nested_dissection", [](Executor exec, In1<idx_t> p, In1<idx_t> j, idx_t n, idx_t leaf) {
+        check_csr(n, 0, p, j, j.shape(0));
+        auto perm = [&] {
+            nb::gil_scoped_release release;
+            auto g = order::symmetric_pattern(n, p.data(), j.data());
+            return order::NestedDissection::run(g, leaf, exec.threads(), [&](idx_t count, auto &&f) {
+                exec.rows(count, 1, f);
+            });
+        }();
+        return to_numpy(std::move(perm));
     });
     bind_type<double>(cls);
     bind_type<float>(cls);

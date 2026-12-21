@@ -287,6 +287,22 @@ def prepare(factor, *, readonly: bool = True) -> Prepared:
     return Prepared(factor, readonly=readonly)
 
 
+_NATIVE_DTYPES = tuple(np.dtype(t) for t in (np.float32, np.float64, np.complex64, np.complex128))
+
+
+def _permute(A, p):
+    """A[p][:, p] with sorted indices, built row-parallel by the native module."""
+    if A.dtype not in _NATIVE_DTYPES:
+        B = A[p][:, p].tocsr()
+        B.sort_indices()
+        return B
+    ptr, cols, values = csr(A, A.dtype)
+    ptr, cols, values = _runtime.permute(ptr, cols, values, A.shape[0], p)
+    B = type(A)((values, cols, ptr), shape=A.shape)
+    B.has_sorted_indices = True
+    return B
+
+
 def _ilu(method, A, nB, ordering, leaf_size, readonly, check_finite, **options):
     options["dtype"] = _dtype(options.get("dtype"))
     A = _canonical_csr(_array(A, matrix=True), options["dtype"])
@@ -304,10 +320,10 @@ def _ilu(method, A, nB, ordering, leaf_size, readonly, check_finite, **options):
             ptr, cols, _ = csr(block, block.dtype)
             leading, _ = _runtime.multicolor(ptr, cols, nB)
         else:
-            leading = si.nested_dissection(block, leaf_size=leaf_size, backend="cpp")
+            ptr, cols, _ = csr(block, block.dtype)
+            leading = _runtime.nested_dissection(ptr, cols, nB, leaf_size)
         p = np.concatenate((leading, np.arange(nB, n, dtype=np.int64)))
-        A = A[p][:, p].tocsr()
-        A.sort_indices()
+        A = _permute(A, p)
     elif ordering != "wavefront":
         raise ValueError("ordering must be 'wavefront', 'multicolor' or 'nd'")
     setup = _Setup()

@@ -66,7 +66,7 @@ template <class T> struct Triangles {
     struct Schedule {
         std::once_flag once;
         std::shared_ptr<const Sweep> lower, upper;
-        std::shared_ptr<const Levels> domains;
+        std::shared_ptr<const Subdomains> domains;
     };
     std::shared_ptr<Schedule> schedule;
 
@@ -116,9 +116,26 @@ template <class T> struct Triangles {
                     for (idx_t j = d.ptr[i + 1]; j > d.ptr[i]; --j) row(d.order[j - 1]);
                 }
             };
-            if constexpr (!Forward) block(0);
+            // Separator chains: forward by increasing height, rows ascending; backward
+            // by decreasing height, rows descending.
+            const auto &sep = domains->separator;
+            const idx_t heights = idx_t(sep.height_ptr.size()) - 1;
+            auto separator = [&](idx_t h) {
+                const idx_t first = sep.height_ptr[h], count = sep.height_ptr[h + 1] - first;
+                L.exec.rows(count, 1, [&](idx_t c) {
+                    const idx_t lo = sep.chain_ptr[first + c], hi = sep.chain_ptr[first + c + 1];
+                    if constexpr (Forward) {
+                        for (idx_t j = lo; j < hi; ++j) row(sep.rows[j]);
+                    } else {
+                        for (idx_t j = hi; j > lo; --j) row(sep.rows[j - 1]);
+                    }
+                });
+            };
+            if constexpr (!Forward)
+                for (idx_t h = heights; h > 0; --h) separator(h - 1);
             L.exec.rows(domains->ptr.size() - 2, 1, [&](idx_t i) { block(i + 1); });
-            if constexpr (Forward) block(0);
+            if constexpr (Forward)
+                for (idx_t h = 0; h < heights; ++h) separator(h);
             return;
         }
         if (!wave->levels.pred.empty()) {

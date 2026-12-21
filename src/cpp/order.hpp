@@ -5,7 +5,9 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <numeric>
 #include <utility>
@@ -342,45 +344,70 @@ class Amd {
     }
 };
 
+// Nested dissection. Pieces separated by a separator share no edge, so they can be
+// ordered independently: `run` with a parallel `for_each` splits the top pieces
+// breadth-first, one task per piece and round, then orders each remaining piece in its
+// own task. Every piece's ordering is the same as in a serial run, and the pieces are
+// concatenated in the serial order (first part, ..., last part, separator), so the
+// permutation does not depend on the number of threads.
 class NestedDissection {
   public:
     static std::vector<vid> run(const Graph& g, vid leaf_size = 256) {
+        return run(g, leaf_size, 1, [](vid count, auto&& f) {
+            for (vid i = 0; i < count; ++i) f(i);
+        });
+    }
+
+    // for_each(count, f) calls f(i) once for every i in [0, count), possibly in parallel.
+    // Splitting goes breadth-first until there are about 4 * tasks pending pieces.
+    template <class ForEach>
+    static std::vector<vid> run(const Graph& g, vid leaf_size, vid tasks, ForEach for_each) {
         NestedDissection nd(g, leaf_size);
-        return nd.order();
+        return nd.order(std::max<vid>(tasks, 1), for_each);
     }
 
   private:
+    struct Node {
+        std::vector<vid> verts;           // the piece; after a split, its separator
+        std::vector<vid> perm;            // ordering of a finished piece
+        std::vector<std::size_t> parts;   // child nodes of a split piece, in order
+        bool split = false;
+    };
+
     const Graph& g_;
     vid leaf_;
+    // Indexed by vertex; a piece only touches its own vertices (and reads where_ of
+    // neighbours, which belong to the same piece or to an earlier separator).
     std::vector<vid> where_;
     std::vector<vid> level_;
-    std::vector<vid> queue_;
     std::vector<vid> local_;
-    vid piece_counter_ = 0;
+    std::atomic<vid> piece_counter_{0};
 
     NestedDissection(const Graph& g, vid leaf)
         : g_(g), leaf_(std::max<vid>(leaf, 8)), where_(g.n, 0), level_(g.n, -1),
-          queue_(g.n), local_(g.n, -1) {}
+          local_(g.n, -1) {}
 
-    vid bfs(vid root, vid id, vid& count) {
+    vid new_id() { return piece_counter_.fetch_add(1, std::memory_order_relaxed) + 1; }
+
+    vid bfs(vid root, vid id, vid& count, std::vector<vid>& queue) {
         count = 0;
-        queue_[count++] = root;
+        queue[count++] = root;
         level_[root] = 0;
         vid head = 0, nlev = 1;
         while (head < count) {
-            vid v = queue_[head++];
+            vid v = queue[head++];
             for (vid k = g_.ptr[v]; k < g_.ptr[v + 1]; ++k) {
                 vid u = g_.adj[k];
                 if (where_[u] != id || level_[u] >= 0) continue;
                 level_[u] = level_[v] + 1;
                 nlev = std::max(nlev, level_[u] + 1);
-                queue_[count++] = u;
+                queue[count++] = u;
             }
         }
         return nlev;
     }
-    void clear_levels(vid count) {
-        for (vid k = 0; k < count; ++k) level_[queue_[k]] = -1;
+    void clear_levels(vid count, const std::vector<vid>& queue) {
+        for (vid k = 0; k < count; ++k) level_[queue[k]] = -1;
     }
     vid piece_degree(vid v, vid id) const {
         vid d = 0;
@@ -388,36 +415,43 @@ class NestedDissection {
         return d;
     }
 
-    std::vector<vid> order() {
+    // One step on a piece: order it if it is a leaf (or cannot be split), else split it
+    // into parts and a separator. Returns true when the piece was split.
+    bool step(const std::vector<vid>& verts, std::vector<std::vector<vid>>& parts,
+              std::vector<vid>& sep, std::vector<vid>& perm) {
+        if (verts.empty()) return false;
+        const vid id = new_id();
+        for (vid v : verts) where_[v] = id;
+        if (static_cast<vid>(verts.size()) <= leaf_ || !split(verts, id, parts, sep)) {
+            parts.clear();
+            sep.clear();
+            perm = order_leaf(verts, id);
+            return false;
+        }
+        return true;
+    }
+
+    // Depth-first ordering of one piece: parts in order, then the separator.
+    std::vector<vid> order_piece(std::vector<vid> verts) {
         struct Entry {
             bool emit;
             std::vector<vid> verts;
         };
         std::vector<Entry> stack;
-        std::vector<vid> all(g_.n);
-        std::iota(all.begin(), all.end(), 0);
-        stack.push_back({false, std::move(all)});
+        stack.push_back({false, std::move(verts)});
         std::vector<vid> perm;
-        perm.reserve(g_.n);
-        auto emit = [&](const std::vector<vid>& b) { perm.insert(perm.end(), b.begin(), b.end()); };
         while (!stack.empty()) {
             Entry e = std::move(stack.back());
             stack.pop_back();
             if (e.verts.empty()) continue;
             if (e.emit) {
-                emit(e.verts);
-                continue;
-            }
-            vid id = ++piece_counter_;
-            for (vid v : e.verts) where_[v] = id;
-            if (static_cast<vid>(e.verts.size()) <= leaf_) {
-                emit(order_leaf(e.verts, id));
+                perm.insert(perm.end(), e.verts.begin(), e.verts.end());
                 continue;
             }
             std::vector<std::vector<vid>> parts;
-            std::vector<vid> sep;
-            if (!split(e.verts, id, parts, sep)) {
-                emit(order_leaf(e.verts, id));
+            std::vector<vid> sep, leaf;
+            if (!step(e.verts, parts, sep, leaf)) {
+                perm.insert(perm.end(), leaf.begin(), leaf.end());
                 continue;
             }
             stack.push_back({true, std::move(sep)});
@@ -427,8 +461,67 @@ class NestedDissection {
         return perm;
     }
 
+    template <class ForEach> std::vector<vid> order(vid tasks, ForEach for_each) {
+        std::vector<Node> nodes(1);
+        nodes[0].verts.resize(g_.n);
+        std::iota(nodes[0].verts.begin(), nodes[0].verts.end(), 0);
+        std::vector<std::size_t> pending{0};
+        if (tasks > 1) {
+            // Breadth-first rounds while there are too few pieces to keep the tasks busy.
+            while (!pending.empty() && static_cast<vid>(pending.size()) < 4 * tasks) {
+                const vid count = static_cast<vid>(pending.size());
+                std::vector<std::vector<std::vector<vid>>> parts(count);
+                std::vector<std::vector<vid>> seps(count);
+                for_each(count, [&](vid t) {
+                    Node& node = nodes[pending[t]];
+                    if (step(node.verts, parts[t], seps[t], node.perm)) node.split = true;
+                });
+                std::vector<std::size_t> next;
+                for (vid t = 0; t < count; ++t) {
+                    const std::size_t at = pending[t];
+                    if (!nodes[at].split) continue;
+                    nodes[at].verts = std::move(seps[t]);
+                    for (auto& part : parts[t]) {
+                        if (part.empty()) continue;
+                        nodes[at].parts.push_back(nodes.size());
+                        next.push_back(nodes.size());
+                        nodes.emplace_back();
+                        nodes.back().verts = std::move(part);
+                    }
+                }
+                pending = std::move(next);
+            }
+        }
+        for_each(static_cast<vid>(pending.size()), [&](vid t) {
+            Node& node = nodes[pending[t]];
+            node.perm = order_piece(std::move(node.verts));
+            node.verts.clear();
+            node.split = false;
+        });
+        std::vector<vid> perm;
+        perm.reserve(g_.n);
+        // Concatenate depth-first, as order_piece would have.
+        std::vector<std::pair<std::size_t, bool>> stack{{0, false}};
+        while (!stack.empty()) {
+            auto [at, emit] = stack.back();
+            stack.pop_back();
+            Node& node = nodes[at];
+            if (!node.split) {
+                perm.insert(perm.end(), node.perm.begin(), node.perm.end());
+            } else if (emit) {
+                perm.insert(perm.end(), node.verts.begin(), node.verts.end());
+            } else {
+                stack.push_back({at, true});
+                for (auto it = node.parts.rbegin(); it != node.parts.rend(); ++it)
+                    stack.push_back({*it, false});
+            }
+        }
+        return perm;
+    }
+
     bool split(const std::vector<vid>& verts, vid id, std::vector<std::vector<vid>>& parts,
                std::vector<vid>& sep) {
+        std::vector<vid> queue(verts.size());
         vid size = static_cast<vid>(verts.size());
         vid root = verts[0];
         vid best = piece_degree(root, id);
@@ -437,45 +530,45 @@ class NestedDissection {
             if (d < best) { best = d; root = v; }
         }
         vid count = 0;
-        vid nlev = bfs(root, id, count);
+        vid nlev = bfs(root, id, count, queue);
         for (int iter = 0; iter < 8; ++iter) {
             vid cand = -1, cd = 0;
-            for (vid k = count - 1; k >= 0 && level_[queue_[k]] == nlev - 1; --k) {
-                vid d = piece_degree(queue_[k], id);
-                if (cand < 0 || d < cd) { cand = queue_[k]; cd = d; }
+            for (vid k = count - 1; k >= 0 && level_[queue[k]] == nlev - 1; --k) {
+                vid d = piece_degree(queue[k], id);
+                if (cand < 0 || d < cd) { cand = queue[k]; cd = d; }
             }
-            clear_levels(count);
+            clear_levels(count, queue);
             vid c2 = 0;
-            vid nl2 = bfs(cand, id, c2);
+            vid nl2 = bfs(cand, id, c2, queue);
             if (nl2 > nlev && c2 == count) {
                 root = cand;
                 nlev = nl2;
                 count = c2;
                 continue;
             }
-            clear_levels(c2);
+            clear_levels(c2, queue);
             count = 0;
-            nlev = bfs(root, id, count);
+            nlev = bfs(root, id, count, queue);
             break;
         }
         if (count < size) {
-            clear_levels(count);
+            clear_levels(count, queue);
             for (vid v : verts) {
                 if (level_[v] >= 0) continue;
                 vid c = 0;
-                bfs(v, id, c);
-                parts.emplace_back(queue_.begin(), queue_.begin() + c);
+                bfs(v, id, c, queue);
+                parts.emplace_back(queue.begin(), queue.begin() + c);
             }
             for (auto& part : parts)
                 for (vid v : part) level_[v] = -1;
             return true;
         }
         if (nlev < 3) {
-            clear_levels(count);
+            clear_levels(count, queue);
             return false;
         }
         std::vector<vid> lev_count(nlev, 0);
-        for (vid k = 0; k < count; ++k) ++lev_count[level_[queue_[k]]];
+        for (vid k = 0; k < count; ++k) ++lev_count[level_[queue[k]]];
         vid cum = 0, mid = 1;
         for (vid l = 0; l < nlev; ++l) {
             cum += lev_count[l];
@@ -486,7 +579,7 @@ class NestedDissection {
         auto& part1 = parts[0];
         auto& part2 = parts[1];
         for (vid k = 0; k < count; ++k) {
-            vid v = queue_[k];
+            vid v = queue[k];
             vid l = level_[v];
             if (l < mid) part1.push_back(v);
             else if (l > mid) part2.push_back(v);
@@ -500,7 +593,7 @@ class NestedDissection {
                 else part1.push_back(v);
             }
         }
-        clear_levels(count);
+        clear_levels(count, queue);
         return !sep.empty();
     }
 

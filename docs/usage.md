@@ -134,7 +134,14 @@ For a partial factorization, only the first `nB` unknowns are reordered.
 ordinary factors of `A[M.p][:, M.p]`. The solve takes and returns vectors
 in the original order. Changing the order can change fill and convergence.
 The default keeps the arithmetic order within each row. Level schedules
-account for fill dependencies. Independent subtrees can run together.
+account for fill dependencies. Independent subtrees can run together. The
+rows above them (the separators) are split into chains along the elimination
+tree; chains of the same height run together, so the separators of a nested
+dissection are factored and solved level by level instead of on one thread.
+With `ordering="nd"` the ordering itself is also computed on the threads:
+pieces split by a separator are ordered independently. The permutation is the
+same as `schurilu.nested_dissection(A, leaf_size, backend="cpp")` at any
+thread count.
 ILU(0) and triangular solves can group contiguous rows into a single task.
 On long wavefronts, each task waits only for blocks it reads.
 Multiple right-hand sides are distributed by column. To compare thread

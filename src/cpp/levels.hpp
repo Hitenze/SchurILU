@@ -202,36 +202,130 @@ inline std::vector<idx_t> elimination_tree(idx_t n, const idx_t *lp, const idx_t
     return parent;
 }
 
-// Group disjoint subtrees. Group zero is the separator, processed last on a forward sweep.
-inline std::shared_ptr<const Levels> subdomains(const std::vector<idx_t> &parent) {
+// Rows of the separator (the elimination-tree nodes above the subdomains), split into
+// chains: a node with exactly one separator child continues that child's chain, any
+// other node starts a chain. A chain needs only its own earlier rows and the chains
+// below it, so the chains of one height are independent. Rows of a chain are kept in
+// ascending order, which is a topological order of the tree.
+struct SeparatorChains {
+    std::vector<idx_t> rows, chain_ptr, height_ptr;
+};
+
+inline SeparatorChains separator_chains(const std::vector<idx_t> &parent,
+                                        const std::vector<unsigned char> &in_separator) {
     const idx_t n = parent.size();
-    if (n < 4096) return {};
-    const idx_t limit = std::clamp<idx_t>(n / 16, 512, 4096);
-    std::vector<idx_t> size(n, 1), group(n);
-    for (idx_t i = 0; i < n; ++i)
-        if (parent[i] >= 0) size[parent[i]] += size[i];
-    idx_t groups = 0, used = limit, separator = 0;
-    for (idx_t i = n - 1; i >= 0; --i) {
-        if (size[i] > limit) {
-            ++separator;
-        } else if (parent[i] >= 0 && group[parent[i]]) {
-            group[i] = group[parent[i]];
-        } else {
-            if (used + size[i] > limit) {
-                ++groups;
-                used = 0;
-            }
-            group[i] = groups;
-            used += size[i];
+    std::vector<idx_t> children(n, 0), only(n, -1), chain(n, -1), height_of;
+    for (idx_t i = 0; i < n; ++i) {
+        const idx_t p = parent[i];
+        if (in_separator[i] && p >= 0 && in_separator[p]) {
+            ++children[p];
+            only[p] = i;
         }
     }
-    if (separator > n / 3 || groups < 3) return {};
-    return std::make_shared<Levels>(group);
+    std::vector<idx_t> top(n, 0);  // height of the tallest separator chain below a node
+    for (idx_t i = 0; i < n; ++i) {
+        if (!in_separator[i]) continue;
+        if (children[i] == 1) {
+            chain[i] = chain[only[i]];
+        } else {
+            chain[i] = height_of.size();
+            height_of.push_back(top[i]);
+        }
+        const idx_t p = parent[i];
+        if (p >= 0 && in_separator[p])
+            top[p] = std::max(top[p], height_of[chain[i]] + 1);
+    }
+    const idx_t chains = height_of.size();
+    SeparatorChains out;
+    // Order chains by (height, first row) and rows by (chain, row).
+    std::vector<idx_t> by_height(chains);
+    std::iota(by_height.begin(), by_height.end(), 0);
+    std::stable_sort(by_height.begin(), by_height.end(),
+                     [&](idx_t a, idx_t b) { return height_of[a] < height_of[b]; });
+    std::vector<idx_t> rank(chains), count(chains, 0);
+    for (idx_t k = 0; k < chains; ++k) rank[by_height[k]] = k;
+    for (idx_t i = 0; i < n; ++i)
+        if (in_separator[i]) ++count[rank[chain[i]]];
+    out.chain_ptr.assign(chains + 1, 0);
+    for (idx_t k = 0; k < chains; ++k) out.chain_ptr[k + 1] = out.chain_ptr[k] + count[k];
+    out.rows.resize(out.chain_ptr.back());
+    auto next = out.chain_ptr;
+    for (idx_t i = 0; i < n; ++i)
+        if (in_separator[i]) out.rows[next[rank[chain[i]]]++] = i;
+    out.height_ptr.push_back(0);
+    for (idx_t k = 0; k < chains; ++k)
+        if (k + 1 == chains || height_of[by_height[k + 1]] != height_of[by_height[k]])
+            out.height_ptr.push_back(k + 1);
+    if (!chains) out.height_ptr.assign(1, 0);
+    return out;
+}
+
+// Group disjoint subtrees. Group zero is the separator, processed last on a forward sweep,
+// chain by chain (see SeparatorChains).
+struct Subdomains : Levels {
+    SeparatorChains separator;
+    Subdomains(const std::vector<idx_t> &group, SeparatorChains separator)
+        : Levels(group), separator(std::move(separator)) {}
+};
+
+inline std::shared_ptr<const Subdomains> subdomains(const std::vector<idx_t> &parent) {
+    const idx_t n = parent.size();
+    if (n < 4096) return {};
+    std::vector<idx_t> size(n, 1);
+    for (idx_t i = 0; i < n; ++i)
+        if (parent[i] >= 0) size[parent[i]] += size[i];
+    // Subtrees of at most `limit` rows are packed into groups; larger ones form the separator.
+    auto build = [&](idx_t limit) -> std::shared_ptr<const Subdomains> {
+        std::vector<idx_t> group(n);
+        idx_t groups = 0, used = limit, separator = 0;
+        std::vector<unsigned char> in_separator(n, 0);
+        for (idx_t i = n - 1; i >= 0; --i) {
+            if (size[i] > limit) {
+                ++separator;
+                in_separator[i] = 1;
+            } else if (parent[i] >= 0 && group[parent[i]]) {
+                group[i] = group[parent[i]];
+            } else {
+                if (used + size[i] > limit) {
+                    ++groups;
+                    used = 0;
+                }
+                group[i] = groups;
+                used += size[i];
+            }
+        }
+        if (!separator && groups < 3) return {};
+        auto chains = separator_chains(parent, in_separator);
+        // The separator runs chain by chain, so what matters is its longest path (the
+        // longest chain of each height, summed) and how many independent pieces there
+        // are at the bottom (subdomain groups and the chains of height zero).
+        idx_t path = 0;
+        for (size_t h = 1; h < chains.height_ptr.size(); ++h) {
+            idx_t longest = 0;
+            for (idx_t c = chains.height_ptr[h - 1]; c < chains.height_ptr[h]; ++c)
+                longest = std::max(longest, chains.chain_ptr[c + 1] - chains.chain_ptr[c]);
+            path += longest;
+        }
+        const idx_t bottom = groups + (chains.height_ptr.size() > 1 ? chains.height_ptr[1] : 0);
+        if (path > n / 3 || bottom < 3) return {};
+        return std::make_shared<Subdomains>(group, std::move(chains));
+    };
+    if (auto d = build(std::clamp<idx_t>(n / 16, 512, 4096))) return d;
+    // A forest of a few large trees (for example independent diagonal blocks in their
+    // natural order): give each tree to one task.
+    idx_t roots = 0, largest = 0;
+    for (idx_t i = 0; i < n; ++i)
+        if (parent[i] < 0) {
+            ++roots;
+            largest = std::max(largest, size[i]);
+        }
+    if (roots >= 3 && largest <= n / 3) return build(largest);
+    return {};
 }
 
 struct FactorSchedule : Levels {
-    std::shared_ptr<const Levels> domains;
-    FactorSchedule(Levels levels, std::shared_ptr<const Levels> domains)
+    std::shared_ptr<const Subdomains> domains;
+    FactorSchedule(Levels levels, std::shared_ptr<const Subdomains> domains)
         : Levels(std::move(levels)), domains(std::move(domains)) {}
 };
 
@@ -270,7 +364,15 @@ void factor_by_level(Executor exec, const FactorSchedule &levels, idx_t grain, F
             for (idx_t k = d.ptr[i]; k < d.ptr[i + 1]; ++k) factor(d.order[k], w);
         };
         chunks(d.ptr.size() - 2, 1, [&](idx_t i, Work &w) { block(i + 1, w); });
-        block(0, *work[0]);
+        // Separator: chains of one height in parallel, heights in order.
+        const auto &sep = d.separator;
+        for (size_t h = 1; h < sep.height_ptr.size(); ++h) {
+            const idx_t first = sep.height_ptr[h - 1];
+            chunks(sep.height_ptr[h] - first, 1, [&](idx_t c, Work &w) {
+                for (idx_t k = sep.chain_ptr[first + c]; k < sep.chain_ptr[first + c + 1]; ++k)
+                    factor(sep.rows[k], w);
+            });
+        }
         const idx_t nB = d.order.size();
         chunks(levels.order.size() - nB, grain, [&](idx_t i, Work &w) { factor(nB + i, w); });
         return;
