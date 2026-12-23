@@ -2,7 +2,7 @@
 
 from schurilu import backend
 from schurilu.backend import get_backend, set_backend, use_backend
-from schurilu.krylov import block_pcg, fgmres, fgmrez, pcg, planczos
+from schurilu.krylov import block_fgmres, block_pcg, fgmres, fgmrez, pcg, planczos
 from schurilu.preconditioners import (
     ARMSResult,
     FSAI0Result,
@@ -57,6 +57,7 @@ __all__ = [
     "arms",
     "ARMSResult",
     "SuperLUResult",
+    "block_fgmres",
     "fgmres",
     "fgmrez",
     "pcg",

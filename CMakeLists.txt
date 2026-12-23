@@ -25,6 +25,7 @@ nanobind_add_module(_core STABLE_ABI NB_STATIC NOMINSIZE
   src/cpp/bind_block_cg.cpp
   src/cpp/bind_factor.cpp
   src/cpp/bind_krylov.cpp
+  src/cpp/bind_block_fgmres.cpp
   src/cpp/bind_operators.cpp
 )
 target_compile_features(_core PRIVATE cxx_std_17)
