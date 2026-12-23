@@ -118,6 +118,53 @@ template Action<float> parse_product<float>(nb::handle, idx_t, idx_t, Executor);
 template Action<std::complex<double>> parse_product<std::complex<double>>(nb::handle, idx_t, idx_t, Executor);
 template Action<std::complex<float>> parse_product<std::complex<float>>(nb::handle, idx_t, idx_t, Executor);
 
+// Nested levels are read in a loop so that deep hierarchies need no deep stack.
+template <class T> Action<T> parse_chain(nb::handle desc, idx_t n, Executor exec) {
+    std::vector<Stage<T>> stages;
+    nb::object cur = nb::borrow(desc);
+    for (;;) {
+        auto t = nb::cast<nb::tuple>(cur, false);
+        if (t.size() == 0) throw nb::value_error("empty operator descriptor");
+        auto tag = nb::cast<std::string>(t[0]);
+        if (tag == "parallel") {
+            fields(t, 3);
+            exec = nb::cast<Executor>(t[1]);
+            cur = t[2];
+        } else if (tag == "schur") {
+            fields(t, 5);
+            auto f = triangles<T>(t[1], n, exec);
+            idx_t k = f.k;
+            if (k == n) throw nb::value_error("empty Schur complement");
+            stages.push_back(schur_stage(f, csr<T>(t[2], n - k, k, exec),
+                                         csr<T>(t[3], k, n - k, exec), false));
+            cur = t[4], n -= k;
+        } else if (tag == "arms" || tag == "armsc") {
+            fields(t, 6);
+            idx_t k = nb::cast<idx_t>(t[1]);
+            if (k <= 0 || k >= n) throw nb::value_error("invalid ARMS block size");
+            auto f = triangles<T>(t[2], k, exec);
+            if (f.k != k) throw nb::value_error("invalid ARMS factors");
+            stages.push_back(schur_stage(f, csr<T>(t[3], n - k, k, exec),
+                                         csr<T>(t[4], k, n - k, exec), tag == "arms"));
+            cur = t[5], n -= k;
+        } else if (tag == "scaled_order") {
+            fields(t, 6);
+            auto d1 = t[3].is_none() ? nullptr : array<double>(t[3], n);
+            auto d2 = t[4].is_none() ? nullptr : array<double>(t[4], n);
+            stages.push_back(
+                scale_stage<T>(n, permutation(t[1], n), permutation(t[2], n), d1, d2, exec));
+            cur = t[5];
+        } else if (tag == "permute") {
+            fields(t, 4);
+            stages.push_back(order_stage<T>(n, permutation(t[1], n), permutation(t[2], n), exec));
+            cur = t[3];
+        } else {
+            break;
+        }
+    }
+    return chain(std::move(stages), parse_action<T>(cur, n, exec));
+}
+
 template <class T> Action<T> parse_action(nb::handle desc, idx_t n, Executor exec) {
     auto t = nb::cast<nb::tuple>(desc, false);
     if (t.size() == 0) throw nb::value_error("empty operator descriptor");
@@ -179,37 +226,9 @@ template <class T> Action<T> parse_action(nb::handle desc, idx_t n, Executor exe
         return [L, n](const T *x, T *y) { fsai_apply(L, n, x, y); };
     }
     if (tag == "ilu") return triangles<T>(t, n, exec);
-    if (tag == "schur") {
-        fields(t, 5);
-        auto f = triangles<T>(t[1], n, exec);
-        idx_t k = f.k;
-        if (k == n) throw nb::value_error("empty Schur complement");
-        return two_level(f, csr<T>(t[2], n - k, k, exec), csr<T>(t[3], k, n - k, exec),
-                         parse_action<T>(t[4], n - k, exec));
-    }
-    if (tag == "arms" || tag == "armsc") {
-        fields(t, 6);
-        idx_t k = nb::cast<idx_t>(t[1]);
-        if (k <= 0 || k >= n) throw nb::value_error("invalid ARMS block size");
-        auto f = triangles<T>(t[2], k, exec);
-        if (f.k != k) throw nb::value_error("invalid ARMS factors");
-        auto E = csr<T>(t[3], n - k, k, exec);
-        auto F = csr<T>(t[4], k, n - k, exec);
-        auto next = parse_action<T>(t[5], n - k, exec);
-        if (tag == "armsc") return two_level(f, E, F, std::move(next));
-        return arms_level(f, E, F, std::move(next));
-    }
-    if (tag == "scaled_order") {
-        fields(t, 6);
-        auto d1 = t[3].is_none() ? nullptr : array<double>(t[3], n);
-        auto d2 = t[4].is_none() ? nullptr : array<double>(t[4], n);
-        return scaled_order(n, permutation(t[1], n), permutation(t[2], n), d1, d2,
-                            parse_action<T>(t[5], n, exec), exec);
-    }
-    if (tag == "permute") {
-        fields(t, 4);
-        return permuted(n, permutation(t[1], n), permutation(t[2], n), parse_action<T>(t[3], n, exec), exec);
-    }
+    if (tag == "schur" || tag == "arms" || tag == "armsc" || tag == "scaled_order" ||
+        tag == "permute")
+        return parse_chain<T>(desc, n, exec);
     if (tag == "gemslr" || tag == "schur_error") {
         fields(t, 7);
         const idx_t k = nb::cast<idx_t>(t[1]);

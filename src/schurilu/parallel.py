@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import bisect
 import functools
 import sys
 from pathlib import Path
@@ -94,36 +95,65 @@ class _Setup:
             _backend._executor.reset(token)
 
 
+def _is_parallel(value):
+    return bool(value) and isinstance(value[0], str) and value[0] == "parallel"
+
+
+def _rebuild(value, leaf, keep):
+    # Rebuild nested descriptor tuples with an explicit stack, so that deep
+    # hierarchies (thousands of ARMS levels) need no deep recursion. keep(t)
+    # is how many leading items of t to copy as they are; a "parallel"
+    # wrapper is replaced by its inner descriptor.
+    out = []
+    todo = [(value, None)]
+    while todo:
+        v, k = todo.pop()
+        if k is not None:
+            n = len(v) - k
+            items = tuple(out[len(out) - n:]) if n else ()
+            del out[len(out) - n:]
+            out.append(v[:k] + items)
+            continue
+        while isinstance(v, tuple) and _is_parallel(v):
+            v = v[2]
+        if isinstance(v, tuple):
+            k = keep(v)
+            todo.append((v, k))
+            todo.extend((item, None) for item in reversed(v[k:]))
+        else:
+            out.append(leaf(v))
+    return out[0]
+
+
 def _snapshot(value, dtype=None):
-    if isinstance(value, np.ndarray):
-        if dtype is None:
-            return value.copy()
-        return value if value.dtype.kind not in "fc" else value.astype(dtype, copy=False)
-    if isinstance(value, tuple):
-        if value and isinstance(value[0], str):
-            if value[0] == "parallel":
-                return _snapshot(value[2], dtype)
-            if dtype is not None and value[0] == "scaled_order":
-                return (*value[:-1], _snapshot(value[-1], dtype))
-        return tuple(_snapshot(item, dtype) for item in value)
-    return value
+    def leaf(v):
+        if isinstance(v, np.ndarray):
+            if dtype is None:
+                return v.copy()
+            return v if v.dtype.kind not in "fc" else v.astype(dtype, copy=False)
+        return v
+
+    def keep(t):
+        if dtype is not None and t and isinstance(t[0], str) and t[0] == "scaled_order":
+            return len(t) - 1
+        return 0
+
+    return _rebuild(value, leaf, keep)
 
 
 def _unwrap(value):
     # Same structure as _snapshot(value), without copying any array.
-    if isinstance(value, tuple):
-        if value and isinstance(value[0], str) and value[0] == "parallel":
-            return _unwrap(value[2])
-        return tuple(_unwrap(item) for item in value)
-    return value
+    return _rebuild(value, lambda v: v, lambda t: 0)
 
 
 def _descriptor_arrays(value):
-    if isinstance(value, np.ndarray):
-        yield value
-    elif isinstance(value, tuple):
-        for item in value:
-            yield from _descriptor_arrays(item)
+    stack = [value]
+    while stack:
+        v = stack.pop()
+        if isinstance(v, np.ndarray):
+            yield v
+        elif isinstance(v, tuple):
+            stack.extend(reversed(v))
 
 
 def _factor_arrays(value, seen):
@@ -145,12 +175,42 @@ def _factor_arrays(value, seen):
             yield from _factor_arrays(item, seen)
 
 
+_byte_bounds = getattr(np, "byte_bounds", None) or np.lib.array_utils.byte_bounds
+
+
+def _memory_spans(arrays):
+    """Return a test for whether an array's memory bounds overlap any of `arrays`.
+
+    Same answer as any(np.may_share_memory(x, a) for a in arrays), in
+    O(log n) per query instead of O(n).
+    """
+    spans = sorted(_byte_bounds(a) for a in arrays if a.size)
+    starts: list[int] = []
+    ends: list[int] = []
+    for lo, hi in spans:
+        if ends and lo < ends[-1]:
+            ends[-1] = max(ends[-1], hi)
+        else:
+            starts.append(lo)
+            ends.append(hi)
+
+    def shares(x):
+        if not x.size:
+            return False
+        lo, hi = _byte_bounds(x)
+        i = bisect.bisect_left(starts, hi) - 1
+        return i >= 0 and ends[i] > lo
+
+    return shares
+
+
 def _freeze(desc, factor):
     """Mark the arrays a plan reads, and the factor arrays that hold them, read-only."""
     desc = _unwrap(desc)
     arrays = list(_descriptor_arrays(desc))
+    shares = _memory_spans(arrays)
     for array in _factor_arrays(factor, set()):
-        if array.flags.writeable and any(np.may_share_memory(array, a) for a in arrays):
+        if array.flags.writeable and shares(array):
             array.flags.writeable = False
     for array in arrays:
         array.flags.writeable = False
