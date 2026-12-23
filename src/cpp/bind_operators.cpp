@@ -1,4 +1,5 @@
 #include "bind_operators.hpp"
+#include "arms_solve.hpp"
 #include "gemslr.hpp"
 #include <nanobind/stl/string.h>
 

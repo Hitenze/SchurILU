@@ -4,7 +4,7 @@
 [![NumPy 1.20+](https://img.shields.io/badge/NumPy-1.20%2B-167B9A?logo=numpy&logoColor=white)](https://numpy.org/)
 [![SciPy 1.6+](https://img.shields.io/badge/SciPy-1.6%2B-654FF0?logo=scipy&logoColor=white)](https://scipy.org/)
 [![Optional C++17 backend](https://img.shields.io/badge/C%2B%2B17-optional-B85C00?logo=cplusplus&logoColor=white)](docs/usage.md#choosing-the-kernels)
-[![MIT license](https://img.shields.io/badge/License-MIT-218739)](LICENSE)
+[![MIT and LGPL-2.1-only](https://img.shields.io/badge/License-MIT%20%2B%20LGPL--2.1--only-218739)](#licensing)
 
 SchurILU provides classical and multilevel incomplete LU (ILU) preconditioners
 for sparse linear systems in Python. With partial ILU, you can change the
@@ -115,3 +115,14 @@ containing the [Matrix Market files](tests/test_one_step.py).
 - Y. Saad and B. Suchomel. [ARMS: An algebraic recursive multilevel solver for general sparse linear systems](https://doi.org/10.1002/nla.279). *Numerical Linear Algebra with Applications* 9(5), 359–378, 2002.
 - T. Xu, R. Li, and D. Osei-Kuffuor. [A two-level GPU-accelerated incomplete LU preconditioner for general sparse linear systems](https://doi.org/10.1177/10943420251319334). *The International Journal of High Performance Computing Applications* 39(3), 424–442, 2025.
 - T. Xu, V. Kalantzis, R. Li, Y. Xi, G. Dillon, and Y. Saad. [parGeMSLR: A parallel multilevel Schur complement low-rank preconditioning and solution package for general sparse matrices](https://doi.org/10.1016/j.parco.2022.102956). *Parallel Computing* 113, 102956, 2022.
+
+## Licensing
+
+We independently implemented ARMS and ILUTP in Python and C++ based on
+the published algorithms. To respect Yousef Saad's preference that implementations
+of the same algorithm share a license, we chose [LGPL-2.1-only](LICENSE.LGPL-2.1-only)
+for both methods, matching [ITSOL 2.0](https://www-users.cse.umn.edu/~saad/software/ITSOL/COPYRIGHT.html).
+
+The rest of SchurILU, including shared utilities, remains under the MIT
+license. [LICENSE](LICENSE) lists the files covered by LGPL-2.1-only.
+See [NOTICE](NOTICE) for references and native dependencies.

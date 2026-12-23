@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.18...3.31)
-project(${SKBUILD_PROJECT_NAME} LANGUAGES NONE)
+project(schurilu LANGUAGES NONE)
 
 # Pure Python builds bypass CMake through pyproject.toml.
 include(CheckLanguage)
@@ -34,3 +34,6 @@ else()
   target_compile_options(_core PRIVATE -ffp-contract=off -fno-fast-math)
 endif()
 install(TARGETS _core LIBRARY DESTINATION schurilu)
+install(FILES CMakeLists.txt DESTINATION schurilu/_native_src)
+install(DIRECTORY src/cpp DESTINATION schurilu/_native_src/src
+        FILES_MATCHING PATTERN "*.hpp" PATTERN "*.cpp")

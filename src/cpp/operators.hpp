@@ -36,6 +36,11 @@ template <class T> struct Triangles {
     }
 };
 
+template <class T> struct Stage;
+// The ARMS steps are in arms_solve.hpp (LGPL-2.1-only).
+template <class T> void arms_down(Stage<T> &s, const T *x, T *y);
+template <class T> void arms_up(Stage<T> &s, T *y);
+
 // One level of a nested solve. A chain of levels runs in two loops, not by
 // recursion, so deep hierarchies (thousands of ARMS levels) fit any stack.
 template <class T> struct Stage {
@@ -59,12 +64,7 @@ template <class T> struct Stage {
             ix = rhs.data(), iy = y + k;
             break;
         case Arms:
-            std::copy_n(x, k, y);
-            f.forward(y);
-            std::copy_n(y, k, z.data());
-            f.backward(z.data());
-            std::copy_n(x + k, E.rows, rhs.data());
-            E(z.data(), rhs.data(), true);
+            arms_down(*this, x, y);
             ix = rhs.data(), iy = y + k;
             break;
         case Permute:
@@ -88,10 +88,7 @@ template <class T> struct Stage {
             f.backward(y);
             break;
         case Arms:
-            F(y + k, z.data());
-            f.forward(z.data());
-            for (idx_t i = 0; i < k; ++i) y[i] -= z[i];
-            f.backward(y);
+            arms_up(*this, y);
             break;
         case Permute:
             if (q)

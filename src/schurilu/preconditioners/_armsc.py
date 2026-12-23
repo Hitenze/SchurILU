@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: 2026 Tianshi Xu
+# SPDX-License-Identifier: LGPL-2.1-only
+
 from __future__ import annotations
 
 import warnings
