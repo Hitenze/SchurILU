@@ -1,0 +1,6 @@
+method=pcg
+n=168
+info=5
+precondition=0
+tol=0.0001
+maxiter=5

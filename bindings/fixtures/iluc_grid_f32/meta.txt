@@ -1,0 +1,8 @@
+method=iluc
+n=168
+nb=168
+nnz=1614
+pivots_replaced=0
+droptol=1e-2
+lfil=15
+drop=0

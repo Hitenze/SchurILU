@@ -1,0 +1,6 @@
+method=arms
+n=168
+nnz=8342
+levels=0
+scale=0
+last_pivot=0

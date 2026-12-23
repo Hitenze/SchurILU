@@ -1,0 +1,26 @@
+[package]
+name = "schurilu-sys"
+description = "C interface to SchurILU's incomplete LU preconditioners and Krylov solvers"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+links = "schurilu"
+build = "build.rs"
+keywords = ["ilu", "preconditioner", "sparse", "krylov", "ffi"]
+categories = ["external-ffi-bindings", "science", "mathematics"]
+# A published crate carries the C interface in vendor/c and the kernel
+# headers in vendor/cpp; in the repository, build.rs reads them from
+# bindings/c and src/cpp.
+include = ["build.rs", "src/**", "vendor/**", "README.md"]
+
+[build-dependencies]
+cc = "1.2"
+
+[features]
+# ILUTP and ARMS, the methods derived from ITSOL. SchurILU's maintainers are
+# moving them to LGPL-2.1-only (branch schurilu-0.2); enable this feature only
+# if that license works for your project.
+itsol = []

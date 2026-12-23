@@ -1,0 +1,6 @@
+method=fgmres
+n=168
+info=0
+precondition=0
+tol=1e-10
+restart=15

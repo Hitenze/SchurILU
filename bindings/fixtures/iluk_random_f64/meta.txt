@@ -1,0 +1,7 @@
+method=iluk
+n=80
+nb=80
+nnz=2542
+pivots_replaced=0
+level=2
+modified=1

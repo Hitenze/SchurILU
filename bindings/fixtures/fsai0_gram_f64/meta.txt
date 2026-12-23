@@ -1,0 +1,3 @@
+method=fsai0
+n=90
+assume=1

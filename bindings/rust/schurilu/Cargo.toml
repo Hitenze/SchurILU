@@ -1,0 +1,20 @@
+[package]
+name = "schurilu"
+description = "Incomplete LU and Schur complement preconditioners and Krylov solvers for sparse linear systems"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme.workspace = true
+keywords = ["ilu", "preconditioner", "sparse", "krylov", "gmres"]
+categories = ["science", "mathematics"]
+
+[dependencies]
+schurilu-sys = { version = "0.2.0", path = "../schurilu-sys" }
+num-complex = "0.4"
+
+[features]
+# ILUTP and ARMS, the methods derived from ITSOL; see schurilu-sys.
+itsol = ["schurilu-sys/itsol"]

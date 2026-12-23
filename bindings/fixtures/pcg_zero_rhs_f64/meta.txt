@@ -1,0 +1,7 @@
+method=pcg
+n=168
+info=0
+precondition=0
+tol=1e-10
+atol=1e-06
+maxiter=40

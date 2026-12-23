@@ -1,0 +1,5 @@
+method=ilu0
+n=168
+nb=168
+nnz=806
+pivots_replaced=0

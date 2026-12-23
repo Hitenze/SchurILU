@@ -1,0 +1,4 @@
+method=arms
+n=168
+nnz=2752
+levels=1

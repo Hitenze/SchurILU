@@ -1,0 +1,3 @@
+n=360
+ddpq_nb=360
+ddpq_c_nb=360

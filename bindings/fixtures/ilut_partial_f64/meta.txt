@@ -1,0 +1,7 @@
+method=ilut_partial
+n=168
+nb=138
+nnz=4546
+pivots_replaced=0
+droptol=1e-3,1e-3,1e-4
+lfil=30,30,60

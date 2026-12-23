@@ -1,0 +1,3 @@
+n=200
+ddpq_nb=62
+ddpq_c_nb=42

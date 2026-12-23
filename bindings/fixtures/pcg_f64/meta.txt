@@ -1,0 +1,5 @@
+method=pcg
+n=168
+info=0
+precondition=1
+tol=1e-10
