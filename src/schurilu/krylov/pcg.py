@@ -6,6 +6,7 @@ import numpy as np
 import numpy.typing as npt
 from scipy.linalg import norm
 
+from ._block_pcg import block_pcg
 from ._common import (
     Operator,
     Preconditioner,
@@ -17,6 +18,7 @@ from ._common import (
     scale_power2,
     solve,
     true_residual,
+    use_block,
     vector_exponent,
     working_dtype,
 )
@@ -32,16 +34,36 @@ def pcg(
     atol: Optional[npt.ArrayLike] = None,
     callback: Optional[Callable[[Any], None]] = None,
     *,
+    method: str = "auto",
+    block_size: Optional[int] = None,
     backend: Optional[str] = None,
 ) -> Tuple[npt.NDArray[Any], Any]:
     """Solve a positive definite Hermitian system with preconditioned CG. Return (x, info).
 
-    For b of shape (n, k), solve for every column. Then info is an array and tol, atol take
-    one number or k numbers.
+    For b of shape (n, k), return X of this shape and an array info of length k. tol and atol
+    take one number or k numbers, and the callback receives k norms.
+
+    Parameters that matter only for k >= 2:
+
+    method : {"auto", "pseudo", "block"}
+        "pseudo" runs separate recurrences that share the products with A and M. Every column
+        matches a separate solve bit for bit. "block" searches all columns of a group in one
+        Krylov space, which takes fewer iterations, and maxiter counts
+        block iterations. "auto" is "block" in single and double precision.
+    block_size : int, default 8
+        Largest group for "block". Columns are solved in groups of equal size.
+        16 can pay off for hard problems and needs more memory.
+
+    info is 0 for a column whose recomputed residual meets its tolerance, a positive iteration
+    count without convergence and -i for breakdown at iteration i: A or M is not positive
+    definite. "block" detects an M that is not Hermitian, such as ILUT, and orthogonalizes
+    explicitly. This often converges, but there is no guarantee.
     """
     maxiter = iteration_limit(maxiter, "maxiter", 0)
     right = block_rhs(b)
     dtype = working_dtype(A, right, M)
+    if use_block(right, x0, dtype, method, block_size):
+        return block_pcg(A, right, x0, M, tol, maxiter, atol, callback, block_size or 8, backend)
     return solve(_pcg, A, M, right, x0, dtype, tol, atol, maxiter, 0, callback, backend)
 
 

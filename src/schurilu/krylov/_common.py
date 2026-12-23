@@ -79,6 +79,57 @@ def block_rhs(b) -> np.ndarray:
     return b
 
 
+def use_block(b, x0, dtype, method, block_size, **options) -> bool:
+    """Whether to solve for the columns of b in one Krylov space.
+
+    "auto" does so for every block of two or more columns. The input does not show how hard
+    a problem is. In timings of about 350 matrix and preconditioner pairs, sharing the space
+    took up to 2.2 times as long on easy problems, separate recurrences up to 5.3 times as
+    long on hard ones, and some problems converged only with a shared space.
+    """
+    if method not in ("auto", "pseudo", "block"):
+        raise ValueError(f'method must be "auto", "pseudo" or "block", got {method!r}')
+    if block_size is not None:
+        iteration_limit(block_size, "block_size", 1)
+    if method == "pseudo":
+        for name, value in {"block_size": block_size, **options}.items():
+            if value is not None:
+                raise ValueError(f'{name} is not an option of method="pseudo"')
+        return False
+    dtype = np.result_type(dtype, getattr(x0, "dtype", dtype))
+    supported = dtype.char not in "gG"
+    if method == "block" and not supported:
+        raise TypeError(f'method="block" does not support dtype {dtype}')
+    return supported and b.ndim == 2 and b.shape[1] >= 2
+
+
+def block_guess(x0, b) -> np.ndarray:
+    """x0 as an array of the shape of b, which has passed block_rhs."""
+    if b.ndim == 1:
+        x0 = vector(x0, len(b), "x0")
+    else:
+        x0 = np.asarray(x0)
+        if x0.shape != b.shape:
+            raise ValueError(f"x0 must have shape {b.shape}, got {x0.shape}")
+        x0 = vectors(x0, len(b), "x0")
+    if not np.isfinite(x0).all():
+        raise ValueError("x0 contains NaN or Inf")
+    return x0
+
+
+def tolerances(value, k, name) -> np.ndarray:
+    """One tolerance per column from a number or a sequence of k numbers."""
+    try:
+        value = np.asarray(value, dtype=np.float64)
+    except (TypeError, ValueError):
+        value = np.empty(0)
+    if value.shape not in ((), (k,)):
+        raise ValueError(f"{name} must be a number or a sequence of {k} numbers")
+    if not np.isfinite(value).all() or (value < 0).any():
+        raise ValueError(f"{name} must be finite and nonnegative")
+    return np.broadcast_to(value, (k,))
+
+
 def _csr_values(A):
     matrix = A.tocsr() if issparse(A) and A.format in ("lil", "dok") else A
     return matrix, matrix.data if issparse(matrix) else matrix
@@ -235,13 +286,6 @@ def solve(steps, A, M, b, x0, dtype, tol, atol, maxiter, restart, callback, back
             report(np.ldexp(value, exponent))
 
 
-def _per_column(value, k, name):
-    try:
-        return np.broadcast_to(np.asarray(value, dtype=np.float64), (k,))
-    except (TypeError, ValueError):
-        raise ValueError(f"{name} must be a number or a sequence of {k} numbers") from None
-
-
 def _group_width(A, M, n, restart):
     """Number of columns that share the products with A and M.
 
@@ -265,13 +309,11 @@ def _group_width(A, M, n, restart):
 
 def _solve_block(steps, A, M, B, x0, dtype, tol, atol, maxiter, restart, callback, backend):
     n, k = B.shape
-    tols = _per_column(tol, k, "tol")
-    atols = _per_column(0. if atol is None else atol, k, "atol")
+    tols = tolerances(tol, k, "tol")
+    atols = tolerances(0. if atol is None else atol, k, "atol")
     if x0 is not None:
-        x0 = np.asarray(x0)
-        if x0.shape != B.shape:
-            raise ValueError(f"x0 must have shape {B.shape}, got {x0.shape}")
-        dtype = np.result_type(vectors(x0, n, "x0").dtype, dtype)
+        x0 = block_guess(x0, B)
+        dtype = np.result_type(x0.dtype, dtype)
     if not k:
         return np.empty(B.shape, dtype=dtype), np.zeros(0, dtype=np.int64)
     states = [initial_state(A, B[:, j], None if x0 is None else x0[:, j], dtype, tols[j], atols[j])

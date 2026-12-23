@@ -1,4 +1,5 @@
 import importlib
+from functools import partial
 
 import numpy as np
 import pytest
@@ -7,10 +8,11 @@ from scipy.sparse.linalg import LinearOperator, splu
 
 import schurilu
 from schurilu import backend as backends
-from schurilu import block_fgmres, fgmres, fgmrez
+from schurilu import fgmres, fgmrez
 from schurilu.utils import fd3d
 from tests.conftest import tridiag
 
+block_fgmres = partial(fgmres, method="block")
 BACKENDS = ["python", "cpp"] if backends.compiled_available() else ["python"]
 MODES = ["rank", "restart", "step"]
 PRECONDITIONERS = {
@@ -74,8 +76,9 @@ def residuals(A, B, X):
 
 def check(A, B, tol=1e-8, **kwargs):
     X, info = block_fgmres(A, B, tol=tol, **kwargs)
-    assert X.shape == B.shape and info.shape == (B.shape[1],)
-    assert not info.any()
+    assert X.shape == (B.shape if B.shape[1] != 1 else B.shape[:1])
+    assert np.shape(info) == X.shape[1:] and not np.any(info)
+    X = X.reshape(B.shape)
     assert (residuals(A, B, X) <= tol * (1 + 1e-6)).all()
     return X
 
@@ -227,20 +230,21 @@ def test_small_shapes(backend, mode, n, k):
     for block_size in (4, 32):
         X, info = block_fgmres(A, B, tol=1e-12, backend=backend, deflation=mode,
                                block_size=block_size)
-        assert X.shape == (n, k) and info.shape == (k,) and not info.any()
+        assert X.shape == ((n, k) if k != 1 else (n,)) and not np.any(info)
+        X = X.reshape(n, k)
         np.testing.assert_allclose(A @ X, B, atol=1e-11)
 
 
 def test_one_dimensional_input(backend):
     A = convection(9)
     b = block(81, 1)[:, 0]
-    X, info = block_fgmres(A, b[:, None], X0=b[:, None] / 9, backend=backend)
-    x, single = block_fgmres(A, b, X0=b / 9, backend=backend)
-    assert x.shape == b.shape and single == info[0] == 0 and isinstance(single, int)
+    X, info = block_fgmres(A, b[:, None], x0=b[:, None] / 9, backend=backend)
+    x, single = block_fgmres(A, b, x0=b / 9, backend=backend)
+    assert X.shape == x.shape == b.shape and single == info == 0 and isinstance(info, int)
     history = []
     block_fgmres(A, b, backend=backend, callback=history.append)
     assert history and all(isinstance(value, float) for value in history)
-    np.testing.assert_array_equal(x, X[:, 0])
+    np.testing.assert_array_equal(x, X)
 
 
 def test_equal_groups(backend):
@@ -303,7 +307,7 @@ def test_iteration_limit(backend, mode):
     B[:, 2] = 0
     X0 = block(256, 5, seed=9)
     X0[:, 2] = 0
-    X, info = block_fgmres(A, B, X0=X0, maxiter=0, backend=backend, deflation=mode)
+    X, info = block_fgmres(A, B, x0=X0, maxiter=0, backend=backend, deflation=mode)
     assert info.tolist() == [1, 1, 0, 1, 1]
     np.testing.assert_array_equal(X, X0)
     norms = []
@@ -328,15 +332,15 @@ def test_initial_guess(backend):
     A = convection(9)
     X0 = block(81, 4)
     B = A @ X0
-    X, info = block_fgmres(A, B, X0=X0, backend=backend)
+    X, info = block_fgmres(A, B, x0=X0, backend=backend)
     assert not info.any()
     np.testing.assert_array_equal(X, X0)
     start = X0 + 1e-3
     keep = start.copy()
-    check(A, B, 1e-10, X0=start, backend=backend)
+    check(A, B, 1e-10, x0=start, backend=backend)
     np.testing.assert_array_equal(start, keep)
     with np.errstate(all="ignore"):
-        X, info = block_fgmres(A, 0 * B, X0=X0, atol=1e-9, backend=backend)
+        X, info = block_fgmres(A, 0 * B, x0=X0, atol=1e-9, backend=backend)
     assert not info.any()
 
 
@@ -459,7 +463,7 @@ def test_nearly_singular_projected_matrix(backend):
 
 
 def test_fallback_without_lapack_pointers(monkeypatch):
-    module = importlib.import_module("schurilu.krylov.block_fgmres")
+    module = importlib.import_module("schurilu.krylov._block_fgmres")
     monkeypatch.setattr(module, "_routines", lambda dtype: None)
     A = convection(8)
     check(A, block(64, 3), M=schurilu.ilu0(A))
@@ -473,16 +477,16 @@ def test_invalid_arguments(backend):
         with pytest.raises(error, match=match):
             block_fgmres(*args, backend=backend, **kwargs)
 
-    fails(ValueError, "2-D", A, B[None])
+    fails(ValueError, "vector", A, B[None])
     fails(TypeError, "numeric", A, B.astype(str))
-    fails(ValueError, "B contains NaN", A, np.where(B == B[0, 0], np.nan, B))
-    fails(ValueError, "X0 must have shape", A, B, X0=B[:, :2])
-    fails(ValueError, "X0 contains NaN", A, B, X0=B * np.inf)
-    fails(ValueError, "A must have shape", A[:, :8], B)
-    fails(ValueError, "A must have shape", A, B[:8])
-    fails(ValueError, "M must have shape", A, B, M=schurilu.ilu0(convection(3)))
+    fails(ValueError, "b contains NaN", A, np.where(B == B[0, 0], np.nan, B))
+    fails(ValueError, "x0 must have shape", A, B, x0=B[:, :2])
+    fails(ValueError, "x0 contains NaN", A, B, x0=B * np.inf)
+    fails(ValueError, "operator must have shape", A[:, :8], B)
+    fails(ValueError, "operator must have shape", A, B[:8])
+    fails(ValueError, "operator must have shape", A, B, M=schurilu.ilu0(convection(3)))
     fails(ValueError, "tol must be finite", A, B, tol=-1)
-    fails(ValueError, "tol must be a scalar", A, B, tol=[1e-3, 1e-4])
+    fails(ValueError, "tol must be a number", A, B, tol=[1e-3, 1e-4])
     fails(ValueError, "atol must be finite", A, B, atol=np.nan)
     fails(ValueError, "restart", A, B, restart=0)
     fails(ValueError, "maxiter", A, B, maxiter=-1)
@@ -491,8 +495,8 @@ def test_invalid_arguments(backend):
     fails(ValueError, "preconditioner returned NaN", A, B, M=lambda x: x * np.nan)
     fails(ValueError, "operator returned NaN", lambda x: x * np.nan, B)
     fails(ValueError, "output must be a vector", lambda x: x[:3], B)
-    fails(TypeError, "complex dtype", lambda x: x * 1j, B)
-    fails(TypeError, "complex dtype", A, B, M=lambda x: x * 1j)
+    fails(TypeError, "fgmrez", lambda x: x * 1j, B)
+    fails(TypeError, "fgmrez", A, B, M=lambda x: x * 1j)
 
 
 def test_callback_errors_propagate(backend):

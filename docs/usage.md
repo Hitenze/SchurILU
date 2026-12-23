@@ -34,7 +34,7 @@ and `TypeError` for an unsupported working type. Test availability with
 | `arms` | Python or C++ reduction and solves for ITSOL. The armsC level loop calls the selected ordering, permutation and partial ILUT kernels. |
 | `fsai0` | Python or C++ local factorizations and inverse application. Both use the same positive definiteness checks. |
 | `GeMSLR` | Python or C++ block extraction, ILU, Schur action and recursive solve. Partitioning is selected separately. |
-| `fgmres`, `fgmrez`, `block_fgmres`, `pcg`, `block_pcg`, `planczos`, `arnoldi` | Python or C++ iterations. SciPy solves the small projected eigenproblems and provides the BLAS and LAPACK routines of `block_fgmres`. |
+| `fgmres`, `fgmrez`, `pcg`, `planczos`, `arnoldi` | Python or C++ iterations. SciPy solves the small projected eigenproblems and provides the BLAS and LAPACK routines of block FGMRES. |
 | `ddpq`, RCM, AMD, nested dissection, `permute` | Python or C++. RCM uses SciPy in Python mode. |
 | k-way and spectral partitioning | k-way requires the extension. Spectral partitioning uses Python and SciPy. |
 | `superlu` | SciPy's `spilu` or `splu` |
@@ -333,100 +333,72 @@ error = norm(rhs - A @ x)
 print(info, error / norm(rhs) if rhs.any() else error)
 ```
 
-### Several right-hand sides at once
-
-`block_pcg(A, B, M=M)` solves `A X = B` for an `(n, k)` array `B`. The columns share
-one Krylov space, so slowly converging problems need far fewer iterations than column
-by column. Each iteration also does more vector work. If single-vector PCG converges
-in a few dozen iterations, solve the columns one at a time instead.
-
-`A` and `M` must be Hermitian positive definite. Suitable preconditioners are
-`fsai0(A)`, and `ilu0(A)` or `iluk(A)` of a Hermitian matrix with positive pivots.
-ILUT, ILUTP, ARMS, GeMSLR and SuperLU are not Hermitian in general. If `block_pcg`
-finds that `M` is not Hermitian, it orthogonalizes explicitly. That often converges
-but is not guaranteed to, so check `info`.
-Dependent, repeated and zero columns are allowed. `info` has one entry per column with
-the same meaning as for `pcg`. `tol` and `atol` accept one value per column, `maxiter`
-counts block iterations, and `block_size` (default 8) limits how many columns share
-one space. The callback receives all `k` residual norms after each block iteration.
-
-```python
-import numpy as np
-from schurilu import block_pcg, ilu0
-from schurilu.utils import fd3d
-
-A = fd3d(12, 12, 12)
-B = np.random.default_rng(0).standard_normal((A.shape[0], 8))
-X, info = block_pcg(A, B, M=ilu0(A), tol=1e-8)
-print(info, np.linalg.norm(B - A @ X, axis=0) / np.linalg.norm(B, axis=0))
-```
-
-### Several right-hand sides with FGMRES
-
-`block_fgmres(A, B, M=M)` solves `A X = B` for an `(n, k)` array `B`, real or
-complex. Up to `block_size` columns share one Krylov space, so slowly
-converging problems need far fewer products with `A` and `M` than column by
-column. Easy problems gain little. `M` may change between steps. Every column
-must meet its own tolerance: `tol` and `atol` accept one value per column, and
-`info` has one entry per column with the same meaning as for `fgmres`. A
-column that does not converge returns its best iterate.
-
-```python
-import numpy as np
-from schurilu import block_fgmres, ilu0
-from schurilu.utils import fd3d
-
-A = fd3d(20, 20, 20)
-B = np.random.default_rng(0).standard_normal((A.shape[0], 8))
-X, info = block_fgmres(A, B, M=ilu0(A), tol=1e-8, restart=30)
-print(info, np.linalg.norm(B - A @ X, axis=0) / np.linalg.norm(B, axis=0))
-```
-
-`maxiter` and `restart` count block steps, so a restart cycle stores up to
-`2 * restart * block_size` vectors. Dependent, repeated and zero columns are
-allowed.
-
-With `deflation="step"`, the default, each step applies `A` and `M` only to
-the directions whose residual still exceeds the tolerance and keeps the
-others for later steps. `"restart"` makes that choice once per cycle and
-`"rank"` leaves out only dependent directions. Narrower blocks run longer
-cycles in the same memory. The two backends use different kernels here, so
-their results agree to the tolerance but not bit for bit.
-
 PCG returns `info=-k` for breakdown at iteration `k`. A preconditioner that
 returns NaN or Inf raises `ValueError`.
 
 ### Several right-hand sides
 
-`fgmres`, `fgmrez` and `pcg` also accept `b` of shape `(n, k)`. They return
-`X` of the same shape and an integer array `info` of length `k`. Each column
-keeps its own recurrence, stops at its own tolerance and matches a separate
-solve bit for bit. The C++ backend computes the products with `A` and `M` for
-up to 8 columns at once.
+`pcg`, `fgmres` and `fgmrez` accept `b` of shape `(n, k)`. They return `X` of the
+same shape and an integer array `info` of length `k`.
 
 ```python
 import numpy as np
-import schurilu as si
+from schurilu import ilu0, pcg
 from schurilu.utils import fd3d
 
 A = fd3d(20, 20, 20)
-B = np.random.default_rng(0).standard_normal((A.shape[0], 5))
-X, info = si.pcg(A, B, M=si.ilu0(A), tol=1e-8)
+B = np.random.default_rng(0).standard_normal((A.shape[0], 8))
+X, info = pcg(A, B, M=ilu0(A), tol=1e-8)
 residual = np.linalg.norm(B - A @ X, axis=0) / np.linalg.norm(B, axis=0)
 print(info, residual)
 ```
 
-- `tol` and `atol` take one number or a sequence of `k` numbers. `x0` has
-  the shape of `b`.
-- The callback receives an array of `k` norms after each iteration. A finished
-  column repeats its last norm. Without a callback at most 8 columns are in
-  work at a time. With one, all columns advance together, so FGMRES stores
-  the bases of all `k` columns.
-- Sharing the products pays when `A` and `M` store enough entries per row. The
-  C++ backend estimates this and otherwise solves one column after another.
-  This choice does not affect the results.
+- `tol` and `atol` take one number or a sequence of `k` numbers. Each column
+  must meet its own tolerance. `x0` has the shape of `b`.
+- The callback receives an array of `k` norms after each iteration.
+- Zero, repeated and dependent columns are allowed.
 - Callables, `LinearOperator` objects and SuperLU factors receive one vector
   at a time. An exception for one column ends the whole call.
+
+`method` selects the algorithm for two or more columns. A single column always
+uses the standard one.
+
+| `method` | Columns | Best for |
+|---|---|---|
+| `"block"` | share one Krylov space in groups of at most `block_size` (default 8) | most problems, above all slowly converging ones |
+| `"pseudo"` | separate recurrences, only the products with `A` and `M` are shared | nearly exact preconditioners, results that must equal separate solves |
+
+`"auto"`, the default, is `"block"`, or `"pseudo"` for extended precision. The input
+does not show how hard a problem is, and `"block"` is the safer choice: in our tests
+it took at most about twice as long on easy problems, `"pseudo"` up to five times as
+long on hard ones, and some problems converged only with `"block"`. For many solves
+with the same matrix, time both.
+
+**`"block"`** needs fewer products with `A` and `M`, but more vector work for each.
+`maxiter` and `restart` count block iterations. Results of the two backends agree
+to the tolerance, not bit for bit. The groups have equal size and are solved one
+after another. A larger `block_size` such as 16 can pay off for hard problems and
+needs more memory.
+
+In `pcg`, `M` should be Hermitian positive definite: `fsai0(A)`, or `ilu0(A)` and
+`iluk(A)` of a Hermitian matrix with positive pivots. ILUT, ILUTP, ARMS, GeMSLR
+and SuperLU are not Hermitian in general. `"block"` detects this and
+orthogonalizes explicitly. That often converges but is not guaranteed to, so
+check `info`.
+
+In `fgmres`, a restart cycle stores up to `2 * restart * block_size` vectors, and a
+column that does not converge returns its best iterate. With `deflation="step"`,
+the default, each step applies `A` and `M` only to the directions whose residual
+still exceeds the tolerance and keeps the others for later steps. `"restart"`
+makes that choice once per cycle and `"rank"` leaves out only dependent
+directions. Narrower blocks run longer cycles in the same memory.
+
+**`"pseudo"`** stops each column by itself and matches a separate solve bit for
+bit. The C++ backend computes the products for up to 8 columns at once where `A`
+and `M` store enough entries per row to gain from it, and otherwise solves one
+column after another. This choice does not affect the results. With a callback
+all columns advance together, so FGMRES stores the bases of all `k` columns. A
+finished column repeats its last norm.
 
 The `solve` method of every preconditioner accepts `(n,)`, `(n, 1)` and
 `(n, k)` arrays. ILU, ILUTP, FSAI(0), GeMSLR and two-level solves return a

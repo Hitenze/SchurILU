@@ -1,4 +1,5 @@
 import warnings
+from functools import partial
 from unittest.mock import patch
 
 import numpy as np
@@ -13,7 +14,8 @@ from schurilu.utils import fd3d, rlap2d
 BACKENDS = ["python", pytest.param("cpp", marks=pytest.mark.skipif(
     not si.backend.compiled_available(), reason="compiled kernels not built"))]
 DTYPES = [np.float32, np.float64, np.complex64, np.complex128]
-SOLVERS = [si.pcg, si.fgmres, si.fgmrez]
+pcg, fgmres, fgmrez = (partial(f, method="pseudo") for f in (si.pcg, si.fgmres, si.fgmrez))
+SOLVERS = [pcg, fgmres, fgmrez]
 
 
 def _spd(dtype, n=(6, 5, 2)):
@@ -175,9 +177,9 @@ def test_restarts_limits_and_start_vectors(dtype, backend):
     x0 = _rhs(A, 10)
     for restart in (1, 3, 7, 80):
         for maxiter in (0, 1, 4, 30):
-            _check(si.fgmres, A, B, x0=x0, restart=restart, maxiter=maxiter, backend=backend)
+            _check(fgmres, A, B, x0=x0, restart=restart, maxiter=maxiter, backend=backend)
     for maxiter in (0, 1, 9):
-        _check(si.pcg, _spd(dtype), B, x0=x0, maxiter=maxiter, backend=backend)
+        _check(pcg, _spd(dtype), B, x0=x0, maxiter=maxiter, backend=backend)
 
 
 @pytest.mark.parametrize("backend", BACKENDS)
@@ -186,7 +188,7 @@ def test_early_restarts(backend):
     # columns start at different iterations.
     A = fd3d(12, 12).astype(np.float32)
     for scale in (1, 1.5, 3):
-        _check(si.fgmres, A, _rhs(A, 9, kind="mixed"), tol=scale * np.finfo(np.float32).eps,
+        _check(fgmres, A, _rhs(A, 9, kind="mixed"), tol=scale * np.finfo(np.float32).eps,
                maxiter=60, restart=30, backend=backend)
 
 
@@ -194,7 +196,7 @@ def test_early_restarts(backend):
 def test_breakdown_reports_the_column(backend):
     A = sparse.diags([1., 1., 1., -1.]).tocsr()
     B = np.eye(4) + np.diag([1., 1.], 2)
-    _, info = _check(si.pcg, A, B, backend=backend)
+    _, info = _check(pcg, A, B, backend=backend)
     np.testing.assert_array_equal(info, [0, 0, 0, -1])
 
 
@@ -252,7 +254,7 @@ def test_one_step_with_exact_factors(backend):
     A = _general(np.float64)
     M = si.ilut(A, droptol=0, lfil=A.shape[0], backend=backend)
     steps = []
-    X, info = si.fgmres(A, _rhs(A, 9), M=M, tol=1e-10, callback=steps.append, backend=backend)
+    X, info = fgmres(A, _rhs(A, 9), M=M, tol=1e-10, callback=steps.append, backend=backend)
     assert len(steps) == 1 and not info.any()
 
 
@@ -311,7 +313,7 @@ def test_invalid_blocks(solver, backend):
 @pytest.mark.skipif(not si.backend.compiled_available(), reason="compiled kernels not built")
 @pytest.mark.parametrize("solver", SOLVERS)
 def test_backends_agree(solver):
-    A = rlap2d(12, 12, 0.2, 0.5) if solver is not si.pcg else fd3d(12, 12)
+    A = rlap2d(12, 12, 0.2, 0.5) if solver is not pcg else fd3d(12, 12)
     B = _rhs(A, 10, np.float64, kind="mixed")
     results = []
     for name in ("python", "cpp"):
@@ -347,4 +349,4 @@ def test_callback_exceptions_stop_the_solve(backend):
 
     A = _spd(np.float64)
     with pytest.raises(RuntimeError, match="enough"):
-        si.pcg(A, _rhs(A, 4), callback=stop, backend=backend)
+        pcg(A, _rhs(A, 4), callback=stop, backend=backend)

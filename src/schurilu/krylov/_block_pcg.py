@@ -1,102 +1,37 @@
 from __future__ import annotations
 
-from typing import Any, Callable, Optional, Tuple, Union
-
 import numpy as np
-import numpy.typing as npt
 from scipy.linalg import cho_factor, cho_solve, solve_triangular
 from scipy.sparse import issparse
 
 from schurilu import backend as _backend
-from schurilu._operators import checked, native, scale_power2
+from schurilu._operators import check_shape, checked, native, scale_power2
 
-from ._common import Operator, Preconditioner, iteration_limit, working_dtype
-
-_DTYPES = (np.float32, np.float64, np.complex64, np.complex128)
+from ._common import block_guess, tolerances, working_dtype
 
 
 class _Breakdown(ArithmeticError):
     pass
 
 
-def block_pcg(
-    A: Operator,
-    B: npt.ArrayLike,
-    X0: Optional[npt.ArrayLike] = None,
-    M: Optional[Preconditioner] = None,
-    tol: Union[float, npt.ArrayLike] = 1e-6,
-    maxiter: int = 1000,
-    atol: Optional[Union[float, npt.ArrayLike]] = None,
-    callback: Optional[Callable[[Any], None]] = None,
-    *,
-    block_size: int = 8,
-    backend: Optional[str] = None,
-) -> Tuple[npt.NDArray[Any], Any]:
-    """Solve A X = B with preconditioned block CG. Return (X, info).
-
-    A and the inverse action M must both be Hermitian positive definite, and M must
-    not change between calls. Suitable preconditioners are ``fsai0``, and ``ilu0`` or
-    ``iluk`` of a Hermitian matrix with positive pivots. ILUT, ILUTP, ARMS, GeMSLR and
-    SuperLU are not Hermitian in general. If M is found not to be Hermitian, extra
-    orthogonalization is used, which often converges but without a guarantee.
-
-    The columns of a block share one Krylov space. This saves iterations when single
-    vector CG converges slowly and costs more work per iteration, so easy problems
-    run faster one column at a time. Dependent, repeated and zero columns are allowed.
-
-    Parameters
-    ----------
-    B : array of shape (n, k) or (n,)
-        Right-hand sides. X has the same shape.
-    X0 : array of the same shape, optional
-        Initial guess.
-    tol, atol : float or array of length k
-        Column j converges when ||b_j - A x_j|| <= max(atol_j, tol_j * ||b_j||).
-    maxiter : int
-        Limit on block iterations for each group of columns.
-    callback : callable, optional
-        Called after each block iteration with the k residual norms. Groups that have
-        not started report their initial norms.
-    block_size : int
-        Columns are solved in equal groups of at most this many. 16 can pay off for hard
-        problems with an expensive A or M; it needs more memory.
-
-    Returns
-    -------
-    X : ndarray
-    info : ndarray of k integers, or int for a one-dimensional B
-        0 for a column whose recomputed residual meets its tolerance, a positive
-        iteration count without convergence, -i for breakdown at iteration i.
-        Breakdown means that A or M is not positive definite in working precision.
-    """
-    maxiter = iteration_limit(maxiter, "maxiter", 0)
-    block_size = iteration_limit(block_size, "block_size", 1)
-    right = np.asarray(B)
-    single = right.ndim == 1
-    right = _block(right, None, "B")
-    n, k = right.shape
-    dtype = working_dtype(A, right, M)
-    if X0 is not None:
-        start = np.asarray(X0)
-        if start.shape != np.shape(B):
-            raise ValueError(f"X0 must have shape {np.shape(B)}, got {start.shape}")
-        start = _block(start, n, "X0")
+def block_pcg(A, B, x0, M, tol, maxiter, atol, callback, block_size, backend):
+    """Block CG for the columns of B, in equal groups of at most block_size."""
+    n, k = B.shape
+    dtype = working_dtype(A, B, M)
+    start = None if x0 is None else block_guess(x0, B)
+    if start is not None:
         dtype = np.result_type(dtype, start.dtype)
-    if dtype not in _DTYPES:
-        raise TypeError(f"block_pcg does not support dtype {dtype}")
-    relative = _tolerances(tol, k, "tol")
-    absolute = _tolerances(0. if atol is None else atol, k, "atol")
+    relative = tolerances(tol, k, "tol")
+    absolute = tolerances(0. if atol is None else atol, k, "atol")
     compiled = _backend._use_compiled(dtype, backend)
-    if getattr(A, "shape", (n, n)) != (n, n):
-        raise ValueError(f"A must have shape ({n}, {n})")
-    if getattr(M, "shape", (n, n)) != (n, n) or getattr(M, "n", n) != n:
-        raise ValueError(f"M must have shape ({n}, {n})")
+    check_shape(A, n)
+    check_shape(M, n)
 
     wide = np.result_type(dtype, np.float64)
     A, a_exp = _scaled_operator(A, dtype)
-    b_exp = _exponents(right)
-    rhs = scale_power2(right.astype(wide), -b_exp)
-    if X0 is None:
+    b_exp = _exponents(B)
+    rhs = scale_power2(B.astype(wide), -b_exp)
+    if start is None:
         X = np.zeros((n, k), dtype=dtype)
     else:
         b_exp = np.where(rhs.any(axis=0), b_exp, _exponents(start) + a_exp)
@@ -106,7 +41,7 @@ def block_pcg(
     rhs = rhs.astype(dtype)
 
     residual = _residual(A, n, dtype)
-    norms = _norms(rhs if X0 is None else residual(rhs, X))
+    norms = _norms(rhs if start is None else residual(rhs, X))
     info = np.where(norms <= limits, 0, max(1, maxiter)).astype(np.int64)
     active = np.flatnonzero(info)
     if maxiter and active.size:
@@ -125,32 +60,13 @@ def block_pcg(
                 norms[columns] = values
                 with np.errstate(over="ignore", under="ignore"):
                     scaled = np.ldexp(norms, b_exp)
-                callback(float(scaled[0]) if single else scaled)
+                callback(scaled)
 
             X[:, group], info[group] = solve(rhs[:, group], X[:, group], limits[group], maxiter,
                                              report if callback else None)
 
-    result = _unscale(X, b_exp - a_exp, info, maxiter, limits, lambda V, j: residual(rhs[:, j], V))
-    return (result[:, 0], int(info[0])) if single else (result, info)
-
-
-def _block(V, n, name):
-    if V.ndim not in (1, 2) or (n is not None and len(V) != n):
-        raise ValueError(f"{name} must have shape (n,) or (n, k), got {V.shape}")
-    if V.dtype.kind not in "biufc":
-        raise TypeError(f"{name} must be numeric")
-    if not np.isfinite(V).all():
-        raise ValueError(f"{name} contains NaN or Inf")
-    return V[:, None] if V.ndim == 1 else V
-
-
-def _tolerances(value, k, name):
-    value = np.asarray(value, dtype=np.float64)
-    if value.shape not in ((), (k,)):
-        raise ValueError(f"{name} must be a scalar or have length {k}")
-    if not np.isfinite(value).all() or (value < 0).any():
-        raise ValueError(f"{name} must be finite and nonnegative")
-    return np.broadcast_to(value, (k,))
+    X = _unscale(X, b_exp - a_exp, info, maxiter, limits, lambda V, j: residual(rhs[:, j], V))
+    return X, info
 
 
 def _exponents(V):

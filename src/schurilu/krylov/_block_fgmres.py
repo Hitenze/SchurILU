@@ -1,126 +1,60 @@
 from __future__ import annotations
 
 from math import frexp
-from typing import Any, Callable, NamedTuple, Optional, Tuple, Union
+from typing import NamedTuple
 
 import numpy as np
-import numpy.typing as npt
 from scipy.linalg import get_blas_funcs, qr, solve_triangular, svd
 from scipy.sparse import issparse
 
 from schurilu import backend as _backend
-from schurilu._operators import action, native, scale_power2, vector
+from schurilu._operators import action, check_shape, native, scale_power2, vector
 
 from ._common import (
-    Operator,
-    Preconditioner,
     Tolerance,
     add_scaled,
-    iteration_limit,
+    block_guess,
     iteration_matrix,
+    lift_exponent,
     lift_matrix,
+    tolerances,
     true_residual,
 )
 
 # Fraction of each column's threshold that a deflated direction may still hold.
-_DEFLATION = {"rank": 0., "restart": .5, "step": 1.}
+DEFLATION = {"rank": 0., "restart": .5, "step": 1.}
 _NOISE = 16
 
 
-def block_fgmres(
-    A: Operator,
-    B: npt.ArrayLike,
-    X0: Optional[npt.ArrayLike] = None,
-    M: Optional[Preconditioner] = None,
-    tol: Union[float, npt.ArrayLike] = 1e-6,
-    maxiter: int = 1000,
-    restart: int = 20,
-    atol: Union[None, float, npt.ArrayLike] = None,
-    callback: Optional[Callable[[Any], None]] = None,
-    *,
-    block_size: int = 8,
-    deflation: str = "step",
-    backend: Optional[str] = None,
-) -> Tuple[npt.NDArray[Any], Any]:
-    """Solve AX = B by restarted block flexible GMRES. Return (X, info).
-
-    The columns of B share one Krylov space, in equal groups of at most ``block_size``. This
-    saves products with A and M, most of all when single-vector FGMRES converges slowly.
-    Dependent, repeated and zero columns are allowed, and M may change between steps.
-
-    Parameters
-    ----------
-    B : array of shape (n, k) or (n,)
-        Right-hand sides. X has the same shape.
-    X0 : array of the same shape, optional
-        Initial guess.
-    tol, atol : float or array of length k
-        Column j converges when ||b_j - A x_j|| <= max(atol_j, tol_j * ||b_j||).
-    maxiter, restart : int
-        Limits on the block steps of a group and of a cycle. A cycle stores up to
-        2 * restart * block_size vectors; blocks narrowed by deflation run longer in them.
-    callback : callable, optional
-        Called after each block step with the k residual norms or estimates, or with a float
-        for a one-dimensional B.
-    deflation : {"step", "restart", "rank"}
-        "step" applies A and M only to the directions whose residual exceeds the tolerance.
-        The others are set aside and return when they matter. "restart" makes that choice
-        once per cycle. "rank" leaves out only numerically dependent directions.
-
-    Returns
-    -------
-    X : ndarray
-        Solutions; the best iterate of a column that did not converge.
-    info : ndarray of k integers, or int for a one-dimensional B
-        0 for a column whose recomputed residual meets its tolerance, otherwise the number of
-        block steps used.
-    """
-    return _solve(A, B, X0, M, tol, maxiter, restart, atol, callback, block_size, deflation,
-                  backend)
-
-
-def _solve(A, B, X0, M, tol, maxiter, restart, atol, callback, block_size, deflation, backend):
-    restart = iteration_limit(restart, "restart", 1)
-    maxiter = iteration_limit(maxiter, "maxiter", 0)
-    block_size = iteration_limit(block_size, "block_size", 1)
-    if deflation not in _DEFLATION:
-        raise ValueError(f"deflation must be one of {tuple(_DEFLATION)}, got {deflation!r}")
-    B = np.asarray(B)
-    if B.ndim == 1:
-        single = None if callback is None else lambda norms: callback(float(norms[0]))
-        X, info = _solve(A, B[:, None], X0 if X0 is None else np.reshape(X0, (-1, 1)), M, tol,
-                         maxiter, restart, atol, single, block_size, deflation, backend)
-        return X[:, 0], int(info[0])
-    B = _columns(B, "B")
+def block_fgmres(A, B, x0, M, tol, maxiter, restart, atol, callback, block_size, deflation,
+                 dtype, backend):
+    """Block FGMRES for the columns of B, in equal groups of at most block_size."""
     n, k = B.shape
-    complex_basis = any(np.iscomplexobj(v) for v in (A, M, X0))
-    dtype = np.result_type(B.dtype, np.complex128 if complex_basis else np.float32)
-    if X0 is None:
+    if x0 is None:
         X = np.zeros((n, k), dtype=dtype, order="F")
     else:
-        X0 = _columns(X0, "X0")
-        if X0.shape != B.shape:
-            raise ValueError(f"X0 must have shape {B.shape}, got {X0.shape}")
-        X = np.array(X0, dtype=np.result_type(X0.dtype, dtype), order="F")
-    relative = _tolerances(tol, "tol", k)
-    absolute = _tolerances(0. if atol is None else atol, "atol", k)
-    for op, name in ((A, "A"), (M, "M")):
-        if op is not None and (getattr(op, "shape", (n, n)) != (n, n)
-                               or getattr(op, "n", n) != n):
-            raise ValueError(f"{name} must have shape ({n}, {n})")
+        x0 = block_guess(x0, B)
+        X = np.array(x0, dtype=np.result_type(x0.dtype, dtype), order="F")
+    relative = tolerances(tol, k, "tol")
+    absolute = tolerances(0. if atol is None else atol, k, "atol")
+    check_shape(A, n)
+    check_shape(M, n)
     if issparse(A) and A.format in ("lil", "dok"):
         A = A.tocsr()
-
     norms = np.full(k, np.nan)
     info = np.zeros(k, dtype=np.int64)
     groups: dict = {}
     for j in range(k):
-        scaled, shift, limits = _lift(A, B[:, j], X[:, j], relative[j], absolute[j])
+        shift, limits = _lift(A, B[:, j], X[:, j], relative[j], absolute[j])
         norms[j] = np.ldexp(limits.norm, limits.exponent + shift)
-        groups.setdefault(shift, (scaled, []))[1].append((j, limits))
+        groups.setdefault(shift, []).append((j, limits))
+    if callback is not None and k > block_size and X.any():  # norms of the waiting groups
+        _, beta, exponents = _residuals(A, B, X)
+        norms = np.ldexp(beta, exponents)
     compiled = _backend._use_compiled(X.dtype, backend) and n < 2**31
     routines = _routines(X.dtype) if compiled else None
-    for shift, (matrix, columns) in groups.items():
+    for shift, columns in groups.items():
+        matrix = lift_matrix(A, X.dtype, shift)[0]
         parts = -(-len(columns) // block_size)
         for part in range(parts):  # of equal size, to within one column
             group = columns[part * len(columns) // parts:(part + 1) * len(columns) // parts]
@@ -148,38 +82,17 @@ class _Limits(NamedTuple):
     exponent: int
 
 
-def _columns(v, name):
-    v = np.asarray(v)
-    if v.ndim != 2:
-        raise ValueError(f"{name} must be a 2-D array with one right-hand side per column, "
-                         f"got shape {v.shape}")
-    if v.dtype.kind not in "biufc":
-        raise TypeError(f"{name} must be numeric")
-    if not np.isfinite(v).all():
-        raise ValueError(f"{name} contains NaN or Inf")
-    return v
-
-
-def _tolerances(value, name, k):
-    value = np.asarray(value, dtype=np.float64)
-    if value.shape not in ((), (k,)):
-        raise ValueError(f"{name} must be a scalar or have one entry per column")
-    if not (np.isfinite(value).all() and (value >= 0).all()):
-        raise ValueError(f"{name} must be finite and nonnegative")
-    return np.broadcast_to(value, k)
-
-
 def _lift(A, b, x, tol, atol):
-    """Scale a tiny system as the single-vector solvers do. Return (A, shift, limits)."""
+    """Scale a tiny system as the single-vector solvers do. Return (shift, limits)."""
     norm, exponent = _scaled_norms(b[:, None].astype(np.result_type(x.dtype, np.float64)))[1:]
     norm, exponent = float(norm[0]), int(exponent[0])
     tiny = norm == 0 or exponent <= np.finfo(x.dtype).minexp
-    A, shift = lift_matrix(A, x.dtype, exponent, tiny_rhs=tiny, x=x)
+    shift = lift_exponent(A, x.dtype, exponent, tiny_rhs=tiny, x=x)
     fraction, tol_exp = frexp(tol)
     with np.errstate(over="ignore"):
         absolute = np.ldexp(atol, -shift)
     threshold = Tolerance(absolute, fraction * norm, tol_exp + exponent - shift)
-    return A, shift, _Limits(threshold, norm, exponent - shift)
+    return shift, _Limits(threshold, norm, exponent - shift)
 
 
 def _peaks(W):
@@ -202,7 +115,7 @@ def _scaled_norms(R):
 def _checked(y, dtype, what):
     if np.iscomplexobj(y) and np.dtype(dtype).kind != "c":
         raise TypeError(f"{what} returned complex values in a real solve; "
-                        "pass B with a complex dtype")
+                        "use fgmrez")
     if not np.isfinite(y).all():
         raise ValueError(f"{what} returned NaN or Inf")
     return np.asfortranarray(y, dtype=dtype)
@@ -324,7 +237,7 @@ def _cycle(matvec, psolve, R, beta, threshold, noise, V, Z, limit, deflation, re
     n, p = R.shape
     size_max = Z.shape[1]
     dtype = R.dtype
-    fraction = _DEFLATION[deflation]
+    fraction = DEFLATION[deflation]
     weights = _weights(beta, threshold, dtype)
     Q, G = _orthonormalize(np.empty((n, 0), dtype=dtype, order="F"), R)[1:]
 
@@ -474,7 +387,7 @@ def _solve_compiled(routines, A, M, B, X, limits, maxiter, restart, deflation, c
         if verify[0] == "callback":
             apply = verify[1]
             verify = ("callback", lambda v: apply(v.astype(dtype)))
-    fraction = _DEFLATION[deflation]
+    fraction = DEFLATION[deflation]
     x, info = _backend._core.block_fgmres(
         routines, descriptor(A_work, dtype), descriptor(M, dtype, True), verify, B, X,
         np.array([(*t.threshold, t.norm, t.exponent) for t in limits], dtype=np.float64).ravel(),

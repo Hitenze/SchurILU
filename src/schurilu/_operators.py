@@ -115,11 +115,15 @@ def csr(A, dtype) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
             np.ascontiguousarray(A.data, dtype=dtype))
 
 
+def check_shape(op, n):
+    if getattr(op, "shape", (n, n)) != (n, n) or getattr(op, "n", n) != n:
+        raise ValueError(f"operator must have shape ({n}, {n})")
+
+
 def native(op, n, dtype, inverse=True):
     if op is None and inverse:
         return ("identity",)
-    if getattr(op, "shape", (n, n)) != (n, n) or getattr(op, "n", n) != n:
-        raise ValueError(f"operator must have shape ({n}, {n})")
+    check_shape(op, n)
     if np.iscomplexobj(op) and np.dtype(dtype).kind != "c":
         raise TypeError("complex operator in a real solve; use fgmrez")
     if inverse and getattr(op, "backend", None) == "cpp" and hasattr(op, "_native"):
