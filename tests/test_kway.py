@@ -338,3 +338,14 @@ def test_balance_at_fractional_capacity():
     counts = np.bincount(kway_partition(A + A.T, k), minlength=k)
     assert counts.min() >= 1
     assert counts.max() <= np.ceil(1.03 * n / k)
+
+
+@pytest.mark.parametrize("method", ["recursive", "kway"])
+def test_edgeless_graph_is_fast(method):
+    # Coarsening cannot shrink a graph with no edges; this used to take O(n^2).
+    import time
+
+    t = time.perf_counter()
+    part = kway_partition(eye(300_000, format="csr"), 8, method=method)
+    assert time.perf_counter() - t < 10
+    assert np.bincount(part).min() > 0
