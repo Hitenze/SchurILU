@@ -1,0 +1,31 @@
+[
+  {
+    "id": "dillon-et-al-2018",
+    "type": "article",
+    "title": "A hierarchical low rank Schur complement preconditioner for indefinite linear systems",
+    "author": [
+      { "family": "Dillon", "given": "Geoffrey" },
+      { "family": "Kalantzis", "given": "Vassilis" },
+      { "family": "Xi", "given": "Yuanzhe" },
+      { "family": "Saad", "given": "Yousef" }
+    ],
+    "year": 2018,
+    "container": "SIAM Journal on Scientific Computing",
+    "volume": "40",
+    "issue": "4",
+    "page": "A2234-A2252",
+    "DOI": "10.1137/17M1143320"
+  },
+  {
+    "id": "stewart-2002",
+    "type": "article",
+    "title": "A Krylov–Schur algorithm for large eigenproblems",
+    "author": [{ "family": "Stewart", "given": "G. W." }],
+    "year": 2002,
+    "container": "SIAM Journal on Matrix Analysis and Applications",
+    "volume": "23",
+    "issue": "3",
+    "page": "601-614",
+    "DOI": "10.1137/S0895479800371529"
+  }
+]

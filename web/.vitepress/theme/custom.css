@@ -1,0 +1,42 @@
+:root {
+    --vp-c-brand-1: #2c6aa8;
+    --vp-c-brand-2: #245a90;
+    --vp-c-brand-3: #1d4a78;
+    --vp-home-hero-name-color: transparent;
+    --vp-home-hero-name-background: linear-gradient(120deg, #2c6aa8 30%, #c2553d);
+}
+
+.dark {
+    --vp-c-brand-1: #7db3e8;
+    --vp-c-brand-2: #5a9ad8;
+    --vp-c-brand-3: #2c6aa8;
+    --vp-home-hero-name-background: linear-gradient(120deg, #7db3e8 30%, #e8876f);
+}
+
+/* Excerpts from the literature: a quotation followed by its source. */
+.vp-doc blockquote {
+    border-left-color: var(--vp-c-brand-1);
+}
+
+.vp-doc blockquote p:last-child:has(em:first-child) {
+    font-size: 0.9em;
+}
+
+.vp-doc .references ol,
+.vp-doc .bibliography {
+    font-size: 0.92em;
+}
+
+.vp-doc .bibliography li {
+    margin-bottom: 0.6em;
+}
+
+.vp-doc .bib-link {
+    margin-left: 0.3em;
+    text-decoration: none;
+}
+
+.vp-doc .katex-display {
+    overflow-x: auto;
+    overflow-y: hidden;
+}
