@@ -177,6 +177,7 @@ NB_MODULE(_core, m) {
     bind_operators(m);
     bind_krylov(m);
     bind_arms(m);
+    bind_block_cg(m);
     bind_factors(m);
     bind_index<std::int32_t>(m);
     bind_index<std::int64_t>(m);

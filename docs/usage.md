@@ -34,7 +34,7 @@ and `TypeError` for an unsupported working type. Test availability with
 | `arms` | Python or C++ reduction and solves for ITSOL. The armsC level loop calls the selected ordering, permutation and partial ILUT kernels. |
 | `fsai0` | Python or C++ local factorizations and inverse application. Both use the same positive definiteness checks. |
 | `GeMSLR` | Python or C++ block extraction, ILU, Schur action and recursive solve. Partitioning is selected separately. |
-| `fgmres`, `fgmrez`, `pcg`, `planczos`, `arnoldi` | Python or C++ iterations. SciPy solves the small projected eigenproblems. |
+| `fgmres`, `fgmrez`, `pcg`, `block_pcg`, `planczos`, `arnoldi` | Python or C++ iterations. SciPy solves the small projected eigenproblems. |
 | `ddpq`, RCM, AMD, nested dissection, `permute` | Python or C++. RCM uses SciPy in Python mode. |
 | k-way and spectral partitioning | k-way requires the extension. Spectral partitioning uses Python and SciPy. |
 | `superlu` | SciPy's `spilu` or `splu` |
@@ -331,6 +331,34 @@ x, info = fgmres(A, b)
 rhs = b.ravel()
 error = norm(rhs - A @ x)
 print(info, error / norm(rhs) if rhs.any() else error)
+```
+
+### Several right-hand sides at once
+
+`block_pcg(A, B, M=M)` solves `A X = B` for an `(n, k)` array `B`. The columns share
+one Krylov space, so slowly converging problems need far fewer iterations than column
+by column. Each iteration also does more vector work. If single-vector PCG converges
+in a few dozen iterations, solve the columns one at a time instead.
+
+`A` and `M` must be Hermitian positive definite. Suitable preconditioners are
+`fsai0(A)`, and `ilu0(A)` or `iluk(A)` of a Hermitian matrix with positive pivots.
+ILUT, ILUTP, ARMS, GeMSLR and SuperLU are not Hermitian in general. If `block_pcg`
+finds that `M` is not Hermitian, it orthogonalizes explicitly. That often converges
+but is not guaranteed to, so check `info`.
+Dependent, repeated and zero columns are allowed. `info` has one entry per column with
+the same meaning as for `pcg`. `tol` and `atol` accept one value per column, `maxiter`
+counts block iterations, and `block_size` (default 8) limits how many columns share
+one space. The callback receives all `k` residual norms after each block iteration.
+
+```python
+import numpy as np
+from schurilu import block_pcg, ilu0
+from schurilu.utils import fd3d
+
+A = fd3d(12, 12, 12)
+B = np.random.default_rng(0).standard_normal((A.shape[0], 8))
+X, info = block_pcg(A, B, M=ilu0(A), tol=1e-8)
+print(info, np.linalg.norm(B - A @ X, axis=0) / np.linalg.norm(B, axis=0))
 ```
 
 PCG returns `info=-k` for breakdown at iteration `k`. A preconditioner that
