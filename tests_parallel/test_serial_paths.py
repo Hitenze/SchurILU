@@ -161,8 +161,13 @@ def test_executor_finds_library_outside_torch_lib():
     moved = str(Path("missing-prefix") / "lib" / sip._library)
     runtime = backend._core._torch_executor(moved)
     assert runtime.team_size() >= 1
-    with pytest.raises(ImportError, match="not loaded"):
-        backend._core._torch_executor(str(Path("missing") / "schurilu-not-a-library"))
+    missing = str(Path("missing") / "schurilu-not-a-library")
+    if sys.platform == "darwin":
+        # macOS loads torch's libraries as global images, so the last fallback finds them.
+        assert backend._core._torch_executor(missing).team_size() >= 1
+    else:
+        with pytest.raises(ImportError, match="not loaded"):
+            backend._core._torch_executor(missing)
 
 
 _GLOBAL_SYMBOLS = """
