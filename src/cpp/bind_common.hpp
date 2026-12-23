@@ -13,6 +13,8 @@ namespace nb = nanobind;
 using namespace schurilu;
 
 template <class T> using In1 = nb::ndarray<const T, nb::ndim<1>, nb::c_contig, nb::device::cpu>;
+template <class T>
+using InBlock = nb::ndarray<const T, nb::ndim<2>, nb::c_contig, nb::device::cpu>;
 template <class T> using Out1 = nb::ndarray<nb::numpy, T, nb::ndim<1>>;
 
 template <class V> static Out1<typename V::value_type> to_numpy(V &&v) {

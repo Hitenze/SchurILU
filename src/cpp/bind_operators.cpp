@@ -74,6 +74,17 @@ template <class T> void bind_apply(nb::module_ &m) {
         }
         return to_numpy(std::move(x));
     }, nb::arg("op"), nb::arg("b").noconvert());
+
+    m.def("apply_block", [](nb::tuple op, InBlock<T> b) {
+        const idx_t n = b.shape(0), w = b.shape(1);
+        auto fn = parse_action<T>(op, n);
+        std::vector<T> x(b.size());
+        if (w) {
+            nb::gil_scoped_release release;
+            fn(b.data(), x.data(), w);
+        }
+        return to_numpy(std::move(x));
+    }, nb::arg("op"), nb::arg("b").noconvert());
 }
 
 } // namespace
@@ -124,29 +135,16 @@ template <class T> Action<T> parse_action(nb::handle desc, idx_t n) {
     if (t.size() == 0) throw nb::value_error("empty operator descriptor");
     auto tag = nb::cast<std::string>(t[0]);
     if (tag == "identity")
-        return [n](const T *x, T *y) { std::copy_n(x, n, y); };
+        return [n](const T *x, T *y, idx_t w) { std::copy_n(x, n * w, y); };
     if (tag == "csr") return csr<T>(fields(t, 2)[1], n, n);
     if (tag == "dense") {
         auto a = array<T>(fields(t, 2)[1], n * n);
-        return [a, n](const T *x, T *y) {
-            for (idx_t i = 0; i < n; ++i) {
-                T sum = 0;
-                for (idx_t j = 0; j < n; ++j) sum += mul(a[i * n + j], x[j]);
-                y[i] = sum;
-            }
-        };
+        return [a, n](const T *x, T *y, idx_t w) { dense_multiply(a, n, x, y, w); };
     }
     if (tag == "fsai") {
         auto L = csr<T>(fields(t, 2)[1], n, n);
-        return [L, n](const T *x, T *y) {
-            std::fill_n(y, n, T(0));
-            for (idx_t i = 0; i < n; ++i) {
-                T v = 0;
-                for (idx_t k = L.ptr[i]; k < L.ptr[i + 1]; ++k)
-                    v += mul(L.val[k], x[L.col[k]]);
-                for (idx_t k = L.ptr[i]; k < L.ptr[i + 1]; ++k)
-                    y[L.col[k]] += mul(conjv(L.val[k]), v);
-            }
+        return [L, n](const T *x, T *y, idx_t w) {
+            normal_multiply(n, L.ptr, L.col, L.val, x, y, w);
         };
     }
     if (tag == "ilu") return triangles<T>(t, n);
@@ -173,10 +171,16 @@ template <class T> Action<T> parse_action(nb::handle desc, idx_t n) {
     }
     if (tag == "callback") {
         nb::handle fn = fields(t, 2)[1];
-        return [fn, n](const T *x, T *y) {
+        // Python callables get one vector at a time.
+        return [fn, n](const T *x, T *y, idx_t w) {
             nb::gil_scoped_acquire acquire;
-            auto result = fn(to_numpy(std::vector<T>(x, x + n)));
-            std::copy_n(array<T>(result, n), n, y);
+            for (idx_t j = 0; j < w; ++j) {
+                std::vector<T> column(n);
+                for (idx_t i = 0; i < n; ++i) column[i] = x[i * w + j];
+                auto result = fn(to_numpy(std::move(column)));
+                const T *r = array<T>(result, n);
+                for (idx_t i = 0; i < n; ++i) y[i * w + j] = r[i];
+            }
         };
     }
     throw nb::value_error("unknown operator type");

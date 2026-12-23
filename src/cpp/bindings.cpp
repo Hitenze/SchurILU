@@ -1,5 +1,5 @@
 #include "bind_common.hpp"
-#include "ilu.hpp"
+#include "block.hpp"
 #include "iluc.hpp"
 #include "order.hpp"
 #include "reorder.hpp"
@@ -73,6 +73,25 @@ template <class T, class I> static void bind_type(nb::module_ &m) {
                   lu_solve<T, I>(n, m_, restrict_cols, Lp.data(), Lj.data(), La.data(),
                                  Up.data(), Uj.data(), Ua.data(), D.data(), b.data(),
                                  x.data());
+              }
+              return to_numpy(std::move(x));
+          },
+          nb::arg("Lp"), nb::arg("Lj"), nb::arg("La"), nb::arg("Up"), nb::arg("Uj"),
+          nb::arg("Ua"), nb::arg("D"), nb::arg("b"), nb::arg("m"), nb::arg("restrict_cols"));
+    m.def("lu_solve_block",
+          [](In1<I> Lp, In1<I> Lj, In1<T> La, In1<I> Up, In1<I> Uj, In1<T> Ua, In1<T> D,
+             InBlock<T> b, idx_t m_, bool restrict_cols) {
+              const idx_t n = b.shape(0), w = b.shape(1);
+              if (m_ < 0 || m_ > n || D.shape(0) < size_t(m_))
+                  throw nb::value_error("inconsistent factor sizes");
+              check_csr(n, m_, Lp, Lj, La.shape(0));
+              check_csr(n, m_, Up, Uj, Ua.shape(0));
+              std::vector<T> x(n * w);
+              if (w) {
+                  nb::gil_scoped_release release;
+                  lu_solve<T, I>(n, m_, restrict_cols, Lp.data(), Lj.data(), La.data(),
+                                 Up.data(), Uj.data(), Ua.data(), D.data(), b.data(),
+                                 x.data(), w);
               }
               return to_numpy(std::move(x));
           },
