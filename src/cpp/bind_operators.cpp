@@ -174,13 +174,16 @@ template <class T> Action<T> parse_action(nb::handle desc, idx_t n) {
         // Python callables get one vector at a time.
         return [fn, n](const T *x, T *y, idx_t w) {
             nb::gil_scoped_acquire acquire;
-            for (idx_t j = 0; j < w; ++j) {
-                std::vector<T> column(n);
-                for (idx_t i = 0; i < n; ++i) column[i] = x[i * w + j];
+            std::vector<std::vector<T>> columns(w, std::vector<T>(n));
+            for (idx_t i = 0; i < n; ++i)
+                for (idx_t j = 0; j < w; ++j) columns[j][i] = x[i * w + j];
+            for (auto &column : columns) {
                 auto result = fn(to_numpy(std::move(column)));
                 const T *r = array<T>(result, n);
-                for (idx_t i = 0; i < n; ++i) y[i * w + j] = r[i];
+                column.assign(r, r + n); // the callable may reuse its output array
             }
+            for (idx_t i = 0; i < n; ++i)
+                for (idx_t j = 0; j < w; ++j) y[i * w + j] = columns[j][i];
         };
     }
     throw nb::value_error("unknown operator type");

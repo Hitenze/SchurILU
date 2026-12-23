@@ -125,6 +125,13 @@ def test_callbacks_get_one_vector_at_a_time():
     assert shapes == [(6,)] * 11
 
 
+def test_callbacks_may_reuse_their_output():
+    out = np.empty(6)
+    X = _block(6, 3, np.float64)
+    Y = backend._core.apply_block(("callback", lambda x: np.multiply(x, 3, out=out)), X)
+    np.testing.assert_array_equal(Y.reshape(X.shape), 3 * X)
+
+
 @pytest.mark.parametrize("shape", [(0, 3), (5, 0), (0, 0)])
 def test_empty_blocks(shape):
     X = np.zeros(shape)

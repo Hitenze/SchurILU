@@ -396,7 +396,7 @@ def test_bad_matrices():
 
 def test_solve_rejects_wrong_shape():
     res = ilutp(lap2d(3))
-    for b in (np.ones(8), np.ones(10), np.ones((9, 2)), np.ones((3, 3))):
+    for b in (np.ones(8), np.ones(10), np.ones((8, 2)), np.ones((3, 3))):
         with pytest.raises(ValueError):
             res.solve(b)
 

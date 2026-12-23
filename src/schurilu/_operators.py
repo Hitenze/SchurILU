@@ -4,6 +4,7 @@ import numpy as np
 from scipy.sparse import issparse
 from scipy.sparse.linalg import SuperLU
 
+from schurilu import backend
 from schurilu.utils._helpers import _canonical_csr
 
 
@@ -25,6 +26,29 @@ def vector(v, n, name="b") -> np.ndarray:
     if a.dtype.kind not in "biufc":
         raise TypeError(f"{name} must be numeric")
     return a if a.ndim == 1 else a.reshape(-1)
+
+
+def vectors(v, n, name="b") -> np.ndarray:
+    """Like vector, but let (n, k) blocks through."""
+    a = np.asarray(v)
+    if a.ndim != 2 or a.shape[0] != n or a.shape[1] == 1:
+        return vector(a, n, name)
+    if a.dtype.kind not in "biufc":
+        raise TypeError(f"{name} must be numeric")
+    return a
+
+
+def apply_native(op, b):
+    """Apply a compiled operator to a vector or to the columns of a C-contiguous block."""
+    if b.ndim == 1:
+        return backend._core.apply(op, b)
+    return backend._core.apply_block(op, b).reshape(b.shape)
+
+
+def solve_columns(solve, B, dtype):
+    if not B.shape[1]:
+        return np.empty(B.shape, dtype=dtype)
+    return np.column_stack([solve(b) for b in B.T])
 
 
 def superlu_solve(solve, dtype, b):

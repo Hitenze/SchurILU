@@ -92,7 +92,7 @@ With sparse LU it converges in **27 iterations**, before the first restart.
 | [Crout ILU and ILUT with column pivoting](docs/usage.md#ilut-crout-ilu-and-ilutp) | `iluc`, `ilutp` |
 | [Multilevel preconditioners](docs/usage.md#arms) | `arms`, [`GeMSLR`](docs/usage.md#gemslr-and-graph-partitioning) |
 | [Sparse approximate inverse and SuperLU](docs/usage.md#fsai0-and-superlu) | `fsai0`, `superlu` |
-| [Krylov methods](docs/usage.md#solvers-and-right-hand-sides) | `fgmres`, `fgmrez`, `pcg`, `planczos`, `arnoldi` |
+| [Krylov methods](docs/usage.md#solvers-and-right-hand-sides), one or [several right-hand sides](docs/usage.md#several-right-hand-sides) | `fgmres`, `fgmrez`, `pcg`, `planczos`, `arnoldi` |
 | [Reordering](docs/usage.md#reordering-utilities) | `ddpq`, `rcm`, `amd`, `nested_dissection`, `permute` |
 
 ## Examples and tests

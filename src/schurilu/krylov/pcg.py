@@ -6,19 +6,16 @@ import numpy as np
 import numpy.typing as npt
 from scipy.linalg import norm
 
-from schurilu import backend as _backend
-
 from ._common import (
     Operator,
     Preconditioner,
     add_scaled,
-    initial_state,
-    iterate,
+    block_rhs,
     iteration_limit,
     iteration_matrix,
     operators,
-    rhs,
     scale_power2,
+    solve,
     true_residual,
     vector_exponent,
     working_dtype,
@@ -30,28 +27,35 @@ def pcg(
     b: npt.ArrayLike,
     x0: Optional[npt.ArrayLike] = None,
     M: Optional[Preconditioner] = None,
-    tol: float = 1e-6,
+    tol: npt.ArrayLike = 1e-6,
     maxiter: int = 1000,
-    atol: Optional[float] = None,
-    callback: Optional[Callable[[float], None]] = None,
+    atol: Optional[npt.ArrayLike] = None,
+    callback: Optional[Callable[[Any], None]] = None,
     *,
     backend: Optional[str] = None,
-) -> Tuple[npt.NDArray[Any], int]:
-    """Solve a positive definite Hermitian system with preconditioned CG. Return (x, info)."""
+) -> Tuple[npt.NDArray[Any], Any]:
+    """Solve a positive definite Hermitian system with preconditioned CG. Return (x, info).
+
+    For b of shape (n, k), solve for every column. Then info is an array and tol, atol take
+    one number or k numbers.
+    """
     maxiter = iteration_limit(maxiter, "maxiter", 0)
-    right = rhs(b)
+    right = block_rhs(b)
     dtype = working_dtype(A, right, M)
-    A, right, x, tolerance, callback = initial_state(A, right, x0, dtype, tol, atol, callback)
-    if _backend._use_compiled(x.dtype, backend):
-        return iterate(A, M, right, x, tolerance, maxiter, 0, callback)
+    return solve(_pcg, A, M, right, x0, dtype, tol, atol, maxiter, 0, callback, backend)
+
+
+def _pcg(A, M, state, maxiter, restart, reports):
+    right, x, tolerance, _ = state
     A_work, matrix_shift = iteration_matrix(A, x.dtype)
     matvec, psolve = operators(A_work, M, len(right), x.dtype)
     r, exponent = true_residual(A, right, x)
     threshold = tolerance(exponent)
-    if norm(r) <= threshold:
-        return x, 0
-    if maxiter == 0:
-        return x, 1
+    rnorm = norm(r)
+    stop = rnorm <= threshold or maxiter == 0
+    yield 0, rnorm, exponent, stop
+    if stop:
+        return x, 0 if rnorm <= threshold else 1
 
     r = r.astype(x.dtype)
     p = None
@@ -69,9 +73,11 @@ def pcg(
         Ap = matvec(p)
         curvature = np.vdot(p, Ap)
         if not (np.isfinite(curvature) and np.isfinite(rho) and curvature.real > 0 and rho.real > 0):
-            if callback is not None:
-                verified, verified_exp = true_residual(A, right, x)
-                callback(np.ldexp(norm(verified), verified_exp))
+            rnorm = np.nan
+            if reports:
+                verified, exponent = true_residual(A, right, x)
+                rnorm = norm(verified)
+            yield k, rnorm, exponent, True
             return x, -k
         alpha = rho / curvature
         x = add_scaled(x, alpha * p, exponent - matrix_shift)
@@ -84,9 +90,7 @@ def pcg(
             rnorm = norm(residual)
             r = residual.astype(x.dtype)
             p = None
-        if callback is not None:
-            callback(np.ldexp(rnorm, exponent))
-        if rnorm <= threshold:
-            return x, 0
-
-    return x, maxiter
+        stop = rnorm <= threshold or k == maxiter
+        yield k, rnorm, exponent, stop
+        if stop:
+            return x, 0 if rnorm <= threshold else maxiter

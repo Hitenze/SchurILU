@@ -167,6 +167,7 @@ void lower_solve(idx_t m, bool restrict_cols, const I *Lp, const I *Lj, const T 
                  idx_t w) {
     if (w == 1) return lower_solve(m, restrict_cols, Lp, Lj, La, X);
     with_contraction<T>([&](auto mode) {
+        constexpr Contraction M = decltype(mode)::value;
         for_groups(w, [&](idx_t offset, auto width) {
             T *x = X + offset;
             for (idx_t i = 0; i < m; ++i) {
@@ -174,7 +175,7 @@ void lower_solve(idx_t m, bool restrict_cols, const I *Lp, const I *Lj, const T 
                 for (idx_t k = Lp[i]; k < idx_t(Lp[i + 1]); ++k) {
                     const idx_t j = Lj[k];
                     if (restrict_cols && j >= m) continue;
-                    y.template subtract<mode()>(La[k], x + j * w);
+                    y.template subtract<M>(La[k], x + j * w);
                 }
                 y.store(x + i * w);
             }
@@ -187,6 +188,7 @@ void upper_solve(idx_t m, bool restrict_cols, const I *Up, const I *Uj, const T 
                  const T *D, T *X, idx_t w) {
     if (w == 1) return upper_solve(m, restrict_cols, Up, Uj, Ua, D, X);
     with_contraction<T>([&](auto mode) {
+        constexpr Contraction M = decltype(mode)::value;
         for_groups(w, [&](idx_t offset, auto width) {
             constexpr idx_t P = width();
             T *x = X + offset;
@@ -195,7 +197,7 @@ void upper_solve(idx_t m, bool restrict_cols, const I *Up, const I *Uj, const T 
                 for (idx_t k = Up[i]; k < idx_t(Up[i + 1]); ++k) {
                     const idx_t j = Uj[k];
                     if (restrict_cols && j >= m) continue;
-                    y.template subtract<mode()>(Ua[k], x + j * w);
+                    y.template subtract<M>(Ua[k], x + j * w);
                 }
                 T s[P];
                 y.store(s);

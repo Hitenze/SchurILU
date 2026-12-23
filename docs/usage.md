@@ -310,8 +310,8 @@ FGMRES uses right preconditioning. On real systems, `fgmres` takes its
 working precision from `b` and `x0`, with at least single precision. For
 tolerances below single-precision roundoff, pass a double-precision `b`.
 `maxiter` counts inner iterations across
-restarts. Each solver accepts a vector or single-column right-hand side
-and returns a one-dimensional solution. With a zero right-hand side only
+restarts. For a vector or single-column right-hand side each solver
+returns a one-dimensional solution. With a zero right-hand side only
 `atol` applies. PCG uses the declared operator and vector precisions.
 `fgmrez` uses at least complex double precision.
 
@@ -336,9 +336,41 @@ print(info, error / norm(rhs) if rhs.any() else error)
 PCG returns `info=-k` for breakdown at iteration `k`. A preconditioner that
 returns NaN or Inf raises `ValueError`.
 
-ILU, ILUTP, FSAI(0) and GeMSLR accept `solve(b)` with `b.shape` equal to
-`(n,)` or `(n, 1)` and return a vector. ARMS and SuperLU also accept
-`(n, k)` arrays and preserve the shape. SuperLU returns the factor precision
+### Several right-hand sides
+
+`fgmres`, `fgmrez` and `pcg` also accept `b` of shape `(n, k)`. They return
+`X` of the same shape and an integer array `info` of length `k`. Each column
+keeps its own recurrence, stops at its own tolerance and matches a separate
+solve bit for bit. The C++ backend computes the products with `A` and `M` for
+up to 8 columns at once.
+
+```python
+import numpy as np
+import schurilu as si
+from schurilu.utils import fd3d
+
+A = fd3d(20, 20, 20)
+B = np.random.default_rng(0).standard_normal((A.shape[0], 5))
+X, info = si.pcg(A, B, M=si.ilu0(A), tol=1e-8)
+residual = np.linalg.norm(B - A @ X, axis=0) / np.linalg.norm(B, axis=0)
+print(info, residual)
+```
+
+- `tol` and `atol` take one number or a sequence of `k` numbers. `x0` has
+  the shape of `b`.
+- The callback receives an array of `k` norms after each iteration. A finished
+  column repeats its last norm. Without a callback at most 8 columns are in
+  work at a time. With one, all columns advance together, so FGMRES stores
+  the bases of all `k` columns.
+- Sharing the products pays when `A` and `M` store enough entries per row. The
+  C++ backend estimates this and otherwise solves one column after another.
+  This choice does not affect the results.
+- Callables, `LinearOperator` objects and SuperLU factors receive one vector
+  at a time. An exception for one column ends the whole call.
+
+The `solve` method of every preconditioner accepts `(n,)`, `(n, 1)` and
+`(n, k)` arrays. ILU, ILUTP, FSAI(0), GeMSLR and two-level solves return a
+vector for `(n, 1)`. ARMS and SuperLU preserve the shape. SuperLU returns the factor precision
 and supports complex right-hand sides with real factors. GeMSLR computes
 nonempty low-rank corrections in at least double precision. Its
 `LinearOperator` reports that precision.

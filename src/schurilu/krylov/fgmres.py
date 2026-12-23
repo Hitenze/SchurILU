@@ -5,19 +5,17 @@ from typing import Any, Callable, Optional, Tuple
 import numpy as np
 import numpy.typing as npt
 
-from schurilu import backend as _backend
 from schurilu._arith import _div, _div_real, _dot, _length, _mul, _scale
 
 from ._common import (
     Operator,
     Preconditioner,
     add_scaled,
-    initial_state,
-    iterate,
+    block_rhs,
     iteration_limit,
     iteration_matrix,
     operators,
-    rhs,
+    solve,
     true_residual,
 )
 
@@ -69,15 +67,19 @@ def fgmres(
     b: npt.ArrayLike,
     x0: Optional[npt.ArrayLike] = None,
     M: Optional[Preconditioner] = None,
-    tol: float = 1e-6,
+    tol: npt.ArrayLike = 1e-6,
     maxiter: int = 1000,
     restart: int = 20,
-    atol: Optional[float] = None,
-    callback: Optional[Callable[[float], None]] = None,
+    atol: Optional[npt.ArrayLike] = None,
+    callback: Optional[Callable[[Any], None]] = None,
     *,
     backend: Optional[str] = None,
-) -> Tuple[npt.NDArray[Any], int]:
-    """Solve Ax = b by restarted flexible GMRES. Return (x, info)."""
+) -> Tuple[npt.NDArray[Any], Any]:
+    """Solve Ax = b by restarted flexible GMRES. Return (x, info).
+
+    For b of shape (n, k), solve for every column. Then info is an array and tol, atol take
+    one number or k numbers.
+    """
     return _fgmres(A, b, x0, M, tol, maxiter, restart, atol, callback,
                    complex_work=False, backend=backend)
 
@@ -85,12 +87,14 @@ def fgmres(
 def _fgmres(A, b, x0, M, tol, maxiter, restart, atol, callback, *, complex_work, backend):
     restart = iteration_limit(restart, "restart", 1)
     maxiter = iteration_limit(maxiter, "maxiter", 0)
-    b = rhs(b)
+    b = block_rhs(b)
     complex_basis = complex_work or any(np.iscomplexobj(v) for v in (A, M, x0))
     dtype = np.result_type(b.dtype, np.complex128 if complex_basis else np.float32)
-    A, b, x, tolerance, callback = initial_state(A, b, x0, dtype, tol, atol, callback)
-    if _backend._use_compiled(x.dtype, backend):
-        return iterate(A, M, b, x, tolerance, maxiter, restart, callback)
+    return solve(_iterations, A, M, b, x0, dtype, tol, atol, maxiter, restart, callback, backend)
+
+
+def _iterations(A, M, state, maxiter, restart, reports):
+    b, x, tolerance, _ = state
     dtype = x.dtype
     A_work, matrix_shift = iteration_matrix(A, dtype)
     matvec, psolve = operators(A_work, M, len(b), dtype)
@@ -100,10 +104,12 @@ def _fgmres(A, b, x0, M, tol, maxiter, restart, atol, callback, *, complex_work,
     r, exponent = true_residual(A, b, x)
     threshold = tolerance(exponent)
     beta = _length(r)
-    if beta <= threshold:
-        return x, 0
+    stop = beta <= threshold or maxiter == 0
+    yield 0, beta, exponent, stop
+    if stop:
+        return x, 0 if beta <= threshold else 1
 
-    while used < maxiter:
+    while True:
         m = min(restart, maxiter - used, len(b))
         V = np.empty((m + 1, len(b)), dtype=dtype)
         Z = np.empty((m, len(b)), dtype=dtype)
@@ -143,13 +149,10 @@ def _fgmres(A, b, x0, M, tol, maxiter, restart, atol, callback, *, complex_work,
                 r, exponent = true_residual(A, b, x)
                 threshold = tolerance(exponent)
                 beta = _length(r)
-                if callback is not None:
-                    callback(np.ldexp(beta, exponent))
-                if beta <= threshold:
-                    return x, 0
+                stop = beta <= threshold or used == maxiter
+                yield used, beta, exponent, stop
+                if stop:
+                    return x, 0 if beta <= threshold else used
                 break
 
-            if callback is not None:
-                callback(np.ldexp(estimate, exponent))
-
-    return x, max(1, used)
+            yield used, estimate, exponent, False
