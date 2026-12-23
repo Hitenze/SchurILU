@@ -153,8 +153,8 @@ B = \begin{bmatrix} B_1 & & \\ & \ddots & \\ & & B_s \end{bmatrix},
 S = C - \sum_{i=1}^{s} E_i B_i^{-1} F_i .
 $$
 
-Solves with $B$ split into $s$ independent subdomain solves, which run in
-parallel. Only the interface system couples the subdomains. It is much
+Solves with $B$ split into $s$ independent subdomain solves, which can run
+in parallel. Only the interface system couples the subdomains. It is much
 smaller than $A$ but denser, and it is where the difficulty of the global
 problem concentrates. A nested dissection ordering
 ([chapter 4](/primer/orderings/)) produces exactly this structure, with
@@ -261,10 +261,10 @@ operator at every call, the outer solver must be flexible
 FGMRES is. The fill of a callable cannot be measured, hence the dashes.
 
 Choosing the interior block by geometry needs a mesh. For a general matrix,
-[ddPQ](/orderings/ddpq/) picks a leading block $B$ that is diagonally
-dominant, so its ILU is stable, and leaves the rest for $S$. Applying the
-same idea again to $\tilde S$ gives the multilevel methods of the next
-chapter.
+[ddPQ](/orderings/ddpq/) picks a leading block $B$ with a dominant
+diagonal, so its ILU tends to avoid small pivots, and leaves the rest for
+$S$. Applying the same idea again to $\tilde S$ gives the multilevel
+methods of the next chapter.
 
 ## Where to go next
 

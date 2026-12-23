@@ -14,7 +14,7 @@ break ILUT. The factors approximate the column-permuted matrix
 | --- | --- |
 | Matrices | Square, real or complex; zero diagonal entries allowed |
 | Fill control | `droptol` and `lfil`, each one value or a pair `(L, U)` |
-| Pivoting | Column pivoting with threshold `permtol`, within `mband` columns right of the diagonal |
+| Pivoting | Column pivoting with threshold `permtol`, over columns right of the diagonal with `j - i < mband` |
 | Partial factorization | No |
 | Kernels | Python and C++ |
 | License | LGPL-2.1-only (see [license](/reference/license/)) |
@@ -34,7 +34,7 @@ ILUTP has no `nB` and no modified variant. If the diagonal is safe, plain
 
 ## How it works
 
-ILUTP eliminates row $i$ exactly as ILUT does, with a work vector $w$, and
+ILUTP eliminates row $i$ much as ILUT does, with a work vector $w$, and
 then looks for a better pivot among the entries of $w$ that survived
 dropping. Let $\tau_L$ and $\tau_U$ be the two drop tolerances, $\mu_i$
 the mean magnitude of the stored entries of row $i$ of $A$, and $\pi$ the
@@ -77,9 +77,9 @@ SchurILU's conventions:
 - **Pivot candidates.** Only the largest kept entry within the band
   `j - i < mband` is tested, and it must beat the diagonal by the
   factor `1/permtol`. With `permtol=0.1`, a column is swapped only if its
-  entry is more than ten times larger than the current pivot. `permtol=0`
-  or `mband=0` disables pivoting, and the default `mband=None` searches the
-  whole remaining row.
+  entry is more than ten times larger than the current pivot. `permtol=0`,
+  `mband=0` or `mband=1` disables pivoting, and the default `mband=None`
+  searches the whole remaining row.
 - **Zero pivots.** A pivot that is still exactly zero after the search is
   replaced by $(10^{-4} + \tau_U)\,\mu_i$, or by 1 if that is zero.
   `M.nzero_pivots` counts these replacements, and the routine warns.
@@ -154,9 +154,10 @@ permtol=0.1  mband=50  swaps=191  zero pivots=370  iterations=300  info=300
 Without pivoting, 454 zero pivots are replaced by small values, the
 factors overflow to Inf and NaN (ILUTP warns), and FGMRES stops with a
 `ValueError`. With pivoting, ILUTP finds a pivot for every row and FGMRES
-converges in 6 iterations. Restricting the search to 50 columns
-is not enough here, because the shuffle scattered the large entries over
-the whole row; `info=300` means FGMRES stopped at `maxiter`.
+converges in 6 iterations. Restricting the search to the 49 columns
+right of the diagonal (`mband=50`) is not enough here, because the
+shuffle scattered the large entries over the whole row; `info=300` means
+FGMRES stopped at `maxiter`.
 
 With no dropping and full fill, the factors reproduce the column-permuted
 matrix exactly, and the preconditioner solves the original system:
@@ -201,7 +202,7 @@ ordering. `M.L`, `M.U` and `M.D` hold the factors of the permuted matrix.
 | `droptol` | `1e-2` | Drop tolerance; one value or a pair `(L, U)`. Absolute for multipliers, relative to the row mean for $U$. |
 | `lfil` | `100` | Entries kept per row of $L$ and of $U$, besides the diagonal; one value or a pair `(L, U)`. |
 | `permtol` | `0.1` | Swap when `permtol` times the candidate exceeds the diagonal in magnitude; `0` disables pivoting. |
-| `mband` | `None` | Search at most this many columns right of the diagonal; `None` searches the whole row, `0` disables pivoting. |
+| `mband` | `None` | Search only columns right of the diagonal with `j - i < mband`; `None` searches the whole row, `0` or `1` disables pivoting. |
 | `dtype` | input type | Working precision: `float32`, `float64`, `complex64` or `complex128`. |
 | `backend` | current default | `"auto"`, `"python"` or `"cpp"`; see [kernels](/guide/backends/). |
 

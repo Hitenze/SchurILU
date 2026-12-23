@@ -258,8 +258,9 @@ preconditioner it is ordinary GMRES.
 
 ## CG: minimal A-norm error
 
-When $A$ is symmetric positive definite (SPD),
-$\lVert x \rVert_A = (x^T A x)^{1/2}$ is a norm. The conjugate gradient
+When $A$ is Hermitian positive definite (symmetric positive definite, or
+SPD, for real matrices), $\lVert x \rVert_A = (x^H A x)^{1/2}$ is a norm.
+The conjugate gradient
 method ([Hestenes and Stiefel, 1952](/reference/bibliography/#hestenes-stiefel-1952))
 picks the $x_m \in x_0 + \mathcal{K}_m$ that minimizes the error
 $\lVert x_* - x_m \rVert_A$, where $x_* = A^{-1}b$. It needs no stored
@@ -332,8 +333,8 @@ N=128  n=16384  kappa=   6744  sqrt(kappa)= 82.1  CG= 239  GMRES(50)=1424
 
 The callback runs once per iteration, so the list lengths are iteration
 counts. CG tracks $\sqrt{\kappa}$. GMRES(50) stays close to CG while it
-needs at most about 50 steps. When it must restart several times, it loses
-the information that made it fast and falls far behind.
+needs at most about 50 iterations. When it must restart several times, it
+loses the information that made it fast and falls far behind.
 
 The bound uses only the extreme eigenvalues. The real picture is richer:
 CG and GMRES converge fast when the eigenvalues are *clustered*, because a

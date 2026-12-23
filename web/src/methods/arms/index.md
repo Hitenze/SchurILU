@@ -12,7 +12,7 @@ levels and one sweep back up.
 
 | Property | Value |
 | --- | --- |
-| Matrices | Square, real or complex; every row needs a nonzero entry |
+| Matrices | Square, real or complex; ITSOL needs a nonzero entry in every row |
 | Variants | `variant="itsol"` (default, after ITSOL 2.0 arms2) and `variant="armsc"` (after Saad's MATLAB armsC) |
 | Ordering per level | [ddPQ](/orderings/ddpq/), which selects diagonally dominant rows for $B$ |
 | Fill control | ITSOL: seven drop tolerances and fill limits. armsC: partial ILUT with `(B, E/F, S)` values |
@@ -66,7 +66,8 @@ $$
 Dropping keeps $L_l$, $U_l$, $G_l = E_l U_l^{-1}$, $W_l = L_l^{-1} F_l$ and
 $A_{l+1}$ sparse. The recursion continues on $A_{l+1}$ until `nlev`
 reductions are done, the matrix is small, or ddPQ accepts no rows or all
-rows. The last matrix $A_{L+1}$ is factored by a standalone method.
+rows. With $t$ the number of reductions performed (`M.nlev`), the last
+matrix $A_{t+1}$ is factored by a standalone method.
 
 ```text
 A(1) ← A
@@ -77,7 +78,7 @@ for l = 1, …, nlev
     for each row of E:   row of G = E U⁻¹;  row of S = C − G W
     drop small entries of L, U, W, G and S
     store L, U and the couplings;  A(l+1) ← S
-factor the last A(L+1) by ILUTP, ILUT or SuperLU
+factor the last A(t+1) by ILUTP, ILUT or SuperLU
 ```
 
 Applying the preconditioner to $b$ follows the factorization: a forward
@@ -86,12 +87,12 @@ is solved, and a backward sweep adds the $B$ components back.
 
 ```text
 b(1) ← b
-for l = 1, …, L                          # down
+for l = 1, …, t                          # down
     (f, g) ← P(l) Dr(l) b(l)
     y(l) ← L(l)⁻¹ f
     b(l+1) ← g − E(l) U(l)⁻¹ y(l)
-x(L+1) ← (last factors)⁻¹ b(L+1)
-for l = L, …, 1                          # up
+x(t+1) ← (last factors)⁻¹ b(t+1)
+for l = t, …, 1                          # up
     x_B ← U(l)⁻¹ (y(l) − L(l)⁻¹ F(l) x(l+1))
     x(l) ← Dc(l) Q(l)ᵀ (x_B, x(l+1))
 return x(1)
@@ -211,7 +212,9 @@ fill=5.70  iterations=12  info=0
 Three reductions shrink the problem from 8000 to 81 unknowns. A fourth
 is not made because ddPQ accepts all 81 remaining rows, which would leave
 no Schur complement. `M.nlev` counts the reductions actually performed,
-not the requested maximum (`nlev=10` here).
+not the requested maximum (`nlev=10` here). Since `nlev` counts
+reductions, `nlev=0` is valid; [GeMSLR](/methods/gemslr/)'s `nlev`
+counts levels, including the last, and is at least 1.
 
 The default ITSOL tolerances are tight on the last level ($4 \cdot 10^{-6}$)
 because that matrix is expected to be small. With fewer reductions the

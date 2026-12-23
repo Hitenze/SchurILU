@@ -55,14 +55,13 @@ bandwidth.
 
 **Cuthill–McKee** is this breadth-first numbering with the neighbours of
 each vertex taken in order of increasing degree. **Reversing** it keeps
-the bandwidth and usually shrinks the profile: the "arrowheads" that the
-level numbering creates point down instead of up, and eliminating them
-creates less fill.
+the bandwidth and usually shrinks the profile, and with it the fill of
+the exact factors (see the [example](#usage)).
 
 **Start vertex.** A root far from the rest of the graph gives many thin
-levels. RCM finds a pseudo-peripheral vertex: start anywhere, search,
-jump to a vertex of least degree in the last level, and repeat while the
-number of levels grows.
+levels. RCM finds a pseudo-peripheral vertex: start from a vertex of
+least degree, search, jump to a vertex of least degree in the last
+level, and repeat while the number of levels grows.
 
 ```text
 for each connected component
@@ -82,9 +81,9 @@ SchurILU's details:
 - **Graph.** The C++ kernel builds the pattern of $A + A^T$ without the
   diagonal. Explicitly stored zeros count as edges. Ties in degree go to
   the smaller index.
-- **Components.** Components are visited in order of their first vertex
-  of least degree, and each is reversed on its own, so the ordering keeps
-  components contiguous.
+- **Components.** Components are visited in order of their lowest-degree
+  vertex (ties to the smaller index), and each is reversed on its own, so
+  the ordering keeps components contiguous.
 - **Python mode.** `backend="python"` calls
   `scipy.sparse.csgraph.reverse_cuthill_mckee` on the pattern of
   $A + A^T$. SciPy can choose different start vertices, so the two
@@ -94,7 +93,8 @@ SchurILU's details:
 
 ## From the literature
 
-Cuthill and McKee (1969) introduced the ordering to reduce bandwidth.
+[Cuthill and McKee (1969)](/reference/bibliography/#cuthill-mckee-1969)
+introduced the ordering to reduce bandwidth.
 Saad's book states the property of level structures that makes it work:
 
 > A major consequence of this property is that the matrix resulting from

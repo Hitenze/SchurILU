@@ -158,13 +158,13 @@ Threshold ILU with a relative drop tolerance and a per-row fill limit.
 
 | Parameter | Default | Meaning |
 | --- | --- | --- |
-| `droptol` | `1e-2` | Relative drop tolerance, scaled by a norm of each row. One value or `(B, E/F, S)`. |
+| `droptol` | `1e-2` | Relative drop tolerance, multiplied by a row scale (see `row_scale`). One value or `(B, E/F, S)`. |
 | `lfil` | `100` | Entries kept per row of L and of U, besides the diagonal. One value or `(B, E/F, S)`. |
 | `nB` | `None` | Partial factorization. |
 | `modified` | `False` | Add dropped entries to the diagonal. |
 | `drop_fill` | `True` | Drop small fill as it is created. |
 | `drop_row` | `True` | Filter the completed row by the threshold. |
-| `row_scale` | `"mean"` | Row norm for the threshold: `"mean"` magnitude or `"l2"`. |
+| `row_scale` | `"mean"` | Row scale for the threshold: the mean magnitude of the row's stored entries in `A` (`"mean"`) or their 2-norm (`"l2"`). |
 | `drop_lower` | `"multiplier"` | Compare lower entries after (`"multiplier"`) or before (`"coefficient"`) division by the pivot. |
 | `dtype`, `backend` | | As in `ilu0`. |
 
@@ -512,7 +512,7 @@ Count the stored numerical entries of a preconditioner, each pivot once.
 | `TwoLevel` | the leading factors plus `factor_nnz` of the Schur solver |
 | `GeMSLR` | ILU factors, low-rank arrays, couplings and one entry per row |
 | `ARMSResult` | all levels and the last factorization |
-| `SuperLUResult`, SciPy `SuperLU` | `L` and `U` with the unit diagonal counted once |
+| `SuperLUResult`, SciPy `SuperLU` | nnz(`L`) + nnz(`U`) − n (`L`'s unit diagonal not counted) |
 | `FSAI0Result`, sparse matrix | `nnz` |
 | dense array | `size` |
 
@@ -524,9 +524,9 @@ counted. [Guide](/guide/choosing-a-preconditioner/#a-tuning-recipe)
 `A` may be a sparse matrix, a dense array, a SciPy `LinearOperator` or a
 callable `v -> A v`. `M` may be `None`, any result object above, a sparse
 or dense matrix (applied by multiplication, as an explicit inverse), a
-`LinearOperator`, a callable, or any object with `solve`. With the C++
-backend, a sparse `A` and a C++ result object as `M` keep the whole
-iteration in C++.
+`LinearOperator`, a callable, or any object with `solve`. Which
+combinations keep the whole iteration in C++ is listed under
+[keeping the iteration in C++](/guide/backends/#keeping-the-iteration-in-c).
 
 ### fgmres {#fgmres}
 

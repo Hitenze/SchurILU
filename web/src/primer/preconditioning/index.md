@@ -6,6 +6,9 @@ matrix close to $A$ whose systems $Mz = v$ are cheap to solve. Iterating
 with $M^{-1}A$ (or $AM^{-1}$) instead of $A$ replaces a bad spectrum with a
 clustered one. This chapter explains the ways to apply $M$, what makes a
 good $M$, and what changes when $M$ varies from one step to the next.
+(In SchurILU's API, the argument `M` is instead the operator that applies
+$M^{-1}$, an approximation of $A^{-1}$; see the
+[guide](/guide/#how-the-pieces-fit).)
 
 ## Three ways to apply M
 
@@ -39,9 +42,10 @@ Krylov method minimizes or monitors. Saad makes the point directly:
   over $x_0 + M^{-1}\mathcal{K}_m(AM^{-1}, r_0)$. The stopping test then
   measures what you care about. SchurILU's [`fgmres`](/solvers/fgmres/)
   uses right preconditioning.
-- **Split.** Used when $A$ and $M$ are symmetric positive definite (SPD)
-  and $M = LL^T$: the operator $L^{-1}AL^{-T}$ is SPD again, so CG applies.
-  In practice [`pcg`](/solvers/pcg/) never forms $L$; it runs CG on
+- **Split.** Used when $A$ and $M$ are symmetric positive definite (SPD;
+  Hermitian positive definite for complex matrices) and $M = LL^T$: the
+  operator $L^{-1}AL^{-T}$ is SPD again, so CG applies. In practice
+  [`pcg`](/solvers/pcg/) never forms $L$; it runs CG on
   $M^{-1}A$ in the inner product $\langle x, y \rangle_M = x^T M y$, in
   which $M^{-1}A$ is self-adjoint
   ([Saad, 2003](/reference/bibliography/#saad-2003), §9.2.1).
@@ -61,7 +65,8 @@ for k = 1, 2, …
     p ← z_new + β p;  r ← r_new;  z ← z_new
 ```
 
-PCG requires $M$ to be SPD as well. For a symmetric $A$, a pattern-based
+PCG requires $M$ to be Hermitian positive definite as well (SPD for real
+matrices). For a symmetric $A$, a pattern-based
 ILU such as ILU(0) or ILU($k$) keeps a symmetric pattern and gives
 $LU = LDL^T$, an incomplete Cholesky factorization, which is SPD when all
 pivots in $D$ are positive. ILUT drops entries row by row, so its $LU$ is
@@ -74,8 +79,8 @@ nothing. $M = A$ solves the problem in one step, but applying $M^{-1}$ is
 the original problem. A useful $M$ sits in between and balances four
 costs:
 
-1. **Construction.** Building $M$ should cost a small multiple of a few
-   matrix-vector products, or be reusable across many right-hand sides.
+1. **Construction.** Building $M$ should be cheap relative to the solve,
+   or be amortized over many right-hand sides.
 2. **Application.** Each Krylov step applies $M^{-1}$ once. Triangular
    solves with sparse $L$ and $U$ cost about as much as a product with a
    matrix of the same number of nonzeros.
@@ -170,12 +175,12 @@ complex, which GMRES handles without trouble.
 
 For a large SPD problem you cannot form $M^{-1}A$, but
 [`planczos`](/reference/api/#planczos) estimates its extreme eigenvalues
-by the Lanczos process in the $M$-inner product. It needs $A$ symmetric
-and $M$ fixed and SPD, so the example uses ILU(0). The start vector is
-random. On this symmetric grid a constant vector is orthogonal to every
-eigenvector with an even wave number in some direction, including the one
-of the largest eigenvalue, so Lanczos started from it would never see that
-eigenvalue.
+by the Lanczos process in the $M$-inner product. It needs $A$ Hermitian
+and $M$ fixed and Hermitian positive definite, so the example uses
+ILU(0). The start vector is random. On this symmetric grid a constant
+vector is orthogonal to every eigenvector with an even wave number in some
+direction, including the one of the largest eigenvalue, so Lanczos started
+from it would never see that eigenvalue.
 
 ```python
 import numpy as np
@@ -242,8 +247,9 @@ x ← x0 + Z y                     # Z = [z(1), …, z(m)], stored
 
 The price is storing $Z_m$ next to $V_m$: twice the memory of GMRES. In
 the example the preconditioner is an inner PCG solve with ILU(0), stopped
-at a loose relative tolerance of $10^{-1}$. The number of inner steps
-changes from call to call, so the outer method must be flexible:
+at a loose relative tolerance of $10^{-1}$. The number of inner
+iterations changes from call to call, so the outer method must be
+flexible:
 
 ```python
 import numpy as np
@@ -272,9 +278,10 @@ print(f"info={info}  outer iterations={len(outer)}  inner CG steps={inner_steps}
 info=0  outer iterations=7  inner CG steps=[6, 3, 4, 3, 4, 7, 7]
 ```
 
-Seven outer iterations reach $10^{-8}$. The total work (34 inner steps) is
-not smaller than plain PCG with ILU(0) here; inner-outer schemes pay off
-when the outer iteration is expensive or the inner solver is very strong.
+Seven outer iterations reach $10^{-8}$. The total work (34 inner
+iterations) is not smaller than plain PCG with ILU(0) here; inner-outer
+schemes pay off when the outer iteration is expensive or the inner solver
+is very strong.
 The same mechanism lets SchurILU's [two-level preconditioners](/methods/partial-ilu/)
 use an iterative solver on the Schur complement
 ([chapter 5](/primer/schur-complements/)).
@@ -292,11 +299,10 @@ SchurILU's solvers accept any of these as `M`:
 | A matrix (dense or sparse) | `M @ v`, so pass an approximate inverse |
 
 The last row matters: a matrix passed as `M` is treated as the inverse
-action. With the C++ kernels, a sparse $A$ and a supported factor object
-stay in C++ for the whole solve, while a callable or `LinearOperator`
-calls back into Python at every application; see
-[kernels](/guide/backends/). For SciPy's own solvers, convert with
-`M.to_linear_operator()`.
+action. With the C++ kernels, some combinations of $A$ and `M` keep the
+whole solve in C++; see
+[keeping the iteration in C++](/guide/backends/#keeping-the-iteration-in-c).
+For SciPy's own solvers, convert with `M.to_linear_operator()`.
 
 ## Where to go next
 

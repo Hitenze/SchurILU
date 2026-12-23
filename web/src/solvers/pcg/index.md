@@ -14,16 +14,16 @@ reports them through a negative `info`.
 | Systems | Hermitian (real symmetric) positive definite |
 | Preconditioner | Fixed and Hermitian positive definite |
 | Memory | Four vectors of length $n$ |
-| Return codes | `0` converged, `maxiter` not converged, `-k` breakdown at step `k` |
+| Return codes | `0` converged, `maxiter` not converged, `-k` breakdown at iteration `k` |
 | Kernels | Python and C++ |
 | License | MIT |
 
 ## When to use it
 
-Use PCG for symmetric or Hermitian positive definite problems such as
-discretized diffusion. Each step costs one product with $A$, one
-application of $M^{-1}$ and two inner products, with no growth in memory
-and no restarts. For nonsymmetric or indefinite matrices, or for a
+Use PCG for Hermitian positive definite problems such as discretized
+diffusion. Each step costs one product with $A$, one application of
+$M^{-1}$ and two inner products, with no growth in memory and no
+restarts. For nonsymmetric or indefinite matrices, or for a
 preconditioner that is not symmetric (ILUT, ILUTP, ARMS, GeMSLR in
 general), use [FGMRES](/solvers/fgmres/).
 
@@ -54,9 +54,9 @@ $$
 p_{k+1} = z_{k+1} + \beta_k p_k .
 $$
 
-The iterate $x_k$ minimizes $\lVert x_* - x \rVert_A$ over
-$x_0 + \mathcal{K}_k(M^{-1}A, z_0)$. With $\kappa$ the condition number of
-$M^{-1}A$, the error satisfies the classical bound
+The iterate $x_k$ minimizes $\lVert x_* - x \rVert_A$, where
+$x_* = A^{-1}b$, over $x_0 + \mathcal{K}_k(M^{-1}A, z_0)$. With $\kappa$
+the condition number of $M^{-1}A$, the error satisfies the classical bound
 ([Saad 2003](/reference/bibliography/#saad-2003), §6.11.3, eq. 6.128,
 applied to the preconditioned system)
 
@@ -89,9 +89,9 @@ SchurILU's details:
   $(p, Ap)$ are positive for positive definite $M$ and $A$. If either
   (its real part, for complex data) is not positive, or is not finite,
   `pcg` stops and returns `-k`. The returned `x` is the last iterate
-  before step `k`.
+  before iteration `k`.
 - **True residual.** When the updated residual meets the tolerance, or at
-  the last step, `pcg` recomputes $b - Ax$ and tests that instead. If the
+  the last iteration, `pcg` recomputes $b - Ax$ and tests that instead. If the
   test fails, it continues with fresh search directions from the true
   residual.
 - **Precision.** The working type combines the types of `b`, `A`, `M` and
@@ -109,7 +109,7 @@ emphasized finite termination:
 
 They also warned that the residual is not a reliable measure of progress;
 the `callback` of `pcg` reports residual norms, which need not decrease
-at every step:
+at every iteration:
 
 > …it is possible to construct cases in which the squared residual
 > $|r_i|^2$ increases at each step (except for the last) while the length
@@ -175,7 +175,7 @@ maxiter=20: 20
 
 The Laplacian shifted by 1.0 has many negative eigenvalues. Here already
 the first search direction, $p = b$, gives $(p, Ap) = -5600$, so PCG
-stops at step 1. A negative `info` means: do not use PCG for
+stops at iteration 1. A negative `info` means: do not use PCG for
 this system or this preconditioner. A positive `info` only means that
 `maxiter` was too small or the preconditioner too weak.
 
@@ -188,9 +188,9 @@ this system or this preconditioner. A positive `info` only means that
 | `x0` | `None` | Initial guess; zero when omitted. Third positional argument. |
 | `M` | `None` | Inverse action of a Hermitian positive definite preconditioner (see [operators](/solvers/#operators-and-preconditioners)). |
 | `tol` | `1e-6` | Relative tolerance, against the norm of `b`. |
-| `maxiter` | `1000` | Maximum number of steps. |
+| `maxiter` | `1000` | Maximum number of iterations. |
 | `atol` | `None` | Absolute tolerance; `None` means zero. |
-| `callback` | `None` | Called with the absolute residual norm after every step. |
+| `callback` | `None` | Called with the absolute residual norm after every iteration. |
 | `backend` | current default | `"auto"`, `"python"` or `"cpp"`; see [kernels](/guide/backends/). |
 
 <References :entries='["hestenes-stiefel-1952", "saad-2003"]' />

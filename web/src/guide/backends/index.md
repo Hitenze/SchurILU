@@ -18,7 +18,7 @@ identical.
 | Method | Implementation |
 | --- | --- |
 | `ilu0`, `iluk`, `ilut`, `iluc`, `ilutp`, triangular and two-level solves | Python or C++ |
-| `arms` | Python or C++ reduction and solves. The armsC level loop calls the selected ordering, permutation and partial ILUT kernels. |
+| `arms` | Python or C++ reduction and solves. The `arms(variant="armsc")` level loop calls the selected ordering, permutation and partial ILUT kernels. |
 | `fsai0` | Python or C++ local factorizations and inverse application, with the same positive definiteness checks. |
 | `GeMSLR` | Python or C++ block extraction, ILU, Schur action and recursive solve. Partitioning is selected separately. |
 | `fgmres`, `fgmrez`, `pcg`, `planczos`, `arnoldi` | Python or C++ iterations. SciPy solves the small projected eigenproblems. |
@@ -277,9 +277,10 @@ A is complex but dtype float64 is real
 ```
 
 Explicitly stored zeros are kept. They belong to the sparsity pattern
-used by ILU(0) and ILU(k), and they count in the row mean that scales
-ILUT's threshold. Call `A.eliminate_zeros()` first if you do not want
-that. (`ddpq` and the ITSOL variant of `arms` remove them internally.)
+used by ILU(0) and ILU(k), and they count in ILUT's default row scale,
+the mean magnitude of the row's stored entries (`row_scale="mean"`).
+Call `A.eliminate_zeros()` first if you do not want that. (`ddpq` and
+the ITSOL variant of `arms` remove them internally.)
 
 ## Data types
 

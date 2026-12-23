@@ -24,7 +24,7 @@ complex arithmetic.
 FGMRES is the default solver for nonsymmetric and indefinite systems, and
 the natural partner of every preconditioner in SchurILU. With a fixed
 preconditioner it produces the same iterates as right-preconditioned
-GMRES, at the cost of $m$ extra stored vectors. For Hermitian positive
+GMRES, at the cost of `restart` extra stored vectors. For Hermitian positive
 definite systems, [PCG](/solvers/pcg/) needs less memory and work per
 step.
 
@@ -57,7 +57,7 @@ gives the residual norm $|g_{j+1}|$ without forming $x_j$.
 
 ```text
 r ← b − A x;  β ← ‖r‖
-while β > max(atol, tol·‖b‖) and fewer than maxiter steps
+while β > max(atol, tol·‖b‖) and fewer than maxiter iterations
     v(1) ← r / β;  g ← β e(1)
     for j = 1, …, restart
         z(j) ← M⁻¹ v(j)                  # may differ from step to step
@@ -78,7 +78,7 @@ SchurILU's details:
 - **Convergence.** A cycle ends early when the estimate $|g_{j+1}|$ meets
   the tolerance. The solution is then updated and the true residual
   recomputed; if it does not meet the tolerance, the method restarts from
-  it. `maxiter` counts steps across all cycles.
+  it. `maxiter` counts iterations across all cycles.
 - **Scaling.** The right-hand side, residual and step are scaled by powers
   of two, so very large or very small data do not overflow.
 
@@ -181,14 +181,15 @@ restart=30  info=0  iterations=145
 restart=50  info=0  iterations=74
 ```
 
-Each step of a cycle orthogonalizes against all earlier basis vectors, so
-long cycles cost more per step and $2m + 1$ stored vectors; but each
-restart throws away the subspace built so far.
+Each iteration of a cycle orthogonalizes against all earlier basis
+vectors, so long cycles cost more per iteration and need
+`2 * restart + 1` stored vectors; but each restart throws away the
+subspace built so far.
 
 ### A varying preconditioner
 
 Any function of the vector can serve as `M`. Here each application runs
-a few PCG steps with ILU(0) to a loose relative tolerance, so the
+a few PCG iterations with ILU(0) to a loose relative tolerance, so the
 preconditioner is a different (nonlinear) operator at every step:
 
 ```python
@@ -217,9 +218,9 @@ info=0  outer=7  inner=34
 2.1e-09
 ```
 
-Seven outer steps use 34 inner PCG steps in total. Standard GMRES would
-need a fixed operator here; FGMRES does not, because it updates the
-solution with the stored $z_j$.
+Seven outer iterations use 34 inner PCG iterations in total. Standard
+GMRES would need a fixed operator here; FGMRES does not, because it
+updates the solution with the stored $z_j$.
 
 ### Parameters
 
@@ -230,13 +231,13 @@ solution with the stored $z_j$.
 | `x0` | `None` | Initial guess; zero when omitted. Third positional argument. |
 | `M` | `None` | Inverse action of the preconditioner (see [operators](/solvers/#operators-and-preconditioners)). |
 | `tol` | `1e-6` | Relative tolerance, against the norm of `b`. |
-| `maxiter` | `1000` | Maximum number of steps across all restarts. |
+| `maxiter` | `1000` | Maximum number of iterations across all restarts. |
 | `restart` | `20` | Steps per cycle (capped by $n$). |
 | `atol` | `None` | Absolute tolerance; `None` means zero. |
-| `callback` | `None` | Called with the absolute residual norm (or its estimate) after every step. |
+| `callback` | `None` | Called with the absolute residual norm (or its estimate) after every iteration. |
 | `backend` | current default | `"auto"`, `"python"` or `"cpp"`; see [kernels](/guide/backends/). |
 
 Both functions return `(x, info)`: `info=0` on convergence, otherwise the
-number of steps taken. `fgmrez` takes the same arguments.
+number of iterations taken. `fgmrez` takes the same arguments.
 
 <References :entries='["saad-schultz-1986", "saad-1993", "saad-2003"]' />

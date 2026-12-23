@@ -16,7 +16,7 @@ repeating the elimination.
 | Fill control | Per block `(B, E/F, S)`: levels for `iluk`, `droptol` and `lfil` for `ilut` |
 | Output | [`ILUResult`](/reference/api/#iluresult) with `L`, `U`, `D`, `E`, `F`, `S` and `to_complete()` |
 | Two-level solve | `M.with_schur_solver(solver, p=p, q=q)` returns a [`TwoLevel`](/reference/api/#twolevel) |
-| Schur solvers | A factor with `solve`, a callable, a matrix applied as the inverse, or a `LinearOperator` |
+| Schur solvers | A factor with `solve`, a callable, a matrix approximating $\hat S^{-1}$, applied by multiplication, or a `LinearOperator` |
 | Kernels | Python and C++ |
 | License | MIT |
 
@@ -60,10 +60,11 @@ $S$ is the Schur complement. Solving $Ax = b$ reduces to one solve with
 $S$ plus triangular solves with $L_B$ and $U_B$.
 
 A partial ILU computes all of these pieces incompletely in one row-wise
-sweep. Rows $1, \dots, n_B$ are factored as in a complete ILU. Each later
-row is eliminated only against the first $n_B$ pivots; what is left in its
-first $n_B$ columns is a row of $\hat E \approx E U_B^{-1}$, and what is
-left in the remaining columns is a row of $\hat S \approx C - \hat E \hat F$.
+sweep. Rows $1, \dots, n_B$ are factored as in a full (non-partial) ILU.
+Each later row is eliminated only against the first $n_B$ pivots; what is
+left in its first $n_B$ columns is a row of $\hat E \approx E U_B^{-1}$,
+and what is left in the remaining columns is a row of
+$\hat S \approx C - \hat E \hat F$.
 Dropping follows the rules of the chosen method, with a separate level, tolerance
 or fill limit for each block:
 
@@ -93,7 +94,7 @@ approximations are exact.
 | `M.nB`, `M.n` | Sizes of the leading block and of the matrix |
 | `M.to_complete()` | $L_B$ and $U_B$ with their diagonals |
 
-`E`, `F` and `S` are `None` for a full factorization. On its own,
+`E`, `F` and `S` are `None` for a full (non-partial) ILU. On its own,
 `M.solve(b)` applies $(L_B U_B)^{-1}$ to the first `nB` components of `b`
 and passes the others through unchanged: a block-diagonal preconditioner
 that ignores the coupling. To use the coupling, add a Schur solver.
@@ -212,7 +213,7 @@ Sparse LU  iterations=27  info=0
 The diagonal matrix is passed as an approximate inverse and applied by
 multiplication; the SciPy `splu` object is used through its `solve`
 method. FGMRES(30) needs 36 iterations with diagonal scaling of $\hat S$
-and 27 with sparse LU, before the first restart.
+and 27 with sparse LU.
 
 ### Inspect the blocks and count storage
 

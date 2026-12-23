@@ -27,11 +27,11 @@ vertex and edge weights. License: MIT.
 
 ## When to use it
 
-- **GeMSLR** calls `multilevel_partition_kway` when the compiled
-  extension is available, and `multilevel_partition` otherwise
-  (`partition="auto"`, `"kway"` or `"spectral"`). Call them yourself to
-  inspect or reuse the hierarchy, and pass it as `GeMSLR(A, p=p,
-  lev_ptr=lev_ptr)`.
+- **GeMSLR** with the default `partition="auto"` calls
+  `multilevel_partition_kway` when the compiled extension is available,
+  and `multilevel_partition` otherwise; `"kway"` or `"spectral"` forces
+  one. Call them yourself to inspect or reuse the hierarchy, and pass it
+  as `GeMSLR(A, p=p, lev_ptr=lev_ptr)`.
 - **Domain decomposition and two-level methods.** Ordering the interior
   of each part first and the boundary last gives a block-diagonal leading
   block, whose blocks can be factored independently, and a small
@@ -46,8 +46,8 @@ pure-Python result.
 
 ## How it works
 
-The **edge cut** of a partition $P$ (a part label $P[v]$ for each vertex)
-is the number of edges whose ends lie in different parts. The
+The **edge cut** of a partition `part` (a part label `part[v]` for each
+vertex) is the number of edges whose ends lie in different parts. The
 partitioners minimize it subject to balance: with $n$ vertices and
 $k$ parts, each part should hold about $n/k$ vertices.
 
@@ -67,10 +67,10 @@ carries less edge weight that could be cut. Repeating this gives a
 sequence of graphs $G_0, G_1, \dots, G_m$ of decreasing size.
 
 **Initial partition.** The coarsest graph is small, so several attempts
-are affordable. A bisection grows a region breadth-first from a
-random vertex until it holds its share of the weight, several times,
-and keeps the best result after refinement. A k-way partition of the
-coarsest graph is computed by recursive bisection.
+are affordable. For a bisection, a region is grown breadth-first from a
+random vertex until it holds its share of the weight; this is repeated
+several times and the best result after refinement is kept. A k-way
+partition of the coarsest graph is computed by recursive bisection.
 
 **Uncoarsening.** The partition is projected back one level at a time
 (each fine vertex takes the part of its coarse vertex) and refined.
@@ -78,8 +78,8 @@ For a bisection, refinement uses Fiduccia–Mattheyses (FM) passes. The
 gain of vertex $v$ is the decrease of the cut when $v$ changes side,
 
 $$
-g_v = \sum_{\substack{(v,u) \in E \\ P[u] \ne P[v]}} w(v,u)
-    - \sum_{\substack{(v,u) \in E \\ P[u] = P[v]}} w(v,u),
+g_v = \sum_{\substack{(v,u) \in E \\ \texttt{part}[u] \ne \texttt{part}[v]}} w(v,u)
+    - \sum_{\substack{(v,u) \in E \\ \texttt{part}[u] = \texttt{part}[v]}} w(v,u),
 $$
 
 and a pass repeatedly moves the boundary vertex of largest gain from
@@ -95,12 +95,12 @@ G(0) ← graph of A + Aᵀ, unit weights
 l ← 0
 while G(l) is larger than the target size
     match vertices along heavy edges; contract the pairs → G(l+1);  l ← l + 1
-P ← partition of G(l): grown bisections (k = 2) or recursive bisection (k > 2)
+part ← partition of G(l): grown bisections (k = 2) or recursive bisection (k > 2)
 while l > 0
-    balance and refine P on G(l)          # FM passes or greedy k-way moves
-    project P to G(l−1);  l ← l − 1
-balance and refine P on G(0)
-repeat ncuts times from new random choices; return the best balanced P
+    balance and refine part on G(l)       # FM passes or greedy k-way moves
+    project part to G(l−1);  l ← l − 1
+balance and refine part on G(0)
+repeat ncuts times from new random choices; return the best balanced part
 ```
 
 SchurILU's details:
@@ -184,7 +184,7 @@ R ← all vertices;  p ← ();  lev_ptr ← (0)
 while length(lev_ptr) < nlev and |R| > max(minsep, k)
     partition the graph on R into k parts
     S ← vertices of R with a neighbour in another part
-    if S = R: stop
+    if S = R or S = ∅: stop
     append R \ S to p;  append length(p) to lev_ptr;  R ← S
 append R to p;  append n to lev_ptr
 ```
@@ -198,7 +198,8 @@ $$
 
 where the blocks of $B_0$ are the interiors of the $k$ parts, with no
 coupling between them, and $C_0$, the separator, has the same structure
-again. Level $\ell$ occupies positions `lev_ptr[ℓ]` to `lev_ptr[ℓ+1]`.
+again. Level $\ell$ occupies positions `lev_ptr[ℓ]` up to, but not
+including, `lev_ptr[ℓ+1]`.
 
 - The separator contains both ends of every cut edge. It is larger than
   a minimal vertex separator, but needs no extra step.
@@ -211,9 +212,9 @@ again. Level $\ell$ occupies positions `lev_ptr[ℓ]` to `lev_ptr[ℓ+1]`.
   level is still block diagonal up to a permutation.
 - `minsep` is raised to at least `k`. The returned number of levels can
   be smaller than `nlev`, when the separator gets small or no split is
-  possible. With an empty separator, the C++ version numbers all
-  remaining vertices as one final level of interiors; the spectral one
-  stops and numbers them as the last level.
+  possible. With an empty separator, both number all remaining vertices
+  as the last level; the C++ version orders them part by part, the
+  spectral one by increasing original index.
 
 ## From the literature
 
@@ -237,8 +238,8 @@ Saad's book states recursive spectral bisection:
 > — [Saad (2003)](/reference/bibliography/#saad-2003), §14.6.3, p. 506
 
 The multilevel orderings follow the level-by-level scheme of parGeMSLR;
-SchurILU derives each level's separator from an edge partition, as
-described above:
+SchurILU derives each level's separator from the edge cut of a vertex
+partition, as described above:
 
 > The multilevel partitioner then proceeds to the next level, l = 1, and
 > applies the p-way vertex partitioner to the induced subgraph associated

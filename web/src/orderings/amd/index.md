@@ -2,7 +2,7 @@
 
 Approximate minimum degree (AMD) eliminates, at each step, a vertex with
 the fewest neighbours in the current elimination graph, because that
-vertex creates the least fill. It works on a compact quotient graph and
+limits the fill it can create. It works on a compact quotient graph and
 replaces exact degrees by a cheap upper bound, which makes it fast even
 on large irregular graphs. It is the standard fill-reducing ordering for
 sparse direct solvers, and the default ordering of `reorder`.
@@ -38,8 +38,8 @@ an averaging row: it moves them to the end, where they cause no fill.
 
 ## How it works
 
-**Elimination graph.** Eliminating vertex $p$ from the graph of a
-symmetric pattern removes $p$ and connects all its neighbours into a
+**Elimination graph.** Eliminating vertex $v$ from the graph of a
+symmetric pattern removes $v$ and connects all its neighbours into a
 clique: every new edge is a fill entry. A vertex with $d_i$ neighbours
 creates at most $d_i(d_i - 1)/2$ new edges, so minimum degree picks a
 vertex of least degree at each step.
@@ -49,30 +49,30 @@ more memory. AMD represents each clique by the eliminated vertex,
 called an **element** $e$, and the list $L_e$ of variables it connects.
 A variable $i$ then has a list $A_i$ of variable neighbours and a list
 $E_i$ of adjacent elements; its neighbours in the elimination graph are
-$A_i \cup \bigcup_{e \in E_i} L_e$. When $p$ is eliminated, its own
-elements merge into the new element $p$ with
+$A_i \cup \bigcup_{e \in E_i} L_e$. When $v$ is eliminated, its own
+elements merge into the new element $v$ with
 
 $$
-L_p = \Bigl(A_p \cup \bigcup_{e \in E_p} L_e\Bigr) \setminus \{p\},
+L_v = \Bigl(A_v \cup \bigcup_{e \in E_v} L_e\Bigr) \setminus \{v\},
 $$
 
 so the graph never needs more storage than the original one.
 
 **Approximate degree.** Recomputing exact degrees after each
 elimination is the expensive part of minimum degree. AMD instead
-updates, for each $i \in L_p$, an upper bound on its external degree
+updates, for each $i \in L_v$, an upper bound on its external degree
 (the number of neighbours outside $i$'s own supervariable):
 
 $$
 \bar d_i = \min\Bigl\{\, n_k - |i|,\;\;
-\bar d_i^{\,\mathrm{old}} + |L_p \setminus i|,\;\;
-|A_i \setminus L_p| + |L_p \setminus i|
-+ \sum_{e \in E_i \setminus \{p\}} |L_e \setminus L_p| \,\Bigr\},
+\bar d_i^{\,\mathrm{old}} + |L_v \setminus i|,\;\;
+|A_i \setminus L_v| + |L_v \setminus i|
++ \sum_{e \in E_i \setminus \{v\}} |L_e \setminus L_v| \,\Bigr\},
 $$
 
 where $n_k$ is the number of variables not yet eliminated and $|i|$ the
-size of $i$'s supervariable. The sizes $|L_e \setminus L_p|$ are
-computed for all elements adjacent to $L_p$ in one pass.
+size of $i$'s supervariable. The sizes $|L_e \setminus L_v|$ are
+computed for all elements adjacent to $L_v$ in one pass.
 
 **Supervariables.** Variables with the same adjacency (the same $A_i$
 and $E_i$) are indistinguishable: they would be eliminated one after
@@ -83,15 +83,15 @@ together (mass elimination).
 put rows with more than max(16, dense·√n) neighbours aside; they go last
 d(i) ← number of neighbours of i, for each remaining variable i
 while variables remain
-    p ← a variable of least approximate degree
-    output p and the variables merged into it
-    L(p) ← variables adjacent to p directly or through p's elements
-    absorb p's elements into the new element p
-    for each variable i in L(p)
-        remove L(p) from A(i); replace p's elements by p in E(i)
-        absorb every element e of E(i) with L(e) ⊆ L(p)
+    v ← a variable of least approximate degree
+    output v and the variables merged into it
+    L(v) ← variables adjacent to v directly or through v's elements
+    absorb v's elements into the new element v
+    for each variable i in L(v)
+        remove L(v) from A(i); replace v's elements by v in E(i)
+        absorb every element e of E(i) with L(e) ⊆ L(v)
         d(i) ← approximate degree bound above
-    merge indistinguishable variables of L(p) into supervariables
+    merge indistinguishable variables of L(v) into supervariables
 ```
 
 SchurILU's details:
@@ -105,8 +105,8 @@ SchurILU's details:
   to $[0, n]$: a negative value acts like `0` (threshold 16), unlike
   SuiteSparse AMD where a negative value turns dense handling off. To
   turn it off, pass a value of at least $\sqrt{n}$, such as `dense=n`.
-- **Absorption.** Every element whose variables all lie in $L_p$ is
-  absorbed into $p$, whether or not it was adjacent to $p$ (aggressive
+- **Absorption.** Every element whose variables all lie in $L_v$ is
+  absorbed into $v$, whether or not it was adjacent to $v$ (aggressive
   absorption, always on).
 - **Not SuiteSparse.** SchurILU's AMD is an independent implementation.
   It does no elimination tree post-ordering (which does not change
@@ -115,8 +115,9 @@ SchurILU's details:
 
 ## From the literature
 
-The algorithm is due to Amestoy, Davis and Duff (1996). The AMD user
-guide summarizes the minimum degree step:
+The algorithm is due to
+[Amestoy, Davis and Duff (1996)](/reference/bibliography/#amestoy-davis-duff-1996).
+The AMD user guide summarizes the minimum degree step:
 
 > Node i is eliminated and edges are added to its neighbors so that they
 > form a clique (or element). To reduce fill-in, node i is selected as

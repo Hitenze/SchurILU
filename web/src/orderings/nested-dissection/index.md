@@ -53,10 +53,10 @@ Eliminating $V_1$ creates fill only in $A_{11}$, $A_{1S}$, $A_{S1}$ and
 $A_{SS}$, never in the zero blocks; the same holds for $V_2$. The two
 eliminations are independent tasks, and what is left is a Schur
 complement on $S$, which is usually dense. Applying the same idea
-recursively to $A_{11}$ and $A_{22}$ gives the full ordering. For a $k \times k$ grid with
-separators along grid lines, nested dissection produces
-$O(k^2 \log k)$ fill and $O(k^3)$ operations, against $O(k^3)$ fill and
-$O(k^4)$ operations for a band ordering
+recursively to $A_{11}$ and $A_{22}$ gives the full ordering. For an
+$N \times N$ grid with separators along grid lines, nested dissection
+produces $O(N^2 \log N)$ fill and $O(N^3)$ operations, against $O(N^3)$
+fill and $O(N^4)$ operations for a band ordering
 ([George, 1973](/reference/bibliography/#george-1973)).
 
 **Finding separators.** SchurILU uses level structures, in the spirit of

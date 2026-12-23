@@ -118,8 +118,6 @@ preconditioner weak.
 
 ## From the literature
 
-FSAI is cited here from
-[Kolotilina and Yeremin (1993)](/reference/bibliography/#kolotilina-yeremin-1993).
 Saad's book gives the motivation for approximate inverses in general:
 
 > One possible remedy is to try to find a preconditioner that does not

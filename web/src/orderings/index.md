@@ -23,12 +23,15 @@ interface.
 | `permute` | The permuted matrix `A[p][:, q]` |
 | `connected_components`, `unweighted_laplacian` | Graph helpers |
 
+`kway_partition` and `multilevel_partition_kway` are not exported by
+`schurilu`; import them from `schurilu.reordering`.
+
 ## Why orderings matter for ILU
 
 **Fill.** Eliminating an unknown couples all of its remaining
 neighbours. If a vertex with many neighbours comes first, the factors
-become dense at once; if it comes last, nothing fills. Orderings from
-sparse direct methods ([AMD](/orderings/amd/),
+become dense at once; if it comes last, eliminating it adds no fill.
+Orderings from sparse direct methods ([AMD](/orderings/amd/),
 [nested dissection](/orderings/nested-dissection/)) choose the
 elimination order to keep the exact factors sparse. For an incomplete
 factorization, fewer fill entries also means fewer entries to drop, so

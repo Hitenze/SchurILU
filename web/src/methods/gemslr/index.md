@@ -55,8 +55,8 @@ A_l = \begin{pmatrix} B_l & F_l \\ E_l & C_l \end{pmatrix},
 \qquad C_l = A_{l+1},
 $$
 
-where $B_l$ is block diagonal with one block per domain. The last level
-$A_L$ is the final separator.
+where $B_l$ is block diagonal with one block per domain. With $t$ the
+number of levels (`M.nlev`), the last level $A_t$ is the final separator.
 
 **Schur complements.** Eliminating $B_l$ leaves the Schur complement
 $S_l = C_l - E_l B_l^{-1} F_l$. GeMSLR never forms it. With ILU factors
@@ -74,7 +74,7 @@ $$
 If $M_{l+1}^{-1}$ were an exact inverse of $\hat S_l$, $K_l$ would be
 zero. The factor $(I - K_l)^{-1}$ multiplies the eigendirection of an
 eigenvalue $\gamma$ of $K_l$ by $1/(1-\gamma)$, so the eigenvalues close
-to one dominate the error. (For a symmetric positive definite $A$ and
+to one dominate the error. (For a Hermitian positive definite $A$ and
 exact blocks, $K_l = E_l B_l^{-1} F_l C_l^{-1}$ has its eigenvalues in
 $[0, 1)$, so the largest ones are the ones closest to one.) Arnoldi's
 method applied to $K_l$ returns an orthonormal $Z_l$ with `rank_k`
@@ -89,16 +89,16 @@ $$
 
 With $\theta = 0$ the bracket is $I + Z_l[(I - H_l)^{-1} - I]Z_l^H$: the
 next-level solve plus a rank-`rank_k` correction. The last level uses
-$M_L^{-1} = (L_L U_L)^{-1}$, an ILU of the final separator.
+$M_t^{-1} = (L_t U_t)^{-1}$, an ILU of the final separator.
 
 **Setup.** Corrections are built from the bottom up, because $K_l$ needs
 the finished $M_{l+1}^{-1}$:
 
 ```text
 (p, lev_ptr) ← multilevel k-way partition of A
-for l = 1, …, L − 1:  L(l) U(l) ← ILU of B(l)
-L(L) U(L) ← ILU of the last separator A(L)
-for l = L − 1, …, 1
+for l = 1, …, t − 1:  L(l) U(l) ← ILU of B(l)
+L(t) U(t) ← ILU of the last separator A(t)
+for l = t − 1, …, 1
     run Arnoldi on v ↦ v − Ŝ(l) M(l+1)⁻¹ v      # rank_k Schur vectors
     drop Schur directions whose eigenvalue is within √ε of 1
     Z(l) ← Schur vectors;  G(l) ← (I − H(l))⁻¹
@@ -109,7 +109,7 @@ ordering:
 
 ```text
 function apply(l, b)                     # returns M(l)⁻¹ b
-    if l = L: return (L(L) U(L))⁻¹ b
+    if l = t: return (L(t) U(t))⁻¹ b
     split b into (f, g) at the end of level l
     z ← (L(l) U(l))⁻¹ f
     h ← g − E(l) z
@@ -160,8 +160,9 @@ paper summarizes the preconditioner:
 >
 > — [Xu et al. (2022)](/reference/bibliography/#xu-et-al-2022), arXiv v1, p. 2
 
-With exact blocks the paper writes $S = (I - G)C$ for
-$G = E B^{-1} F C^{-1}$, and a Schur decomposition $G = WRW^H$. The
+With exact blocks the paper writes $S = (I - G)C$ with its own
+$G = E B^{-1} F C^{-1}$ (this page's $K_l$ with exact blocks, not the
+stored $G_l$), and a Schur decomposition $G = WRW^H$. The
 correction $W[(I-R)^{-1} - I]W^H$ has eigenvalues $\gamma/(1-\gamma)$ for
 the eigenvalues $\gamma$ of $G$, which is why a few vectors suffice:
 
@@ -211,7 +212,9 @@ Level 1 holds 6472 interior unknowns in four domains, level 2 the 1270
 interior unknowns of the first separator, and the last level the final
 258 separator unknowns. Each of the two upper levels has a rank-20
 correction, stored as $Z_l$ (separator size × 20) and the 20 × 20
-matrix $G_l$. `M.nlev` counts all levels, including the last one.
+matrix $G_l = (I - H_l)^{-1}$. `M.nlev` counts all levels, including the
+last one. In [ARMS](/methods/arms/), `nlev` counts reductions instead and
+`nlev=0` is valid; here `nlev=1` gives a single ILU of the whole matrix.
 
 The rank trades storage for iterations, without changing the ILU part:
 

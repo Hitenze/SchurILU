@@ -29,8 +29,9 @@ meets evidence that `M` is not positive definite.
 
 Use `arnoldi` for nonsymmetric operators, for example the error operator
 $I - A M^{-1}$ of an ILU preconditioner. Its eigenvalues of largest
-modulus show which directions the preconditioner handles worst; GeMSLR
-corrects exactly these.
+modulus show which directions the preconditioner handles worst;
+[GeMSLR](/methods/gemslr/) applies the same idea to an error operator of
+the Schur complement at each level.
 
 ## planczos
 
@@ -51,14 +52,15 @@ T_m = Z_m^H A Z_m =
 $$
 
 The eigenvalues of $T_m$ (Ritz values) lie in the interval spanned by the
-eigenvalues of $M^{-1}A$, and the extreme ones converge first. So
-$\theta_{\max} / \theta_{\min}$ estimates the condition number from below.
+eigenvalues of $M^{-1}A$, and the extreme ones converge first. For
+positive definite $A$, $\theta_{\max} / \theta_{\min}$ therefore estimates
+the condition number from below.
 
 SchurILU never applies $M$, only $M^{-1}$ (the `M` argument). It keeps
 $q_j = M z_j$ and $z_j = M^{-1} q_j$ side by side:
 
 ```text
-q ← v0;  z ← M⁻¹ q;  scale q, z by 1 / √(q, z)
+q(1) ← v0;  z(1) ← M⁻¹ q(1);  scale q(1), z(1) by 1 / √(q(1), z(1));  β(0) ← 0
 for j = 1, …, m
     w ← A z(j) − β(j−1) q(j−1)
     α(j) ← (z(j), w)
@@ -173,7 +175,7 @@ def error(v):
 
 V, H, m, matvecs = si.arnoldi(error, n, neig=5)
 print(V.shape, H.shape, m, matvecs)
-print(np.round(np.abs(np.linalg.eigvals(H)), 4))
+print(np.round(np.linalg.eigvals(H), 4))
 KV = np.column_stack([error(v) for v in V.T])
 print(np.linalg.norm(KV - V @ H) < 1e-10)
 ```
@@ -181,13 +183,14 @@ print(np.linalg.norm(KV - V @ H) < 1e-10)
 <!-- output -->
 ```text
 (8000, 5) (5, 5) 5 75
-[0.8553 0.7434 0.7353 0.7337 0.646 ]
+[0.8553+0.j 0.7434+0.j 0.7353+0.j 0.7337+0.j 0.646 +0.j]
 True
 ```
 
-Arnoldi converged after 75 products. The largest eigenvalue of
-$I - AM^{-1}$ has modulus 0.86, so $AM^{-1}$ has an eigenvalue near 0.14:
-a direction that this ILU barely resolves.
+Arnoldi converged after 75 products. All five eigenvalues of
+$I - AM^{-1}$ are real and positive. The largest is 0.86, so $AM^{-1}$
+has an eigenvalue near 0.14, far from 1: a direction that this ILU
+handles poorly.
 
 The second example asks for the largest eigenvalues of the Laplacian
 itself. They lie close together (the second largest is triple), and a

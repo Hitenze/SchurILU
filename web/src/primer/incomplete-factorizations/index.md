@@ -104,8 +104,8 @@ $$
 $$
 
 ILU($k$) keeps the entries of level at most $k$. Fill caused by two
-original entries has level 1, fill caused by level-1 fill has level 2, and
-so on. The heuristic behind it:
+original entries has level 1, fill from a level-1 and a level-0 entry has
+level 2, and so on. The heuristic behind it:
 
 > The rationale is that the level of fill should be indicative of the
 > size: the higher the level, the smaller the elements.
@@ -205,14 +205,15 @@ Two things go wrong with ILU on general matrices.
 $a_{ik}/u_{kk}$ explode or are undefined. Exact LU would pivot; ILU codes
 usually replace the pivot by a small nonzero value, which keeps the
 factorization going but can make it useless. SchurILU's `ilu0`, `iluk` and
-`ilut` replace pivots below `max(tiny, eps * row_max)`, warn, and report
-the count in `M.n_pivot_replaced` (see
+`ilut` replace pivots below `max(tiny, eps * row_max)` (`row_max` is the
+largest magnitude in the original row of $A$), warn, and report the count
+in `M.n_pivot_replaced` (see
 [pivot handling](/methods/ilut/#pivot-handling)).
 
 **Unstable triangular solves.** Even with healthy pivots, the triangular
-factors can be badly conditioned, so $\lVert L^{-1} \rVert\,\lVert U^{-1} \rVert$
-and hence $\lVert (LU)^{-1} \rVert$ grow huge. Then $M^{-1}A$ is far from
-the identity although $R$ looks small: since
+factors can be badly conditioned, so
+$\lVert (LU)^{-1} \rVert = \lVert U^{-1}L^{-1} \rVert$ can be huge. Then
+$M^{-1}A$ is far from the identity although $R$ looks small: since
 $M^{-1}A = I - (LU)^{-1}R$, a large $(LU)^{-1}$ amplifies $R$.
 
 > An unstable ILU factorization is one for which $M^{-1} = U^{-1}L^{-1}$
@@ -225,8 +226,9 @@ A cheap check is $\lVert (LU)^{-1} e \rVert_\infty$, one preconditioner
 application to the all-ones vector. It is a lower bound for
 $\lVert (LU)^{-1} \rVert_\infty$, so a large value proves instability.
 
-The first demo shuffles the rows of a 2-D Laplacian. The system is as easy
-as before, but almost every diagonal entry is now zero:
+The first demo shuffles the rows of a 2-D Laplacian. The system has the
+same solution and condition number as before, but almost every diagonal
+entry is now zero:
 
 ```python
 import numpy as np

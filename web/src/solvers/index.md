@@ -63,8 +63,9 @@ computes $z = M^{-1} v$ by calling it. SchurILU looks for, in order:
 4. matrix multiplication — a sparse or dense matrix is *multiplied*, so it
    must be an approximate inverse, not an approximation of $A$.
 
-`M=None` means no preconditioning. The three wrappers of the same ILU
-below give the same iterations:
+`M=None` means no preconditioning. In the example below, the ILU object,
+a callable and a `LinearOperator` that wrap it give the same iterations;
+`None` and the sparse FSAI(0) matrix are shown for comparison:
 
 ```python
 import numpy as np

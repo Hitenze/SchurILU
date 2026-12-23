@@ -29,7 +29,8 @@ A preconditioned Krylov solve has three parts:
    quality of an incomplete factorization.
 2. **A preconditioner object** $M \approx A^{-1}$. A factorization such
    as [`ilut`](/methods/ilut/) returns an object whose `solve(b)` applies
-   $M$ cheaply.
+   $M$ cheaply. (The [primer](/primer/preconditioning/) instead writes the
+   preconditioner as $M \approx A$ and applies $M^{-1}$.)
 3. **A Krylov solver.** [`fgmres`](/solvers/fgmres/) or
    [`pcg`](/solvers/pcg/) takes `A`, `b` and `M`. FGMRES applies $M$ on
    the right: it solves $AMy = b$ and returns $x = My$. A good $M$ makes

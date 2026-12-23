@@ -24,7 +24,8 @@ algorithm, literature and examples.
 | [SuperLU](/methods/superlu/) | Square | `droptol`, `fill_factor`; complete LU with `droptol=0` | SuperLU's row pivoting |
 
 All methods accept real and complex matrices. The ILU factorizations work
-in `float32`, `float64`, `complex64` or `complex128`.
+in `float32`, `float64`, `complex64` or `complex128`; Crout ILU computes
+in double precision and returns its factors in the requested type.
 
 | Method | Structure | Kernels | License |
 | --- | --- | --- | --- |
@@ -40,8 +41,8 @@ in `float32`, `float64`, `complex64` or `complex128`.
 The structure column describes the algorithm: which parts are
 independent and could run in parallel. SchurILU's own kernels run on one
 thread. "Python, C++" means both [kernels](/guide/backends/) are
-available and give the same algorithm; ARMS and ILUTP are licensed
-LGPL-2.1-only, see [license](/reference/license/).
+available and give the same algorithm. ARMS and ILUTP are licensed
+LGPL-2.1-only; see [license](/reference/license/).
 
 ## Which one to try
 
@@ -61,7 +62,7 @@ goes into more detail. In short:
   [partial ILU](/methods/partial-ilu/) with a Schur solver of your
   choice; [ARMS](/methods/arms/) and [GeMSLR](/methods/gemslr/) apply the
   same idea recursively.
-- **Symmetric positive definite with PCG and only sparse products:**
+- **Hermitian positive definite with PCG and only sparse products:**
   [FSAI(0)](/methods/fsai0/).
 - **A reference, or a direct solve of a small block:**
   [SuperLU](/methods/superlu/) with `droptol=0`.
@@ -93,9 +94,9 @@ They share one interface:
   `SuperLUResult` is the exception: it has `solve`, `matvec` and `@` but
   neither `__call__` nor `to_linear_operator`, so wrap
   `LinearOperator(A.shape, matvec=M.solve)` yourself.
-- **Right-hand sides.** ILU, ILUTP, FSAI(0) and GeMSLR results accept `b`
-  of shape `(n,)` or `(n, 1)` and return a vector. ARMS and SuperLU also
-  accept `(n, k)` and keep the shape.
+- **Right-hand sides.** ILU, ILUTP, `TwoLevel`, FSAI(0) and GeMSLR results
+  accept `b` of shape `(n,)` or `(n, 1)` and return a vector. ARMS and
+  SuperLU also accept `(n, k)` and keep the shape.
 - **Krylov solvers.** Pass any result as `M` to
   [`fgmres`](/solvers/fgmres/), or a Hermitian positive definite one (such
   as FSAI(0)) to [`pcg`](/solvers/pcg/). With the C++

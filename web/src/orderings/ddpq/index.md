@@ -46,8 +46,9 @@ $$
 $w_i = 1$ for a row with one entry; $w_i > 1/2$ means the largest entry
 outweighs all the others together. Rows with
 $w_i \ge \texttt{tol} \cdot \max_k w_k$ are candidates. They are visited
-in decreasing order of $w_i / \operatorname{nnz}_i$, which favours rows
-that are both dominant and short.
+in decreasing order of $w_i / \operatorname{nnz}_i$, where
+$\operatorname{nnz}_i$ is the number of nonzero entries of row $i$; this
+favours rows that are both dominant and short.
 
 **Greedy matching with a budget.** Each accepted row $i$ is paired with
 column $j^*(i)$, so $a_{ij^*}$ becomes a diagonal entry of $B$. To keep
@@ -56,7 +57,8 @@ row $i$ in columns already in $B$ are charged to it at once, and the row
 is rejected if the budget goes negative. Each remaining free column $k$
 of the row is then either charged too, or, if its entry is larger than
 its fair share $r/m$ of what is left, banned from ever becoming a pivot
-column. Banned columns end up outside $B$.
+column; here $m$ counts column $k$ and the free columns of the row still
+to be scanned. Banned columns end up outside $B$.
 
 ```text
 for each nonempty row i

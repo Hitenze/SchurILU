@@ -37,8 +37,8 @@ SCHURILU_PURE_PYTHON=1 python -m pip install .
   extension and needs a C++17 compiler. On macOS, install the Command
   Line Tools with `xcode-select --install`. Pip installs the build
   dependencies, including nanobind.
-- **Pure Python.** `SCHURILU_PURE_PYTHON=1` skips the extension, so no
-  compiler is needed (Linux or macOS). Every method still works; the
+- **Pure Python.** `SCHURILU_PURE_PYTHON=1` (POSIX shell syntax) skips
+  the extension, so no compiler is needed. Every method still works; the
   [kernels page](/guide/backends/#two-implementations) lists the few
   features that need the extension.
 
@@ -83,7 +83,9 @@ imports and setup.
 `schurilu.utils.fd3d(nx, ny, nz)` builds the finite difference Laplacian
 on an `nx × ny × nz` grid with Dirichlet boundary conditions. It is
 symmetric positive definite, with 6 on the diagonal and −1 for each
-neighbour.
+neighbour. `ny` and `nz` default to 1, so `fd3d(nx, ny)` gives the 2-D
+Laplacian (4 on the diagonal) and `fd3d(nx)` the 1-D one (2 on the
+diagonal).
 
 ```python
 from schurilu.utils import fd3d
@@ -103,8 +105,9 @@ converts it to CSR without modifying it.
 ### 2. Factor it
 
 [ILUT](/methods/ilut/) is a good first choice. It drops entries smaller
-than `droptol` times a row norm and keeps at most `lfil` entries per row
-of each factor:
+than `droptol` times a row scale (by default the mean magnitude of the
+stored entries in that row of `A`) and keeps at most `lfil` entries per
+row of each factor:
 
 ```python
 import schurilu as si

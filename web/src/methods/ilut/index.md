@@ -10,7 +10,7 @@ alone.
 
 | Property | Value |
 | --- | --- |
-| Matrices | Square, nonsymmetric, real or complex |
+| Matrices | Square, real or complex |
 | Fill control | Relative drop tolerance `droptol` and per-row limit `lfil` |
 | Pivoting | None; tiny pivots are replaced (see [pivot handling](#pivot-handling)) |
 | Partial factorization | Yes, with `nB` (see [partial ILU](/methods/partial-ilu/)) |
@@ -30,13 +30,16 @@ parameters. If the matrix has zero or very small diagonal entries, try
 ILUT follows the row-oriented (IKJ) form of Gaussian elimination. Row $i$
 is copied into a work vector $w$ and combined with the rows of $U$
 computed so far. Two dropping rules keep it sparse. With the threshold
-$\tau_i = \texttt{droptol}\cdot s_i$, where $s_i$ is a norm of row $i$ of $A$:
+$\tau_i = \texttt{droptol}\cdot s_i$, where $s_i$ is the mean magnitude of
+the stored entries of row $i$ of $A$ (or its 2-norm with `row_scale="l2"`):
 
-1. a multiplier $w_k = w_k / u_{kk}$ smaller than $\tau_i$ is set to zero
-   before it updates the row, and
-2. when the row is complete, entries smaller than $\tau_i$ are dropped
-   again and only the `lfil` largest entries of the $L$ part and of the
-   $U$ part are kept. The diagonal is always kept.
+1. every multiplier $w_k = w_k / u_{kk}$ updates the row, but an update
+   $w_k u_{kj}$ smaller than $\tau_i$ that would create a new entry
+   (column $j$ not yet in $w$) is not created, and
+2. when the row is complete, entries smaller than $\tau_i$, small
+   multipliers included, are dropped and only the `lfil` largest entries
+   of the $L$ part and of the $U$ part are kept. The diagonal is always
+   kept.
 
 ```text
 for i = 1, …, n
@@ -44,7 +47,6 @@ for i = 1, …, n
     τ ← droptol · s(i)
     for k = 1, …, i−1 with w(k) ≠ 0, in increasing order
         w(k) ← w(k) / u(k, k)
-        if |w(k)| < τ: w(k) ← 0; continue
         w ← w − w(k) · u(k, :)            # skip new fill smaller than τ
     drop entries of w smaller than τ
     keep the lfil largest of w(1 : i−1) as l(i, :)
@@ -119,7 +121,7 @@ droptol=0.001  lfil=20  fill=5.59  iterations=13
 droptol=0.0001  lfil=40  fill=11.51  iterations=10
 ```
 
-Each tenfold decrease in the tolerance roughly doubles the stored entries
+Each step (tolerance ÷10, `lfil` ×2) roughly doubles the stored entries
 and saves fewer iterations than the previous step: the usual trade-off.
 `factor_nnz(M) / A.nnz` is the fill ratio.
 

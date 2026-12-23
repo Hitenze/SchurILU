@@ -53,11 +53,12 @@ $$
 \operatorname{lev}(i, k) + \operatorname{lev}(k, j) + 1\bigr).
 $$
 
-ILU(k) keeps the entries with $\operatorname{lev}(i, j) \le k$. In graph
-terms, a fill entry has level $p$ when the shortest path from $i$ to $j$
-through already eliminated vertices has length $p + 1$. Level 0 is
-ILU(0), and a level as large as the matrix order gives the complete LU
-factorization without pivoting.
+With the level limit $p$ (the k of ILU(k), set by `lfil`), the
+factorization keeps the entries with $\operatorname{lev}(i, j) \le p$. In
+graph terms, a fill entry has level $\ell$ when the shortest path from $i$
+to $j$ through already eliminated vertices has length $\ell + 1$. The
+limit $p = 0$ gives ILU(0), and $p$ as large as the matrix order gives the
+complete LU factorization without pivoting.
 
 SchurILU works row by row and runs a symbolic and a numeric phase for each
 row. The symbolic phase computes the pattern $P_i$ of row $i$ and its
@@ -68,7 +69,8 @@ is never created. The numeric phase is then the
 ```text
 for i = 1, …, n
     P_i ← stored columns of row i, and i;  lev(j) ← 0 for j ∈ P_i
-    for k ∈ P_i with k < i, in increasing order (also k added below)
+    for k ∈ P_i with k < i, in increasing order
+            (including columns added to P_i during the loop)
         for j > k with u(k, j) ≠ 0
             c ← lev(k) + lev_U(k, j) + 1
             if c ≤ p:
@@ -78,9 +80,9 @@ for i = 1, …, n
     store lev_U(i, j) ← lev(j) for the entries j > i of row i
 ```
 
-Here $p$ is `lfil`. Only the levels of $U$ are stored, since later rows
-need $\operatorname{lev}(k, j)$ only for pivot rows $k$. SchurILU uses the
-sum rule above. A common alternative, which replaces the sum by
+Only the levels of $U$ are stored, since later rows need
+$\operatorname{lev}(k, j)$ only for pivot rows $k$. SchurILU uses the sum
+rule above. A common alternative, which replaces the sum by
 $\max(\operatorname{lev}(i, k), \operatorname{lev}(k, j)) + 1$, is not
 implemented.
 

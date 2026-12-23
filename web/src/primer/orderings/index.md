@@ -45,7 +45,7 @@ guide states it in graph terms:
 > — [Amestoy, Davis and Duff (2005)](/reference/bibliography/#amestoy-davis-duff-2005), p. 3
 
 The new edges are exactly the fill-in. A vertex of degree $d$ can create up
-to $d(d-1)/2$ fill entries when it is eliminated, so the order of
+to $d(d-1)/2$ fill edges when it is eliminated, so the order of
 elimination matters.
 
 ## An extreme example
@@ -103,11 +103,11 @@ Same matrix, same solution: a million stored entries or three thousand.
 ## Three classic orderings
 
 **Reverse Cuthill–McKee (RCM).** Number the vertices by breadth-first
-search from a peripheral vertex, visiting neighbours by increasing degree,
-then reverse the order ([Cuthill and McKee, 1969](/reference/bibliography/#cuthill-mckee-1969)).
-Each BFS level is numbered contiguously, so the nonzeros cluster near the
-diagonal. Elimination inside a band only fills the band, and reversing the
-order usually reduces the fill further.
+search ([Cuthill and McKee, 1969](/reference/bibliography/#cuthill-mckee-1969))
+from a pseudo-peripheral vertex, visiting neighbours by increasing degree,
+then reverse the order. Each BFS level is numbered contiguously, so the
+nonzeros cluster near the diagonal. Elimination inside a band only fills
+the band, and reversing the order usually reduces the fill further.
 
 ```text
 s ← a pseudo-peripheral vertex (low degree, far from the others)

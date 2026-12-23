@@ -143,7 +143,8 @@ $$
 S^{-1} = C^{-1}(I - G)^{-1} = C^{-1} + C^{-1} W \left[ (I - R)^{-1} - I \right] W^H .
 $$
 
-The correction term has the eigenvalues $\gamma_i / (1 - \gamma_i)$. Only
+The matrix $W[(I - R)^{-1} - I]W^H = C(S^{-1} - C^{-1})$ inside the
+correction term has the eigenvalues $\gamma_i / (1 - \gamma_i)$. Only
 the $\gamma_i$ near 1 give large values, and usually there are few of
 them:
 
@@ -277,7 +278,9 @@ Multiplying out gives $RAP = C - EB^{-1}F = S$: the Schur complement is
 the Galerkin coarse-grid operator for these transfer operators
 ([Xu, Li and Osei-Kuffuor, 2025](/reference/bibliography/#xu-li-osei-kuffuor-2025),
 §2.2.3). The fine unknowns are those in $B$, the coarse ones those in $C$.
-Saad draws the parallel from the solve:
+Saad draws the parallel from his Algorithm 13.6, which is the
+[four-step solve](/primer/schur-complements/#the-four-step-solve) of
+chapter 5 with the backward solve split into two lines:
 
 > The above solution steps are reminiscent of the two-grid cycle algorithm
 > (Algorithm 13.2). The interpolation and restriction operations are
@@ -285,11 +288,16 @@ Saad draws the parallel from the solve:
 >
 > — [Saad (2003)](/reference/bibliography/#saad-2003), §13.6.4, p. 463
 
-In the four-step solve, line 2 ($g - EU^{-1}z$) moves information from the
-fine to the coarse unknowns and line 4 ($z - L^{-1}Fy$) moves it back.
-Multilevel ILU uses incomplete factors of $B$ where AMG uses a smoother,
-and drops entries of $S$ where AMG uses sparse interpolation. The
-difference is in what is approximated, not in the structure.
+Line 2 of Algorithm 13.6 forms the reduced right-hand side, $g - E'z$ in
+the notation of chapter 5. It moves information from the fine unknowns to
+the coarse ones, so it acts as the restriction. Line 4 forms $z - F'v$
+from the interface solution $v$ (called $y$ by Saad and in the recursive
+solve above), which moves the coarse correction back to the fine
+unknowns, so it acts as the interpolation. Read literally, the quote's
+"respectively" pairs the two the other way round. Multilevel ILU uses
+incomplete factors of $B$ where AMG uses a smoother, and drops entries of
+$S$ where AMG uses sparse interpolation. The difference is in what is
+approximated, not in the structure.
 
 ## Where to go next
 
