@@ -623,6 +623,31 @@ inline void balance_2way(const WGraph& g, TwoWay& S, const double tw[2], double 
     }
 }
 
+// Counts of untouched vertices in a Fenwick tree, so that the k-th untouched
+// vertex is found in O(log n) rather than by a scan.
+struct Untouched {
+    std::vector<vid> t;
+    vid n = 0, top = 1;
+    void reset(vid size) {
+        n = size;
+        t.assign(static_cast<size_t>(n) + 1, 0);
+        for (vid i = 1; i <= n; ++i) t[i] = i & -i;
+        while (top * 2 <= n) top *= 2;
+    }
+    void remove(vid v) {
+        for (vid i = v + 1; i <= n; i += i & -i) --t[i];
+    }
+    vid kth(vid k) const {
+        vid pos = 0;
+        for (vid step = top; step > 0; step /= 2)
+            if (pos + step <= n && t[pos + step] <= k) {
+                pos += step;
+                k -= t[pos];
+            }
+        return pos;
+    }
+};
+
 inline std::vector<vid> grow_bisection(const WGraph& g, const double tw[2], double ub,
                                        vid ntries, vid niter, Rng& rng, vid& bestcut) {
     const vid n = g.n;
@@ -630,24 +655,26 @@ inline std::vector<vid> grow_bisection(const WGraph& g, const double tw[2], doub
     bestcut = -1;
     std::vector<char> touched(static_cast<size_t>(n));
     std::vector<vid> queue(static_cast<size_t>(n));
+    Untouched pool;
     const double maxw1 = ub * tw[1], minw1 = tw[1] / ub;
     TwoWay S;
     for (vid t = 0; t < ntries; ++t) {
         S.where.assign(static_cast<size_t>(n), 1);
         std::fill(touched.begin(), touched.end(), 0);
+        pool.reset(n);
         vid pw0 = 0, pw1 = g.tvw;
         vid first = 0, last = 1, nleft = n - 1;
         queue[0] = rng.below(n);
         touched[queue[0]] = 1;
+        pool.remove(queue[0]);
         bool drain = false;
         for (;;) {
             if (first == last) {
                 if (nleft == 0 || drain) break;
-                vid k = rng.below(nleft), i = 0;
-                for (; i < n; ++i)
-                    if (!touched[i] && k-- == 0) break;
+                const vid i = pool.kth(rng.below(nleft));
                 queue[0] = i;
                 touched[i] = 1;
+                pool.remove(i);
                 first = 0;
                 last = 1;
                 --nleft;
@@ -666,6 +693,7 @@ inline std::vector<vid> grow_bisection(const WGraph& g, const double tw[2], doub
                 const vid u = g.adj[e];
                 if (!touched[u]) {
                     touched[u] = 1;
+                    pool.remove(u);
                     queue[last++] = u;
                     --nleft;
                 }

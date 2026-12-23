@@ -1,4 +1,5 @@
 import warnings
+from typing import Any
 
 import numpy as np
 import pytest
@@ -157,4 +158,36 @@ def test_multilevel_every_dtype(name, kw, dtype):
             assert M.factor.nlev >= 1  # at least one reduction level
             np.testing.assert_array_equal(M.solve(b), expected)
     finally:
+        torch.set_num_threads(before)
+
+
+@pytest.mark.parametrize("variant", ["itsol", "armsc"])
+def test_deep_arms_on_a_small_stack(variant):
+    # About 1100 levels: more than Python's recursion limit, and a nested
+    # native solve would overflow the 256 KiB thread stack used here.
+    import threading
+
+    n = 2200
+    A = sparse.diags([-1.0, 3.0, -1.0], [-1, 0, 1], shape=(n, n), format="csr")
+    kw: dict[str, Any]
+    if variant == "itsol":
+        kw = dict(nlev=10**6, bsize=1, tol_dd=1.0, scale=False)
+    else:
+        kw = dict(variant="armsc", nlev=10**6, droptol=0.0, lfil=n, tol_ind=0.9, last="ilut")
+    b = np.arange(1.0, n + 1)
+    expected = si.arms(A, backend="cpp", **kw).solve(b)
+    before = torch.get_num_threads()
+    old = threading.stack_size(256 * 1024)
+    try:
+        for threads in (1, 2, 4):
+            torch.set_num_threads(threads)
+            M = parallel.arms(A, **kw)
+            assert M.factor.nlev > 1000
+            out: dict[str, Any] = {}
+            t = threading.Thread(target=lambda: out.update(x=M.solve(b)))
+            t.start()
+            t.join()
+            np.testing.assert_array_equal(out["x"], expected)
+    finally:
+        threading.stack_size(old)
         torch.set_num_threads(before)

@@ -161,45 +161,117 @@ template <class T> struct Triangles {
     }
 };
 
-template <class T>
-Action<T> two_level(Triangles<T> f, Csr<T> E, Csr<T> F, Action<T> inner) {
-    return [f, E, F, inner = std::move(inner), rhs = std::vector<T>(E.rows)]
-           (const T *x, T *y) mutable {
-        std::copy_n(x, f.k, y);
-        f.forward(y);
-        std::copy_n(x + f.k, E.rows, rhs.data());
-        E(y, rhs.data(), true);
-        inner(rhs.data(), y + f.k);
-        F(y + f.k, y, true);
-        f.backward(y);
-    };
+template <class T> struct Stage;
+// ARMS level steps; defined in arms_solve.hpp.
+template <class T> void arms_down(Stage<T> &s, const T *x, T *y);
+template <class T> void arms_up(Stage<T> &s, T *y);
+
+// One level of a nested solve. A chain of levels runs in two loops, not by
+// recursion, so deep hierarchies (thousands of ARMS levels) fit any stack.
+template <class T> struct Stage {
+    enum Kind { Schur, Arms, Permute, Scale } kind;
+    idx_t n;
+    Triangles<T> f{0, 0, {}, {}, nullptr};
+    Csr<T> E{}, F{};
+    const idx_t *p = nullptr, *q = nullptr;
+    const double *d1 = nullptr, *d2 = nullptr;
+    Executor exec{};
+    std::vector<T> rhs, z;
+
+    void allocate() {
+        switch (kind) {
+        case Schur: rhs.resize(E.rows); break;
+        case Arms: rhs.resize(E.rows), z.resize(f.k); break;
+        case Permute: rhs.resize(p ? n : 0), z.resize(q ? n : 0); break;
+        case Scale: rhs.resize(n), z.resize(n); break;
+        }
+    }
+
+    // Prepare the inner right-hand side ix and where the inner result goes, iy.
+    void down(const T *x, T *y, const T *&ix, T *&iy) {
+        const idx_t k = f.k;
+        switch (kind) {
+        case Schur:
+            std::copy_n(x, k, y);
+            f.forward(y);
+            std::copy_n(x + k, E.rows, rhs.data());
+            E(y, rhs.data(), true);
+            ix = rhs.data(), iy = y + k;
+            break;
+        case Arms:
+            arms_down(*this, x, y);
+            ix = rhs.data(), iy = y + k;
+            break;
+        case Permute:
+            if (p) exec.rows(n, Executor::vector_grain, [&](idx_t i) { rhs[i] = x[p[i]]; });
+            ix = p ? rhs.data() : x, iy = q ? z.data() : y;
+            break;
+        case Scale:
+            exec.rows(n, Executor::vector_grain, [&](idx_t i) {
+                rhs[p ? p[i] : i] = d1 ? x[i] * real_t<T>(d1[i]) : x[i];
+            });
+            ix = rhs.data(), iy = z.data();
+            break;
+        }
+    }
+
+    void up(T *y) {
+        switch (kind) {
+        case Schur:
+            F(y + f.k, y, true);
+            f.backward(y);
+            break;
+        case Arms:
+            arms_up(*this, y);
+            break;
+        case Permute:
+            if (q) exec.rows(n, Executor::vector_grain, [&](idx_t i) { y[q[i]] = z[i]; });
+            break;
+        case Scale:
+            exec.rows(n, Executor::vector_grain, [&](idx_t i) {
+                T v = z[q ? q[i] : i];
+                y[i] = d2 ? v * real_t<T>(d2[i]) : v;
+            });
+            break;
+        }
+    }
+};
+
+template <class T> Stage<T> schur_stage(Triangles<T> f, Csr<T> E, Csr<T> F, bool arms) {
+    Stage<T> s{arms ? Stage<T>::Arms : Stage<T>::Schur, f.n};
+    s.f = f, s.E = E, s.F = F;
+    return s;
 }
 
 template <class T>
-Action<T> permuted(idx_t n, const idx_t *p, const idx_t *q, Action<T> inner, Executor exec) {
-    return [n, p, q, exec, inner = std::move(inner), rhs = std::vector<T>(p ? n : 0),
-            z = std::vector<T>(q ? n : 0)](const T *x, T *y) mutable {
-        if (p)
-            exec.rows(n, Executor::vector_grain, [&](idx_t i) { rhs[i] = x[p[i]]; });
-        inner(p ? rhs.data() : x, q ? z.data() : y);
-        if (q)
-            exec.rows(n, Executor::vector_grain, [&](idx_t i) { y[q[i]] = z[i]; });
-    };
+Stage<T> order_stage(idx_t n, const idx_t *p, const idx_t *q, Executor exec) {
+    Stage<T> s{Stage<T>::Permute, n};
+    s.p = p, s.q = q, s.exec = exec;
+    return s;
 }
 
 template <class T>
-Action<T> scaled_order(idx_t n, const idx_t *p, const idx_t *q, const double *d1,
-                       const double *d2, Action<T> inner, Executor exec) {
-    return [=, inner = std::move(inner), rhs = std::vector<T>(n), z = std::vector<T>(n)]
-           (const T *x, T *y) mutable {
-        exec.rows(n, Executor::vector_grain, [&](idx_t i) {
-            rhs[p ? p[i] : i] = d1 ? x[i] * real_t<T>(d1[i]) : x[i];
-        });
-        inner(rhs.data(), z.data());
-        exec.rows(n, Executor::vector_grain, [&](idx_t i) {
-            T v = z[q ? q[i] : i];
-            y[i] = d2 ? v * real_t<T>(d2[i]) : v;
-        });
+Stage<T> scale_stage(idx_t n, const idx_t *p, const idx_t *q, const double *d1, const double *d2,
+                     Executor exec) {
+    Stage<T> s{Stage<T>::Scale, n};
+    s.p = p, s.q = q, s.d1 = d1, s.d2 = d2, s.exec = exec;
+    return s;
+}
+
+template <class T> Action<T> chain(std::vector<Stage<T>> stages, Action<T> inner) {
+    if (stages.empty()) return inner;
+    // Work vectors are allocated innermost level first, the order the nested
+    // closures used; the solve speed is sensitive to their placement.
+    for (size_t i = stages.size(); i-- > 0;) stages[i].allocate();
+    std::vector<T *> ys(stages.size());
+    return [stages = std::move(stages), inner = std::move(inner),
+            ys = std::move(ys)](const T *x, T *y) mutable {
+        for (size_t i = 0; i < stages.size(); ++i) {
+            ys[i] = y;
+            stages[i].down(x, y, x, y);
+        }
+        inner(x, y);
+        for (size_t i = stages.size(); i-- > 0;) stages[i].up(ys[i]);
     };
 }
 
