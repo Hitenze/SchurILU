@@ -34,7 +34,7 @@ and `TypeError` for an unsupported working type. Test availability with
 | `arms` | Python or C++ reduction and solves for ITSOL. The armsC level loop calls the selected ordering, permutation and partial ILUT kernels. |
 | `fsai0` | Python or C++ local factorizations and inverse application. Both use the same positive definiteness checks. |
 | `GeMSLR` | Python or C++ block extraction, ILU, Schur action and recursive solve. Partitioning is selected separately. |
-| `fgmres`, `fgmrez`, `pcg`, `planczos`, `arnoldi` | Python or C++ iterations. SciPy solves the small projected eigenproblems. |
+| `fgmres`, `fgmrez`, `block_fgmres`, `pcg`, `planczos`, `arnoldi` | Python or C++ iterations. SciPy solves the small projected eigenproblems and provides the BLAS and LAPACK routines of `block_fgmres`. |
 | `ddpq`, RCM, AMD, nested dissection, `permute` | Python or C++. RCM uses SciPy in Python mode. |
 | k-way and spectral partitioning | k-way requires the extension. Spectral partitioning uses Python and SciPy. |
 | `superlu` | SciPy's `spilu` or `splu` |
@@ -332,6 +332,38 @@ rhs = b.ravel()
 error = norm(rhs - A @ x)
 print(info, error / norm(rhs) if rhs.any() else error)
 ```
+
+### Several right-hand sides with FGMRES
+
+`block_fgmres(A, B, M=M)` solves `A X = B` for an `(n, k)` array `B`, real or
+complex. Up to `block_size` columns share one Krylov space, so slowly
+converging problems need far fewer products with `A` and `M` than column by
+column. Easy problems gain little. `M` may change between steps. Every column
+must meet its own tolerance: `tol` and `atol` accept one value per column, and
+`info` has one entry per column with the same meaning as for `fgmres`. A
+column that does not converge returns its best iterate.
+
+```python
+import numpy as np
+from schurilu import block_fgmres, ilu0
+from schurilu.utils import fd3d
+
+A = fd3d(20, 20, 20)
+B = np.random.default_rng(0).standard_normal((A.shape[0], 8))
+X, info = block_fgmres(A, B, M=ilu0(A), tol=1e-8, restart=30)
+print(info, np.linalg.norm(B - A @ X, axis=0) / np.linalg.norm(B, axis=0))
+```
+
+`maxiter` and `restart` count block steps, so a restart cycle stores up to
+`2 * restart * block_size` vectors. Dependent, repeated and zero columns are
+allowed.
+
+With `deflation="step"`, the default, each step applies `A` and `M` only to
+the directions whose residual still exceeds the tolerance and keeps the
+others for later steps. `"restart"` makes that choice once per cycle and
+`"rank"` leaves out only dependent directions. Narrower blocks run longer
+cycles in the same memory. The two backends use different kernels here, so
+their results agree to the tolerance but not bit for bit.
 
 PCG returns `info=-k` for breakdown at iteration `k`. A preconditioner that
 returns NaN or Inf raises `ValueError`.

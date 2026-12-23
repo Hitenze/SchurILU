@@ -70,5 +70,6 @@ static void check_csr(idx_t n, idx_t nB, const In1<I> &Ap, const In1<I> &Aj, siz
 
 void bind_arms(nb::module_ &m);
 void bind_krylov(nb::module_ &m);
+void bind_block_fgmres(nb::module_ &m);
 void bind_factors(nb::module_ &m);
 void bind_operators(nb::module_ &m);
