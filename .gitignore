@@ -70,3 +70,6 @@ examples/*.png
 
 # Rust
 /bindings/rust/target
+
+# Julia
+/bindings/julia/Manifest.toml

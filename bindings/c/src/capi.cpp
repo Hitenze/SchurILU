@@ -498,6 +498,9 @@ schurilu_status schurilu_op_permuted(const int64_t *p, const int64_t *q, const s
         require(out, "out");
         *out = nullptr;
         require(inner, "inner");
+        // Without permutations this is the same operator, perhaps in another
+        // dtype: share its node rather than adding a copying stage.
+        if (!p && !q) return make_op(inner->node, dtype, out);
         const idx_t n = inner->node->n;
         auto perm = [&](const int64_t *v, const char *name) -> std::shared_ptr<const std::vector<idx_t>> {
             if (!v) return nullptr;

@@ -393,7 +393,8 @@ SCHURILU_API schurilu_status schurilu_op_from_callback(int64_t n, schurilu_dtype
 
 /**
  * y = Q (inner (P x)) for optional permutations: rhs[i] = x[p[i]], then
- * y[q[i]] = z[i]. Either array may be NULL; both are copied.
+ * y[q[i]] = z[i]. Either array may be NULL; both are copied. With both NULL
+ * the result is inner itself in the requested dtype, at no extra cost.
  */
 SCHURILU_API schurilu_status schurilu_op_permuted(const int64_t *p, const int64_t *q,
                                                   const schurilu_op *inner, schurilu_dtype dtype,
