@@ -197,7 +197,7 @@ def test_shapes_and_limits(backend):
     b = block(n, 1)
     x, info = block_pcg(A, b[:, 0], tol=1e-9, backend=backend)
     assert x.shape == (n,) and type(info) is int and info == 0
-    np.testing.assert_allclose(x, pcg(A, b[:, 0], tol=1e-11, backend=backend)[0], atol=1e-7)
+    np.testing.assert_allclose(x, np.linalg.solve(A.toarray(), b[:, 0]), atol=1e-7)
     X, info = block_pcg(A, b, backend=backend)
     assert X.shape == (n,) and type(info) is int and info == 0
     X, info = block_pcg(A, np.zeros((n, 0)), backend=backend)
@@ -211,6 +211,25 @@ def test_shapes_and_limits(backend):
     assert (info == 3).all() and steps == 3
     X, info, steps = count(A, B, maxiter=3, tol=1e-12, block_size=2, backend=backend)
     assert (info == 3).all() and steps == 9
+
+
+def test_groups_of_one_column_match_pcg(backend):
+    # Two columns, because the block solver never sees a single one.
+    A = problem()
+    B = block(A.shape[0], 2)
+    options = dict(M=ilu0(A), tol=1e-10, backend=backend)
+    norms = []
+    X, info = block_pcg(A, B, block_size=1, callback=norms.append, **options)
+    assert not info.any()
+    start = 0
+    for j in range(2):
+        old = []
+        x, _ = pcg(A, B[:, j], callback=old.append, **options)
+        new = np.array(norms)[start:start + len(old), j]
+        np.testing.assert_allclose(X[:, j], x, rtol=1e-8)
+        np.testing.assert_allclose(new, old, rtol=1e-3, atol=1e-13)
+        start += len(old)
+    assert start == len(norms)
 
 
 def test_tolerances_per_column(backend):
@@ -328,17 +347,19 @@ def test_invalid_arguments(backend):
     A = problem()
     n = A.shape[0]
     B = block(n, 3)
-    for options in [dict(tol=-1), dict(tol=np.nan), dict(tol=[1, 2]), dict(atol=-1), dict(maxiter=-1),
-                    dict(maxiter=1.5), dict(block_size=0), dict(x0=np.zeros(n)), dict(x0=B * np.nan),
-                    dict(M=sp.identity(n - 1).tocsr()), dict(M=lambda v: v * np.nan)]:
-        with pytest.raises(ValueError):
-            block_pcg(A, B, backend=backend, **options)
-    with pytest.raises(ValueError):
-        block_pcg(A, B[:-1], backend=backend)
-    with pytest.raises(ValueError):
-        block_pcg(A, B[:, :, None], backend=backend)
-    with pytest.raises(ValueError):
-        block_pcg(A, np.where(B > 2, np.inf, B), backend=backend)
+    for options, message in [
+            (dict(tol=-1), "tol must be finite"), (dict(tol=np.nan), "tol must be finite"),
+            (dict(tol=[1, 2]), "tol must be a number"), (dict(atol=-1), "atol must be finite"),
+            (dict(maxiter=-1), "maxiter"), (dict(maxiter=1.5), "maxiter"),
+            (dict(block_size=0), "block_size"), (dict(x0=np.zeros(n)), "x0 must have shape"),
+            (dict(x0=B * np.nan), "x0 contains NaN"),
+            (dict(M=sp.identity(n - 1).tocsr()), "operator must have shape"),
+            (dict(M=lambda v: v * np.nan), "preconditioner returned NaN"),
+            (dict(b=B[:-1]), "operator must have shape"),
+            (dict(b=B[:, :, None]), "b must be a vector"),
+            (dict(b=np.where(B > 2, np.inf, B)), "b contains NaN")]:
+        with pytest.raises(ValueError, match=message):
+            block_pcg(A, backend=backend, **{"b": B, **options})
     broken = A.copy()
     broken.data[5] = np.nan
     with pytest.raises(ValueError):
@@ -487,7 +508,10 @@ def test_right_hand_side_is_not_lost_next_to_a_huge_start(backend, dtype, e):
 
 def test_norms_do_not_underflow(backend):
     A = sp.diags([1., 2., 5.]).tocsr()
+    solved = 0
     for seed in range(20):
         x0 = block(3, 3, seed=seed)
         X, info = block_pcg(A, np.zeros_like(x0), x0, maxiter=500, backend=backend)
         assert not (A @ X[:, info == 0]).any()
+        solved += np.count_nonzero(info == 0)
+    assert solved >= 50  # of 60, as the tolerance is zero and rounding can leave about 1e-296

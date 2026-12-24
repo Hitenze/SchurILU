@@ -62,7 +62,8 @@ def test_methods(f, backend):
         shared = results(f, B, method="block", **options)
         assert equal(results(f, B, **options), shared)
         assert equal(pseudo, shared) == (k == 1)
-        assert k == 1 or len(shared[2]) < 2 * len(pseudo[2])
+        # At most 8 columns are one group. Nine are two groups, one after the other.
+        assert len(shared[2]) <= len(pseudo[2]) * (2 if k > 8 else 1)
     small = results(f, B, block_size=3, **options)
     assert not equal(small, shared)
     assert equal(small, results(f, B, block_size=3, method="block", **options))
