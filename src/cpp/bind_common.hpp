@@ -13,6 +13,8 @@ namespace nb = nanobind;
 using namespace schurilu;
 
 template <class T> using In1 = nb::ndarray<const T, nb::ndim<1>, nb::c_contig, nb::device::cpu>;
+template <class T>
+using InBlock = nb::ndarray<const T, nb::ndim<2>, nb::c_contig, nb::device::cpu>;
 template <class T> using Out1 = nb::ndarray<nb::numpy, T, nb::ndim<1>>;
 
 template <class V> static Out1<typename V::value_type> to_numpy(V &&v) {
@@ -67,6 +69,8 @@ static void check_csr(idx_t n, idx_t nB, const In1<I> &Ap, const In1<I> &Aj, siz
 }
 
 void bind_arms(nb::module_ &m);
+void bind_block_cg(nb::module_ &m);
 void bind_krylov(nb::module_ &m);
+void bind_block_fgmres(nb::module_ &m);
 void bind_factors(nb::module_ &m);
 void bind_operators(nb::module_ &m);

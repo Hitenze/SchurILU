@@ -4,6 +4,7 @@ import scipy.sparse as sp
 
 import schurilu
 from schurilu import backend
+from tests.conftest import assert_same
 
 
 def lap2d(m):
@@ -28,7 +29,7 @@ def test_exact_factorization_solves(A, ordering):
     M = schurilu.superlu(A, droptol=None, ordering=ordering)
     b = np.random.default_rng(0).standard_normal(A.shape[0])
     np.testing.assert_allclose(A @ M.solve(b), b, atol=1e-10, rtol=0)
-    np.testing.assert_array_equal(M @ b, M.solve(b))
+    assert_same(M @ b, M.solve(b))
 
 
 @pytest.mark.parametrize("ordering", ORDERINGS)
