@@ -360,3 +360,109 @@ def test_backends_agree(backend, dtype):
         runs = [count(A, B, M=ilu0(A), tol=tol, backend=name) for name in BACKENDS]
         assert abs(runs[0][2] - runs[1][2]) <= 1
         np.testing.assert_allclose(runs[0][0], runs[1][0], atol=100 * tol * np.abs(runs[0][0]).max())
+
+
+def singular(kind):
+    """A semidefinite A and right-hand sides of which only the last is inconsistent."""
+    rng = np.random.default_rng(0)
+    if kind == "neumann":
+        T = sp.diags([-1., np.r_[1., np.full(14, 2.), 1.], -1.], [-1, 0, 1], shape=(16, 16))
+        A = sp.kron(T, sp.identity(16)) + sp.kron(sp.identity(16), T)
+        B = rng.standard_normal((256, 4))
+        B -= B.mean(axis=0)
+        B[:, 3] += 1
+        return sp.csr_matrix(A), B
+    A = sp.diags(np.linspace(1, 3, 59)) if kind == "diagonal" else fd3d(12, 12)
+    A = sp.csr_matrix(sp.block_diag([sp.csr_matrix([[0.]]), A]))
+    B = rng.standard_normal((A.shape[0], 4))
+    B[0, :3] = 0
+    return A, B
+
+
+@pytest.mark.parametrize("form", ["matrix", "callable", "blocks"])
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize("kind", ["diagonal", "empty_row", "neumann"])
+def test_inconsistent_column_of_a_singular_system(backend, kind, dtype, form):
+    A, B = singular(kind)
+    A, B = A.astype(dtype), B.astype(dtype)
+    tol = 1e-3 if np.finfo(dtype).eps > 1e-10 else 1e-6
+    op = A
+
+    def apply(v):
+        return A @ v
+
+    if form != "matrix":
+        op, apply.accepts_blocks = apply, form == "blocks"
+    good = np.arange(4) < 3
+    enough = {"diagonal": 14, "empty_row": 60, "neumann": 110}[kind]
+    for maxiter in (enough, enough + 7, 2 * enough, 1000):
+        X, info = block_pcg(op, B, tol=tol, maxiter=maxiter, backend=backend)
+        assert not info[good].any() and info[3]
+        assert (residuals(A, B, X)[good] <= 1.01 * tol).all()
+        assert np.isfinite(X).all()
+
+
+def test_random_singular_systems(backend):
+    for seed in range(40):
+        rng = np.random.default_rng(seed)
+        n = int(rng.integers(8, 60))
+        A = sp.diags(np.r_[0., np.linspace(1, 3, n - 1)]).tocsr()
+        B = rng.standard_normal((n, 4))
+        bad = int(rng.integers(4))
+        B[0, np.arange(4) != bad] = 0
+        X, info = block_pcg(A, B, backend=backend)
+        assert info[bad] and np.count_nonzero(info) == 1
+        assert (np.delete(residuals(A, B, X), bad) <= 1.01e-6).all()
+
+
+def test_operator_that_returns_nan(backend):
+    A = problem()
+    B = block(A.shape[0], 4)
+    calls = []
+
+    def apply(v):
+        calls.append(1)
+        return A @ v if len(calls) < 20 else np.full_like(v, np.nan)
+
+    for options in ({"A": apply}, {"A": A, "M": apply}):
+        calls.clear()
+        with pytest.raises(ValueError, match="returned NaN or Inf"):
+            block_pcg(b=B, backend=backend, **options)
+
+
+@pytest.mark.parametrize("dtype, exponents", [(np.float64, (0, -160, -200, -300)),
+                                              (np.float32, (0, -20, -30))])
+def test_start_much_larger_than_the_right_hand_side(backend, dtype, exponents):
+    A = problem(dtype, 6, 6)
+    x0 = block(36, 3, dtype, seed=1)
+    atol = 1e-8 if dtype == np.float64 else 1e-3
+    for e in exponents:
+        for scale in (1, 1e10):
+            B = (block(36, 3) * 10. ** e).astype(dtype)
+            norms = []
+            X, info = block_pcg(A, B, x0 * dtype(scale), atol=atol * scale, callback=norms.append,
+                                backend=backend)
+            assert not info.any() and np.isfinite(norms).all()
+            assert (np.linalg.norm(B - A @ X, axis=0) <= 1.01 * max(
+                atol * scale, 1e-6 * np.linalg.norm(B, axis=0).max())).all()
+
+
+@pytest.mark.parametrize("dtype, e", [(np.float64, 1000), (np.float32, 110), (np.float32, 60)])
+def test_right_hand_side_is_not_lost_next_to_a_huge_start(backend, dtype, e):
+    A = sp.diags([1., 2., 5.]).tocsr().astype(dtype)
+    B = np.ldexp(block(3, 3), -e // 2 - 5).astype(dtype)
+    x0 = np.ldexp(block(3, 3, seed=1), e // 2 + 5).astype(dtype)
+    X, info = block_pcg(A, B, x0, maxiter=100, backend=backend)
+    R = np.ldexp(B.astype(float) - A.astype(float) @ X, e // 2)
+    assert not info.any()
+    assert (np.linalg.norm(R, axis=0) <= 2e-6 * np.linalg.norm(np.ldexp(B, e // 2), axis=0)).all()
+    X, info = block_pcg(A, B, x0, maxiter=0, backend=backend)
+    assert np.array_equal(X, x0) and info.all()
+
+
+def test_norms_do_not_underflow(backend):
+    A = sp.diags([1., 2., 5.]).tocsr()
+    for seed in range(20):
+        x0 = block(3, 3, seed=seed)
+        X, info = block_pcg(A, np.zeros_like(x0), x0, maxiter=500, backend=backend)
+        assert not (A @ X[:, info == 0]).any()

@@ -327,7 +327,32 @@ template <class T> std::vector<double> column_norms(const T *X, idx_t n, idx_t s
             const double a = std::real(X[i * s + j]), b = std::imag(X[i * s + j]);
             sum[j] += a * a + b * b;
         }
-    for (double &v : sum) v = std::sqrt(v);
+    for (idx_t j = 0; j < s; ++j) {
+        // Scale a column whose squares may have over- or underflowed.
+        if (sum[j] > 1e-280 && sum[j] < 1e300) {
+            sum[j] = std::sqrt(sum[j]);
+            continue;
+        }
+        double largest = 0;
+        for (idx_t i = 0; i < n; ++i) {
+            const double a = std::abs(std::real(X[i * s + j])), b = std::abs(std::imag(X[i * s + j]));
+            if (!std::isfinite(a) || !std::isfinite(b)) largest = std::numeric_limits<double>::infinity();
+            largest = std::max({largest, a, b});
+        }
+        if (largest == 0 || !std::isfinite(largest)) {
+            sum[j] = largest;
+            continue;
+        }
+        int e = 0;
+        std::frexp(largest, &e);
+        double scaled = 0;
+        for (idx_t i = 0; i < n; ++i) {
+            const double a = std::ldexp(double(std::real(X[i * s + j])), -e);
+            const double b = std::ldexp(double(std::imag(X[i * s + j])), -e);
+            scaled += a * a + b * b;
+        }
+        sum[j] = std::ldexp(std::sqrt(scaled), e);
+    }
     return sum;
 }
 
@@ -365,7 +390,18 @@ template <class T> struct BlockCG {
     bool shift_known = false, flexible = false;
     std::vector<T> Q, S, V, Y;  // V holds the new residual factor, Y holds A S or M^-1 V
 
-    void check_block(const T *X, idx_t s, const char *message) const { check(X, n * s, message); }
+    // Y = op(X) is not finite. A diverging iteration is a breakdown, anything else an error.
+    void check_block(const T *X, const T *Y, idx_t s, const char *message) const {
+        for (idx_t i = 0; i < n * s; ++i)
+            if (!within(X[i], std::numeric_limits<R>::max_exponent / 2)) throw Breakdown{};
+        check(Y, n * s, message);
+        throw Breakdown{};
+    }
+
+    static bool within(const T &v, int e) {
+        const R bound = std::ldexp(R(1), e);
+        return std::abs(std::real(v)) <= bound && std::abs(std::imag(v)) <= bound;
+    }
 
     void apply_inverse(const T *X, T *Z, idx_t s) {
         M(X, Z, s);
@@ -389,30 +425,84 @@ template <class T> struct BlockCG {
         return e;
     }
 
-    std::vector<W> residual(const Columns &c) const {
+    std::vector<T> start(const Columns &c) const {
+        const idx_t m = c.size();
+        std::vector<T> v(n * m);
+        for (idx_t i = 0; i < n; ++i)
+            for (idx_t j = 0; j < m; ++j) v[i * m + j] = x[i * k + c[j]];
+        return v;
+    }
+
+    // b - A v for the columns c.
+    std::vector<W> residual(const std::vector<T> &v, const Columns &c) const {
         const idx_t m = c.size();
         std::vector<W> r(n * m);
         if (wide_A) {
-            std::vector<W> v(n * m);
-            for (idx_t i = 0; i < n; ++i)
-                for (idx_t j = 0; j < m; ++j) v[i * m + j] = x[i * k + c[j]];
-            wide_A(v.data(), r.data(), m);
+            const std::vector<W> w(v.begin(), v.end());
+            wide_A(w.data(), r.data(), m);
         } else {
-            std::vector<T> v(n * m), y(n * m);
-            for (idx_t i = 0; i < n; ++i)
-                for (idx_t j = 0; j < m; ++j) v[i * m + j] = x[i * k + c[j]];
+            std::vector<T> y(n * m);
             A(v.data(), y.data(), m);
             std::copy(y.begin(), y.end(), r.begin());
         }
         for (idx_t i = 0; i < n; ++i)
             for (idx_t j = 0; j < m; ++j) r[i * m + j] = W(b[i * k + c[j]]) - r[i * m + j];
-        check(r.data(), n * m, "residual contains NaN or Inf");
         return r;
     }
 
-    void measure(const Columns &c, const std::vector<W> &r) {
-        auto v = column_norms(r.data(), n, idx_t(c.size()));
-        for (size_t j = 0; j < c.size(); ++j) norms[c[j]] = v[j];
+    // Corrections to the columns of a group, times 2^-e.
+    struct Correction {
+        std::vector<T> last, met;  // met holds a column when its estimate was below its bound
+        std::vector<double> size;  // estimate of the column in met
+    };
+
+    struct Trial {
+        std::vector<T> x;
+        std::vector<double> norm;  // infinite if x or its residual overflows
+    };
+
+    // x + D for the columns pick of the group, with recomputed residual norms.
+    Trial evaluate(const std::vector<T> &D, const Columns &columns, const std::vector<int> &e,
+                   const Columns &pick) const {
+        const idx_t m = columns.size(), p = pick.size();
+        Columns c(p);
+        for (idx_t j = 0; j < p; ++j) c[j] = columns[pick[j]];
+        Trial t{start(c), std::vector<double>(p)};
+        std::vector<R> largest(p);
+        std::vector<char> lost(p);
+        for (idx_t i = 0; i < n; ++i)
+            for (idx_t j = 0; j < p; ++j) {
+                T &v = t.x[i * p + j];
+                v += scale(D[i * m + pick[j]], e[pick[j]]);
+                largest[j] = std::max({largest[j],
+                                       std::abs(std::real(v)), std::abs(std::imag(v))});
+                if (!finite(v)) lost[j] = 1;
+            }
+        const R huge = std::ldexp(R(1), std::numeric_limits<R>::max_exponent - 16);
+        for (idx_t j = 0; j < p; ++j)
+            if (largest[j] > huge) lost[j] = 1;
+        for (idx_t j = 0; j < p; ++j)
+            for (idx_t i = 0; lost[j] && i < n; ++i) t.x[i * p + j] = 0;
+        t.norm = column_norms(residual(t.x, c).data(), n, p);
+        for (idx_t j = 0; j < p; ++j)
+            if (lost[j]) t.norm[j] = std::numeric_limits<double>::infinity();
+        return t;
+    }
+
+    void accept(const Trial &t, idx_t j, idx_t column) {
+        const idx_t p = t.norm.size();
+        for (idx_t i = 0; i < n; ++i) x[i * k + column] = t.x[i * p + j];
+        norms[column] = t.norm[j];
+    }
+
+    // Accept the columns in met that pass the residual check.
+    void recover(const Correction &D, const Columns &columns, const std::vector<int> &e, Columns pick) {
+        const auto missing = [&](idx_t j) { return !std::isfinite(D.size[j]); };
+        pick.erase(std::remove_if(pick.begin(), pick.end(), missing), pick.end());
+        if (pick.empty()) return;
+        const Trial t = evaluate(D.met, columns, e, pick);
+        for (size_t j = 0; j < pick.size(); ++j)
+            if (t.norm[j] <= limits[columns[pick[j]]]) accept(t, j, columns[pick[j]]);
     }
 
     // Factor V = Q C with Q^H M^-1 Q = I, without columns that are roundoff, and set
@@ -445,8 +535,9 @@ template <class T> struct BlockCG {
             Columns good;
             for (idx_t j = 0; j < m; ++j) {
                 const double d = std::real(G[j][j]);
-                if (!std::isfinite(d)) check_block(y.data(), m, "preconditioner returned NaN or Inf");
-                if (!std::isfinite(d) || (done.empty() && !(d > 0))) throw Breakdown{};
+                if (!std::isfinite(d))
+                    check_block(v.data(), y.data(), m, "preconditioner returned NaN or Inf");
+                if (done.empty() && !(d > 0)) throw Breakdown{};
                 if (d > 0) good.push_back(j);
             }
             if (idx_t(good.size()) < m) {
@@ -588,8 +679,12 @@ template <class T> struct BlockCG {
 
     // Iterate on A D = residual until the estimated norms meet bound. Returns false on breakdown.
     bool cycle(const std::vector<double> &bound, const std::vector<int> &e, const Columns &columns,
-               std::vector<T> &D, idx_t &step, idx_t limit) {
+               Correction &correction, idx_t &step, idx_t limit) {
+        std::vector<T> &D = correction.last;
         constexpr idx_t w = dense::parts<T>;
+        // Residuals cannot grow this much if A and M are positive definite.
+        const double eps = std::numeric_limits<R>::epsilon();
+        const double growth = std::min(std::pow(eps, -4), std::sqrt(double(std::numeric_limits<R>::max())));
         const idx_t m = columns.size();
         idx_t s = m;
         try {
@@ -601,10 +696,7 @@ template <class T> struct BlockCG {
                 A(S.data(), Y.data(), s);
                 auto G = gram(S.data(), Y.data(), n, s);
                 for (const W &g : G.a)
-                    if (!finite(g)) {
-                        check_block(Y.data(), s, "operator returned NaN or Inf");
-                        throw Breakdown{};
-                    }
+                    if (!finite(g)) check_block(S.data(), Y.data(), s, "operator returned NaN or Inf");
                 const auto xi = invert(std::move(G));
                 ++step;
                 const auto length =
@@ -634,9 +726,17 @@ template <class T> struct BlockCG {
                     double sum = 0;
                     for (idx_t i = 0; i < s; ++i) sum += std::real(mul(conjv(sigma[i][j]), Hs[i][j]));
                     estimate[j] = std::sqrt(std::max(sum, 0.));
+                    if (!(estimate[j] <= growth)) throw Breakdown{};
                     converged = converged && estimate[j] <= bound[j];
                 }
                 if (converged || step == limit) return true;
+                // A column can grow again if A is singular and another one is inconsistent.
+                for (idx_t j = 0; j < m; ++j)
+                    if (estimate[j] <= bound[j] && estimate[j] < 0.1 * correction.size[j]) {
+                        correction.met.resize(n * m);
+                        for (idx_t i = 0; i < n; ++i) correction.met[i * m + j] = D[i * m + j];
+                        correction.size[j] = estimate[j];
+                    }
                 for (idx_t j = 0; j < m; ++j) norms[columns[j]] = std::ldexp(estimate[j], e[j]);
                 if (callback) callback(norms);
                 for (idx_t j = 0; j < s; ++j) {
@@ -659,14 +759,17 @@ template <class T> struct BlockCG {
     }
 
     // Columns that fail the final residual check start again. If a block breaks down, its
-    // halves start over from the last checked solution, so that a column with a component
-    // where A or M is not positive definite does not spoil the others.
+    // unfinished columns start over in two halves from the last checked solution, so that a
+    // column with a component where A or M is not positive definite does not spoil the others.
     std::vector<idx_t> solve(idx_t limit) {
         std::vector<idx_t> info(k);
-        norms.assign(k, 0);
         Columns all(k);
         for (idx_t j = 0; j < k; ++j) all[j] = j;
-        measure(all, residual(all));
+        {
+            const auto r = residual(start(all), all);
+            check(r.data(), n * k, "residual contains NaN or Inf");
+            norms = column_norms(r.data(), n, k);
+        }
         auto failing = [&](const Columns &c) {
             Columns f;
             for (idx_t j : c)
@@ -680,10 +783,12 @@ template <class T> struct BlockCG {
             idx_t step = checked_step;
             const idx_t m = columns.size();
             if (!m) continue;
-            std::vector<double> bound(m);
+            std::vector<double> bound(m), checked(m);
             std::vector<int> e(m);
+            Columns pick(m);
+            for (idx_t j = 0; j < m; ++j) pick[j] = j, checked[j] = norms[columns[j]];
             {
-                const auto r = residual(columns);
+                const auto r = residual(start(columns), columns);
                 V.resize(n * m);
                 for (idx_t j = 0; j < m; ++j) {
                     e[j] = exponent(r.data() + j, n, m);
@@ -691,27 +796,41 @@ template <class T> struct BlockCG {
                     for (idx_t i = 0; i < n; ++i) V[i * m + j] = T(scale(r[i * m + j], -e[j]));
                 }
             }
-            std::vector<T> D(n * m);
+            Correction D{std::vector<T>(n * m), {},
+                         std::vector<double>(m, std::numeric_limits<double>::infinity())};
             const bool finished = cycle(bound, e, columns, D, step, limit);
+            for (idx_t j = 0; j < m; ++j) norms[columns[j]] = checked[j];
             if (!finished && m > 1) {
-                const auto middle = columns.begin() + (m + 1) / 2;
-                stack.push_back({{middle, columns.end()}, checked_step});
-                stack.push_back({{columns.begin(), middle}, checked_step});
+                recover(D, columns, e, pick);
+                const Columns rest = failing(columns);
+                const auto middle = rest.begin() + (rest.size() + 1) / 2;
+                stack.push_back({{middle, rest.end()}, checked_step});
+                stack.push_back({{rest.begin(), middle}, checked_step});
                 continue;
             }
-            for (idx_t i = 0; i < n; ++i)
-                for (idx_t j = 0; j < m; ++j) x[i * k + columns[j]] += scale(D[i * m + j], e[j]);
-            std::vector<T>().swap(D);
-            measure(columns, residual(columns));
+            Columns overflow, late;
+            {
+                const Trial t = evaluate(D.last, columns, e, pick);
+                std::vector<T>().swap(D.last);
+                for (idx_t j = 0; j < m; ++j)
+                    if (!(t.norm[j] <= limits[columns[j]])) late.push_back(j);
+                recover(D, columns, e, late);
+                for (idx_t j = 0; j < m; ++j) {
+                    const idx_t c = columns[j];
+                    if (norms[c] <= limits[c]) continue;  // recovered
+                    if (std::isfinite(t.norm[j])) accept(t, j, c);
+                    else overflow.push_back(c);
+                }
+            }
             if (callback) callback(norms);
             const Columns failed = failing(columns);
-            if (!finished) {
-                for (idx_t j : failed) info[j] = -(step + 1);
-            } else if (step == limit) {
-                for (idx_t j : failed) info[j] = limit;
+            if (!finished || step == limit) {
+                for (idx_t j : failed) info[j] = finished ? limit : -(step + 1);
             } else {
                 stack.push_back({failed, step});
             }
+            for (idx_t j : overflow)
+                if (info[j] > 0) info[j] = -step;
         }
         return info;
     }

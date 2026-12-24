@@ -31,10 +31,22 @@ def block_pcg(A, B, x0, M, tol, maxiter, atol, callback, block_size, backend):
     A, a_exp = _scaled_operator(A, dtype)
     b_exp = _exponents(B)
     rhs = scale_power2(B.astype(wide), -b_exp)
+    lost = np.zeros(k, dtype=bool)
     if start is None:
         X = np.zeros((n, k), dtype=dtype)
     else:
-        b_exp = np.where(rhs.any(axis=0), b_exp, _exponents(start) + a_exp)
+        # Scale by the larger one of b and A x0. If b would be lost, start from zero.
+        x_exp = _exponents(start) + a_exp
+        zero = ~start.any(axis=0)
+        limit = np.finfo(dtype)
+        lost = ~zero & rhs.any(axis=0) & (x_exp - b_exp > -limit.minexp - limit.nmant)
+        if maxiter and lost.any():
+            start = np.where(lost, 0, start)
+            zero |= lost
+            lost[:] = False
+        larger = np.where(zero | (rhs.any(axis=0) & (b_exp > x_exp)), b_exp, x_exp)
+        rhs = scale_power2(rhs, b_exp - larger)
+        b_exp = larger
         X = scale_power2(start.astype(wide), a_exp - b_exp).astype(dtype)
     with np.errstate(over="ignore", under="ignore"):
         limits = np.maximum(np.ldexp(absolute, -b_exp), relative * _norms(rhs))
@@ -42,7 +54,9 @@ def block_pcg(A, B, x0, M, tol, maxiter, atol, callback, block_size, backend):
 
     residual = _residual(A, n, dtype)
     norms = _norms(rhs if start is None else residual(rhs, X))
-    info = np.where(norms <= limits, 0, max(1, maxiter)).astype(np.int64)
+    if not np.isfinite(norms).all():
+        raise ValueError("residual contains NaN or Inf")
+    info = np.where((norms <= limits) & ~lost, 0, max(1, maxiter)).astype(np.int64)
     active = np.flatnonzero(info)
     if maxiter and active.size:
         if compiled:
@@ -76,11 +90,39 @@ def _exponents(V):
     return np.frexp(np.asarray(peak, dtype=np.result_type(peak, np.float32)))[1]
 
 
-def _norms(V):
+def _squares(V):
     total = np.einsum("ij,ij->j", V.real, V.real, dtype=np.float64)
     if np.iscomplexobj(V):
         total += np.einsum("ij,ij->j", V.imag, V.imag, dtype=np.float64)
-    return np.sqrt(total)
+    return total
+
+
+def _norms(V):
+    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+        total = _squares(V)
+        norms = np.sqrt(total)
+        # Scale columns whose squares may have over- or underflowed.
+        for j in np.flatnonzero(~((total > 1e-280) & (total < 1e300))):
+            v = V[:, [j]].astype(np.result_type(V, np.float64))
+            if np.isfinite(v).all():
+                exponent = _exponents(v)
+                norms[j] = np.ldexp(np.sqrt(_squares(scale_power2(v, -exponent))), exponent)[0]
+            else:
+                norms[j] = np.inf
+    return norms
+
+
+def _exceeds(V, exponent, axis=None):
+    """Whether V, or each column for axis=0, has entries above 2**exponent or NaN."""
+    bound = np.ldexp(1., exponent)
+    parts = (V.real, V.imag) if np.iscomplexobj(V) else (V,)
+    return ~np.logical_and.reduce([(p.min(axis=axis, initial=0) >= -bound)
+                                   & (p.max(axis=axis, initial=0) <= bound) for p in parts])
+
+
+def _diverged(V):
+    """Whether V explains that an operator returned NaN or Inf for it."""
+    return _exceeds(V, np.finfo(V.dtype).maxexp // 2)
 
 
 def _scaled_operator(A, dtype):
@@ -128,10 +170,17 @@ def _residual(A, n, dtype):
     """Residual in at least double precision when A is an explicit matrix."""
     explicit = issparse(A) or isinstance(A, np.ndarray)
     wide = np.result_type(dtype, np.float64)
-    apply = _block_action(A, n, wide if explicit else dtype, False)
+    if explicit:
+        A = A.astype(wide)
+
+        def apply(X):
+            return A @ X.astype(wide)
+    else:
+        apply = _block_action(A, n, dtype, False)
 
     def residual(B, X):
-        return B.astype(wide) - apply(X.astype(wide) if explicit else X)
+        with np.errstate(over="ignore", invalid="ignore"):
+            return B.astype(wide) - apply(X)
 
     return residual
 
@@ -153,7 +202,7 @@ def _compiled_solver(A, M, n, dtype):
     wide = np.result_type(dtype, np.float64)
     explicit = issparse(A) or isinstance(A, np.ndarray)
     verify = native(A, n, wide, inverse=False) if explicit and dtype != wide else None
-    matvec, precond = native(A, n, dtype, inverse=False), native(M, n, dtype)
+    matvec, precond = _guarded(native(A, n, dtype, inverse=False)), _guarded(native(M, n, dtype))
 
     def solve(B, X, limits, maxiter, report):
         x, info = _backend._core.block_pcg(
@@ -162,6 +211,26 @@ def _compiled_solver(A, M, n, dtype):
         return x.reshape(X.shape), info
 
     return solve
+
+
+def _guarded(descriptor):
+    """Let a Python action return NaN if its input is the reason, so that the solver can recover."""
+    if descriptor[0] != "callback":
+        return descriptor
+
+    def guard(apply):
+        def call(x, *width):
+            diverged = _diverged(x)  # apply may overwrite x
+            try:
+                return apply(x, *width)
+            except ValueError:
+                if diverged:
+                    return np.full_like(x, np.nan)
+                raise
+
+        return call
+
+    return ("callback", *(apply and guard(apply) for apply in descriptor[1:]))
 
 
 def _product(X, Y):
@@ -178,6 +247,19 @@ def _asymmetric(X, Y):
     """Whether X^H Y with Y = M^-1 X shows that M is not Hermitian."""
     G = _product(X, Y)
     return np.abs(G - G.conj().T).max() > 1000 * np.finfo(X.dtype).eps * np.abs(G).max()
+
+
+def _recoverable(apply):
+    """Report a breakdown if the iteration has diverged so far that apply fails."""
+    def call(V):
+        try:
+            return apply(V)
+        except ValueError:
+            if _diverged(V):
+                raise _Breakdown from None
+            raise
+
+    return call
 
 
 def _normalized(psolve, extreme):
@@ -278,8 +360,9 @@ def _solve(matmat, psolve, residual, B, X, limits, maxiter, report):
 
     R = Q sigma with Q^H M^-1 Q = I replaces the residual block. Each iteration applies
     A and M^-1 once. Columns that fail the final residual check start again. If a block
-    breaks down, its halves start over from the last checked solution, so that a column
-    with a component where A or M is not positive definite does not spoil the others.
+    breaks down, its unfinished columns start over in two halves from the last checked
+    solution, so that a column with a component where A or M is not positive definite does
+    not spoil the others.
 
     S^H Q = I and the short recurrence of S need a Hermitian M. If M is not Hermitian,
     both are replaced by explicit projections as in flexible CG.
@@ -287,11 +370,26 @@ def _solve(matmat, psolve, residual, B, X, limits, maxiter, report):
     n, k = B.shape
     dtype = X.dtype
     wide = np.result_type(dtype, np.float64)
+    eps = float(np.finfo(dtype).eps)
+    # Residuals cannot grow this much if A and M are positive definite.
+    growth = min(eps ** -4, float(np.finfo(dtype).max) ** 0.5)
     info = np.zeros(k, dtype=np.int64)
     norms = _norms(residual(B, X))
     stack = [(np.flatnonzero(norms > limits), 0)]
-    psolve = _normalized(psolve, np.finfo(dtype).maxexp // 4)
+    matmat = _recoverable(matmat)
+    psolve = _normalized(_recoverable(psolve), np.finfo(dtype).maxexp // 4)
     flexible = False
+
+    def evaluate(D, exponent, columns):
+        """X + D with recomputed residual norms, infinite where one of them overflows."""
+        with np.errstate(over="ignore", invalid="ignore"):
+            V = X[:, columns] + scale_power2(D, exponent).astype(dtype)
+        lost = _exceeds(V, np.finfo(dtype).maxexp - 16, axis=0)
+        V[:, lost] = 0
+        size = _norms(residual(B[:, columns], V))
+        size[lost] = np.inf
+        return V, size
+
     while stack:
         columns, checked_step = stack.pop()
         step = checked_step
@@ -301,58 +399,82 @@ def _solve(matmat, psolve, residual, B, X, limits, maxiter, report):
         exponent = _exponents(R)
         R = scale_power2(R, -exponent)
         bound = np.ldexp(limits[columns], -exponent)
+        checked = norms[columns]
         D = np.zeros((n, columns.size), dtype=dtype)
+        met, met_size = np.empty_like(D), np.full(columns.size, np.inf)
+
+        def recover(pick):
+            """Accept columns of met that pass the residual check."""
+            pick = pick[np.isfinite(met_size[pick])]
+            if pick.size:
+                V, size = evaluate(met[:, pick], exponent[pick], columns[pick])
+                good = size <= limits[columns[pick]]
+                X[:, columns[pick[good]]] = V[:, good]
+                norms[columns[pick[good]]] = size[good]
+
         broken = False
         try:
-            T = R.astype(dtype)
-            Q, Z, sigma = _basis(T, np.zeros(columns.size), psolve)
-            flexible = flexible or _asymmetric(Q, Z)
-            S = Z
-            while True:
-                W = matmat(S)
-                G = _gram(S, W)
-                d = G.diagonal().real
-                if not np.isfinite(G).all() or not (d > 0).all():
-                    raise _Breakdown
-                size = 1 / np.sqrt(d)
-                try:
-                    factor = cho_factor(G * size * size[:, None], check_finite=False)
-                except np.linalg.LinAlgError:
-                    raise _Breakdown from None
-                xi = size[:, None] * cho_solve(factor, np.diag(size).astype(wide))
-                step_size = xi @ _product(S, Q) if flexible else xi
-                D += S @ (step_size @ sigma).astype(dtype)
-                T = Q - W @ step_size.astype(dtype)
-                step += 1
-                scale = _norms(Q)
-                estimate = np.sqrt(np.maximum(
-                    np.einsum("ij,ij->j", sigma.conj(), _gram(T, T) @ sigma).real, 0))
-                if (estimate <= bound).all() or step == maxiter:
-                    break
-                norms[columns] = np.ldexp(estimate, exponent)
-                if report is not None:
-                    report(norms)
-                Q, Z, zeta = _basis(T, scale, psolve)
-                if not Q.shape[1]:
-                    break
-                follow = -xi @ _product(W, Z) if flexible else zeta.conj().T
-                S = Z + S @ follow.astype(dtype)
-                sigma = zeta @ sigma
+            with np.errstate(over="ignore", invalid="ignore"):
+                T = R.astype(dtype)
+                Q, Z, sigma = _basis(T, np.zeros(columns.size), psolve)
+                flexible = flexible or _asymmetric(Q, Z)
+                S = Z
+                while True:
+                    W = matmat(S)
+                    G = _gram(S, W)
+                    d = G.diagonal().real
+                    if not np.isfinite(G).all() or not (d > 0).all():
+                        raise _Breakdown
+                    size = 1 / np.sqrt(d)
+                    try:
+                        factor = cho_factor(G * size * size[:, None], check_finite=False)
+                    except np.linalg.LinAlgError:
+                        raise _Breakdown from None
+                    xi = size[:, None] * cho_solve(factor, np.diag(size).astype(wide))
+                    step_size = xi @ _product(S, Q) if flexible else xi
+                    D += S @ (step_size @ sigma).astype(dtype)
+                    T = Q - W @ step_size.astype(dtype)
+                    step += 1
+                    scale = _norms(Q)
+                    estimate = np.sqrt(np.maximum(
+                        np.einsum("ij,ij->j", sigma.conj(), _gram(T, T) @ sigma).real, 0))
+                    if not (estimate <= growth).all():
+                        raise _Breakdown
+                    if (estimate <= bound).all() or step == maxiter:
+                        break
+                    # A column can grow again if A is singular and another one is inconsistent.
+                    save = (estimate <= bound) & (estimate < 0.1 * met_size)
+                    met[:, save], met_size[save] = D[:, save], estimate[save]
+                    norms[columns] = np.ldexp(estimate, exponent)
+                    if report is not None:
+                        report(norms)
+                    Q, Z, zeta = _basis(T, scale, psolve)
+                    if not Q.shape[1]:
+                        break
+                    follow = -xi @ _product(W, Z) if flexible else zeta.conj().T
+                    S = Z + S @ follow.astype(dtype)
+                    sigma = zeta @ sigma
         except _Breakdown:
             broken = True
-            if columns.size > 1:
-                half = (columns.size + 1) // 2
-                stack += [(columns[half:], checked_step), (columns[:half], checked_step)]
-                continue
-        X[:, columns] += scale_power2(D, exponent).astype(dtype)
-        norms[columns] = _norms(residual(B[:, columns], X[:, columns]))
+        norms[columns] = checked
+        if broken and columns.size > 1:
+            recover(np.arange(columns.size))
+            rest = columns[norms[columns] > limits[columns]]
+            half = (rest.size + 1) // 2
+            stack += [(rest[half:], checked_step), (rest[:half], checked_step)]
+            continue
+        V, size = evaluate(D, exponent, columns)
+        recover(np.flatnonzero(size > limits[columns]))
+        overflow = np.isinf(size)
+        use = ~overflow & (norms[columns] > limits[columns])
+        X[:, columns[use]], norms[columns[use]] = V[:, use], size[use]
         if report is not None:
             report(norms)
-        failed = columns[norms[columns] > limits[columns]]
+        failing = norms[columns] > limits[columns]
         if broken:
-            info[failed] = -(step + 1)
+            info[columns[failing]] = -(step + 1)
         elif step == maxiter:
-            info[failed] = maxiter
+            info[columns[failing]] = np.where(overflow, -step, maxiter)[failing]
         else:
-            stack.append((failed, step))
+            stack.append((columns[failing], step))
     return X, info
