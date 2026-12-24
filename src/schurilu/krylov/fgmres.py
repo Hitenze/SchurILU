@@ -16,7 +16,7 @@ from ._common import (
     iteration_limit,
     iteration_matrix,
     operators,
-    solve,
+    run_solver,
     true_residual,
     use_block,
 )
@@ -120,7 +120,7 @@ def _fgmres(A, b, x0, M, tol, maxiter, restart, atol, callback, *, complex_work,
     if use_block(b, x0, dtype, method, block_size, deflation=deflation):
         return block_fgmres(A, b, x0, M, tol, maxiter, restart, atol, callback, block_size or 8,
                             deflation or "step", dtype, backend)
-    return solve(_iterations, A, M, b, x0, dtype, tol, atol, maxiter, restart, callback, backend)
+    return run_solver(_iterations, A, M, b, x0, dtype, tol, atol, maxiter, restart, callback, backend)
 
 
 def _iterations(A, M, state, maxiter, restart, reports):

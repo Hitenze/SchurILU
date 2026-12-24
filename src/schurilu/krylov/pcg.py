@@ -16,7 +16,7 @@ from ._common import (
     iteration_matrix,
     operators,
     scale_power2,
-    solve,
+    run_solver,
     true_residual,
     use_block,
     vector_exponent,
@@ -64,7 +64,7 @@ def pcg(
     dtype = working_dtype(A, right, M)
     if use_block(right, x0, dtype, method, block_size):
         return block_pcg(A, right, x0, M, tol, maxiter, atol, callback, block_size or 8, backend)
-    return solve(_pcg, A, M, right, x0, dtype, tol, atol, maxiter, 0, callback, backend)
+    return run_solver(_pcg, A, M, right, x0, dtype, tol, atol, maxiter, 0, callback, backend)
 
 
 def _pcg(A, M, state, maxiter, restart, reports):

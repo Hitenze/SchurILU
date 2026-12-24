@@ -336,6 +336,11 @@ print(info, error / norm(rhs) if rhs.any() else error)
 PCG returns `info=-k` for breakdown at iteration `k`. A preconditioner that
 returns NaN or Inf raises `ValueError`.
 
+`solve(A, b, M=M, solver="pcg", tol=1e-8)` calls the named solver, `"pcg"`,
+`"fgmres"` or `"fgmrez"`, with the same options and results as the direct call.
+It helps when the name comes from a configuration file. It never chooses the
+solver itself, and an option that the solver does not have raises `TypeError`.
+
 ### Several right-hand sides
 
 `pcg`, `fgmres` and `fgmrez` accept `b` of shape `(n, k)`. They return `X` of the

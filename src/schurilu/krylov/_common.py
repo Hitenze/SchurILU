@@ -259,7 +259,7 @@ def _native_matrix(A, n, dtype):
 # A Python solver is a generator called with (A, M, State, maxiter, restart, reports). It
 # yields (iterations, scaled residual norm, exponent, done) first at the start and then after
 # each iteration, and returns (x, info). Without reports a breakdown yields no valid norm.
-def solve(steps, A, M, b, x0, dtype, tol, atol, maxiter, restart, callback, backend):
+def run_solver(steps, A, M, b, x0, dtype, tol, atol, maxiter, restart, callback, backend):
     if b.ndim == 2:
         return _solve_block(steps, A, M, b, x0, dtype, tol, atol, maxiter, restart, callback,
                             backend)
