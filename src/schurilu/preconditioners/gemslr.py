@@ -11,7 +11,7 @@ from scipy.sparse.linalg import LinearOperator
 
 from schurilu import backend as _backend
 from schurilu._arith import _axpy, _dot, _mul
-from schurilu._operators import csr, native, permutation, vector
+from schurilu._operators import apply_native, csr, native, permutation, solve_columns, vectors
 from schurilu._params import (
     check_droptols,
     check_fill_limits,
@@ -369,11 +369,13 @@ class GeMSLR:
         return y
 
     def solve(self, b: npt.ArrayLike) -> npt.NDArray[Any]:
-        rhs = vector(b, self.n)
+        rhs = vectors(b, self.n)
         dtype = np.result_type(self.dtype, rhs.dtype)
         b = np.ascontiguousarray(rhs, dtype=dtype)
         if self.backend == "cpp" and dtype in _backend._SUPPORTED:
-            return _backend._core.apply(self._native(dtype), b)
+            return apply_native(self._native(dtype), b)
+        if b.ndim == 2:
+            return solve_columns(self.solve, b, dtype)
         y_perm = self._solve_level(b[self.p], 0)
         return y_perm[self.p_inv]
 

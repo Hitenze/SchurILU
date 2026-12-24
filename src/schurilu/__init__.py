@@ -2,7 +2,7 @@
 
 from schurilu import backend
 from schurilu.backend import get_backend, set_backend, use_backend
-from schurilu.krylov import fgmres, fgmrez, pcg, planczos
+from schurilu.krylov import fgmres, fgmrez, pcg, planczos, solve
 from schurilu.preconditioners import (
     ARMSResult,
     FSAI0Result,
@@ -61,6 +61,7 @@ __all__ = [
     "fgmrez",
     "pcg",
     "planczos",
+    "solve",
     "GeMSLR",
     "arnoldi",
     "multilevel_partition",

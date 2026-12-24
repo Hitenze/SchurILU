@@ -11,7 +11,7 @@ from scipy.sparse.csgraph import connected_components
 from scipy.sparse.linalg import ArpackError, LinearOperator, eigsh
 
 from schurilu import backend as _backend
-from schurilu._operators import csr, vector
+from schurilu._operators import apply_native, csr, solve_columns, vectors
 from schurilu.preconditioners._base import _factor_csr, _magnitudes
 from schurilu.utils._helpers import ensure_csr, get_dtype
 
@@ -27,10 +27,12 @@ class FSAI0Result:
         return ("fsai", csr(self.L, dtype))
 
     def solve(self, b: npt.ArrayLike) -> npt.NDArray[Any]:
-        x = vector(b, self.n)
+        x = vectors(b, self.n)
         dtype = np.result_type(self.dtype, x.dtype)
         if self.backend == "cpp" and dtype in _backend._SUPPORTED:
-            return _backend._core.apply(self._native(dtype), np.ascontiguousarray(x, dtype=dtype))
+            return apply_native(self._native(dtype), np.ascontiguousarray(x, dtype=dtype))
+        if x.ndim == 2:
+            return solve_columns(self.solve, x, dtype)
         y = self.L @ x
         z = self.L.conjugate(copy=False).T @ y
         return np.asarray(z)

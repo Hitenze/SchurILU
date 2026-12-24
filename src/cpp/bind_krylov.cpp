@@ -1,5 +1,6 @@
 #include "bind_operators.hpp"
 #include "arnoldi.hpp"
+#include "krylov_block.hpp"
 
 using namespace schurilu::krylov;
 
@@ -36,6 +37,54 @@ template <class T> static void bind_solvers(nb::module_ &m) {
        nb::arg("x0").noconvert(), nb::arg("limit"), nb::arg("restart"), nb::arg("absolute"),
        nb::arg("relative"), nb::arg("exponent"), nb::arg("callback").none(), nb::arg("matrix_shift") = 0,
        nb::arg("runtime").none() = nb::none());
+
+    // Each system is (A, verify, matrix_shift, columns). The rows of b and x0 are vectors.
+    m.def("iterate_block", [](nb::list systems, nb::tuple precond, InBlock<T> b, InBlock<T> x0,
+                              idx_t limit, idx_t restart, In1<double> absolute,
+                              In1<double> relative, In1<idx_t> exponent, nb::object callback,
+                              idx_t width) {
+        const idx_t k = b.shape(0), n = b.shape(1);
+        for (size_t size : {absolute.shape(0), relative.shape(0), exponent.shape(0), x0.shape(0)})
+            if (size != size_t(k)) throw nb::value_error("invalid number of columns");
+        if (x0.shape(1) != b.shape(1) || limit < 0 || restart < 0 || width < 1 ||
+            width > Batch<T>::max_width)
+            throw nb::value_error("invalid iteration dimensions");
+        std::vector<System<T>> parsed;
+        std::vector<std::vector<idx_t>> ids;
+        for (nb::handle item : systems) {
+            auto t = nb::cast<nb::tuple>(item, false);
+            if (t.size() != 4) throw nb::value_error("invalid system");
+            const int shift = nb::cast<int>(t[2]);
+            if (shift < 0 || shift > 2048) throw nb::value_error("invalid matrix shift");
+            parsed.push_back({n, nullptr, parse_action<T>(t[0], n), parse_action<T>(precond, n),
+                              {}, {}, {}, shift});
+            if (!t[1].is_none()) parsed.back().wide_A = parse_action<Wide<T>>(t[1], n);
+            auto columns = nb::cast<In1<idx_t>>(t[3], false);
+            ids.emplace_back(columns.data(), columns.data() + columns.shape(0));
+            for (idx_t j : ids.back())
+                if (j < 0 || j >= k) throw nb::value_error("column index out of range");
+        }
+        std::vector<T> x(x0.data(), x0.data() + n * k);
+        std::vector<idx_t> info(k);
+        std::vector<double> norms(k);
+        const bool verbose = !callback.is_none();
+        Columns<T> job{b.data(), x.data(), {}, restart, limit, width, verbose, info.data(),
+                       norms.data()};
+        for (idx_t j = 0; j < k; ++j)
+            job.tolerance.push_back({absolute.data()[j], relative.data()[j],
+                                     int(exponent.data()[j])});
+        const auto report = [&] {
+            nb::gil_scoped_acquire acquire;
+            callback(to_numpy(std::vector<double>(norms)));
+        };
+        if (n) {
+            nb::gil_scoped_release release;
+            solve_columns<T>(parsed, ids, job, report);
+        }
+        return std::make_tuple(to_numpy(std::move(x)), to_numpy(std::move(info)));
+    }, nb::arg("systems"), nb::arg("M"), nb::arg("b").noconvert(), nb::arg("x0").noconvert(),
+       nb::arg("limit"), nb::arg("restart"), nb::arg("absolute"), nb::arg("relative"),
+       nb::arg("exponent"), nb::arg("callback").none(), nb::arg("width") = 8);
 
     m.def("arnoldi", [](nb::tuple a, In1<T> start, idx_t target, idx_t keep, double tol,
                         double orth, idx_t limit, idx_t cycles, nb::callable project) {

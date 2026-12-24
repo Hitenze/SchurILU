@@ -38,7 +38,7 @@ def test_valid_three_part_parameters_still_accepted():
 
 
 @pytest.mark.parametrize("factor", [ilu0, iluk, ilut])
-@pytest.mark.parametrize("shape", [(10, 2), (15,), (1, 10), (10, 1, 1)])
+@pytest.mark.parametrize("shape", [(15,), (15, 2), (1, 10), (10, 1, 1)])
 def test_ilu_solve_rejects_wrong_shape(factor, shape):
     with pytest.raises(ValueError, match="shape"):
         factor(fd3d(10, 1, 1)).solve(np.ones(shape))
@@ -52,7 +52,7 @@ def test_ilu_solve_column_vector(factor):
 
 def test_fsai_solve_rejects_wrong_shape():
     with pytest.raises(ValueError, match="shape"):
-        fsai0(fd3d(10, 1, 1)).solve(np.ones((10, 2)))
+        fsai0(fd3d(10, 1, 1)).solve(np.ones((5, 2)))
 
 
 def test_gemslr_solve_rejects_wrong_shape():
@@ -60,7 +60,7 @@ def test_gemslr_solve_rejects_wrong_shape():
     with pytest.raises(ValueError, match="shape"):
         pre.solve(np.ones(pre.n + 5))
     with pytest.raises(ValueError, match="shape"):
-        pre.solve(np.ones((pre.n, 2)))
+        pre.solve(np.ones((pre.n + 5, 2)))
 
 
 def test_gemslr_rejects_nonsquare():

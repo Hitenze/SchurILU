@@ -21,6 +21,34 @@ template <class T> inline T add_scaled(T x, T step, int exponent, real_t<T> fact
     return x + delta;
 }
 
+// x[i] += step(i) * 2^exponent
+template <class T, class Step> void add_scaled(T *x, idx_t n, int exponent, Step step) {
+    using R = real_t<T>;
+    const R factor = std::ldexp(R(1), exponent);
+    idx_t i = 0;
+    for (; i + 7 < n && std::isnormal(factor); i += 8) {
+        T delta[8];
+        R invalid = 0; // NaN if an entry overflows
+        for (int j = 0; j < 8; ++j) {
+            delta[j] = step(i + j) * factor;
+            invalid += std::real(delta[j]) * R(0) + std::imag(delta[j]) * R(0);
+        }
+        if (invalid != 0) break;
+        for (int j = 0; j < 8; ++j) x[i + j] += delta[j];
+    }
+    for (; i < n; ++i) x[i] = add_scaled(x[i], step(i), exponent, factor);
+}
+
+template <class T> inline void check(const T *x, idx_t n, const char *message) {
+    using R = real_t<T>;
+    for (idx_t i = 0; i < n;) {
+        R invalid = 0;
+        for (const idx_t end = std::min(n, i + 256); i < end; ++i)
+            invalid += std::real(x[i]) * R(0) + std::imag(x[i]) * R(0);
+        if (invalid != 0) throw std::invalid_argument(message);
+    }
+}
+
 template <class W, class Term> inline W sum_terms(idx_t n, Term term) {
     W sums[4] = {};
     idx_t i = 0;
@@ -63,10 +91,11 @@ template <class T> inline void axpy(T *y, T a, const T *x, idx_t n) {
 }
 
 template <class T>
-inline void precondition(const Action<T> &M, const T *x, T *y, idx_t n, Executor exec = {}) {
-    if (M) M(x, y);
-    else if (x != y) std::copy_n(x, n, y);
-    check_finite(y, n, "preconditioner returned NaN or Inf", exec);
+inline void precondition(const Action<T> &M, const T *x, T *y, idx_t n, idx_t w = 1,
+                         Executor exec = {}) {
+    if (M) M(x, y, w);
+    else if (x != y) std::copy_n(x, n * w, y);
+    check_finite(y, n * w, "preconditioner returned NaN or Inf", exec);
 }
 
 struct Tolerance {
@@ -77,6 +106,45 @@ struct Tolerance {
         return std::max(std::ldexp(absolute, -e), std::ldexp(relative, exponent - e));
     }
 };
+
+// Set r to the residual of x over 2^exponent. Return the norm of r.
+template <class T>
+double true_residual(idx_t n, const T *b, const Action<T> &A, const Action<Wide<T>> &wide_A,
+                     const T *x, T *r, int &exponent) {
+    using W = Wide<T>;
+    std::vector<W> work(n);
+    if constexpr (std::is_same_v<T, W>) {
+        (wide_A ? wide_A : A)(x, work.data());
+    } else if (wide_A) {
+        std::vector<W> wx(x, x + n);
+        wide_A(wx.data(), work.data());
+    } else {
+        A(x, r);
+        std::copy_n(r, n, work.data());
+    }
+    double largest = 0;
+    bool halved = false;
+    for (idx_t i = 0; i < n; ++i) {
+        W v = halved ? W(b[i]) * 0.5 - work[i] * 0.5 : W(b[i]) - work[i];
+        if (!finite(v)) {
+            if (!finite(b[i]) || !finite(work[i]))
+                throw std::invalid_argument("residual contains NaN or Inf");
+            halved = true;
+            largest *= 0.5;
+            for (idx_t j = 0; j < i; ++j) work[j] *= 0.5;
+            v = W(b[i]) * 0.5 - work[i] * 0.5;
+        }
+        work[i] = v;
+        largest = std::max({largest, std::abs(std::real(v)), std::abs(std::imag(v))});
+    }
+    std::frexp(largest, &exponent);
+    for (idx_t i = 0; i < n; ++i) {
+        work[i] = scale(work[i], -exponent);
+        r[i] = T(work[i]);
+    }
+    if (halved) ++exponent;
+    return length(work.data(), n);
+}
 
 template <class T> struct System {
     using W = Wide<T>;
@@ -94,38 +162,7 @@ template <class T> struct System {
     }
 
     double residual(const T *x, T *r, int &exponent) const {
-        std::vector<W> work(n);
-        if constexpr (std::is_same_v<T, W>) {
-            (wide_A ? wide_A : A)(x, work.data());
-        } else if (wide_A) {
-            std::vector<W> wx(x, x + n);
-            wide_A(wx.data(), work.data());
-        } else {
-            A(x, r);
-            std::copy_n(r, n, work.data());
-        }
-        double largest = 0;
-        bool halved = false;
-        for (idx_t i = 0; i < n; ++i) {
-            W v = halved ? W(b[i]) * 0.5 - work[i] * 0.5 : W(b[i]) - work[i];
-            if (!finite(v)) {
-                if (!finite(b[i]) || !finite(work[i]))
-                    throw std::invalid_argument("residual contains NaN or Inf");
-                halved = true;
-                largest *= 0.5;
-                for (idx_t j = 0; j < i; ++j) work[j] *= 0.5;
-                v = W(b[i]) * 0.5 - work[i] * 0.5;
-            }
-            work[i] = v;
-            largest = std::max({largest, std::abs(std::real(v)), std::abs(std::imag(v))});
-        }
-        std::frexp(largest, &exponent);
-        for (idx_t i = 0; i < n; ++i) {
-            work[i] = scale(work[i], -exponent);
-            r[i] = T(work[i]);
-        }
-        if (halved) ++exponent;
-        return length(work.data(), n);
+        return true_residual(n, b, A, wide_A, x, r, exponent);
     }
 };
 
@@ -180,7 +217,7 @@ idx_t pcg(const System<T> &sys, T *x, idx_t limit) {
     T prev = 0;
     int shift = 0;
     for (idx_t k = 1; k <= limit; ++k) {
-        precondition(sys.M, r.data(), z.data(), n, sys.exec);
+        precondition(sys.M, r.data(), z.data(), n, 1, sys.exec);
         if (prev == T(0)) {
             R largest = tiles.reduce<R>([&](idx_t first, idx_t size) {
                 R m = 0;
@@ -217,12 +254,9 @@ idx_t pcg(const System<T> &sys, T *x, idx_t limit) {
         }
         T alpha = div(rho, curvature);
         const int step_exp = e - sys.matrix_shift;
-        R factor = std::ldexp(R(1), step_exp);
         double sum = tiles.sum<double>([&](idx_t first, idx_t size) {
-            for (idx_t i = first; i < first + size; ++i) {
-                x[i] = add_scaled(x[i], mul(alpha, p[i]), step_exp, factor);
-                r[i] -= mul(alpha, Ap[i]);
-            }
+            add_scaled(x + first, size, step_exp, [&](idx_t i) { return mul(alpha, p[first + i]); });
+            for (idx_t i = first; i < first + size; ++i) r[i] -= mul(alpha, Ap[i]);
             return squares(r.data() + first, size);
         });
         prev = rho;
@@ -335,65 +369,107 @@ public:
     }
 };
 
-template <class T>
-idx_t fgmres(const System<T> &sys, T *x, idx_t restart, idx_t limit) {
+// Flexible GMRES for one right-hand side. The caller computes the products of each step,
+// so that several right-hand sides can share them:
+//   start(); while (!done) { z() = M v(); w() = A z(); advance(); }
+// Without a preconditioner z() is v() itself and the caller only needs w() = A v().
+template <class T> class Fgmres {
     using R = real_t<T>;
-    idx_t n = sys.n, m = std::min({n, restart, limit});
-    int e;
-    std::vector<T> work(n);
-    T *w = work.data();
-    double beta = sys.residual(x, w, e);
-    if (beta <= sys.tolerance(e)) return 0;
-    if (!m) return 1;
-    std::vector<T> V(m * n), H(m * m), g(m + 1);
-    std::vector<T> directions(sys.M ? m * n : 0);
-    T *Z = sys.M ? directions.data() : V.data();
-    std::vector<Rotation<T>> rotations(m);
-    Projection<T> project(n, sys.exec);
-    idx_t used = 0;
-    while (used < limit) {
-        for (idx_t i = 0; i < n; ++i) V[i] = w[i] / R(beta);
+    const System<T> &sys;
+    const idx_t n, limit, m;
+    const T *b = nullptr;
+    T *x = nullptr;
+    Tolerance tolerance{};
+    idx_t j = 0, used = 0;
+    int e = 0;
+    double beta = 0;
+    std::vector<T> V, Z, H, g, r;
+    std::vector<Rotation<T>> rotations;
+    Projection<T> project;
+
+    T *directions() { return sys.M ? Z.data() : V.data(); }
+
+public:
+    bool done = false;
+    idx_t info = 0;
+    double norm = 0; // residual norm or estimate
+
+    Fgmres(const System<T> &sys, idx_t restart, idx_t limit)
+        : sys(sys), n(sys.n), limit(limit), m(std::min({n, restart, limit})), H(m * m), g(m + 1),
+          r(n), rotations(m), project(n, sys.exec) {}
+
+    const T *v() const { return V.data() + j * n; }
+    T *z() { return directions() + j * n; }
+    T *w() { return V.data() + (j + 1) * n; }
+
+    void start(const T *rhs, T *solution, Tolerance tol) {
+        b = rhs, x = solution, tolerance = tol;
+        used = 0;
+        restart();
+    }
+
+    void advance() {
+        T *w = this->w(), *h = H.data() + j * m;
+        const double before = project.norm(w);
+        if (!std::isfinite(before)) check_finite(w, n, "operator returned NaN or Inf");
+        R sub = R(project(V.data(), w, h, j + 1));
+        bool breakdown = sub <= std::numeric_limits<R>::epsilon() * before;
+        for (idx_t i = 0; i < j; ++i) rotations[i].apply(h[i], h[i + 1]);
+        h[j] = rotations[j].make(h[j], sub);
+        rotations[j].apply(g[j], g[j + 1]);
+        ++used;
+        const idx_t k = j + 1;
+        double estimate = absval(g[k]) * beta;
+        if (breakdown || estimate <= tolerance(e) || k == m || used == limit) {
+            coefficients(H.data(), m, g.data(), k, breakdown);
+            const T *Zs = directions();
+            const int step_exp = e - sys.matrix_shift;
+            sys.exec.ranges(n, Executor::vector_grain, [&](idx_t first, idx_t last) {
+                std::fill(r.begin() + first, r.begin() + last, T(0));
+                for (idx_t i = 0; i < k; ++i)
+                    axpy(r.data() + first, g[i], Zs + i * n + first, last - first);
+                add_scaled(x + first, last - first, step_exp,
+                           [&](idx_t i) { return r[first + i] * R(beta); });
+            });
+            restart();
+            return;
+        }
+        sys.exec.ranges(n, 32768, [&](idx_t first, idx_t last) {
+            for (idx_t i = first; i < last; ++i) w[i] /= sub;
+        });
+        norm = std::ldexp(estimate, e);
+        j = k;
+    }
+
+private:
+    // Check the residual of x and begin a cycle unless the solve is over.
+    void restart() {
+        beta = true_residual(n, b, sys.A, sys.wide_A, x, r.data(), e);
+        norm = std::ldexp(beta, e);
+        const bool converged = beta <= tolerance(e);
+        done = converged || used == limit;
+        info = converged ? 0 : std::max<idx_t>(1, used);
+        if (done) return;
+        V.resize((m + 1) * n);
+        if (sys.M) Z.resize(m * n);
+        for (idx_t i = 0; i < n; ++i) V[i] = r[i] / R(beta);
         std::fill(g.begin(), g.end(), T(0));
         g[0] = T(1);
-        for (idx_t j = 0; j < m; ++j) {
-            T *z = Z + j * n;
-            T *h = H.data() + j * m;
-            precondition(sys.M, V.data() + j * n, z, n, sys.exec);
-            sys.A(z, w);
-            double before = project.norm(w);
-            if (!std::isfinite(before)) check_finite(w, n, "operator returned NaN or Inf");
-            R sub = R(project(V.data(), w, h, j + 1));
-            bool breakdown = sub <= std::numeric_limits<R>::epsilon() * before;
-            for (idx_t i = 0; i < j; ++i) rotations[i].apply(h[i], h[i + 1]);
-            h[j] = rotations[j].make(h[j], sub);
-            rotations[j].apply(g[j], g[j + 1]);
-            ++used;
-            const idx_t k = j + 1;
-            double estimate = absval(g[k]) * beta;
-            if (breakdown || estimate <= sys.tolerance(e) || k == m || used == limit) {
-                coefficients(H.data(), m, g.data(), k, breakdown);
-                const int step_exp = e - sys.matrix_shift;
-                const R factor = std::ldexp(R(1), step_exp);
-                sys.exec.ranges(n, Executor::vector_grain, [&](idx_t first, idx_t last) {
-                    std::fill(w + first, w + last, T(0));
-                    for (idx_t i = 0; i < k; ++i)
-                        axpy(w + first, g[i], Z + i * n + first, last - first);
-                    for (idx_t i = first; i < last; ++i)
-                        x[i] = add_scaled(x[i], w[i] * R(beta), step_exp, factor);
-                });
-                beta = sys.residual(x, w, e);
-                sys.report(beta, e);
-                if (beta <= sys.tolerance(e)) return 0;
-                break;
-            }
-            T *next = V.data() + k * n;
-            sys.exec.ranges(n, 32768, [&](idx_t first, idx_t last) {
-                for (idx_t i = first; i < last; ++i) next[i] = w[i] / sub;
-            });
-            sys.report(estimate, e);
-        }
+        j = 0;
     }
-    return used;
+};
+
+template <class T>
+idx_t fgmres(const System<T> &sys, T *x, idx_t restart, idx_t limit) {
+    Fgmres<T> run(sys, restart, limit);
+    run.start(sys.b, x, sys.tolerance);
+    while (!run.done) {
+        precondition(sys.M, run.v(), run.z(), sys.n, 1, sys.exec);
+        sys.A(run.z(), run.w());
+        run.advance();
+        sys.report(run.norm, 0);
+    }
+    return run.info;
 }
 
 template <class T> int normalize_exponent(T *x, idx_t n) {

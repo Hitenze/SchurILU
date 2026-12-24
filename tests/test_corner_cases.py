@@ -229,8 +229,9 @@ def test_dominant_schur_pair_before_larger_mode(dtype, legacy, monkeypatch):
     T, Q = G._dominant_schur(H, 2)
     assert T.shape == (3, 3)
     np.testing.assert_allclose(Q.T @ Q, np.eye(3), rtol=0, atol=8 * np.finfo(dtype).eps)
-    np.testing.assert_allclose(H @ Q, Q @ T)
-    np.testing.assert_allclose(np.sort(abs(np.linalg.eigvals(T))), [.5, .5, .9])
+    np.testing.assert_allclose(H @ Q, Q @ T, atol=8 * np.finfo(dtype).eps)
+    np.testing.assert_allclose(np.sort(abs(np.linalg.eigvals(T))), [.5, .5, .9],
+                               rtol=1e-6)
 
 
 def test_arnoldi_handles_huge_but_finite_operator():

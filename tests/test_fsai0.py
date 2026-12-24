@@ -6,6 +6,7 @@ from scipy import linalg, sparse
 
 from schurilu import backend, fsai0
 from schurilu.utils import fd3d
+from tests.conftest import assert_same
 
 
 class TestFSAI0Structure:
@@ -152,7 +153,7 @@ def test_fsai_requires_explicit_repair():
     with pytest.warns(RuntimeWarning, match="Hermitian"):
         G = fsai0(A, repair=True).L
     expected = fsai0((A + A.conj().T) / 2).L
-    np.testing.assert_array_equal(G.toarray(), expected.toarray())
+    assert_same(G.toarray(), expected.toarray())
 
 
 @pytest.mark.parametrize("n", [3, 80])
@@ -181,7 +182,7 @@ def test_fsai_shift_survives_ill_conditioned_indefinite_block(dtype):
     assert np.all(first.L.diagonal().real > 0)
     with pytest.warns(RuntimeWarning, match="shift"):
         second = fsai0(A, repair=True)
-    np.testing.assert_array_equal(first.L.data, second.L.data)
+    assert_same(first.L.data, second.L.data)
     np.testing.assert_array_equal(A.toarray(), original)
 
 
