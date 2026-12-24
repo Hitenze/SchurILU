@@ -281,25 +281,49 @@ template <class T> Panels<real_t<T>> coefficients(const Dense<Wide<T>> &C, doubl
 
 } // namespace dense
 
+// Sums over rows are taken chunk by chunk, each chunk's sum added to the total in
+// chunk order. With an executor the chunk sums are computed in parallel and then added
+// in that order, which gives the serial bits at any thread count.
+template <class F>
+void chunked_sum(idx_t n, idx_t step, idx_t size, Executor exec, double *total, const F &chunk) {
+    const idx_t count = (n + step - 1) / step;
+    if (!exec || count < 2 || n * size < 4 * Executor::vector_grain) {
+        for (idx_t c = 0; c < count; ++c) chunk(c * step, std::min(step, n - c * step), total);
+        return;
+    }
+    // Chunks of zero-started sums, added below as the serial loop adds them.
+    std::vector<double> parts(count * size);
+    exec.rows(count, std::max<idx_t>(1, Executor::vector_grain / (step * size)), [&](idx_t c) {
+        chunk(c * step, std::min(step, n - c * step), parts.data() + c * size);
+    });
+    for (idx_t c = 0; c < count; ++c) {
+        const double *part = parts.data() + c * size;
+        for (idx_t j = 0; j < size; ++j) total[j] += part[j];
+    }
+}
+
 template <class T>
-std::vector<double> real_product(const T *X, idx_t m, const T *Y, idx_t s, idx_t n, bool upper) {
+std::vector<double> real_product(const T *X, idx_t m, const T *Y, idx_t s, idx_t n, bool upper,
+                                 Executor exec = {}) {
     constexpr idx_t w = dense::parts<T>;
     std::vector<double> p(w * m * w * s);
     const idx_t step = dense::chunk(w * std::max(m, s));
-    for (idx_t i = 0; i < n; i += step)
-        dense::product(std::min(step, n - i), dense::reals(X + i * m), w * m,
-                       dense::reals(Y + i * s), w * s, upper, p.data());
+    chunked_sum(n, step, idx_t(p.size()), exec, p.data(), [&](idx_t i, idx_t rows, double *out) {
+        dense::product(rows, dense::reals(X + i * m), w * m, dense::reals(Y + i * s), w * s, upper,
+                       out);
+    });
     return p;
 }
 
 // X^H Y if it is Hermitian.
-template <class T> Dense<Wide<T>> gram(const T *X, const T *Y, idx_t n, idx_t s) {
-    return dense::hermitian<T>(real_product(X, s, Y, s, n, true), s);
+template <class T> Dense<Wide<T>> gram(const T *X, const T *Y, idx_t n, idx_t s, Executor exec = {}) {
+    return dense::hermitian<T>(real_product(X, s, Y, s, n, true, exec), s);
 }
 
 // X^H Y for blocks of widths m and s.
-template <class T> Dense<Wide<T>> product(const T *X, idx_t m, const T *Y, idx_t s, idx_t n) {
-    const auto p = real_product(X, m, Y, s, n, false);
+template <class T>
+Dense<Wide<T>> product(const T *X, idx_t m, const T *Y, idx_t s, idx_t n, Executor exec = {}) {
+    const auto p = real_product(X, m, Y, s, n, false, exec);
     Dense<Wide<T>> G(m, s);
     for (idx_t i = 0; i < m; ++i)
         for (idx_t j = 0; j < s; ++j) {
@@ -313,11 +337,16 @@ template <class T> Dense<Wide<T>> product(const T *X, idx_t m, const T *Y, idx_t
     return G;
 }
 
-// Y = Y0 + X C. Y0 may be null or Y.
+// Y = Y0 + X C. Y0 may be null or Y. Rows are independent, so they may be split.
 template <class T>
-void update(idx_t n, const T *X, const Dense<Wide<T>> &C, const T *Y0, T *Y, double sign = 1) {
-    dense::update(n, dense::reals(X), dense::coefficients<T>(C, sign),
-                  Y0 ? dense::reals(Y0) : nullptr, dense::reals(Y));
+void update(idx_t n, const T *X, const Dense<Wide<T>> &C, const T *Y0, T *Y, double sign = 1,
+            Executor exec = {}) {
+    const auto c = dense::coefficients<T>(C, sign);
+    const idx_t in = C.rows, out = C.cols;
+    exec.ranges(n, Executor::grain(dense::parts<T> * (in + out)), [&](idx_t a, idx_t b) {
+        dense::update(b - a, dense::reals(X + a * in), c, Y0 ? dense::reals(Y0 + a * out) : nullptr,
+                      dense::reals(Y + a * out));
+    });
 }
 
 template <class T> std::vector<double> column_norms(const T *X, idx_t n, idx_t s) {
@@ -384,6 +413,7 @@ template <class T> struct BlockCG {
     Action<T> A, M;
     Action<W> wide_A;
     std::function<void(const std::vector<double> &)> callback;
+    Executor exec{};  // splits rows; every result keeps the serial bits
 
     std::vector<double> norms;
     int inverse_shift = 0;
@@ -531,7 +561,7 @@ template <class T> struct BlockCG {
             y.swap(Y);
             y.resize(n * m);
             apply_inverse(v.data(), y.data(), m);
-            auto G = gram(v.data(), y.data(), n, m);
+            auto G = gram(v.data(), y.data(), n, m, exec);
             Columns good;
             for (idx_t j = 0; j < m; ++j) {
                 const double d = std::real(G[j][j]);
@@ -546,7 +576,7 @@ template <class T> struct BlockCG {
                 for (idx_t j = 0; j < m; ++j) rest[j] = rest[good[j]];
                 rest.resize(m);
                 if (!m) break;
-                G = gram(v.data(), y.data(), n, m);
+                G = gram(v.data(), y.data(), n, m, exec);
             }
             std::vector<double> d(m);
             for (idx_t j = 0; j < m; ++j) d[j] = std::sqrt(std::real(G[j][j]));
@@ -568,8 +598,8 @@ template <class T> struct BlockCG {
                 return row;
             }
             Part part{std::vector<T>(n * rank), std::vector<T>(n * rank), std::move(row)};
-            krylov::update(n, v.data(), select, static_cast<const T *>(nullptr), part.q.data());
-            krylov::update(n, y.data(), select, static_cast<const T *>(nullptr), part.z.data());
+            krylov::update(n, v.data(), select, static_cast<const T *>(nullptr), part.q.data(), 1, exec);
+            krylov::update(n, y.data(), select, static_cast<const T *>(nullptr), part.z.data(), 1, exec);
             Y.swap(y);
             done.push_back(std::move(part));
             Columns trail(p.begin() + rank, p.end()), left;
@@ -582,12 +612,12 @@ template <class T> struct BlockCG {
             Dense<W> c(rank, m);
             for (idx_t i = 0; i < rank; ++i)
                 for (idx_t j = 0; j < m; ++j) c[i][j] = last[i][rest[j]];
-            krylov::update(n, done.back().q.data(), c, v.data(), v.data(), -1);
+            krylov::update(n, done.back().q.data(), c, v.data(), v.data(), -1, exec);
             for (int pass = 0; pass < 2; ++pass)
                 for (Part &o : done) {
                     const idx_t r = o.row.rows;
-                    const auto h = product(o.z.data(), r, v.data(), m, n);
-                    krylov::update(n, o.q.data(), h, v.data(), v.data(), -1);
+                    const auto h = product(o.z.data(), r, v.data(), m, n, exec);
+                    krylov::update(n, o.q.data(), h, v.data(), v.data(), -1, exec);
                     for (idx_t i = 0; i < r; ++i)
                         for (idx_t j = 0; j < m; ++j) o.row[i][rest[j]] += h[i][j];
                 }
@@ -630,11 +660,23 @@ template <class T> struct BlockCG {
         Q.resize(n * r);
         if (!follow) S.resize(n * r);
         const idx_t step = dense::chunk(w * std::max(m, s));
+        const R *none = nullptr;
+        if (exec && n > step) {
+            // Rows are independent; a new S keeps threads from reading rows already written.
+            std::vector<T> next(n * r);
+            exec.ranges(n, std::max(step, Executor::grain(w * (m + s + r))), [&](idx_t a, idx_t b) {
+                R *out = dense::reals(next.data() + a * r);
+                dense::update(b - a, dense::reals(v + a * m), f, none, dense::reals(Q.data() + a * r));
+                dense::update(b - a, dense::reals(y + a * m), f, none, out);
+                if (follow) dense::update(b - a, dense::reals(S.data() + a * s), c, out, out);
+            });
+            S.swap(next);
+            return;
+        }
         std::vector<T> old(follow ? step * s : 0);
         for (idx_t i = 0; i < n; i += step) {
             const idx_t rows = std::min(step, n - i);
             R *out = dense::reals(S.data() + i * r);
-            const R *none = nullptr;
             // r <= s, so the shrinking rows of S never overtake the ones still to be read.
             if (follow) std::copy_n(S.data() + i * s, rows * s, old.data());
             dense::update(rows, dense::reals(v + i * m), f, none, dense::reals(Q.data() + i * r));
@@ -646,7 +688,7 @@ template <class T> struct BlockCG {
 
     // Whether Q^H S with S = M^-1 Q shows that M is not Hermitian.
     bool asymmetric(idx_t s) const {
-        const auto G = product(Q.data(), s, S.data(), s, n);
+        const auto G = product(Q.data(), s, S.data(), s, n, exec);
         double largest = 0, gap = 0;
         for (idx_t i = 0; i < s; ++i)
             for (idx_t j = 0; j < s; ++j) {
@@ -694,30 +736,33 @@ template <class T> struct BlockCG {
                 s = sigma.rows;
                 Y.resize(n * s);
                 A(S.data(), Y.data(), s);
-                auto G = gram(S.data(), Y.data(), n, s);
+                auto G = gram(S.data(), Y.data(), n, s, exec);
                 for (const W &g : G.a)
                     if (!finite(g)) check_block(S.data(), Y.data(), s, "operator returned NaN or Inf");
                 const auto xi = invert(std::move(G));
                 ++step;
                 const auto length =
-                    flexible ? multiply(xi, product(S.data(), s, Q.data(), s, n)) : xi;
+                    flexible ? multiply(xi, product(S.data(), s, Q.data(), s, n, exec)) : xi;
                 const auto to_x = dense::coefficients<T>(multiply(length, sigma));
                 const auto to_r = dense::coefficients<T>(length, -1);
                 V.resize(n * s);
                 std::vector<double> p(w * s * w * s), scale_q(s);
                 const idx_t rows = dense::chunk(w * s);
-                for (idx_t i = 0; i < n; i += rows) {
-                    const idx_t c = std::min(rows, n - i);
+                // D += S to_x and V = Q + Y to_r row by row; V^H V by chunks in chunk order.
+                chunked_sum(n, rows, idx_t(p.size()), exec, p.data(),
+                            [&](idx_t i, idx_t c, double *out) {
                     R *d = dense::reals(D.data() + i * m), *v = dense::reals(V.data() + i * s);
                     const R *q = dense::reals(Q.data() + i * s);
                     dense::update(c, dense::reals(S.data() + i * s), to_x, static_cast<const R *>(d), d);
                     dense::update(c, dense::reals(Y.data() + i * s), to_r, q, v);
-                    dense::product(c, v, w * s, v, w * s, true, p.data());
-                    for (idx_t r = 0; r < c * s; r += s)
-                        for (idx_t j = 0; j < s; ++j)
-                            for (idx_t part = w * j; part < w * j + w; ++part)
-                                scale_q[j] += double(q[w * r + part]) * double(q[w * r + part]);
-                }
+                    dense::product(c, v, w * s, v, w * s, true, out);
+                });
+                // The squares of Q run over all rows in order, as one sum per column.
+                const R *q = dense::reals(Q.data());
+                for (idx_t r = 0; r < n * s; r += s)
+                    for (idx_t j = 0; j < s; ++j)
+                        for (idx_t part = w * j; part < w * j + w; ++part)
+                            scale_q[j] += double(q[w * r + part]) * double(q[w * r + part]);
                 const auto H = dense::hermitian<T>(p, s);
                 const auto Hs = multiply(H, sigma);
                 bool converged = true;
@@ -748,8 +793,8 @@ template <class T> struct BlockCG {
                 const auto zeta = basis(s, size, scale_q, !flexible);
                 if (!zeta.rows) return true;
                 if (flexible) {
-                    const auto h = product(old_w.data(), s, S.data(), zeta.rows, n);
-                    krylov::update(n, old_s.data(), multiply(xi, h), S.data(), S.data(), -1);
+                    const auto h = product(old_w.data(), s, S.data(), zeta.rows, n, exec);
+                    krylov::update(n, old_s.data(), multiply(xi, h), S.data(), S.data(), -1, exec);
                 }
                 sigma = multiply(zeta, sigma);
             }

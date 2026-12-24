@@ -110,6 +110,14 @@ and the parallel module use the same blocks, so they give the same bits at
 any thread count. The Python backend sums in another order, so its last
 bits can differ. Each column of `method="pseudo"` uses the same blocks, so
 it still equals a separate solve of that column.
+
+For right-hand sides of shape (n, k), the products with `A` and `M` use the
+thread pool for every method. Block PCG also splits its row updates and the
+sums of its small Gram matrices among threads, adding the partial sums in the
+serial order, so `method="block"` gives the serial C++ result at any thread
+count. Block FGMRES does its dense algebra with SciPy's BLAS, which has its
+own threads. Running both pools at once can be much slower than either
+alone, so give one of them a single thread.
 Without a preconditioner, native FGMRES stores a single Krylov basis.
 Small products and triangular sweeps with little parallel work run serially.
 With one thread, the factorizations call the serial kernels directly and

@@ -18,6 +18,7 @@ from ._common import (
     lift_exponent,
     lift_matrix,
     native_matrix,
+    parallel_inputs,
     tolerances,
     true_residual,
 )
@@ -30,6 +31,7 @@ _NOISE = 16
 def block_fgmres(A, B, x0, M, tol, maxiter, restart, atol, callback, block_size, deflation,
                  dtype, backend):
     """Block FGMRES for the columns of B, in equal groups of at most block_size."""
+    A, runtime = parallel_inputs(A, M)
     n, k = B.shape
     if x0 is None:
         X = np.zeros((n, k), dtype=dtype, order="F")
@@ -72,7 +74,7 @@ def block_fgmres(A, B, x0, M, tol, maxiter, restart, atol, callback, block_size,
             args = (matrix, M, rhs, np.asfortranarray(X[:, index]), limits, maxiter, restart,
                     deflation, None if callback is None else report)
             X[:, index], info[index] = (_solve_python(*args) if routines is None
-                                        else _solve_compiled(routines, *args))
+                                        else _solve_compiled(routines, *args, runtime=runtime))
     return X, info
 
 
@@ -360,15 +362,16 @@ def _routines(dtype):
     return tuple(capsules)
 
 
-def _solve_compiled(routines, A, M, B, X, limits, maxiter, restart, deflation, callback):
+def _solve_compiled(routines, A, M, B, X, limits, maxiter, restart, deflation, callback, *,
+                    runtime=None):
     n, k = B.shape
     dtype = X.dtype
-    matvec, verify, matrix_shift = native_matrix(A, n, dtype)
+    matvec, verify, matrix_shift = native_matrix(A, n, dtype, runtime is not None)
     fraction = DEFLATION[deflation]
     x, info = _backend._core.block_fgmres(
         routines, matvec, native(M, n, dtype), verify, B, X,
         np.array([(*t.threshold, t.norm, t.exponent) for t in limits], dtype=np.float64).ravel(),
         maxiter, restart, fraction if deflation == "restart" else 0.,
         fraction if deflation == "step" else 0., float(_NOISE * np.finfo(dtype).eps),
-        callback, matrix_shift)
+        callback, matrix_shift, runtime)
     return x.reshape(k, n).T, info

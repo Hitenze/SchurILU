@@ -18,7 +18,7 @@ template <class T> void bind_solver(nb::module_ &m) {
     m.def("block_fgmres", [](nb::tuple routines, nb::tuple a, nb::tuple precond, nb::object verify,
                              InColumns<T> b, InColumns<T> x0, In1<double> limits, idx_t maxiter,
                              idx_t restart, double start, double step, double rounding,
-                             nb::object callback, int matrix_shift) {
+                             nb::object callback, int matrix_shift, nb::object runtime) {
         const idx_t n = b.shape(0), k = b.shape(1);
         if (idx_t(x0.shape(0)) != n || idx_t(x0.shape(1)) != k || idx_t(limits.shape(0)) != 5 * k ||
             maxiter < 0 || restart < 1 || matrix_shift < 0 || matrix_shift > 2048 ||
@@ -41,9 +41,11 @@ template <class T> void bind_solver(nb::module_ &m) {
         if (n && k) {
             BlockSolver<T> solver(la, {start, step, rounding}, n, k,
                                   std::min(restart, std::max<idx_t>(1, maxiter)));
-            solver.A = parse_action<T>(a, n);
+            Executor exec;
+            if (!runtime.is_none()) exec = nb::cast<Executor>(runtime);
+            solver.A = parse_product<T>(a, n, -1, exec);
             solver.M = parse_action<T>(precond, n);
-            if (!verify.is_none()) solver.wide_A = parse_action<Wide<T>>(verify, n);
+            if (!verify.is_none()) solver.wide_A = parse_product<Wide<T>>(verify, n, -1, exec);
             solver.matrix_shift = matrix_shift;
             if (!callback.is_none())
                 solver.callback = [&](std::vector<double> norms, std::vector<idx_t> exponents) {
@@ -57,7 +59,7 @@ template <class T> void bind_solver(nb::module_ &m) {
     }, nb::arg("routines"), nb::arg("A"), nb::arg("M"), nb::arg("verify").none(),
        nb::arg("b").noconvert(), nb::arg("x0").noconvert(), nb::arg("limits"), nb::arg("maxiter"),
        nb::arg("restart"), nb::arg("start"), nb::arg("step"), nb::arg("rounding"),
-       nb::arg("callback").none(), nb::arg("matrix_shift"));
+       nb::arg("callback").none(), nb::arg("matrix_shift"), nb::arg("runtime").none() = nb::none());
 }
 
 } // namespace

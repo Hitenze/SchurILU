@@ -42,13 +42,15 @@ template <class T> static void bind_solvers(nb::module_ &m) {
     m.def("iterate_block", [](nb::list systems, nb::tuple precond, InBlock<T> b, InBlock<T> x0,
                               idx_t limit, idx_t restart, In1<double> absolute,
                               In1<double> relative, In1<idx_t> exponent, nb::object callback,
-                              idx_t width) {
+                              idx_t width, nb::object runtime) {
         const idx_t k = b.shape(0), n = b.shape(1);
         for (size_t size : {absolute.shape(0), relative.shape(0), exponent.shape(0), x0.shape(0)})
             if (size != size_t(k)) throw nb::value_error("invalid number of columns");
         if (x0.shape(1) != b.shape(1) || limit < 0 || restart < 0 || width < 1 ||
             width > Batch<T>::max_width)
             throw nb::value_error("invalid iteration dimensions");
+        Executor exec;
+        if (!runtime.is_none()) exec = nb::cast<Executor>(runtime);
         std::vector<System<T>> parsed;
         std::vector<std::vector<idx_t>> ids;
         for (nb::handle item : systems) {
@@ -56,9 +58,9 @@ template <class T> static void bind_solvers(nb::module_ &m) {
             if (t.size() != 4) throw nb::value_error("invalid system");
             const int shift = nb::cast<int>(t[2]);
             if (shift < 0 || shift > 2048) throw nb::value_error("invalid matrix shift");
-            parsed.push_back({n, nullptr, parse_action<T>(t[0], n), parse_action<T>(precond, n),
-                              {}, {}, {}, shift});
-            if (!t[1].is_none()) parsed.back().wide_A = parse_action<Wide<T>>(t[1], n);
+            parsed.push_back({n, nullptr, parse_product<T>(t[0], n, -1, exec),
+                              parse_action<T>(precond, n), {}, {}, {}, shift, exec});
+            if (!t[1].is_none()) parsed.back().wide_A = parse_product<Wide<T>>(t[1], n, -1, exec);
             auto columns = nb::cast<In1<idx_t>>(t[3], false);
             ids.emplace_back(columns.data(), columns.data() + columns.shape(0));
             for (idx_t j : ids.back())
@@ -84,7 +86,8 @@ template <class T> static void bind_solvers(nb::module_ &m) {
         return std::make_tuple(to_numpy(std::move(x)), to_numpy(std::move(info)));
     }, nb::arg("systems"), nb::arg("M"), nb::arg("b").noconvert(), nb::arg("x0").noconvert(),
        nb::arg("limit"), nb::arg("restart"), nb::arg("absolute"), nb::arg("relative"),
-       nb::arg("exponent"), nb::arg("callback").none(), nb::arg("width") = 8);
+       nb::arg("exponent"), nb::arg("callback").none(), nb::arg("width") = 8,
+       nb::arg("runtime").none() = nb::none());
 
     m.def("arnoldi", [](nb::tuple a, In1<T> start, idx_t target, idx_t keep, double tol,
                         double orth, idx_t limit, idx_t cycles, nb::callable project) {

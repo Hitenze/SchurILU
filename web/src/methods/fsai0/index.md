@@ -27,7 +27,7 @@ definite problems when you want a preconditioner whose application is
 made only of sparse products. Every row of $G$ is computed from its own
 small dense problem, and applying $G$ and $G^H$ needs no recurrences, so
 the method suits parallel and vector hardware. SchurILU's kernels run on
-one thread; the structure matters if you port the method or compare it
+one thread unless you use `schurilu.parallel`; the structure matters if you port the method or compare it
 with implementations that exploit it.
 
 FSAI(0) stores fewer entries than [ILU(0)](/methods/ilu0/) but usually

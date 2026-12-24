@@ -287,7 +287,7 @@ def run_solver(steps, A, M, b, x0, dtype, tol, atol, maxiter, restart, callback,
     A, runtime = parallel_inputs(A, M)
     if b.ndim == 2:
         return _solve_block(steps, A, M, b, x0, dtype, tol, atol, maxiter, restart, callback,
-                            backend)
+                            backend, runtime)
     state = initial_state(A, b, x0, dtype, tol, atol)
     A, lift = lift_matrix(A, state.x.dtype, state.lift)
     report = callback
@@ -336,7 +336,8 @@ def _group_width(A, M, n, restart):
     return 8 if entries >= limit * n else 1
 
 
-def _solve_block(steps, A, M, B, x0, dtype, tol, atol, maxiter, restart, callback, backend):
+def _solve_block(steps, A, M, B, x0, dtype, tol, atol, maxiter, restart, callback, backend,
+                 runtime=None):
     n, k = B.shape
     tols = tolerances(tol, k, "tol")
     atols = tolerances(0. if atol is None else atol, k, "atol")
@@ -354,8 +355,8 @@ def _solve_block(steps, A, M, B, x0, dtype, tol, atol, maxiter, restart, callbac
             callback(np.ldexp(norms, lifts))
     groups = [(lift, np.flatnonzero(lifts == lift)) for lift in np.unique(lifts)[::-1]]
     if _backend._use_compiled(dtype, backend):
-        systems = [(*native_matrix(lift_matrix(A, dtype, lift)[0], n, dtype), ids)
-                   for lift, ids in groups]
+        systems = [(*native_matrix(lift_matrix(A, dtype, lift)[0], n, dtype, runtime is not None),
+                    ids) for lift, ids in groups]
         absolute, relative, exponent = zip(*(s.tolerance for s in states))
         precond = native(M, n, dtype)
         X, info = _backend._core.iterate_block(
@@ -364,7 +365,7 @@ def _solve_block(steps, A, M, B, x0, dtype, tol, atol, maxiter, restart, callbac
             maxiter, restart,
             np.array(absolute, dtype=np.float64), np.array(relative, dtype=np.float64),
             np.array(exponent, dtype=np.int64), report,
-            _group_width(systems[0][0], precond, n, restart),
+            _group_width(systems[0][0], precond, n, restart), runtime,
         )
         return X.reshape(k, n).T, info
     lifted = {lift: lift_matrix(A, dtype, lift)[0] for lift, _ in groups}
