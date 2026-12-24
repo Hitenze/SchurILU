@@ -376,9 +376,10 @@ uses the standard one.
 
 `"auto"`, the default, is `"block"`, or `"pseudo"` for extended precision. The input
 does not show how hard a problem is, and `"block"` is the safer choice: in our tests
-it took at most about twice as long on easy problems, `"pseudo"` up to five times as
-long on hard ones, and some problems converged only with `"block"`. For many solves
-with the same matrix, time both.
+it took up to 2.4 times as long on easy problems, `"pseudo"` up to five times as
+long on hard ones, and some problems converged only with `"block"`. If neither
+converges, `"block"` can take about three times as long to reach `maxiter`. For many
+solves with the same matrix, time both.
 
 **`"block"`** needs fewer products with `A` and `M`, but more vector work for each.
 `maxiter` and `restart` count block iterations. Results of the two backends agree
@@ -410,7 +411,8 @@ finished column repeats its last norm.
 
 **Operators that take several vectors at once.** `A` and `M` can receive an
 `(n, w)` array in one call. A `LinearOperator` does so if it defines `matmat`.
-For a function, or an object with a `solve` method, set `accepts_blocks`:
+For a function, or an `M` with a `solve` method, which comes before `matmat`,
+set `accepts_blocks`:
 
 ```python
 def matvec(X):  # (n,) or (n, w)

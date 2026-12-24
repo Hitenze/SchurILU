@@ -115,6 +115,18 @@ def test_one_column_returns_a_vector(solver, backend):
     assert all(same(x, results[0], backend == "python") for x in results)
 
 
+def test_one_column_takes_a_sequence_of_one_tolerance(solver, backend):
+    for b in (block(1), block(1)[:, 0]):
+        x, info = solver(A, b, tol=1e-9, atol=1e-3, backend=backend)
+        for tol, atol in (([1e-9], (1e-3,)), (np.array([1e-9]), np.array([1e-3]))):
+            y, again = solver(A, b, tol=tol, atol=atol, backend=backend)
+            assert same(x, y) and info == again
+        with pytest.raises(ValueError, match="tol must be finite and nonnegative"):
+            solver(A, b, tol=[-1.], backend=backend)
+        with pytest.raises(TypeError):
+            solver(A, b, tol=[1e-9, 1e-9], backend=backend)
+
+
 @pytest.mark.parametrize("k", [2, 5, 11])
 def test_several_columns(solver, backend, k):
     B = block(k)

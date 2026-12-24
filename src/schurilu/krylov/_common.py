@@ -85,9 +85,9 @@ def use_block(b, x0, dtype, method, block_size, **options) -> bool:
     """Whether to solve for the columns of b in one Krylov space.
 
     "auto" does so for every block of two or more columns. The input does not show how hard
-    a problem is. In timings of about 350 matrix and preconditioner pairs, sharing the space
-    took up to 2.2 times as long on easy problems, separate recurrences up to 5.3 times as
-    long on hard ones, and some problems converged only with a shared space.
+    a problem is. In timings of about 500 matrix and preconditioner pairs where both converge,
+    sharing the space took up to 2.4 times as long on easy problems, separate recurrences up
+    to 5.3 times as long on hard ones. Some problems converged only with a shared space.
     """
     if method not in ("auto", "pseudo", "block"):
         raise ValueError(f'method must be "auto", "pseudo" or "block", got {method!r}')
@@ -215,9 +215,16 @@ class State(NamedTuple):
     lift: int
 
 
+def _number(value) -> float:
+    """float(value), or the entry of a sequence of one number."""
+    if isinstance(value, (list, tuple, np.ndarray)) and np.shape(value) == (1,):
+        value = value[0]
+    return float(value)
+
+
 def initial_state(A, b, x0, dtype, tol, atol) -> State:
-    tol = float(tol)
-    absolute = 0. if atol is None else float(atol)
+    tol = _number(tol)
+    absolute = 0. if atol is None else _number(atol)
     if not isfinite(tol) or tol < 0:
         raise ValueError("tol must be finite and nonnegative")
     if not isfinite(absolute) or absolute < 0:
@@ -252,7 +259,7 @@ def native_matrix(A, n, dtype):
     if dtype != wide or shift:
         if matvec[0] == "callback":
             apply = checked(A, n, wide, inverse=False)
-            verify = python_action(lambda v: apply(v.astype(dtype)), takes_blocks(A))
+            verify = python_action(lambda v: apply(v.astype(dtype)), takes_blocks(A, inverse=False))
         else:
             verify = native(A, n, wide, inverse=False)
     return matvec, verify, shift

@@ -92,19 +92,24 @@ def action(op, inverse=True):
     raise TypeError("expected a matrix, callable, or object with solve or matvec")
 
 
-def takes_blocks(op) -> bool:
+def takes_blocks(op, inverse=True) -> bool:
     """Whether a user operator can be applied to an (n, k) array in one call."""
-    if isinstance(op, LinearOperator):
+    if _uses_matvec(op, inverse):
         # LinearOperator(..., matmat=None) and the default _matmat loop over matvec.
         own = type(op)._matmat is not LinearOperator._matmat
         return own and getattr(op, "_CustomLinearOperator__matmat_impl", op) is not None
     return bool(getattr(op, "accepts_blocks", False))
 
 
+def _uses_matvec(op, inverse):
+    """Whether op is a LinearOperator applied by matvec. As a preconditioner its solve comes first."""
+    return isinstance(op, LinearOperator) and not (inverse and hasattr(op, "solve"))
+
+
 def checked(op, n, dtype, inverse=True):
-    """The action of op on a vector or, if takes_blocks(op), also on an (n, k) array."""
+    """The action of op on a vector or, if takes_blocks(op, inverse), also on an (n, k) array."""
     apply = action(op, inverse)
-    apply_block = op.matmat if isinstance(op, LinearOperator) else apply
+    apply_block = op.matmat if _uses_matvec(op, inverse) else apply
     what = "preconditioner" if inverse else "operator"
 
     def call(x):
@@ -128,7 +133,7 @@ def checked(op, n, dtype, inverse=True):
 def on_columns(op, n, dtype, inverse=True):
     """The action of a user operator on the columns of an array, in one call if it can."""
     apply = checked(op, n, dtype, inverse)
-    blocks = takes_blocks(op)
+    blocks = takes_blocks(op, inverse)
 
     def call(X):
         if blocks and X.shape[1] > 1:
@@ -166,7 +171,7 @@ def native(op, n, dtype, inverse=True):
         return ("csr", csr(op, dtype))
     if isinstance(op, np.ndarray) and op.ndim == 2:
         return ("dense", np.ascontiguousarray(op, dtype=dtype).ravel())
-    return python_action(checked(op, n, dtype, inverse), takes_blocks(op))
+    return python_action(checked(op, n, dtype, inverse), takes_blocks(op, inverse))
 
 
 def python_action(apply, blocks=False):

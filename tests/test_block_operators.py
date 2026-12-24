@@ -2,7 +2,7 @@
 import numpy as np
 import pytest
 import scipy.sparse as sp
-from scipy.sparse.linalg import LinearOperator, aslinearoperator
+from scipy.sparse.linalg import LinearOperator, aslinearoperator, splu
 
 import schurilu as si
 from schurilu._operators import takes_blocks
@@ -175,3 +175,33 @@ def test_errors(solver, backend, where):
 
     with pytest.raises(KeyError, match="mine"):
         run(fail)
+
+
+@pytest.mark.parametrize("method", ["block", "pseudo"])
+def test_solve_of_a_preconditioner_comes_before_matmat(solver, backend, method):
+    class Factorization(LinearOperator):
+        """op @ X is A X and op.solve(X) is A^-1 X."""
+        shapes = []
+
+        def _matvec(self, x):
+            return A @ x
+
+        def _matmat(self, X):
+            return A @ X
+
+        def solve(self, b):
+            self.shapes.append(b.shape)
+            return exact.solve(b)
+
+    exact = splu(A.tocsc())
+    B = rhs(4)
+    for blocks in (False, True):
+        op = Factorization(float, A.shape)
+        op.accepts_blocks = blocks
+        op.shapes.clear()
+        assert takes_blocks(op) == blocks and takes_blocks(op, inverse=False)
+        steps = []
+        X, info = solver(A, B, M=op, method=method, callback=steps.append, backend=backend)
+        assert not info.any() and len(steps) == 1
+        assert any(len(shape) == 2 for shape in op.shapes) == (
+            blocks and (method == "block" or backend == "cpp"))
