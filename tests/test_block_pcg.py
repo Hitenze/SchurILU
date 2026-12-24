@@ -1,3 +1,4 @@
+import tracemalloc
 from functools import partial
 
 import numpy as np
@@ -413,6 +414,30 @@ def test_random_singular_systems(backend):
         X, info = block_pcg(A, B, backend=backend)
         assert info[bad] and np.count_nonzero(info) == 1
         assert (np.delete(residuals(A, B, X), bad) <= 1.01e-6).all()
+
+
+@pytest.mark.parametrize("form", ["csr", "dense"])
+@pytest.mark.parametrize("value", [np.nan, np.inf])
+def test_matrix_with_nan(backend, value, form):
+    A = problem()
+    A.data[5] = value
+    with pytest.raises(ValueError, match="NaN or Inf"), np.errstate(invalid="ignore"):
+        block_pcg(A if form == "csr" else A.toarray(), block(A.shape[0], 3), backend=backend)
+
+
+def test_matrix_is_not_copied(backend):
+    A = problem(nx=20, ny=20).toarray()
+    used = []
+
+    def callback(_):
+        used.append(tracemalloc.get_traced_memory()[0])
+
+    tracemalloc.start()
+    try:
+        block_pcg(A, block(400, 2), maxiter=3, callback=callback, backend=backend)
+    finally:
+        tracemalloc.stop()
+    assert max(used) < A.nbytes / 2
 
 
 def test_operator_that_returns_nan(backend):

@@ -29,6 +29,9 @@ def block_pcg(A, B, x0, M, tol, maxiter, atol, callback, block_size, backend):
 
     wide = np.result_type(dtype, np.float64)
     A, a_exp = _scaled_operator(A, dtype)
+    A_wide = _widened(A, wide)
+    if dtype == wide:
+        A = A_wide
     b_exp = _exponents(B)
     rhs = scale_power2(B.astype(wide), -b_exp)
     lost = np.zeros(k, dtype=bool)
@@ -52,7 +55,7 @@ def block_pcg(A, B, x0, M, tol, maxiter, atol, callback, block_size, backend):
         limits = np.maximum(np.ldexp(absolute, -b_exp), relative * _norms(rhs))
     rhs = rhs.astype(dtype)
 
-    residual = _residual(A, n, dtype)
+    residual = _residual(A_wide, n, dtype)
     norms = _norms(rhs if start is None else residual(rhs, X))
     if not np.isfinite(norms).all():
         raise ValueError("residual contains NaN or Inf")
@@ -60,7 +63,7 @@ def block_pcg(A, B, x0, M, tol, maxiter, atol, callback, block_size, backend):
     active = np.flatnonzero(info)
     if maxiter and active.size:
         if compiled:
-            solve = _compiled_solver(A, M, n, dtype)
+            solve = _compiled_solver(A, A_wide, M, n, dtype)
         else:
             matmat, psolve = _block_action(A, n, dtype, False), _block_action(M, n, dtype, True)
 
@@ -154,7 +157,7 @@ def _block_action(op, n, dtype, inverse):
     if (issparse(op) or isinstance(op, np.ndarray)) and np.iscomplexobj(op) and dtype.kind != "c":
         raise TypeError(f"{name} is complex in a real solve")
     if issparse(op) or isinstance(op, np.ndarray):
-        op = op.astype(dtype)
+        op = op.astype(dtype, copy=False)
 
         def matmat(V):
             Y = np.asarray(op @ V, dtype=dtype)
@@ -166,12 +169,18 @@ def _block_action(op, n, dtype, inverse):
     return on_columns(op, n, dtype, inverse)
 
 
+def _widened(A, wide):
+    """An explicit A with entries of dtype wide. It shares all arrays that need no conversion."""
+    if issparse(A) and A.dtype != wide:
+        return type(A)((A.data.astype(wide), A.indices, A.indptr), shape=A.shape)
+    return A.astype(wide, copy=False) if isinstance(A, np.ndarray) else A
+
+
 def _residual(A, n, dtype):
-    """Residual in at least double precision when A is an explicit matrix."""
+    """Residual in at least double precision when A is an explicit matrix from _widened."""
     explicit = issparse(A) or isinstance(A, np.ndarray)
     wide = np.result_type(dtype, np.float64)
     if explicit:
-        A = A.astype(wide)
 
         def apply(X):
             return A @ X.astype(wide)
@@ -198,10 +207,10 @@ def _unscale(X, exponent, info, maxiter, limits, residual):
     return result
 
 
-def _compiled_solver(A, M, n, dtype):
+def _compiled_solver(A, A_wide, M, n, dtype):
     wide = np.result_type(dtype, np.float64)
     explicit = issparse(A) or isinstance(A, np.ndarray)
-    verify = native(A, n, wide, inverse=False) if explicit and dtype != wide else None
+    verify = native(A_wide, n, wide, inverse=False) if explicit and dtype != wide else None
     matvec, precond = _guarded(native(A, n, dtype, inverse=False)), _guarded(native(M, n, dtype))
 
     def solve(B, X, limits, maxiter, report):
@@ -375,6 +384,8 @@ def _solve(matmat, psolve, residual, B, X, limits, maxiter, report):
     growth = min(eps ** -4, float(np.finfo(dtype).max) ** 0.5)
     info = np.zeros(k, dtype=np.int64)
     norms = _norms(residual(B, X))
+    if not np.isfinite(norms).all():
+        raise ValueError("residual contains NaN or Inf")
     stack = [(np.flatnonzero(norms > limits), 0)]
     matmat = _recoverable(matmat)
     psolve = _normalized(_recoverable(psolve), np.finfo(dtype).maxexp // 4)
