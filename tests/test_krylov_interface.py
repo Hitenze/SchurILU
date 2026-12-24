@@ -9,7 +9,7 @@ import scipy.sparse as sp
 import schurilu
 from schurilu import fgmres, fgmrez, fsai0, ilut, pcg
 from schurilu.krylov._common import use_block
-from tests.conftest import fd3d
+from tests.conftest import fd3d, same
 
 BACKENDS = ["python"] + (["cpp"] if schurilu.backend.compiled_available() else [])
 SOLVERS = [partial(f, method=method) for f in (pcg, fgmres, fgmrez)
@@ -49,25 +49,24 @@ def results(f, B, **options):
     return X, info, np.array(norms)
 
 
-def same(first, second):
-    return all(np.array_equal(a, b) for a, b in zip(first, second))
-
-
 @pytest.mark.parametrize("f", [pcg, fgmres, fgmrez])
 def test_methods(f, backend):
-    M = fsai0(A)
-    options = dict(M=M, tol=1e-8, backend=backend)
+    def equal(first, second):
+        return all(same(a, b, backend) for a, b in zip(first, second))
+
+    options = dict(M=fsai0(A), tol=1e-8, backend=backend)
     for k in (1, 2, 3, 9):
         B = block(k)
         pseudo = results(f, B, method="pseudo", **options)
         shared = results(f, B, method="block", **options)
-        assert same(results(f, B, **options), shared)
-        assert same(pseudo, shared) == (k == 1)
+        assert equal(results(f, B, **options), shared)
+        assert equal(pseudo, shared) == (k == 1)
         assert k == 1 or len(shared[2]) < 2 * len(pseudo[2])
     small = results(f, B, block_size=3, **options)
-    assert not same(small, shared) and same(small, results(f, B, block_size=3, method="block", **options))
+    assert not equal(small, shared)
+    assert equal(small, results(f, B, block_size=3, method="block", **options))
     b = block(1)[:, 0]
-    assert same(results(f, b, block_size=3, method="block", **options), results(f, b, **options))
+    assert equal(results(f, b, block_size=3, method="block", **options), results(f, b, **options))
 
 
 @pytest.mark.parametrize("k", [1, 4])
@@ -112,7 +111,7 @@ def test_one_column_returns_a_vector(solver, backend):
         assert x.shape == (N,) and type(info) is int and info == 0
         assert norms and all(np.ndim(v) == 0 for v in norms)
         results.append(x)
-    assert all((x == results[0]).all() for x in results)
+    assert all(same(x, results[0], backend) for x in results)
 
 
 @pytest.mark.parametrize("k", [2, 5, 11])

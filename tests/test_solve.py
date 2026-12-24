@@ -2,7 +2,7 @@ import numpy as np
 import pytest
 
 import schurilu as si
-from tests.conftest import fd3d
+from tests.conftest import assert_same, fd3d
 
 BACKENDS = ["python"] + (["cpp"] if si.backend.compiled_available() else [])
 A = fd3d(9, 8).tocsr().astype(float)
@@ -28,7 +28,7 @@ def test_same_as_the_direct_call(backend, solver, shape):
                                 backend=backend, **options)
             assert type(info) is type(info2)
             for first, second in ((x, y), (info, info2), (old, new)):
-                np.testing.assert_array_equal(first, second)
+                assert_same(first, second, backend)
 
 
 def test_errors():

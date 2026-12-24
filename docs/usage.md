@@ -399,7 +399,9 @@ makes that choice once per cycle and `"rank"` leaves out only dependent
 directions. Narrower blocks run longer cycles in the same memory.
 
 **`"pseudo"`** stops each column by itself and matches a separate solve bit for
-bit. The C++ backend computes the products for up to 8 columns at once where `A`
+bit. The exception is `pcg` with the Python backend on a BLAS whose rounding depends
+on memory alignment, such as Accelerate on Intel Macs, where two equal calls can
+already differ in the last digits. The C++ backend computes the products for up to 8 columns at once where `A`
 and `M` store enough entries per row to gain from it, and otherwise solves one
 column after another. This choice does not affect the results. With a callback
 all columns advance together, so FGMRES stores the bases of all `k` columns. A

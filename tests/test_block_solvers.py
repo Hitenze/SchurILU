@@ -1,3 +1,4 @@
+import sys
 import warnings
 from functools import partial
 from unittest.mock import patch
@@ -8,14 +9,25 @@ from scipy import sparse
 from scipy.sparse.linalg import LinearOperator, aslinearoperator, splu
 
 import schurilu as si
+from schurilu._arith import _dot, _length
 from schurilu.krylov import _common
 from schurilu.utils import fd3d, rlap2d
+from tests.conftest import REPRODUCIBLE_BLAS
 
 BACKENDS = ["python", pytest.param("cpp", marks=pytest.mark.skipif(
     not si.backend.compiled_available(), reason="compiled kernels not built"))]
 DTYPES = [np.float32, np.float64, np.complex64, np.complex128]
 pcg, fgmres, fgmrez = (partial(f, method="pseudo") for f in (si.pcg, si.fgmres, si.fgmrez))
 SOLVERS = [pcg, fgmres, fgmrez]
+
+
+@pytest.fixture(autouse=True)
+def reproducible_products(monkeypatch):
+    """Give the Python pcg products whose rounding is the same in every call."""
+    if not REPRODUCIBLE_BLAS:
+        monkeypatch.setattr(np, "vdot", _dot)
+        monkeypatch.setattr(sys.modules["schurilu.krylov.pcg"], "norm", _length)
+        monkeypatch.setattr(_common, "norm", _length)
 
 
 def _spd(dtype, n=(6, 5, 2)):
