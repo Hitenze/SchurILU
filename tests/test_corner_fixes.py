@@ -17,6 +17,7 @@ from scipy import sparse
 
 import schurilu
 from schurilu import backend
+from tests.conftest import REPRODUCIBLE_BLAS
 
 pytestmark = pytest.mark.skipif(
     not backend.compiled_available(), reason="compiled kernels not built"
@@ -85,8 +86,12 @@ def _scipy_matvec_fuses():
 EXACT = not _scipy_matvec_fuses()
 
 
-def _same(x, y):
-    if EXACT:
+# GeMSLR and arnoldi also call LAPACK, once per backend.
+EXACT_LAPACK = EXACT and REPRODUCIBLE_BLAS
+
+
+def _same(x, y, exact=EXACT):
+    if exact:
         _bitwise(x, y)
         return
     assert x.dtype == y.dtype
@@ -102,7 +107,7 @@ def test_gemslr_drops_unit_eigenvalue_and_stays_bounded():
     yp, yc, messages = _both(lambda A, backend: schurilu.GeMSLR(A, backend=backend).solve(b), A)
     assert any("dropped 1 low-rank direction" in m for m in messages)
     assert np.isfinite(yc).all() and np.abs(yc).max() < 1e3
-    _same(yp, yc)
+    _same(yp, yc, EXACT_LAPACK)
 
 
 @pytest.mark.parametrize("kw", [
@@ -119,7 +124,7 @@ def test_gemslr_backends_are_bitwise(kw, matrix):
     rng = np.random.default_rng(3)
     b = rng.standard_normal(A.shape[0]).astype(A.dtype)
     yp, yc, _ = _both(lambda A, backend: schurilu.GeMSLR(A, backend=backend, **kw).solve(b), A)
-    _same(yp, yc)
+    _same(yp, yc, EXACT_LAPACK)
 
 
 @pytest.mark.parametrize("complex_", [False, True])
@@ -135,7 +140,7 @@ def test_arnoldi_backends_are_bitwise(complex_, neig, keep, maxits):
     Vp, Hp, rp, sp_ = run("python")
     Vc, Hc, rc, sc = run("cpp")
     assert rp == rc
-    if EXACT:
+    if EXACT_LAPACK:
         assert sp_ == sc
         _bitwise(Vp, Vc)
         _bitwise(Hp, Hc)
