@@ -14,6 +14,7 @@ reports them through a negative `info`.
 | Systems | Hermitian (real symmetric) positive definite |
 | Preconditioner | Fixed and Hermitian positive definite |
 | Memory | Four vectors of length $n$ |
+| Right-hand sides | One, or [several at once](/solvers/block/) |
 | Return codes | `0` converged, `maxiter` not converged, `-k` breakdown at iteration `k` |
 | Kernels | Python and C++ |
 | License | MIT |
@@ -184,13 +185,14 @@ this system or this preconditioner. A positive `info` only means that
 | Parameter | Default | Meaning |
 | --- | --- | --- |
 | `A` | required | Hermitian positive definite matrix, `LinearOperator` or callable. |
-| `b` | required | Right-hand side, shape `(n,)` or `(n, 1)`. |
+| `b` | required | Right-hand side, shape `(n,)` or `(n, 1)`; `(n, k)` for [several](/solvers/block/). |
 | `x0` | `None` | Initial guess; zero when omitted. Third positional argument. |
 | `M` | `None` | Inverse action of a Hermitian positive definite preconditioner (see [operators](/solvers/#operators-and-preconditioners)). |
 | `tol` | `1e-6` | Relative tolerance, against the norm of `b`. |
 | `maxiter` | `1000` | Maximum number of iterations. |
 | `atol` | `None` | Absolute tolerance; `None` means zero. |
 | `callback` | `None` | Called with the absolute residual norm after every iteration. |
+| `method`, `block_size` | `"auto"`, `None` | For several right-hand sides only; see [there](/solvers/block/#parameters). |
 | `backend` | current default | `"auto"`, `"python"` or `"cpp"`; see [kernels](/guide/backends/). |
 
 <References :entries='["hestenes-stiefel-1952", "saad-2003"]' />

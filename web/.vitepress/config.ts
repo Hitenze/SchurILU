@@ -49,6 +49,7 @@ const solvers: Page[] = [
     ["Overview", "/solvers/"],
     ["FGMRES", "/solvers/fgmres/"],
     ["Conjugate gradients", "/solvers/pcg/"],
+    ["Several right-hand sides", "/solvers/block/"],
     ["Eigenvalue estimates", "/solvers/eigenvalues/"],
 ];
 

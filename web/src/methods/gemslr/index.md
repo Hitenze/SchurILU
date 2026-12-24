@@ -288,8 +288,8 @@ compute it once and pass `p` and `lev_ptr`.
 ### Result object
 
 `M.solve(b)` (or `M(b)`) applies the preconditioner to a vector of shape
-`(n,)` or `(n, 1)` and returns a vector. `M.to_linear_operator()` wraps it
-for SciPy. Other attributes:
+`(n,)` or `(n, 1)` and returns a vector, or to every column of an `(n, k)`
+array. `M.to_linear_operator()` wraps it for SciPy. Other attributes:
 
 | Attribute | Meaning |
 | --- | --- |

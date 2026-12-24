@@ -13,7 +13,9 @@ whichever kernel computes it. Where results must agree closely, the
 Python kernels evaluate in the same order as the C++ kernels (for
 example, complex division by Smith's method and sums accumulated in four
 interleaved partial sums). On the matrix below, the two ILUT factors are
-identical.
+identical. The [block solvers](/solvers/block/) for several right-hand
+sides are the exception: their two implementations agree to the requested
+tolerance only.
 
 | Method | Implementation |
 | --- | --- |
@@ -21,7 +23,7 @@ identical.
 | `arms` | Python or C++ reduction and solves. The `arms(variant="armsc")` level loop calls the selected ordering, permutation and partial ILUT kernels. |
 | `fsai0` | Python or C++ local factorizations and inverse application, with the same positive definiteness checks. |
 | `GeMSLR` | Python or C++ block extraction, ILU, Schur action and recursive solve. Partitioning is selected separately. |
-| `fgmres`, `fgmrez`, `pcg`, `planczos`, `arnoldi` | Python or C++ iterations. SciPy solves the small projected eigenproblems. |
+| `fgmres`, `fgmrez`, `pcg`, `planczos`, `arnoldi` | Python or C++ iterations. SciPy solves the small projected eigenproblems and provides the BLAS and LAPACK routines of block FGMRES. |
 | `ddpq`, RCM, AMD, nested dissection, `permute` | Python or C++. RCM uses SciPy in Python mode. |
 | k-way and spectral partitioning | k-way requires the extension. Spectral partitioning uses Python and SciPy. |
 | `superlu` | SciPy's `spilu` or `splu` |

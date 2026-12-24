@@ -3,8 +3,9 @@
 This page lists every public name in `schurilu` (the names in
 `schurilu.__all__`), the helpers in `schurilu.utils`, and the k-way
 partitioning helpers in `schurilu.reordering`. Signatures are copied from
-the source of SchurILU 0.2.0. Each entry links to the page that explains
-the method.
+the source. Each entry links to the page that explains the method. The
+solver options for several right-hand sides and [`solve`](#solve) are
+newer than version 0.2.0.
 
 Conventions that apply throughout:
 
@@ -405,7 +406,7 @@ yourself. [Partial ILU](/methods/partial-ilu/) explains the blocks.
 | `dtype`, `backend` | Working type and the kernels used by `solve`. |
 | `nnz` | `L.nnz + U.nnz` (+ `S.nnz`). Pivots are not counted; see [`factor_nnz`](#factor_nnz). |
 | `n_pivot_replaced`, `first_pivot_replaced` | Number of replaced tiny pivots and the first such row (zero-based, `-1` if none). |
-| `solve(b)`, `M(b)` | Apply $(LU)^{-1}$ to a vector of shape `(n,)` or `(n, 1)`. A partial factorization solves the leading block and passes the rest through. |
+| `solve(b)`, `M(b)` | Apply $(LU)^{-1}$ to a vector of shape `(n,)` or `(n, 1)`, or to every column of an `(n, k)` array. A partial factorization solves the leading block and passes the rest through. |
 | `to_linear_operator()` | SciPy `LinearOperator` that calls `solve`. |
 | `to_complete()` | The leading `nB × nB` factors with their diagonals restored. |
 | `with_schur_solver(solver, *, p=None, q=None)` | Build a [`TwoLevel`](#twolevel) preconditioner. |
@@ -537,14 +538,17 @@ def fgmres(
     b: npt.ArrayLike,
     x0: Optional[npt.ArrayLike] = None,
     M: Optional[Preconditioner] = None,
-    tol: float = 1e-6,
+    tol: npt.ArrayLike = 1e-6,
     maxiter: int = 1000,
     restart: int = 20,
-    atol: Optional[float] = None,
-    callback: Optional[Callable[[float], None]] = None,
+    atol: Optional[npt.ArrayLike] = None,
+    callback: Optional[Callable[[Any], None]] = None,
     *,
+    method: str = "auto",
+    block_size: Optional[int] = None,
+    deflation: Optional[str] = None,
     backend: Optional[str] = None,
-) -> Tuple[npt.NDArray[Any], int]:
+) -> Tuple[npt.NDArray[Any], Any]:
 ```
 
 Restarted flexible GMRES with right preconditioning.
@@ -552,18 +556,22 @@ Restarted flexible GMRES with right preconditioning.
 
 | Parameter | Default | Meaning |
 | --- | --- | --- |
-| `b` | | Right-hand side, shape `(n,)` or `(n, 1)`. The types of `b` and `x0` set the working precision, at least single; a complex `A`, `M` or `x0` gives `complex128`. |
-| `x0` | `None` | Initial guess (zeros). |
+| `b` | | Right-hand side, shape `(n,)` or `(n, 1)`, or [several](/solvers/block/) in an `(n, k)` array. The types of `b` and `x0` set the working precision, at least single; a complex `A`, `M` or `x0` gives `complex128`. |
+| `x0` | `None` | Initial guess (zeros), same shape as `b`. |
 | `M` | `None` | Preconditioner (identity). |
-| `tol`, `atol` | `1e-6`, `None` | Stop when the recomputed residual satisfies `norm(b - A x) <= max(atol, tol * norm(b))`; `None` means `atol=0`. |
-| `maxiter` | `1000` | Total inner iterations across restarts. |
+| `tol`, `atol` | `1e-6`, `None` | Stop when the recomputed residual satisfies `norm(b - A x) <= max(atol, tol * norm(b))`; `None` means `atol=0`. For `k` columns, one number or a sequence of `k` numbers. |
+| `maxiter` | `1000` | Total inner iterations across restarts (block iterations with `method="block"`). |
 | `restart` | `20` | Krylov subspace size per cycle. |
-| `callback` | `None` | Called with the absolute residual norm (estimate inside a cycle, recomputed at its end) after each iteration. |
+| `callback` | `None` | Called with the absolute residual norm (estimate inside a cycle, recomputed at its end) after each iteration, or with an array of `k` norms. |
+| `method` | `"auto"` | For `k >= 2` columns: `"block"` (one shared Krylov space), `"pseudo"` (separate recurrences) or `"auto"` (`"block"` in single and double precision). |
+| `block_size` | `None` | Largest group of columns for `"block"`; `None` means 8. |
+| `deflation` | `None` | For `"block"`: `"step"` (the default), `"restart"` or `"rank"`; see [block FGMRES](/solvers/block/#block-fgmres). |
 | `backend` | `None` | Kernel selection for the iteration. |
 
 **Returns** `(x, info)`: `x` is one-dimensional; `info == 0` on
 convergence, and a positive `info` (the iteration count) when `maxiter`
-is reached.
+is reached. For `b` of shape `(n, k)` with `k >= 2`, `x` has the same
+shape and `info` is an integer array of length `k`.
 
 ### fgmrez {#fgmrez}
 
@@ -574,14 +582,17 @@ def fgmrez(
     b: npt.ArrayLike,
     x0: Optional[npt.ArrayLike] = None,
     M: Optional[Preconditioner] = None,
-    tol: float = 1e-6,
+    tol: npt.ArrayLike = 1e-6,
     maxiter: int = 1000,
     restart: int = 20,
-    atol: Optional[float] = None,
-    callback: Optional[Callable[[float], None]] = None,
+    atol: Optional[npt.ArrayLike] = None,
+    callback: Optional[Callable[[Any], None]] = None,
     *,
+    method: str = "auto",
+    block_size: Optional[int] = None,
+    deflation: Optional[str] = None,
     backend: Optional[str] = None,
-) -> Tuple[npt.NDArray[Any], int]:
+) -> Tuple[npt.NDArray[Any], Any]:
 ```
 
 `fgmres` in complex arithmetic: the working type is at least
@@ -598,23 +609,46 @@ def pcg(
     b: npt.ArrayLike,
     x0: Optional[npt.ArrayLike] = None,
     M: Optional[Preconditioner] = None,
-    tol: float = 1e-6,
+    tol: npt.ArrayLike = 1e-6,
     maxiter: int = 1000,
-    atol: Optional[float] = None,
-    callback: Optional[Callable[[float], None]] = None,
+    atol: Optional[npt.ArrayLike] = None,
+    callback: Optional[Callable[[Any], None]] = None,
     *,
+    method: str = "auto",
+    block_size: Optional[int] = None,
     backend: Optional[str] = None,
-) -> Tuple[npt.NDArray[Any], int]:
+) -> Tuple[npt.NDArray[Any], Any]:
 ```
 
 Preconditioned conjugate gradients for Hermitian positive definite `A`
 with a Hermitian positive definite `M`. [Method page](/solvers/pcg/)
 
-Parameters as in [`fgmres`](#fgmres), without `restart`; `callback`
-receives the residual norm. **Returns** `(x, info)`: `info == 0` on
+Parameters as in [`fgmres`](#fgmres), without `restart` and `deflation`;
+`callback` receives the residual norm. **Returns** `(x, info)`: `info == 0` on
 convergence, `-k` for a breakdown at iteration `k` (nonpositive
 curvature or $r^H z$), positive when `maxiter` is reached. A
-preconditioner that returns NaN or Inf raises `ValueError`.
+preconditioner that returns NaN or Inf raises `ValueError`. For several
+right-hand sides `x` and `info` are arrays as in `fgmres`.
+
+### solve {#solve}
+
+<!-- no-run -->
+```python
+def solve(
+    A: Operator,
+    b: npt.ArrayLike,
+    x0: Optional[npt.ArrayLike] = None,
+    M: Optional[Preconditioner] = None,
+    *,
+    solver: str,
+    **options: Any,
+) -> Tuple[npt.NDArray[Any], Any]:
+```
+
+Call the solver named `"pcg"`, `"fgmres"` or `"fgmrez"` with the given
+`options` and return its `(x, info)`. An unknown name raises `ValueError`,
+an option that the solver does not have `TypeError`.
+[Overview](/solvers/#choosing-the-solver-by-name)
 
 ## Eigenvalue estimates
 

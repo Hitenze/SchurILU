@@ -15,6 +15,7 @@ complex arithmetic.
 | Systems | Square and nonsingular, real or complex |
 | Preconditioning | Right, may vary from step to step |
 | Memory | `2 * restart + 1` vectors of length $n$ |
+| Right-hand sides | One, or [several at once](/solvers/block/) |
 | Stopping | `max(atol, tol * norm(b))` on the true residual (see [conventions](/solvers/#stopping-test)) |
 | Kernels | Python and C++ |
 | License | MIT |
@@ -227,7 +228,7 @@ updates the solution with the stored $z_j$.
 | Parameter | Default | Meaning |
 | --- | --- | --- |
 | `A` | required | Sparse or dense matrix, `LinearOperator` or callable. |
-| `b` | required | Right-hand side, shape `(n,)` or `(n, 1)`. |
+| `b` | required | Right-hand side, shape `(n,)` or `(n, 1)`; `(n, k)` for [several](/solvers/block/). |
 | `x0` | `None` | Initial guess; zero when omitted. Third positional argument. |
 | `M` | `None` | Inverse action of the preconditioner (see [operators](/solvers/#operators-and-preconditioners)). |
 | `tol` | `1e-6` | Relative tolerance, against the norm of `b`. |
@@ -235,6 +236,7 @@ updates the solution with the stored $z_j$.
 | `restart` | `20` | Steps per cycle (capped by $n$). |
 | `atol` | `None` | Absolute tolerance; `None` means zero. |
 | `callback` | `None` | Called with the absolute residual norm (or its estimate) after every iteration. |
+| `method`, `block_size`, `deflation` | `"auto"`, `None`, `None` | For several right-hand sides only; see [there](/solvers/block/#parameters). |
 | `backend` | current default | `"auto"`, `"python"` or `"cpp"`; see [kernels](/guide/backends/). |
 
 Both functions return `(x, info)`: `info=0` on convergence, otherwise the

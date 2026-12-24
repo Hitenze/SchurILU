@@ -36,15 +36,49 @@ The signatures are
 
 ```text
 fgmres(A, b, x0=None, M=None, tol=1e-6, maxiter=1000, restart=20, atol=None,
-       callback=None, *, backend=None)
+       callback=None, *, method="auto", block_size=None, deflation=None,
+       backend=None)
 fgmrez(…same as fgmres…)
 pcg(A, b, x0=None, M=None, tol=1e-6, maxiter=1000, atol=None,
-    callback=None, *, backend=None)
+    callback=None, *, method="auto", block_size=None, backend=None)
 ```
 
 The third positional argument is the initial guess `x0` and the fourth is
 `M`: `fgmres(A, b, M)` passes `M` as the initial guess and fails. Pass
-everything after `b` by keyword.
+everything after `b` by keyword. `method`, `block_size` and `deflation`
+matter only for [several right-hand sides](/solvers/block/).
+
+### Choosing the solver by name
+
+`solve` calls one of the three solvers by its name, for example when the
+name comes from a configuration file. The options and the result are those
+of the direct call:
+
+```python
+import numpy as np
+import schurilu as si
+from schurilu.utils import fd3d
+
+A = fd3d(20, 20, 20)
+b = np.ones(A.shape[0])
+M = si.ilu0(A)
+x, info = si.solve(A, b, M=M, solver="pcg", tol=1e-8)
+y, _ = si.pcg(A, b, M=M, tol=1e-8)
+print(info, np.array_equal(x, y))
+try:
+    si.solve(A, b, M=M, solver="pcg", restart=30)
+except TypeError as exc:
+    print(exc)
+```
+
+<!-- output -->
+```text
+0 True
+solver "pcg" has no option 'restart'
+```
+
+`solve` never chooses the solver itself, and it rejects options that the
+named solver does not have.
 
 ## Operators and preconditioners
 
@@ -99,7 +133,9 @@ sparse matrix   info=0  iterations=36
 ```
 
 The sparse matrix here is the explicit approximate inverse $G^T G$ of
-[FSAI(0)](/methods/fsai0/).
+[FSAI(0)](/methods/fsai0/). For several right-hand sides, an operator can
+also [take a block of vectors](/solvers/block/#operators-that-take-several-vectors)
+in one call.
 
 ### Keeping the iteration in C++
 
@@ -213,8 +249,13 @@ in a real `fgmres` solve, the solver raises `TypeError`; use
 ## Right-hand sides
 
 `b` and `x0` may be vectors or single columns of shape `(n, 1)`; the
-solution is always a vector of shape `(n,)`. Flatten a column `b` before
+solution is then a vector of shape `(n,)`. Flatten a column `b` before
 computing `b - A @ x`.
+
+For `b` of shape `(n, k)` with $k \ge 2$ the solvers return `X` of the same
+shape and an array `info` with one code per column. By default they search
+one Krylov space for all columns, which takes fewer iterations than
+separate solves; see [several right-hand sides](/solvers/block/).
 
 ## From the literature
 

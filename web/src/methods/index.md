@@ -94,9 +94,10 @@ They share one interface:
   `SuperLUResult` is the exception: it has `solve`, `matvec` and `@` but
   neither `__call__` nor `to_linear_operator`, so wrap
   `LinearOperator(A.shape, matvec=M.solve)` yourself.
-- **Right-hand sides.** ILU, ILUTP, `TwoLevel`, FSAI(0) and GeMSLR results
-  accept `b` of shape `(n,)` or `(n, 1)` and return a vector. ARMS and
-  SuperLU also accept `(n, k)` and keep the shape.
+- **Right-hand sides.** Every result accepts `b` of shape `(n,)`, `(n, 1)`
+  or `(n, k)` and applies the preconditioner to each column. The shape is
+  kept, except that ILU, ILUTP, `TwoLevel`, FSAI(0) and GeMSLR return a
+  vector for `(n, 1)`.
 - **Krylov solvers.** Pass any result as `M` to
   [`fgmres`](/solvers/fgmres/), or a Hermitian positive definite one (such
   as FSAI(0)) to [`pcg`](/solvers/pcg/). With the C++

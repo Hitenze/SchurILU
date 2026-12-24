@@ -87,9 +87,8 @@ SchurILU's details:
 - **Python mode.** `backend="python"` calls
   `scipy.sparse.csgraph.reverse_cuthill_mckee` on the pattern of
   $A + A^T$. SciPy can choose different start vertices, so the two
-  backends can return different orderings of similar quality (see the
-  example). To compare factorizations, compute the permutation once and
-  reuse it.
+  backends can return different orderings of similar quality. To compare
+  factorizations, compute the permutation once and reuse it.
 
 ## From the literature
 
@@ -122,8 +121,8 @@ For incomplete factorizations, the book reports:
 
 The example builds an irregular graph: 1500 random points in the unit
 square, joined when closer than 0.04. It compares the natural
-numbering, Cuthill–McKee (the reverse of RCM), RCM, and RCM from SciPy
-by bandwidth, profile and the fill of the complete LU factorization.
+numbering, Cuthill–McKee (the reverse of RCM) and RCM by bandwidth,
+profile and the fill of the complete LU factorization.
 
 ```python
 import numpy as np
@@ -149,22 +148,20 @@ def profile(B):
     return int((np.arange(n) - first).sum())
 
 p = si.rcm(A)
-orderings = [("natural", np.arange(n)), ("CM", p[::-1]), ("RCM", p),
-             ("RCM SciPy", si.rcm(A, backend="python"))]
+orderings = [("natural", np.arange(n)), ("CM", p[::-1]), ("RCM", p)]
 for name, perm in orderings:
     B = si.permute(A, perm)
     LU = si.ilut(B, droptol=0, lfil=n)                 # complete LU
     fill = si.factor_nnz(LU) / A.nnz
-    print(f"{name:9s}  bandwidth={bandwidth(B):4d}  profile={profile(B):6d}  "
+    print(f"{name:7s}  bandwidth={bandwidth(B):4d}  profile={profile(B):6d}  "
           f"LU fill={fill:5.2f}")
 ```
 
 <!-- output -->
 ```text
-natural    bandwidth=1475  profile=842403  LU fill=25.50
-CM         bandwidth=  80  profile= 61890  LU fill=10.10
-RCM        bandwidth=  80  profile= 48823  LU fill= 5.71
-RCM SciPy  bandwidth=  68  profile= 53728  LU fill= 5.93
+natural  bandwidth=1475  profile=842403  LU fill=25.50
+CM       bandwidth=  80  profile= 61890  LU fill=10.10
+RCM      bandwidth=  80  profile= 48823  LU fill= 5.71
 ```
 
 Cuthill–McKee and RCM have the same bandwidth, but the reversal cuts
@@ -172,7 +169,9 @@ the profile by about a fifth and the fill of the exact factors almost in half.
 The graph is connected, so `p[::-1]` is exactly the Cuthill–McKee order
 from the same start vertex. On the regular grids we tried, the two
 orders gave the same fill; the difference shows on irregular graphs like
-this one.
+this one. SciPy's RCM (`backend="python"`) breaks ties between vertices of
+equal degree differently from one machine to another, so it is left out
+here.
 
 For ILU, permute once and factor the permuted matrix; see
 [permutation conventions](/orderings/#permutation-conventions) for

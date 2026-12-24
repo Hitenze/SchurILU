@@ -328,5 +328,7 @@ lists remedies such as reordering and pivoting.
   method to try first and how to tune it.
 - [Kernels, data types and inputs](/guide/backends/): backends,
   precision and complex systems.
+- [Several right-hand sides](/solvers/block/): solve for all columns of
+  a matrix `B` in one call.
 - [Primer](/primer/): the ideas behind Krylov methods and incomplete
   factorizations.

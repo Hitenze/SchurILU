@@ -139,7 +139,7 @@ interior factors are computed only once.
 | Partial ILU and two-level solves | `nB`, `with_schur_solver`, `TwoLevel` | [Partial ILU](/methods/partial-ilu/) |
 | Multilevel preconditioners | `arms`, `GeMSLR` | [ARMS](/methods/arms/), [GeMSLR](/methods/gemslr/) |
 | Approximate inverse and SuperLU | `fsai0`, `superlu` | [FSAI(0)](/methods/fsai0/), [SuperLU](/methods/superlu/) |
-| Krylov solvers | `fgmres`, `fgmrez`, `pcg` | [FGMRES](/solvers/fgmres/), [CG](/solvers/pcg/) |
+| Krylov solvers | `fgmres`, `fgmrez`, `pcg`, `solve` | [FGMRES](/solvers/fgmres/), [CG](/solvers/pcg/), [several right-hand sides](/solvers/block/) |
 | Eigenvalue estimates | `planczos`, `arnoldi` | [Eigenvalues](/solvers/eigenvalues/) |
 | Orderings | `rcm`, `amd`, `nested_dissection`, `ddpq`, `reorder`, `permute` | [Orderings](/orderings/) |
 | Graph partitioning | `multilevel_partition`, `spectral_kway`, k-way helpers | [Partitioning](/orderings/partitioning/) |

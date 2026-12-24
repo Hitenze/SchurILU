@@ -26,7 +26,7 @@ features:
     details: Partial factorizations expose the Schur complement and couplings. Swap the interface solver, or recurse with ARMS and GeMSLR.
     link: /methods/partial-ilu/
   - title: Krylov solvers
-    details: Flexible GMRES and preconditioned CG keep the iteration and the preconditioner in C++, plus Lanczos and Arnoldi eigenvalue estimates.
+    details: Flexible GMRES and preconditioned CG, for one or several right-hand sides, keep the iteration and the preconditioner in C++, plus Lanczos and Arnoldi eigenvalue estimates.
     link: /solvers/
   - title: Orderings and partitioning
     details: RCM, approximate minimum degree, nested dissection, ddPQ for diagonal dominance, and multilevel k-way graph partitioning.

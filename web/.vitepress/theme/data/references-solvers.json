@@ -27,5 +27,59 @@
     "issue": "3",
     "page": "601-614",
     "DOI": "10.1137/S0895479800371529"
+  },
+  {
+    "id": "oleary-1980",
+    "type": "article",
+    "title": "The block conjugate gradient algorithm and related methods",
+    "author": [{ "family": "O'Leary", "given": "Dianne P." }],
+    "year": 1980,
+    "container": "Linear Algebra and its Applications",
+    "volume": "29",
+    "page": "293-322",
+    "DOI": "10.1016/0024-3795(80)90247-5",
+    "fulltext": "https://www.cs.umd.edu/users/oleary/reprints/j06.pdf"
+  },
+  {
+    "id": "dubrulle-2001",
+    "type": "article",
+    "title": "Retooling the method of block conjugate gradients",
+    "author": [{ "family": "Dubrulle", "given": "A. A." }],
+    "year": 2001,
+    "container": "Electronic Transactions on Numerical Analysis",
+    "volume": "12",
+    "page": "216-233",
+    "fulltext": "https://etna.ricam.oeaw.ac.at/vol.12.2001/pp216-233.dir/pp216-233.pdf"
+  },
+  {
+    "id": "calandra-et-al-2013",
+    "type": "article",
+    "title": "A modified block flexible GMRES method with deflation at each iteration for the solution of non-Hermitian linear systems with multiple right-hand sides",
+    "author": [
+      { "family": "Calandra", "given": "Henri" },
+      { "family": "Gratton", "given": "Serge" },
+      { "family": "Lago", "given": "Rafael" },
+      { "family": "Vasseur", "given": "Xavier" },
+      { "family": "Carvalho", "given": "Luiz Mariano" }
+    ],
+    "year": 2013,
+    "container": "SIAM Journal on Scientific Computing",
+    "volume": "35",
+    "issue": "5",
+    "page": "S345-S367",
+    "DOI": "10.1137/120883037"
+  },
+  {
+    "id": "tichy-meurant-simonova-2025",
+    "type": "report",
+    "title": "Block CG algorithms revisited",
+    "author": [
+      { "family": "Tichý", "given": "Petr" },
+      { "family": "Meurant", "given": "Gérard" },
+      { "family": "Šimonová", "given": "Dorota" }
+    ],
+    "year": 2025,
+    "publisher": "arXiv:2502.16998",
+    "fulltext": "https://arxiv.org/abs/2502.16998"
   }
 ]
