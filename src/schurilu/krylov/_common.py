@@ -7,7 +7,9 @@ from scipy.sparse import issparse, spmatrix
 from scipy.sparse.linalg import LinearOperator
 
 from schurilu import backend as _backend
-from schurilu._operators import checked, native, scale_power2, vector, vectors
+from schurilu._operators import (
+    checked, native, python_action, scale_power2, takes_blocks, vector, vectors,
+)
 from schurilu._params import check_int
 
 
@@ -241,7 +243,7 @@ def initial_state(A, b, x0, dtype, tol, atol) -> State:
     return State(b, x, Tolerance(absolute, tol_fraction * b_norm, tol_exp + b_exp - lift), lift)
 
 
-def _native_matrix(A, n, dtype):
+def native_matrix(A, n, dtype):
     """Descriptors of A for the iterations and for the residuals, and the scaling of the first."""
     A_work, shift = iteration_matrix(A, dtype)
     matvec = native(A_work, n, dtype, inverse=False)
@@ -250,7 +252,7 @@ def _native_matrix(A, n, dtype):
     if dtype != wide or shift:
         if matvec[0] == "callback":
             apply = checked(A, n, wide, inverse=False)
-            verify = ("callback", lambda v: apply(v.astype(dtype)))
+            verify = python_action(lambda v: apply(v.astype(dtype)), takes_blocks(A))
         else:
             verify = native(A, n, wide, inverse=False)
     return matvec, verify, shift
@@ -270,7 +272,7 @@ def run_solver(steps, A, M, b, x0, dtype, tol, atol, maxiter, restart, callback,
         def report(value):
             callback(np.ldexp(value, lift))
     if _backend._use_compiled(state.x.dtype, backend):
-        matvec, verify, shift = _native_matrix(A, len(b), state.x.dtype)
+        matvec, verify, shift = native_matrix(A, len(b), state.x.dtype)
         return _backend._core.iterate(
             matvec, native(M, len(b), state.x.dtype), verify,
             np.ascontiguousarray(state.b, dtype=state.x.dtype), state.x, maxiter, restart,
@@ -291,6 +293,7 @@ def _group_width(A, M, n, restart):
 
     Sharing has to make up for the copies and the larger working set, so it needs enough
     stored entries per row. The limits come from timings. Results do not depend on them.
+    A user operator that takes blocks always gets them.
     """
     entries = 0
     callback = False
@@ -298,6 +301,8 @@ def _group_width(A, M, n, restart):
     while parts:
         part = parts.pop()
         if isinstance(part, tuple):
+            if len(part) == 3 and callable(part[2]):
+                return 8
             parts.extend(part)
         elif isinstance(part, str):
             callback = callback or part == "callback"
@@ -325,7 +330,7 @@ def _solve_block(steps, A, M, B, x0, dtype, tol, atol, maxiter, restart, callbac
             callback(np.ldexp(norms, lifts))
     groups = [(lift, np.flatnonzero(lifts == lift)) for lift in np.unique(lifts)[::-1]]
     if _backend._use_compiled(dtype, backend):
-        systems = [(*_native_matrix(lift_matrix(A, dtype, lift)[0], n, dtype), ids)
+        systems = [(*native_matrix(lift_matrix(A, dtype, lift)[0], n, dtype), ids)
                    for lift, ids in groups]
         absolute, relative, exponent = zip(*(s.tolerance for s in states))
         precond = native(M, n, dtype)

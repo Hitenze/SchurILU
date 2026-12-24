@@ -8,7 +8,7 @@ from scipy.linalg import get_blas_funcs, qr, solve_triangular, svd
 from scipy.sparse import issparse
 
 from schurilu import backend as _backend
-from schurilu._operators import action, check_shape, native, scale_power2, vector
+from schurilu._operators import check_shape, native, on_columns, scale_power2
 
 from ._common import (
     Tolerance,
@@ -17,6 +17,7 @@ from ._common import (
     iteration_matrix,
     lift_exponent,
     lift_matrix,
+    native_matrix,
     tolerances,
     true_residual,
 )
@@ -121,25 +122,14 @@ def _checked(y, dtype, what):
     return np.asfortranarray(y, dtype=dtype)
 
 
-def _vector_action(op, n, dtype, inverse):
-    what = "preconditioner" if inverse else "operator"
-    apply = action(op, inverse)
-
-    def call(x):
-        return _checked(vector(apply(x), n, f"{what} output"), dtype, what)
-
-    return call
-
-
 def _block_action(op, n, dtype, inverse=True):
     """Apply an operator to the columns of an (n, k) array."""
     if op is None:
         return np.copy
     if not inverse and (isinstance(op, np.ndarray) or issparse(op)):
         return lambda X: _checked(op @ X, dtype, "operator")
-    column = _vector_action(op, n, dtype, inverse)
-    return lambda X: np.asfortranarray(
-        np.column_stack([column(np.ascontiguousarray(x)) for x in X.T]))
+    apply = on_columns(op, n, dtype, inverse)
+    return lambda X: np.asfortranarray(apply(X))
 
 
 def _residuals(A, B, X):
@@ -373,23 +363,10 @@ def _routines(dtype):
 def _solve_compiled(routines, A, M, B, X, limits, maxiter, restart, deflation, callback):
     n, k = B.shape
     dtype = X.dtype
-    wide = np.result_type(dtype, np.float64)
-    A_work, matrix_shift = iteration_matrix(A, dtype)
-
-    def descriptor(op, dtype, inverse=False):
-        result = native(op, n, dtype, inverse)
-        return (("callback", _vector_action(op, n, dtype, inverse)) if result[0] == "callback"
-                else result)
-
-    verify = None
-    if dtype != wide or matrix_shift:
-        verify = descriptor(A, wide)
-        if verify[0] == "callback":
-            apply = verify[1]
-            verify = ("callback", lambda v: apply(v.astype(dtype)))
+    matvec, verify, matrix_shift = native_matrix(A, n, dtype)
     fraction = DEFLATION[deflation]
     x, info = _backend._core.block_fgmres(
-        routines, descriptor(A_work, dtype), descriptor(M, dtype, True), verify, B, X,
+        routines, matvec, native(M, n, dtype), verify, B, X,
         np.array([(*t.threshold, t.norm, t.exponent) for t in limits], dtype=np.float64).ravel(),
         maxiter, restart, fraction if deflation == "restart" else 0.,
         fraction if deflation == "step" else 0., float(_NOISE * np.finfo(dtype).eps),

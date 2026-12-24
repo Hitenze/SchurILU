@@ -170,10 +170,17 @@ template <class T> Action<T> parse_action(nb::handle desc, idx_t n) {
         return gemslr_level(std::move(B), E, F, std::move(next), std::move(correction));
     }
     if (tag == "callback") {
-        nb::handle fn = fields(t, 2)[1];
-        // Python callables get one vector at a time.
-        return [fn, n](const T *x, T *y, idx_t w) {
+        if (t.size() < 2) throw nb::value_error("invalid operator descriptor");
+        // Without block_fn the callable gets one vector at a time.
+        nb::handle fn = t[1], block_fn;
+        if (t.size() > 2 && !t[2].is_none()) block_fn = t[2];
+        return [fn, block_fn, n](const T *x, T *y, idx_t w) {
             nb::gil_scoped_acquire acquire;
+            if (w > 1 && block_fn) {
+                auto result = block_fn(to_numpy(std::vector<T>(x, x + n * w)), w);
+                std::copy_n(array<T>(result, n * w), n * w, y);
+                return;
+            }
             std::vector<std::vector<T>> columns(w, std::vector<T>(n));
             for (idx_t i = 0; i < n; ++i)
                 for (idx_t j = 0; j < w; ++j) columns[j][i] = x[i * w + j];

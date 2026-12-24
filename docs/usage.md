@@ -363,7 +363,8 @@ print(info, residual)
 - The callback receives an array of `k` norms after each iteration.
 - Zero, repeated and dependent columns are allowed.
 - Callables, `LinearOperator` objects and SuperLU factors receive one vector
-  at a time. An exception for one column ends the whole call.
+  at a time unless they accept blocks, see below. An exception for one column
+  ends the whole call.
 
 `method` selects the algorithm for two or more columns. A single column always
 uses the standard one.
@@ -406,6 +407,25 @@ and `M` store enough entries per row to gain from it, and otherwise solves one
 column after another. This choice does not affect the results. With a callback
 all columns advance together, so FGMRES stores the bases of all `k` columns. A
 finished column repeats its last norm.
+
+**Operators that take several vectors at once.** `A` and `M` can receive an
+`(n, w)` array in one call. A `LinearOperator` does so if it defines `matmat`.
+For a function, or an object with a `solve` method, set `accepts_blocks`:
+
+```python
+def matvec(X):  # (n,) or (n, w)
+    return A @ X
+
+matvec.accepts_blocks = True
+X, info = pcg(matvec, B, M=ilu0(A), tol=1e-8)
+```
+
+The array is stored by rows and has the working precision. The result must have
+the same shape. `w` can change from call to call, for example when columns
+finish, and a single vector always comes as `(n,)`. The Python backend passes
+blocks only with `method="block"`. If the result for a block is rounded
+differently than for single vectors, `"pseudo"` no longer matches separate
+solves bit for bit.
 
 The `solve` method of every preconditioner accepts `(n,)`, `(n, 1)` and
 `(n, k)` arrays. ILU, ILUTP, FSAI(0), GeMSLR and two-level solves return a

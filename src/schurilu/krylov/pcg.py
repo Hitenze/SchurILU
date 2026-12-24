@@ -41,7 +41,9 @@ def pcg(
     """Solve a positive definite Hermitian system with preconditioned CG. Return (x, info).
 
     For b of shape (n, k), return X of this shape and an array info of length k. tol and atol
-    take one number or k numbers, and the callback receives k norms.
+    take one number or k numbers, and the callback receives k norms. A and M get several
+    vectors at once if they are a LinearOperator with matmat or have a true attribute
+    ``accepts_blocks``.
 
     Parameters that matter only for k >= 2:
 

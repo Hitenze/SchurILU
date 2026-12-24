@@ -5,7 +5,7 @@ from scipy.linalg import cho_factor, cho_solve, solve_triangular
 from scipy.sparse import issparse
 
 from schurilu import backend as _backend
-from schurilu._operators import check_shape, checked, native, scale_power2
+from schurilu._operators import check_shape, native, on_columns, scale_power2
 
 from ._common import block_guess, tolerances, working_dtype
 
@@ -121,15 +121,7 @@ def _block_action(op, n, dtype, inverse):
             return Y
 
         return matmat
-    apply = checked(op, n, dtype, inverse)
-
-    def columns(V):
-        Y = np.empty_like(V)
-        for j in range(V.shape[1]):
-            Y[:, j] = apply(np.ascontiguousarray(V[:, j]))
-        return Y
-
-    return columns
+    return on_columns(op, n, dtype, inverse)
 
 
 def _residual(A, n, dtype):

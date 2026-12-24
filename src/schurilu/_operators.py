@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import numpy as np
 from scipy.sparse import issparse
-from scipy.sparse.linalg import SuperLU
+from scipy.sparse.linalg import LinearOperator, SuperLU
 
 from schurilu import backend
 from schurilu.utils._helpers import _canonical_csr
@@ -92,17 +92,51 @@ def action(op, inverse=True):
     raise TypeError("expected a matrix, callable, or object with solve or matvec")
 
 
+def takes_blocks(op) -> bool:
+    """Whether a user operator can be applied to an (n, k) array in one call."""
+    if isinstance(op, LinearOperator):
+        # LinearOperator(..., matmat=None) and the default _matmat loop over matvec.
+        own = type(op)._matmat is not LinearOperator._matmat
+        return own and getattr(op, "_CustomLinearOperator__matmat_impl", op) is not None
+    return bool(getattr(op, "accepts_blocks", False))
+
+
 def checked(op, n, dtype, inverse=True):
+    """The action of op on a vector or, if takes_blocks(op), also on an (n, k) array."""
     apply = action(op, inverse)
+    apply_block = op.matmat if isinstance(op, LinearOperator) else apply
     what = "preconditioner" if inverse else "operator"
 
     def call(x):
-        y = vector(apply(x), n, f"{what} output")
+        if x.ndim == 1:
+            y = vector(apply(x), n, f"{what} output")
+        else:
+            y = np.asarray(apply_block(x))
+            if y.shape != x.shape:
+                raise ValueError(f"{what} output must have shape {x.shape}, got {y.shape}")
+            if y.dtype.kind not in "biufc":
+                raise TypeError(f"{what} output must be numeric")
         if not np.isfinite(y).all():
             raise ValueError(f"{what} returned NaN or Inf")
         if np.iscomplexobj(y) and np.dtype(dtype).kind != "c":
             raise TypeError(f"{what} returned complex values in a real solve; use fgmrez")
         return np.ascontiguousarray(y, dtype=dtype)
+
+    return call
+
+
+def on_columns(op, n, dtype, inverse=True):
+    """The action of a user operator on the columns of an array, in one call if it can."""
+    apply = checked(op, n, dtype, inverse)
+    blocks = takes_blocks(op)
+
+    def call(X):
+        if blocks and X.shape[1] > 1:
+            return np.array(apply(np.array(X, order="C")))
+        Y = np.empty_like(X, dtype=dtype)
+        for j in range(X.shape[1]):
+            Y[:, j] = apply(np.ascontiguousarray(X[:, j]))
+        return Y
 
     return call
 
@@ -132,4 +166,10 @@ def native(op, n, dtype, inverse=True):
         return ("csr", csr(op, dtype))
     if isinstance(op, np.ndarray) and op.ndim == 2:
         return ("dense", np.ascontiguousarray(op, dtype=dtype).ravel())
-    return ("callback", checked(op, n, dtype, inverse))
+    return python_action(checked(op, n, dtype, inverse), takes_blocks(op))
+
+
+def python_action(apply, blocks=False):
+    """Descriptor of a Python action. Compiled code passes blocks as flat arrays by rows."""
+    return ("callback", apply,
+            (lambda x, width: apply(x.reshape(-1, width)).ravel()) if blocks else None)
