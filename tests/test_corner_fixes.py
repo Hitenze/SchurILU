@@ -146,7 +146,9 @@ def test_arnoldi_backends_are_bitwise(complex_, neig, keep, maxits):
         _bitwise(Hp, Hc)
     else:
         # Schur vectors of eigenvalues with equal modulus are not unique, so compare Ritz values.
-        ritz = [np.sort_complex(np.linalg.eigvals(H)) for H in (Hp, Hc)]
+        # Round before sorting, so that conjugate pairs keep their order.
+        ritz = [np.linalg.eigvals(H) for H in (Hp, Hc)]
+        ritz = [z[np.lexsort((z.imag, z.real.round(6)))] for z in ritz]
         np.testing.assert_allclose(ritz[1], ritz[0], rtol=1e-8, atol=1e-12)
 
 

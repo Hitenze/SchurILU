@@ -28,7 +28,8 @@ def test_same_as_the_direct_call(backend, solver, shape):
                                 backend=backend, **options)
             assert type(info) is type(info2)
             for first, second in ((x, y), (info, info2), (old, new)):
-                assert_same(first, second, backend)
+                # The compiled pcg does not use BLAS.
+                assert_same(first, second, backend == "python" or solver != "pcg")
 
 
 def test_errors():

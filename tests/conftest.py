@@ -11,8 +11,8 @@ __all__ = ["fd3d", "tridiag", "assert_same", "same"]
 def _reproducible_blas():
     """Whether dot products and norms do not depend on where numpy put the vectors.
 
-    They do with Accelerate on Intel Macs. There two equal calls of the Python pcg, which
-    uses BLAS, can differ in the last digits.
+    They do with Accelerate on Intel Macs. There two equal calls of anything that uses BLAS
+    or LAPACK can differ in the last digits.
     """
     rng = np.random.default_rng(0)
     for dtype in (np.float32, np.float64):
@@ -34,19 +34,19 @@ def _reproducible_blas():
 REPRODUCIBLE_BLAS = _reproducible_blas()
 
 
-def same(x, y, backend="cpp"):
-    """Whether x equals y, up to rounding for the Python backend if BLAS leaves no choice."""
+def same(x, y, blas=True):
+    """Whether x equals y, up to rounding if they come from BLAS that is not reproducible."""
     x, y = np.asarray(x), np.asarray(y)
     if x.shape != y.shape:
         return False
-    if backend == "cpp" or REPRODUCIBLE_BLAS or x.dtype.kind not in "fc" or not x.size:
+    if not blas or REPRODUCIBLE_BLAS or x.dtype.kind not in "fc" or not x.size:
         return np.array_equal(x, y)
     size = np.max(np.abs(y), initial=0)
     return bool((np.abs(x - y) <= np.sqrt(np.finfo(y.dtype).eps) * size).all())
 
 
-def assert_same(x, y, backend="cpp"):
-    if not same(x, y, backend):
+def assert_same(x, y, blas=True):
+    if not same(x, y, blas):
         np.testing.assert_array_equal(x, y)
 
 

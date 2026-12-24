@@ -94,7 +94,7 @@ def test_functions_and_objects(solver, backend, method, dtype):
     Y, info = solver(single, B, M=factor, tol=tol, method=method, backend=backend)
     assert not info.any() and not single.widths and not factor.widths
     if backend == "cpp":
-        assert_same(X, Y)
+        assert_same(X, Y, blas=solver is not si.pcg)
         assert len(apply.inputs) < len(single.inputs)
     np.testing.assert_allclose(X, Y, atol=100 * tol)
 

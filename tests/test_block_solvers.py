@@ -128,9 +128,14 @@ FACTORS = {
 }
 
 
+USES_BLAS = {"superlu", "armsc_superlu", "two_level_lu", "dense"}
+
+
 @pytest.mark.parametrize("name", FACTORS)
 @pytest.mark.parametrize("backend", BACKENDS)
 def test_preconditioners_accept_blocks(name, backend):
+    if name in USES_BLAS and not REPRODUCIBLE_BLAS:
+        pytest.skip("the same solve can round differently")
     for dtype in DTYPES:
         A = _spd(dtype)
         with si.use_backend(backend):

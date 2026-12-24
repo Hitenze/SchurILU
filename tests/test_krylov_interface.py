@@ -52,7 +52,8 @@ def results(f, B, **options):
 @pytest.mark.parametrize("f", [pcg, fgmres, fgmrez])
 def test_methods(f, backend):
     def equal(first, second):
-        return all(same(a, b, backend) for a, b in zip(first, second))
+        # The compiled pcg does not use BLAS.
+        return all(same(a, b, backend == "python" or f is not pcg) for a, b in zip(first, second))
 
     options = dict(M=fsai0(A), tol=1e-8, backend=backend)
     for k in (1, 2, 3, 9):
@@ -103,15 +104,15 @@ def test_block_pcg_with_a_nonsymmetric_preconditioner(backend):
 
 
 def test_one_column_returns_a_vector(solver, backend):
-    b = block(1)
+    b, M = block(1), fsai0(A)
     results = []
     for rhs, x0 in [(b, b / 9), (b[:, 0], b / 9), (b, b[:, 0] / 9), (b[:, 0], b[:, 0] / 9)]:
         norms = []
-        x, info = solver(A, rhs, x0, fsai0(A), 1e-8, callback=norms.append, backend=backend)
+        x, info = solver(A, rhs, x0, M, 1e-8, callback=norms.append, backend=backend)
         assert x.shape == (N,) and type(info) is int and info == 0
         assert norms and all(np.ndim(v) == 0 for v in norms)
         results.append(x)
-    assert all(same(x, results[0], backend) for x in results)
+    assert all(same(x, results[0], backend == "python") for x in results)
 
 
 @pytest.mark.parametrize("k", [2, 5, 11])
