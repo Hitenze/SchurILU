@@ -328,6 +328,16 @@ def test_callback_covers_all_groups(backend):
     np.testing.assert_allclose(H[-1], np.linalg.norm(B - A @ X, axis=0), rtol=1e-3)
 
 
+def test_first_norm_of_a_zero_column(backend):
+    """A zero column is scaled on its own and waits for the others, in a group of its own."""
+    A = convection(9)
+    B, x0 = block(81, 3), block(81, 3)[:, ::-1]
+    B[:, 1] = 0
+    norms = []
+    block_fgmres(A, B, x0, maxiter=1, callback=norms.append, backend=backend)
+    np.testing.assert_allclose(norms[0][1], np.linalg.norm(A @ x0[:, 1]))
+
+
 def test_initial_guess(backend):
     A = convection(9)
     X0 = block(81, 4)
