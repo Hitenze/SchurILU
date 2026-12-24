@@ -211,16 +211,22 @@ def test_groups(backend, k, block_size):
     check(A, block(81, k), M=schurilu.ilu0(A), block_size=block_size, backend=backend)
 
 
-def test_single_column_matches_fgmres(backend):
+def test_groups_of_one_column_match_fgmres(backend):
+    # Two columns, because the block solver never sees a single one.
     A = convection(12)
-    b = block(144, 1)
-    M = schurilu.ilu0(A)
-    old, new = [], []
-    x, _ = fgmres(A, b, M=M, tol=1e-10, restart=15, callback=old.append, backend=backend)
-    X = check(A, b, 1e-10, M=M, restart=15, callback=new.append, backend=backend)
-    np.testing.assert_allclose(X[:, 0], x, rtol=1e-8)
-    assert len(old) == len(new)
-    np.testing.assert_allclose(np.ravel(new), old, rtol=1e-3, atol=1e-13)
+    B = block(144, 2)
+    options = dict(M=schurilu.ilu0(A), restart=15, backend=backend)
+    norms = []
+    X = check(A, B, 1e-10, block_size=1, callback=norms.append, **options)
+    start = 0
+    for j in range(2):
+        old = []
+        x, _ = fgmres(A, B[:, j], tol=1e-10, callback=old.append, **options)
+        new = np.array(norms)[start:start + len(old), j]
+        np.testing.assert_allclose(X[:, j], x, rtol=1e-8)
+        np.testing.assert_allclose(new, old, rtol=1e-3, atol=1e-13)
+        start += len(old)
+    assert start == len(norms)
 
 
 @pytest.mark.parametrize("n, k", [(0, 0), (0, 3), (5, 0), (1, 1), (1, 6), (3, 10)])
