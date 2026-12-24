@@ -21,8 +21,10 @@
   triangular solves on several threads. Results do not depend on the thread
   count; the ordering equals `nested_dissection(..., backend="cpp")`.
 - Solves with right-hand sides of shape (n, k) use the threads of a parallel
-  preconditioner or `sip.SpMV`, and give the serial C++ result at any thread
-  count. Block FGMRES still does its dense algebra with SciPy's BLAS.
+  preconditioner or `sip.SpMV`. Block PCG and the pseudo solves give the
+  serial C++ result at any thread count. With more than one thread, block
+  FGMRES does its dense algebra in PyTorch's BLAS on the same threads, and its
+  results agree with the serial solver to rounding.
 - With 65,536 unknowns or more, each column of `method="pseudo"` uses the
   8,192-entry blocks of the single-vector solvers, so it still equals a
   separate solve and can differ from main in the last bits.

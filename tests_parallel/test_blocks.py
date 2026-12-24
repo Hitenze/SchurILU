@@ -1,9 +1,10 @@
 """Krylov solves of (n, k) right-hand sides under schurilu.parallel.
 
 The plan's threads run the products with A and M and the row-wise work of the block
-solvers. Sums over rows keep the serial order (chunk sums added in chunk order, or the
-8192-entry tiles of the one-vector solvers), so every result equals the serial compiled
-solve bit for bit at any thread count.
+solvers. Block PCG and the pseudo solves keep the serial order of every sum, so they equal
+the serial compiled solve bit for bit. Block FGMRES with more than one thread runs its dense
+products in PyTorch's BLAS, whose sums depend on the thread count; those results are
+checked against the serial solve by true residual, convergence and iteration count.
 """
 import threading
 from typing import Any, Callable
@@ -93,6 +94,41 @@ def _assert_same(got, expected):
         np.testing.assert_array_equal(a, b)
 
 
+def _residuals(A, B, X):
+    B2 = B.reshape(B.shape[0], -1)
+    R = B2 - A @ X.reshape(B2.shape)
+    return np.linalg.norm(R, axis=0), np.linalg.norm(B2, axis=0)
+
+
+def _assert_close(got, expected, A, B, tol):
+    """Same convergence as the serial solve up to rounding in the dense products."""
+    (x, info, norms), (y, info2, norms2) = got, expected
+    assert x.dtype == y.dtype and x.shape == y.shape and info.shape == info2.shape
+    assert np.all(np.isfinite(x))
+    assert abs(len(norms) - len(norms2)) <= 2
+    rx, b = _residuals(A, B, x)
+    ry, _ = _residuals(A, B, y)
+    eps = np.finfo(x.real.dtype).eps
+    assert np.all(rx <= 5 * ry + 100 * eps * b)
+    # A column may converge one step earlier or later; it must still meet the tolerance.
+    for i, j, r, s in zip(info.ravel(), info2.ravel(), rx, b):
+        assert np.sign(i) == np.sign(j) or (j == 0 and r <= 1.5 * tol * s) or \
+            (i == 0 and r <= 1.5 * tol * s)
+
+
+def _exact(solver, options, threads):
+    """Whether the parallel solve keeps the serial result bit for bit."""
+    return threads == 1 or not (solver in ("fgmres", "fgmrez") and
+                                options.get("method", "auto") in ("block", "auto"))
+
+
+def _assert_matches(got, expected, A, B, tol, exact):
+    if exact:
+        _assert_same(got, expected)
+    else:
+        _assert_close(got, expected, A, B, tol)
+
+
 CASES = [("pcg", {"method": "block"}), ("pcg", {"method": "pseudo"}),
          ("fgmres", {"method": "block", "deflation": "step"}),
          ("fgmres", {"method": "block", "deflation": "restart"}),
@@ -116,14 +152,14 @@ def test_blocks_match_serial(pname, solver, options, threads):
     run = si.pcg if spd else si.fgmres
     serial = None if pname == "none" else SERIAL[pname](A)
     expected = _solve(run, A, B, serial, **kw)
-    for _ in threads():
+    for t in threads():
         if pname == "none":
             got = _solve(run, parallel.SpMV(A), B, None, **kw)
         else:
             make = PRECONDITIONERS[pname]
             assert make is not None
             got = _solve(run, A, B, make(parallel, A), **kw)
-        _assert_same(got, expected)
+        _assert_matches(got, expected, A, B, kw["tol"], _exact(solver, options, t))
 
 
 @pytest.mark.parametrize("dtype", [np.float32, np.float64, np.complex64, np.complex128])
@@ -139,8 +175,9 @@ def test_dtypes(dtype, solver, method, threads):
     if solver != "pcg":
         kw["restart"] = 10
     expected = _solve(run, A, B, si.ilu0(A, backend="cpp"), **kw)
-    for _ in threads():
-        _assert_same(_solve(run, A, B, parallel.ilu0(A), **kw), expected)
+    for t in threads():
+        _assert_matches(_solve(run, A, B, parallel.ilu0(A), **kw), expected, A, B, kw["tol"],
+                        _exact(solver, kw, t))
 
 
 def _special_blocks(n):
@@ -160,8 +197,9 @@ def test_zero_and_dependent_columns(solver, method, threads):
     run = si.pcg if solver == "pcg" else si.fgmres
     kw = dict(tol=1e-8, maxiter=80, method=method)
     expected = _solve(run, A, B, si.ilu0(A, backend="cpp"), **kw)
-    for _ in threads():
-        _assert_same(_solve(run, A, B, parallel.ilu0(A), **kw), expected)
+    for t in threads():
+        _assert_matches(_solve(run, A, B, parallel.ilu0(A), **kw), expected, A, B, kw["tol"],
+                        _exact(solver, kw, t))
 
 
 @pytest.mark.parametrize("solver", ["pcg", "fgmres"])
@@ -172,9 +210,10 @@ def test_more_columns_than_rows(solver, threads):
     run = si.pcg if solver == "pcg" else si.fgmres
     expected = _solve(run, A, B, si.ilu0(A, backend="cpp"), tol=1e-10, maxiter=20,
                       method="block")
-    for _ in threads():
-        _assert_same(_solve(run, A, B, parallel.ilu0(A), tol=1e-10, maxiter=20, method="block"),
-                     expected)
+    for t in threads():
+        _assert_matches(_solve(run, A, B, parallel.ilu0(A), tol=1e-10, maxiter=20,
+                               method="block"), expected, A, B, 1e-10,
+                        _exact(solver, {"method": "block"}, t))
 
 
 def test_singular_and_indefinite(threads):
@@ -213,9 +252,10 @@ def test_user_operator_with_blocks(method, threads):
     op = _BlockOperator(A)
     expected = _solve(si.fgmres, op, B, si.ilu0(A, backend="cpp"), tol=1e-8, maxiter=40,
                       method=method)
-    for _ in threads():
-        _assert_same(_solve(si.fgmres, op, B, parallel.ilu0(A), tol=1e-8, maxiter=40,
-                            method=method), expected)
+    for t in threads():
+        _assert_matches(_solve(si.fgmres, op, B, parallel.ilu0(A), tol=1e-8, maxiter=40,
+                               method=method), expected, A, B, 1e-8,
+                        _exact("fgmres", {"method": method}, t))
 
 
 def test_pseudo_columns_equal_separate_solves_with_tiles(threads):
@@ -240,9 +280,10 @@ def test_true_block_large_n_matches_serial(threads):
     serial = si.iluk(A, lfil=1, backend="cpp")
     for run, kw in ((si.pcg, {}), (si.fgmres, {"restart": 8})):
         expected = _solve(run, A, B, serial, tol=1e-8, maxiter=30, method="block", **kw)
-        for _ in threads():
-            _assert_same(_solve(run, A, B, parallel.iluk(A, lfil=1), tol=1e-8, maxiter=30,
-                                method="block", **kw), expected)
+        for t in threads():
+            _assert_matches(_solve(run, A, B, parallel.iluk(A, lfil=1), tol=1e-8, maxiter=30,
+                                   method="block", **kw), expected, A, B, 1e-8,
+                            _exact(run.__name__, {"method": "block"}, t))
 
 
 def test_concurrent_callers(two_threads):
@@ -262,9 +303,14 @@ def test_concurrent_callers(two_threads):
         w.start()
     for w in workers:
         w.join()
-    for (x, info), (y, info2) in zip(results, expected):
-        np.testing.assert_array_equal(x, y)
-        np.testing.assert_array_equal(info, info2)
+    for i, ((x, info), (y, info2)) in enumerate(zip(results, expected)):
+        if i % 2:  # pseudo: the serial result exactly
+            np.testing.assert_array_equal(x, y)
+            np.testing.assert_array_equal(info, info2)
+        else:
+            assert np.array_equal(info == 0, info2 == 0)
+            rx, b = _residuals(A, blocks[i], x)
+            assert np.all(rx <= 1.5e-8 * b)
 
 
 def test_nan_in_block_is_rejected():

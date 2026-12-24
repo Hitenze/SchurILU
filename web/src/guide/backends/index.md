@@ -29,7 +29,8 @@ tolerance only.
 | `superlu` | SciPy's `spilu` or `splu` |
 
 Each kernel runs on one thread. `schurilu.parallel`, which needs PyTorch,
-runs the compiled kernels on several CPU threads with the same results.
+runs the compiled kernels on several CPU threads with the same results
+(block FGMRES agrees to rounding).
 The compiled kernels release Python's global interpreter lock while they work.
 
 ## Checking the installation

@@ -43,6 +43,20 @@ template <class T> void bind_solver(nb::module_ &m) {
                                   std::min(restart, std::max<idx_t>(1, maxiter)));
             Executor exec;
             if (!runtime.is_none()) exec = nb::cast<Executor>(runtime);
+            if (exec.blas && exec.threads() > 1) {
+                // PyTorch's BLAS threads the dense products on PyTorch's own pool. With one
+                // thread SciPy's BLAS is faster at these shapes and keeps the serial results.
+                constexpr int t = std::is_same_v<T, float>                ? 0
+                                  : std::is_same_v<T, double>             ? 1
+                                  : std::is_same_v<T, std::complex<float>> ? 2
+                                                                           : 3;
+                la.gemm_ = reinterpret_cast<decltype(la.gemm_)>(exec.blas.gemm[t]);
+                la.potrf_ = reinterpret_cast<decltype(la.potrf_)>(exec.blas.potrf[t]);
+                la.geqrf_ = reinterpret_cast<decltype(la.geqrf_)>(exec.blas.geqrf[t]);
+                la.orgqr_ = reinterpret_cast<decltype(la.orgqr_)>(exec.blas.orgqr[t]);
+                solver.whole = true;
+            }
+            solver.exec = exec;
             solver.A = parse_product<T>(a, n, -1, exec);
             solver.M = parse_action<T>(precond, n);
             if (!verify.is_none()) solver.wide_A = parse_product<Wide<T>>(verify, n, -1, exec);
