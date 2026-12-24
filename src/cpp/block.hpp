@@ -105,6 +105,13 @@ template <class T, class F> inline void with_contraction(F f) {
     f(contraction_t<Contraction::none>{});
 }
 
+// Call f(offset, width, contraction) on groups of columns, for the triangular solves.
+template <class T, class F> inline void for_solve_groups(idx_t w, F f) {
+    with_contraction<T>([&](auto mode) {
+        for_groups(w, [&](idx_t offset, auto width) { f(offset, width, mode); });
+    });
+}
+
 // Y = A X, or Y -= A X.
 template <class T, class I>
 void csr_multiply(idx_t rows, const I *ptr, const I *col, const T *val, const T *X, T *Y,
@@ -166,20 +173,18 @@ template <class T, class I>
 void lower_solve(idx_t m, bool restrict_cols, const I *Lp, const I *Lj, const T *La, T *X,
                  idx_t w) {
     if (w == 1) return lower_solve(m, restrict_cols, Lp, Lj, La, X);
-    with_contraction<T>([&](auto mode) {
+    for_solve_groups<T>(w, [&](idx_t offset, auto width, auto mode) {
         constexpr Contraction M = decltype(mode)::value;
-        for_groups(w, [&](idx_t offset, auto width) {
-            T *x = X + offset;
-            for (idx_t i = 0; i < m; ++i) {
-                auto y = Lanes<T, width()>::load(x + i * w);
-                for (idx_t k = Lp[i]; k < idx_t(Lp[i + 1]); ++k) {
-                    const idx_t j = Lj[k];
-                    if (restrict_cols && j >= m) continue;
-                    y.template subtract<M>(La[k], x + j * w);
-                }
-                y.store(x + i * w);
+        T *x = X + offset;
+        for (idx_t i = 0; i < m; ++i) {
+            auto y = Lanes<T, width()>::load(x + i * w);
+            for (idx_t k = Lp[i]; k < idx_t(Lp[i + 1]); ++k) {
+                const idx_t j = Lj[k];
+                if (restrict_cols && j >= m) continue;
+                y.template subtract<M>(La[k], x + j * w);
             }
-        });
+            y.store(x + i * w);
+        }
     });
 }
 
@@ -187,23 +192,21 @@ template <class T, class I>
 void upper_solve(idx_t m, bool restrict_cols, const I *Up, const I *Uj, const T *Ua,
                  const T *D, T *X, idx_t w) {
     if (w == 1) return upper_solve(m, restrict_cols, Up, Uj, Ua, D, X);
-    with_contraction<T>([&](auto mode) {
+    for_solve_groups<T>(w, [&](idx_t offset, auto width, auto mode) {
+        constexpr idx_t P = width();
         constexpr Contraction M = decltype(mode)::value;
-        for_groups(w, [&](idx_t offset, auto width) {
-            constexpr idx_t P = width();
-            T *x = X + offset;
-            for (idx_t i = m - 1; i >= 0; --i) {
-                auto y = Lanes<T, P>::load(x + i * w);
-                for (idx_t k = Up[i]; k < idx_t(Up[i + 1]); ++k) {
-                    const idx_t j = Uj[k];
-                    if (restrict_cols && j >= m) continue;
-                    y.template subtract<M>(Ua[k], x + j * w);
-                }
-                T s[P];
-                y.store(s);
-                for (idx_t j = 0; j < P; ++j) x[i * w + j] = scalar_mul(s[j], D[i]);
+        T *x = X + offset;
+        for (idx_t i = m - 1; i >= 0; --i) {
+            auto y = Lanes<T, P>::load(x + i * w);
+            for (idx_t k = Up[i]; k < idx_t(Up[i + 1]); ++k) {
+                const idx_t j = Uj[k];
+                if (restrict_cols && j >= m) continue;
+                y.template subtract<M>(Ua[k], x + j * w);
             }
-        });
+            T s[P];
+            y.store(s);
+            for (idx_t j = 0; j < P; ++j) x[i * w + j] = scalar_mul(s[j], D[i]);
+        }
     });
 }
 
