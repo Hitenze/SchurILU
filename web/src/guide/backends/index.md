@@ -98,7 +98,9 @@ A few choices are made separately from `backend`:
 
 - `GeMSLR(partition="auto")` uses the compiled k-way partitioner whenever
   the extension is available, even with `backend="python"`. Set
-  `partition="spectral"` for the same partitioning on every installation.
+  `partition="spectral"` for the same partitioning method on every
+  installation. For the same partition, compute it once and pass `p` and
+  `lev_ptr`; see [partitioners](/methods/gemslr/#partitioners).
 - `superlu` always calls SciPy.
 - `rcm` with the Python backend calls SciPy's `reverse_cuthill_mckee`,
   which can return a different (equally valid) ordering from the C++
@@ -312,7 +314,8 @@ The supported working types are `float32`, `float64`, `complex64` and
 `complex128`; the C++ kernels support exactly these. `float32` halves the
 memory of the stored values (the index arrays do not change).
 `solve(b)` computes in the common type of the
-factor and `b`.
+factor and `b`. There are two exceptions: a `superlu` factor keeps its own
+precision, and `arms` solves in at least double precision.
 
 The Krylov solvers choose their working precision from the vectors:
 
