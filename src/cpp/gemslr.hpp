@@ -1,6 +1,6 @@
 #pragma once
 
-#include "krylov.hpp"
+#include "block_vectors.hpp"
 
 namespace schurilu {
 
@@ -8,56 +8,67 @@ template <class T> struct Correction {
     idx_t n, rank;
     const T *Z, *G;
     real_t<T> shift;
-    std::vector<T> coefficients, omitted;
+    std::vector<T> coefficients, a, omitted;
 
     Correction(idx_t n, idx_t rank, const T *Z, const T *G, real_t<T> shift)
-        : n(n), rank(rank), Z(Z), G(G), shift(shift), coefficients(rank), omitted(n) {}
+        : n(n), rank(rank), Z(Z), G(G), shift(shift) {}
 
-    void operator()(const T *x, T *y) {
-        using krylov::dot;
-        using krylov::axpy;
+    void operator()(const T *x, T *y, idx_t w) {
+        using namespace krylov;
         if (rank == 0) {
-            for (idx_t i = 0; i < n; ++i) y[i] = x[i] * shift;
+            for (idx_t i = 0; i < n * w; ++i) y[i] = x[i] * shift;
             return;
         }
-        for (idx_t j = 0; j < rank; ++j)
-            coefficients[j] = dot(Z + j * n, x, n);
-        std::fill_n(y, n, T(0));
+        coefficients.resize(rank * w);
+        a.resize(w);
+        const auto project = [&](const T *v) {
+            for (idx_t j = 0; j < rank; ++j)
+                vector_dots(Z + j * n, v, n, w, &coefficients[j * w]);
+        };
+        const auto deflate = [&](T *v) {
+            for (idx_t j = 0; j < rank; ++j) {
+                for (idx_t c = 0; c < w; ++c) a[c] = -coefficients[j * w + c];
+                vector_axpy(v, a.data(), Z + j * n, n, w);
+            }
+        };
+        project(x);
+        std::fill_n(y, n * w, T(0));
         for (idx_t j = 0; j < rank; ++j) {
-            T a = 0;
-            for (idx_t k = 0; k < rank; ++k) a += mul(G[j * rank + k], coefficients[k]);
-            axpy(y, a, Z + j * n, n);
+            std::fill(a.begin(), a.end(), T(0));
+            for (idx_t k = 0; k < rank; ++k)
+                for (idx_t c = 0; c < w; ++c)
+                    a[c] += mul(G[j * rank + k], coefficients[k * w + c]);
+            vector_axpy(y, a.data(), Z + j * n, n, w);
         }
         if (rank == n) return;
-        std::copy_n(x, n, omitted.data());
-        for (idx_t j = 0; j < rank; ++j)
-            axpy(omitted.data(), -coefficients[j], Z + j * n, n);
+        omitted.assign(x, x + n * w);
+        deflate(omitted.data());
         if (shift != 1) {
-            for (idx_t j = 0; j < rank; ++j)
-                coefficients[j] = dot(Z + j * n, omitted.data(), n);
-            for (idx_t j = 0; j < rank; ++j)
-                axpy(omitted.data(), -coefficients[j], Z + j * n, n);
+            project(omitted.data());
+            deflate(omitted.data());
         }
-        axpy(y, T(shift), omitted.data(), n);
+        axpy(y, T(shift), omitted.data(), n * w);
     }
 };
 
 template <class T>
 Action<T> gemslr_level(Action<T> B, Csr<T> E, Csr<T> F, Action<T> next, Correction<T> correction) {
     return [B = std::move(B), E, F, next = std::move(next), correction = std::move(correction),
-            rhs = std::vector<T>(E.rows), corrected = std::vector<T>(E.rows),
-            tmp = std::vector<T>(F.rows), update = std::vector<T>(F.rows)]
-           (const T *x, T *y) mutable {
-        const idx_t k = F.rows;
-        if (k) B(x, y);
-        if (!E.rows) return;
-        std::copy_n(x + k, E.rows, rhs.data());
-        E(y, rhs.data(), true);
-        correction(rhs.data(), corrected.data());
-        next(corrected.data(), y + k);
+            rhs = std::vector<T>(), corrected = std::vector<T>(), tmp = std::vector<T>(),
+            update = std::vector<T>()](const T *x, T *y, idx_t w) mutable {
+        const idx_t k = F.rows * w, m = E.rows * w;
+        if (k) B(x, y, w);
+        if (!m) return;
+        rhs.assign(x + k, x + k + m);
+        corrected.resize(m);
+        E.subtract(y, rhs.data(), w);
+        correction(rhs.data(), corrected.data(), w);
+        next(corrected.data(), y + k, w);
         if (k) {
-            F(y + k, tmp.data());
-            B(tmp.data(), update.data());
+            tmp.resize(k);
+            update.resize(k);
+            F(y + k, tmp.data(), w);
+            B(tmp.data(), update.data(), w);
             for (idx_t i = 0; i < k; ++i) y[i] -= update[i];
         }
     };
@@ -66,17 +77,21 @@ Action<T> gemslr_level(Action<T> B, Csr<T> E, Csr<T> F, Action<T> next, Correcti
 template <class T>
 Action<T> schur_error(Action<T> B, Csr<T> E, Csr<T> F, Action<T> next, Csr<T> C) {
     return [B = std::move(B), E, F, next = std::move(next), C,
-            cx = std::vector<T>(E.rows), tmp = std::vector<T>(F.rows),
-            z = std::vector<T>(F.rows), update = std::vector<T>(E.rows)]
-           (const T *x, T *y) mutable {
-        next(x, cx.data());
-        std::copy_n(x, E.rows, y);
-        C(cx.data(), y, true);
-        if (F.rows) {
-            F(cx.data(), tmp.data());
-            B(tmp.data(), z.data());
-            E(z.data(), update.data());
-            for (idx_t i = 0; i < E.rows; ++i) y[i] += update[i];
+            cx = std::vector<T>(), tmp = std::vector<T>(), z = std::vector<T>(),
+            update = std::vector<T>()](const T *x, T *y, idx_t w) mutable {
+        const idx_t k = F.rows * w, m = E.rows * w;
+        cx.resize(m);
+        next(x, cx.data(), w);
+        std::copy_n(x, m, y);
+        C.subtract(cx.data(), y, w);
+        if (k) {
+            tmp.resize(k);
+            z.resize(k);
+            update.resize(m);
+            F(cx.data(), tmp.data(), w);
+            B(tmp.data(), z.data(), w);
+            E(z.data(), update.data(), w);
+            for (idx_t i = 0; i < m; ++i) y[i] += update[i];
         }
     };
 }

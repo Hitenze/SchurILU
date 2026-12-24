@@ -7,7 +7,9 @@ import numpy.typing as npt
 from scipy.sparse.linalg import LinearOperator, SuperLU
 
 from schurilu import backend as _backend
-from schurilu._operators import action, csr, native, permutation, vector
+from schurilu._operators import (
+    action, apply_native, csr, native, permutation, solve_columns, vector, vectors,
+)
 
 
 class TwoLevel:
@@ -38,11 +40,13 @@ class TwoLevel:
         return ("permute", self.p, self.q, block) if self.q is not None else block
 
     def solve(self, b: npt.ArrayLike) -> npt.NDArray[Any]:
-        b = vector(b, self.n)
+        b = vectors(b, self.n)
         dtype = np.result_type(b.dtype, self.dtype)
         if self.backend == "cpp" and dtype in _backend._SUPPORTED:
-            return _backend._core.apply(self._native(dtype), np.ascontiguousarray(b, dtype=dtype))
+            return apply_native(self._native(dtype), np.ascontiguousarray(b, dtype=dtype))
 
+        if b.ndim == 2:
+            return solve_columns(self.solve, b, dtype)
         f = self.factors
         k = f.nB
         rhs = b.astype(dtype, copy=False)

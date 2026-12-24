@@ -10,7 +10,7 @@ from scipy.sparse import issparse
 
 from schurilu import backend as _backend
 from schurilu._arith import _axpy, _div_real, _dot, _length
-from schurilu._operators import action, native
+from schurilu._operators import action, native, python_action
 from schurilu._params import check_int, check_real
 from schurilu.krylov._common import Operator, scaled_vector
 
@@ -124,7 +124,7 @@ def _arnoldi_action(op, n, dtype):
             raise TypeError("matvec returned complex values; pass a complex dtype")
         return np.ascontiguousarray(w.reshape(-1), dtype=dtype)
 
-    return ("callback", apply)
+    return python_action(apply)
 
 
 def arnoldi(

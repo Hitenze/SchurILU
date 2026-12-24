@@ -12,7 +12,7 @@ from scipy.sparse import csr_matrix, spmatrix
 from scipy.sparse.linalg import LinearOperator
 
 from schurilu import backend as _backend
-from schurilu._operators import csr
+from schurilu._operators import apply_native, csr
 from schurilu._params import check_int, check_real
 from schurilu.preconditioners._base import _magnitudes, _reciprocal, _subtract_scaled
 from schurilu.reordering.ddpq import ddpq
@@ -528,7 +528,7 @@ class ARMSResult:
         x = self._check_b(b)
         if self.backend == "cpp" and x.dtype in _backend._SUPPORTED and self.n:
             op = self._native(x.dtype)
-            x = _backend._core.apply(op, x).reshape(x.shape, order="F")
+            x = np.asfortranarray(apply_native(op, np.ascontiguousarray(x)))
         else:
             x = self._apply(x)
         if not np.isfinite(x).all():

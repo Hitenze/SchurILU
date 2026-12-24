@@ -3,7 +3,7 @@ import pytest
 from scipy.sparse import csr_matrix, diags
 
 from schurilu import GeMSLR, backend, fgmres, fgmrez, multilevel_partition
-from tests.conftest import fd3d
+from tests.conftest import assert_same, fd3d
 
 
 class TestGeMSLRConstruction:
@@ -498,7 +498,7 @@ def test_gemslr_reproducible_and_leaves_global_rng_alone():
     np.testing.assert_array_equal(before, after)
     np.random.seed(999)
     x2 = GeMSLR(A, nlev=3, k=4, rank_k=5).solve(b)
-    np.testing.assert_array_equal(x1, x2)
+    assert_same(x1, x2)
 
 
 def test_gemslr_seed_changes_start_vector(monkeypatch):
@@ -517,5 +517,5 @@ def test_gemslr_seed_changes_start_vector(monkeypatch):
     for seed in (0, 7, 0):
         GeMSLR(A, p=np.arange(144), lev_ptr=[0, 132, 144], rank_k=5, arnoldi_seed=seed)
     assert len(starts) == 3
-    np.testing.assert_array_equal(starts[0], starts[2])
+    assert_same(starts[0], starts[2])
     assert not np.allclose(starts[0], starts[1])

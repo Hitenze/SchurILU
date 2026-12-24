@@ -10,7 +10,7 @@ from scipy.sparse import csr_matrix, diags
 from scipy.sparse.linalg import LinearOperator
 
 from schurilu import backend as _backend
-from schurilu._operators import csr, vector
+from schurilu._operators import csr, solve_columns, vectors
 from schurilu.utils._helpers import _canonical_csr, get_dtype
 
 from ._schur import TwoLevel
@@ -272,12 +272,14 @@ class ILUResult:
         return L_complete, U_complete
 
     def solve(self, b: npt.ArrayLike) -> npt.NDArray[Any]:
-        rhs = vector(b, self.n)
+        rhs = vectors(b, self.n)
         dtype = self.dtype
         if rhs.dtype != dtype or not dtype.isnative:
             dtype = np.result_type(dtype, rhs.dtype)
         if self.backend == "cpp" and dtype in _backend._SUPPORTED:
             return self._solve_compiled(np.ascontiguousarray(rhs, dtype=dtype))
+        if rhs.ndim == 2:
+            return solve_columns(lambda x: ILUResult.solve(self, x), rhs, dtype)
 
         x = rhs.astype(dtype, copy=True)
         self._forward(x)
@@ -307,10 +309,11 @@ class ILUResult:
 
     def _solve_compiled(self, b: npt.NDArray[Any]) -> npt.NDArray[Any]:
         Lp, Lj, La, Up, Uj, Ua, D = self._compiled_factors(b.dtype)
-        return _backend._core.lu_solve(
+        solve = _backend._core.lu_solve if b.ndim == 1 else _backend._core.lu_solve_block
+        return solve(
             Lp, Lj, La, Up, Uj, Ua, D, b,
             self.nB, self.nB != self.n,
-        )
+        ).reshape(b.shape)
 
     def _forward(self, x):
         L = self.L.tocsr()
