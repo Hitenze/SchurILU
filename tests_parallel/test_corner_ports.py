@@ -114,7 +114,7 @@ def _grid(m):
 
 @pytest.mark.parametrize("n", [65535, 65536, 70225])
 @pytest.mark.parametrize("precondition", [False, True])
-def test_python_fgmres_follows_tiled_sums(n, precondition):
+def test_large_fgmres_across_backends(n, precondition):
     m = int(np.ceil(np.sqrt(n)))
     A = _grid(m)[:n, :n].tocsr()
     b = np.sin(np.arange(n) * 0.37)
@@ -136,19 +136,24 @@ def test_python_fgmres_follows_tiled_sums(n, precondition):
                                     restart=5, callback=hist[key].append)
     finally:
         torch.set_num_threads(before)
+    # Python sums like the serial C++ solver. From n = 65536 on the parallel solver adds
+    # 8192-entry tiles instead, with the same result at every thread count.
     for key in result:
         if key == "cpp":
             continue
         assert result[key][1] == result["cpp"][1]
-        if key == "python" and not EXACT:
+        if (key == "python" and not EXACT) or (key != "python" and n >= 65536):
             np.testing.assert_allclose(result[key][0], result["cpp"][0], rtol=1e-9)
+            if key != "python":
+                assert hist[key] == hist[f"parallel{THREADS[0]}"], key
+                np.testing.assert_array_equal(result[key][0], result[f"parallel{THREADS[0]}"][0])
             continue
         assert hist[key] == hist["cpp"], key
         np.testing.assert_array_equal(result[key][0], result["cpp"][0])
 
 
 @pytest.mark.skipif(not EXACT, reason="SciPy's sparse product fuses multiply-add here")
-def test_python_fgmrez_follows_tiled_sums():
+def test_large_python_fgmrez_matches_cpp():
     n = 66049
     A = _grid(257)
     b = np.cos(np.arange(n) * 0.11) + 0.5j
@@ -156,21 +161,3 @@ def test_python_fgmrez_follows_tiled_sums():
     xc, ic = si.fgmrez(A, b, tol=1e-12, maxiter=8, restart=4, backend="cpp")
     assert ip == ic
     np.testing.assert_array_equal(xp, xc)
-
-
-def test_python_projection_below_threshold_is_untiled():
-    from schurilu._arith import _dot, _length, _projection_dot, _projection_length
-    rng = np.random.default_rng(1)
-    x, y = rng.standard_normal(65535), rng.standard_normal(65535)
-    assert _projection_dot(x, y) == _dot(x, y)
-    assert _projection_length(x) == _length(x)
-    x, y = rng.standard_normal(65536 + 17), rng.standard_normal(65536 + 17)
-    tiles = [_dot(x[i:i + 8192], y[i:i + 8192]) for i in range(0, len(x), 8192)]
-    total = 0.0
-    for t in tiles:
-        total += t
-    assert _projection_dot(x, y) == total
-    assert np.isclose(_projection_length(x), np.linalg.norm(x), rtol=1e-14)
-    z = np.zeros(70000)
-    z[5] = 1e-200
-    assert _projection_length(z) == 1e-200

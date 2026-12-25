@@ -203,6 +203,12 @@ def test_executor_falls_back_to_global_symbols():
     assert out.stdout.split() == ["3"]
 
 
+def _close_to_serial(y, history, x, reference, tol):
+    """Same convergence as the serial solve; the sums differ only in their order."""
+    assert abs(len(history) - len(reference)) <= 2
+    assert np.linalg.norm(y - x) <= 1e3 * tol * np.linalg.norm(x)
+
+
 @pytest.mark.parametrize("solver, dtype, factor", [
     (si.fgmres, np.float64, "ilu0"),
     (si.fgmres, np.float32, "ilu0"),
@@ -210,7 +216,8 @@ def test_executor_falls_back_to_global_symbols():
     (si.pcg, np.float64, "fsai0"),
 ])
 def test_large_krylov_matches_serial_cpp(threads, solver, dtype, factor):
-    # n >= 65536: the serial C++ solvers use the same 8192-entry tiles.
+    # n >= 65536: the parallel solvers add 8192-entry tiles in tile order, so their results
+    # do not depend on the thread count; the serial solvers sum in one piece.
     A = fd3d(41, 41, 41, dtype=dtype)
     b = np.random.default_rng(9).normal(size=A.shape[0]).astype(dtype)
     if np.iscomplexobj(b):
@@ -226,12 +233,16 @@ def test_large_krylov_matches_serial_cpp(threads, solver, dtype, factor):
 
     x, reference = run(A, getattr(si, factor)(A, backend="cpp"), backend="cpp")
     M, op = getattr(parallel, factor)(A), parallel.SpMV(A)
+    first = None
     for count in (1, 2, 4):
         threads(count)
         for system in (A, op):
             y, history = run(system, M)
-            np.testing.assert_array_equal(y, x)
-            np.testing.assert_array_equal(history, reference)
+            _close_to_serial(y, history, x, reference, tol)
+            if first is None:
+                first = y, history
+            np.testing.assert_array_equal(y, first[0])
+            np.testing.assert_array_equal(history, first[1])
 
 
 def _banded(n, dtype):
@@ -253,7 +264,8 @@ def _banded(n, dtype):
     (si.pcg, np.float64, "fsai0", {"x0": True}),
 ])
 def test_tile_threshold_matches_serial_cpp(threads, n, solver, dtype, factor, extra):
-    # The serial and parallel solvers switch to 8192-entry tiles at the same n.
+    # Below 65536 the parallel solvers give the serial bits; from 65536 on they add tiles,
+    # with the same result at every thread count.
     A = _banded(n, dtype)
     rng = np.random.default_rng(n)
     b = rng.normal(size=n).astype(dtype)
@@ -275,12 +287,20 @@ def test_tile_threshold_matches_serial_cpp(threads, n, solver, dtype, factor, ex
     x, reference = run(A, serial, backend="cpp")
     M = getattr(parallel, factor)(A) if factor else None
     op = parallel.SpMV(A)
+    first = None
     for count in (1, 2, 4):
         threads(count)
         for system in (A, op):
             y, history = run(system, M)
-            np.testing.assert_array_equal(y, x)
-            np.testing.assert_array_equal(history, reference)
+            if n < 65536 or (M is None and system is A):  # no parallel plan: the serial solve
+                np.testing.assert_array_equal(y, x)
+                np.testing.assert_array_equal(history, reference)
+                continue
+            _close_to_serial(y, history, x, reference, tol)
+            if first is None:
+                first = y, history
+            np.testing.assert_array_equal(y, first[0])
+            np.testing.assert_array_equal(history, first[1])
 
 
 def test_large_planczos_matches_serial_cpp(threads):

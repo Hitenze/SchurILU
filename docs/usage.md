@@ -104,12 +104,12 @@ x, info = si.fgmres(op, np.ones(A.shape[0]), tol=1e-8)
 in C++.
 
 For large vectors (65,536 entries or more), the C++ FGMRES, FGMREZ and PCG
-split vectors into fixed blocks of 8,192 entries for inner products and
-norms, and combine the partial sums in block order. The serial C++ backend
-and the parallel module use the same blocks, so they give the same bits at
-any thread count. The Python backend sums in another order, so its last
-bits can differ. Each column of `method="pseudo"` uses the same blocks, so
-it still equals a separate solve of that column.
+under `schurilu.parallel` split vectors into fixed blocks of 8,192 entries
+for inner products and norms, and combine the partial sums in block order,
+so their results do not depend on the thread count. The serial solvers sum
+in one piece, so the last bits can differ between the two. Each column of
+`method="pseudo"` uses the same sums as a single-vector solve, so it still
+equals a separate solve of that column.
 
 For right-hand sides of shape (n, k), the products with `A` and `M` use the
 thread pool for every method. Block PCG also splits its row updates and the

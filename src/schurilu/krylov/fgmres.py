@@ -5,16 +5,7 @@ from typing import Any, Callable, Optional, Tuple
 import numpy as np
 import numpy.typing as npt
 
-from schurilu._arith import (
-    _div,
-    _div_real,
-    _dot,
-    _length,
-    _mul,
-    _projection_dot,
-    _projection_length,
-    _scale,
-)
+from schurilu._arith import _div, _div_real, _dot, _length, _mul, _scale
 
 from ._block_fgmres import DEFLATION, block_fgmres
 from ._common import (
@@ -164,11 +155,11 @@ def _iterations(A, M, state, maxiter, restart, reports):
         for j in range(m):
             Z[j] = psolve(V[j])
             w = matvec(Z[j]).copy()
-            col_norm = _projection_length(w)
+            col_norm = _length(w)
             for i in range(j + 1):
-                R[i, j] = _projection_dot(V[i], w)
+                R[i, j] = _dot(V[i], w)
                 w += _mul(-R[i, j], V[i])
-            subdiag = real(_projection_length(w))
+            subdiag = real(_length(w))
             breakdown = subdiag <= eps * col_norm
             if not breakdown:
                 V[j + 1] = _div_real(w, subdiag)

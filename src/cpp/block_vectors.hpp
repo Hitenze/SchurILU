@@ -52,13 +52,14 @@ template <class T> void column_squares(const T *X, idx_t n, idx_t w, double *out
     });
 }
 
-// Column sums in the tiles of Tiles (krylov.hpp): for n >= 65536, f(first, size, partial)
-// sums rows [first, first + size) and the tile sums are added in tile order. A column then
-// gets the same bits as the one-vector solvers, at any thread count.
+// Column sums in the tiles of Tiles (krylov.hpp): under schurilu.parallel and for
+// n >= 65536, f(first, size, partial) sums rows [first, first + size) and the tile sums are
+// added in tile order. A column then gets the same bits as the one-vector solvers, at any
+// thread count. Serial solves sum in one piece.
 template <class W, class F>
 void tiled_columns(idx_t n, idx_t w, Executor exec, W *out, const F &f) {
     constexpr idx_t tile = 8192;
-    if (n < 65536) return f(idx_t(0), n, out);
+    if (!exec || n < 65536) return f(idx_t(0), n, out);
     const idx_t count = (n + tile - 1) / tile;
     std::vector<W> partial(count * w);
     const Executor run = exec && n >= tile * exec.threads() ? exec : Executor{};

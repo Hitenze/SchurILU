@@ -166,9 +166,9 @@ template <class T> struct System {
     }
 };
 
-// Splits a vector into fixed tiles of 8192 entries when n >= 65536, like
-// Projection below. Reductions add the tile sums in tile order, so serial and
-// parallel runs give the same bits at any thread count.
+// Under schurilu.parallel, splits a vector into fixed tiles of 8192 entries when
+// n >= 65536, like Projection below. Reductions add the tile sums in tile order, so
+// the results do not depend on the thread count. Serial solves sum in one piece.
 class Tiles {
     static constexpr idx_t tile = 8192;
     idx_t n, count = 0;
@@ -176,7 +176,7 @@ class Tiles {
 
 public:
     Tiles(idx_t n, Executor runtime) : n(n) {
-        if (n >= 65536) {
+        if (runtime && n >= 65536) {
             count = (n + tile - 1) / tile;
             if (runtime && n >= tile * runtime.threads()) exec = runtime;
         }
@@ -337,9 +337,9 @@ template <class T> class Projection {
 
 public:
     Projection(idx_t n, Executor runtime) : n(n) {
-        // Tiled sums for n >= 65536 whether or not a runtime is present, so the
-        // serial build and the parallel module agree bitwise.
-        if (n >= 65536) {
+        // Tiled sums for n >= 65536 under schurilu.parallel, so its results do not
+        // depend on the thread count. Serial solves sum in one piece.
+        if (runtime && n >= 65536) {
             partial.resize((n + tile - 1) / tile);
             if (runtime && n >= tile * runtime.threads()) exec = runtime;
         }
