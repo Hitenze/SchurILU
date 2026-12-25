@@ -115,11 +115,14 @@ For right-hand sides of shape (n, k), the products with `A` and `M` use the
 thread pool for every method. Block PCG also splits its row updates and the
 sums of its small Gram matrices among threads, adding the partial sums in the
 serial order, so `method="block"` gives the serial C++ result at any thread
-count. With more than one thread, block FGMRES does its dense algebra in the
-BLAS inside PyTorch (MKL on x86-64), which runs on the same thread pool. Its
-sums then depend on the thread count, so block FGMRES agrees with the serial
-solver to rounding, not bit for bit. With one thread, or where PyTorch has no
-BLAS that SchurILU can call, it uses SciPy's BLAS. In that second case set
+count. With more than one thread, block FGMRES splits its dense products over
+the same threads in fixed blocks of 8,192 rows. Each block calls the BLAS inside
+PyTorch (MKL on x86-64, Accelerate on macOS), and the blocks' sums are added in
+block order, so repeating a solve with the same thread count gives the same
+bits. That BLAS also does the small dense steps and may divide them by thread
+count, so another thread count can change the last bits, and block FGMRES
+agrees with the serial solver to rounding, not bit for bit. With one thread,
+or where PyTorch has no BLAS that SchurILU can call, it uses SciPy's BLAS. In that second case set
 `OPENBLAS_NUM_THREADS=1`: idle OpenBLAS threads keep spinning and slow down
 PyTorch's threads.
 Without a preconditioner, native FGMRES stores a single Krylov basis.

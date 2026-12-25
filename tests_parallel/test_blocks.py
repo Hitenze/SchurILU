@@ -3,8 +3,9 @@
 The plan's threads run the products with A and M and the row-wise work of the block
 solvers. Block PCG and the pseudo solves keep the serial order of every sum, so they equal
 the serial compiled solve bit for bit. Block FGMRES with more than one thread runs its dense
-products in PyTorch's BLAS, whose sums depend on the thread count; those results are
-checked against the serial solve by true residual, convergence and iteration count.
+products in PyTorch's BLAS, in fixed row blocks added in block order: repeats with the same
+thread count give the same bits, and results are checked against the serial solve by true
+residual, convergence and iteration count.
 """
 import threading
 from typing import Any, Callable
@@ -272,6 +273,22 @@ def test_pseudo_columns_equal_separate_solves_with_tiles(threads):
                 x, i = run(A, B[:, j], M=M, tol=1e-8, maxiter=40, **kw)
                 np.testing.assert_array_equal(X[:, j], x)
                 assert info[j] == i
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64, np.complex64, np.complex128])
+def test_block_fgmres_repeats_bit_for_bit(dtype, threads):
+    A = _nonsym(10000, dtype)  # one full 8192-row block and a partial one
+    B = _rhs(A.shape[0], 5, dtype)
+    run = si.fgmrez if np.dtype(dtype).kind == "c" else si.fgmres
+    tol = 1e-5 if np.finfo(dtype).bits == 32 else 1e-8
+    kw = dict(tol=tol, maxiter=200, restart=20, method="block")
+    serial = _solve(run, A, B, si.ilu0(A, backend="cpp"), **kw)
+    for _ in threads((2, 3, 4)):
+        M = parallel.ilu0(A)
+        first = _solve(run, A, B, M, **kw)
+        for _ in range(2):
+            _assert_same(_solve(run, A, B, M, **kw), first)
+        _assert_close(first, serial, A, B, tol)
 
 
 def test_true_block_large_n_matches_serial(threads):
