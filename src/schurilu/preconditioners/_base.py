@@ -18,9 +18,7 @@ from ._schur import TwoLevel
 
 def _factor_input(A, dtype, *, double_work=False,
                   check_finite=True) -> Tuple[csr_matrix, np.dtype]:
-    A = _canonical_csr(A, dtype)
-    if check_finite:
-        _check_finite(A.data)
+    A = _canonical_csr(A, dtype, check_finite)
     if A.ndim != 2 or A.shape[0] != A.shape[1]:
         raise ValueError(f"Matrix A must be square, got shape {A.shape}")
     dtype = get_dtype(A, dtype)

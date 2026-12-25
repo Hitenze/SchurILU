@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import bisect
+import copy
 import functools
 import sys
 from pathlib import Path
@@ -17,7 +18,7 @@ import schurilu as si
 from schurilu import backend as _backend
 from schurilu._operators import _ParallelPlan, checked, csr, permutation
 from schurilu._params import check_int, check_nB
-from schurilu.utils._helpers import _canonical_csr, _check_finite, ensure_csr, get_dtype
+from schurilu.utils._helpers import _canonical_csr, ensure_csr, get_dtype
 
 if not _backend.compiled_available():
     raise ImportError("schurilu.parallel requires a native SchurILU wheel") from _backend._import_error
@@ -334,10 +335,25 @@ class Prepared(_Plan):
 
 
 class _PreparedILU(Prepared):
+    def __init__(self, factor, *, readonly=True, **options):
+        if isinstance(readonly, (bool, np.bool_)) and not readonly:
+            # Plan from a private copy, which with_schur_solver reuses, so later
+            # changes to factor reach neither.
+            own = copy.copy(factor)
+            for name in ("L", "D", "U", "E", "F"):
+                value = getattr(own, name)
+                if value is not None:
+                    setattr(own, name, value.copy())
+            super().__init__(own, readonly=True, **options)
+            self.factor, self.readonly, self._own = factor, False, own
+        else:
+            super().__init__(factor, readonly=readonly, **options)
+            self._own = factor
+
     def with_schur_solver(self, solver, *, p=None, q=None) -> Prepared:
         rows = self.p if p is None else permutation(p, self.n)[self.p]
         cols = rows if q is None else permutation(q, self.n, "q")[self.p]
-        return prepare(self.factor.with_schur_solver(solver, p=rows, q=cols), readonly=self.readonly)
+        return prepare(self._own.with_schur_solver(solver, p=rows, q=cols), readonly=self.readonly)
 
 
 @_no_backend
@@ -365,9 +381,9 @@ def _permute(A, p):
 
 def _ilu(method, A, nB, ordering, leaf_size, readonly, check_finite, **options):
     options["dtype"] = _dtype(options.get("dtype"))
-    A = _canonical_csr(_array(A, matrix=True), options["dtype"])
-    if check_finite:
-        _check_finite(A.data)
+    # The factorization checks the values and converts them to dtype; the
+    # orderings read only the pattern.
+    A = _canonical_csr(_array(A, matrix=True))
     n = A.shape[0]
     if A.shape != (n, n):
         raise ValueError("Matrix A must be square")

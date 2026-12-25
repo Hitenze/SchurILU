@@ -130,7 +130,11 @@ solve that uses more than one thread.
 
 In a child process created with `fork`, PyTorch's thread pool cannot be used.
 `schurilu.parallel` then runs every operation serially in the child, with the
-same results. To use threads in worker processes, start them with
+same results, also when the child imports `schurilu.parallel` only after the
+fork. This needs `import schurilu` in the parent before the fork: a child
+forked earlier cannot tell that it was forked, and if the parent had already
+used PyTorch's threads, the child can hang in them, as PyTorch's own
+operations do. To use threads in worker processes, start them with
 `multiprocessing.get_context("spawn")` or `"forkserver"`.
 
 `sip.ilu0`, `sip.iluk` and `sip.ilut` take the usual factor

@@ -146,7 +146,7 @@ def test_separator_chains_match_serial(name, kw, schur, threads):
     for t in threads():
         M = getattr(parallel, name)(B, nB=nB, **kw)
         if t > 1:
-            assert M.setup_widths
+            assert M.setup_widths and M.setup_widths[0].size
         _factors_equal(M.factor, ref)
         np.testing.assert_array_equal(M(b), x_ref)
         np.testing.assert_array_equal(M(X), X_ref)
