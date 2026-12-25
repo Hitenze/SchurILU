@@ -5,7 +5,7 @@ on:
   push:
     branches: [main, schurilu-0.2]
   pull_request:
-    branches: [main]
+    branches: [main, schurilu-0.2]
 
 permissions:
   contents: read
@@ -40,7 +40,7 @@ jobs:
         if: matrix.python-version == '3.12'
         run: |
           python -m pip install mypy
-          python -m mypy --ignore-missing-imports --check-untyped-defs src/schurilu examples tests/wheel_smoke.py
+          python -m mypy --ignore-missing-imports --check-untyped-defs src/schurilu examples tests/wheel_smoke.py tests_parallel benchmarks/parallel.py
 
       - name: Run tests with coverage
         run: pytest --cov=schurilu --cov-report=term-missing
@@ -83,6 +83,73 @@ jobs:
         run: python -c "import schurilu; assert schurilu.get_backend() == 'cpp', schurilu.get_backend()"
       - name: Test
         run: pytest -q -p no:cacheprovider
+
+  parallel:
+    timeout-minutes: 30
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: ubuntu-24.04, python: '3.10', torch: 'torch==2.10.0'}
+          - {os: ubuntu-24.04, python: '3.12', torch: 'torch', noopt: true}
+          - {os: ubuntu-24.04, python: '3.13', torch: 'torch'}
+          - {os: ubuntu-24.04-arm, python: '3.13', torch: 'torch'}
+          - {os: macos-latest, python: '3.12', torch: 'torch'}
+          - {os: windows-latest, python: '3.12', torch: 'torch'}
+    env:
+      OMP_NUM_THREADS: '2'
+      OMP_DYNAMIC: 'FALSE'
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Build without PyTorch
+        if: ${{ !matrix.noopt }}
+        run: python -m pip wheel --no-deps --wheel-dir wheelhouse .
+      - name: Build and verify the unoptimized extension
+        if: matrix.noopt
+        run: |
+          python -m pip wheel --no-deps --wheel-dir wheelhouse -Cbuild-dir=build/debug \
+            -Ccmake.build-type=Debug -Ccmake.define.CMAKE_CXX_FLAGS_DEBUG=-O0 \
+            -Ccmake.define.CMAKE_EXPORT_COMPILE_COMMANDS=ON .
+          python - <<'PY'
+          import json, shlex
+          from pathlib import Path
+          commands = json.loads(Path("build/debug/compile_commands.json").read_text())
+          kernels = [c for c in commands if "/src/cpp/" in c["file"]]
+          assert kernels
+          for c in kernels:
+              flags = [f for f in shlex.split(c["command"]) if f.startswith("-O")]
+              assert flags and flags[-1] == "-O0", c["command"]
+          PY
+      - name: Check triangular sweep selection
+        if: matrix.noopt
+        run: |
+          c++ -std=c++17 -O0 -Isrc/cpp tests_parallel/triangular_sweep.cpp -o "$RUNNER_TEMP/sweeps"
+          "$RUNNER_TEMP/sweeps"
+      - name: Install CPU PyTorch
+        if: runner.os != 'macOS'
+        run: python -m pip install --index-url https://download.pytorch.org/whl/cpu "${{ matrix.torch }}"
+      - name: Install the wheel with the parallel extra
+        shell: bash
+        run: |
+          wheel=$(python -c "from pathlib import Path; print(next(Path('wheelhouse').glob('*.whl')).resolve().as_uri(), end='')")
+          python -m pip install pytest "schurilu[parallel] @ $wheel"
+          python -m pip check
+      - name: Check the installed package
+        working-directory: ${{ runner.temp }}
+        shell: bash
+        run: |
+          python -I "$GITHUB_WORKSPACE/tests/wheel_smoke.py" --require-cpp
+          python -I -m pytest -o addopts='' -q -p no:cacheprovider "$GITHUB_WORKSPACE/tests_parallel"
+      - name: Repeat parallel solves in a fresh process
+        if: matrix.noopt
+        working-directory: ${{ runner.temp }}
+        run: |
+          python -I -X faulthandler -m pytest -o addopts='' -q -p no:cacheprovider \
+            "$GITHUB_WORKSPACE/tests_parallel/test_spmv.py" "$GITHUB_WORKSPACE/tests_parallel/test_schedules.py"
 
   wheel-smoke:
     runs-on: ubuntu-24.04

@@ -28,8 +28,10 @@ tolerance only.
 | k-way and spectral partitioning | k-way requires the extension. Spectral partitioning uses Python and SciPy. |
 | `superlu` | SciPy's `spilu` or `splu` |
 
-Each kernel runs on one thread. The compiled kernels release Python's
-global interpreter lock while they work.
+Each kernel runs on one thread. `schurilu.parallel`, which needs PyTorch,
+runs the compiled kernels on several CPU threads with the same results,
+except for the last bits of solves with 65,536 or more unknowns.
+The compiled kernels release Python's global interpreter lock while they work.
 
 ## Checking the installation
 

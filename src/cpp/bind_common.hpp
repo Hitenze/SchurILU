@@ -74,3 +74,4 @@ void bind_krylov(nb::module_ &m);
 void bind_block_fgmres(nb::module_ &m);
 void bind_factors(nb::module_ &m);
 void bind_operators(nb::module_ &m);
+void bind_parallel(nb::module_ &m);

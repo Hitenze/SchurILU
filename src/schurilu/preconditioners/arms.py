@@ -670,6 +670,7 @@ def _native_itsol(A, params, bsize, last_solver):
         *csr(A, A.dtype), n, params["droptol"], tuple(min(v, n) for v in params["lfil"]),
         min(params["nlev"], n), bsize, params["tol_dd"], params["permtol"],
         params["scale"], params["last_ordering"], params["last_pivot"], params["pq_scan"] == "c",
+        _backend._runtime(),
     )
 
     def matrix(arrays, width):

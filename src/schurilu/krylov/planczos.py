@@ -7,7 +7,7 @@ import numpy.typing as npt
 from scipy.linalg import eigh_tridiagonal, norm
 
 from schurilu import backend as _backend
-from schurilu._operators import native
+from schurilu._operators import _ParallelPlan, native
 
 from ._common import (
     Operator,
@@ -47,12 +47,18 @@ def planczos(
     if m == 0:
         return np.empty(0, dtype=np.finfo(dtype).dtype)
     start, _ = scaled_vector(start.astype(dtype, copy=False))
+    runtime = None
+    if isinstance(A, _ParallelPlan) and A._matrix is not None:
+        # Multiply by the plan's matrix in native code on its thread pool.
+        runtime, A = A._executor, A._matrix
     A, a_exp = lift_matrix(A, dtype)
     M, m_exp = lift_matrix(M, dtype)
     if compiled:
         n = len(start)
-        d, e = _backend._core.planczos(native(A, n, dtype, inverse=False), native(M, n, dtype),
-                                      np.ascontiguousarray(start), m)
+        product = native(A, n, dtype, inverse=False)
+        if runtime is not None:
+            product = ("parallel", runtime, product)
+        d, e = _backend._core.planczos(product, native(M, n, dtype), np.ascontiguousarray(start), m)
     else:
         d, e = _tridiagonal(A, start, M, m, dtype)
     eigs = np.asarray(d) if len(d) == 1 else eigh_tridiagonal(d, e, eigvals_only=True)

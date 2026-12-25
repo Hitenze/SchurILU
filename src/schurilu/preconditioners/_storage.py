@@ -13,6 +13,8 @@ from .superlu import SuperLUResult
 
 def factor_nnz(M) -> int:
     """Count stored factor entries, including each pivot once."""
+    if getattr(M, "backend", None) == "parallel" and hasattr(M, "factor"):
+        return factor_nnz(M.factor)
     if isinstance(M, ILUResult):
         return M.nnz + M.nB
     if isinstance(M, TwoLevel):

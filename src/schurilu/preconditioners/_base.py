@@ -10,7 +10,7 @@ from scipy.sparse import csr_matrix, diags
 from scipy.sparse.linalg import LinearOperator
 
 from schurilu import backend as _backend
-from schurilu._operators import csr, solve_columns, vectors
+from schurilu._operators import csr, solve_columns, vector, vectors
 from schurilu.utils._helpers import _canonical_csr, _check_finite, get_dtype
 
 from ._schur import TwoLevel
@@ -181,6 +181,13 @@ _INT32_MAX = np.iinfo(np.int32).max
 
 
 def _factor_csr(ptr, cols, values, n, dtype):
+    if _backend._runtime() is not None and ptr.dtype == cols.dtype == np.int64:
+        # The parallel solve reads 64-bit indices, so keep the kernel's arrays
+        # instead of narrowing them here and widening them again for the plan.
+        matrix = csr_matrix((n, n), dtype=dtype)
+        matrix.indptr, matrix.indices = ptr, cols
+        matrix.data = values.astype(dtype, copy=False)
+        return matrix
     if max(n, cols.size) <= _INT32_MAX:
         ptr = ptr.astype(np.int32, copy=False)
         cols = cols.astype(np.int32, copy=False)

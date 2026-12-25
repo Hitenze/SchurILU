@@ -27,8 +27,10 @@ nanobind_add_module(_core STABLE_ABI NB_STATIC NOMINSIZE
   src/cpp/bind_krylov.cpp
   src/cpp/bind_block_fgmres.cpp
   src/cpp/bind_operators.cpp
+  src/cpp/bind_parallel.cpp
 )
 target_compile_features(_core PRIVATE cxx_std_17)
+target_link_libraries(_core PRIVATE ${CMAKE_DL_LIBS})
 # Keep multiply-add contraction explicit in the numerical kernels.
 if(MSVC)
   target_compile_options(_core PRIVATE /fp:precise /O2)

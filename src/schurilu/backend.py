@@ -3,7 +3,7 @@ from __future__ import annotations
 import contextlib
 import os
 from contextvars import ContextVar
-from typing import TYPE_CHECKING, Iterator, Optional
+from typing import TYPE_CHECKING, Any, Iterator, Optional
 
 import numpy as np
 
@@ -18,6 +18,8 @@ except ImportError as exc:
     if not TYPE_CHECKING:
         _core = None
     _import_error = exc
+
+_executor: ContextVar[Any] = ContextVar("schurilu_executor", default=None)
 
 _SUPPORTED = frozenset(
     np.dtype(t) for t in (np.float32, np.float64, np.complex64, np.complex128)
@@ -99,3 +101,15 @@ def _csr_args(A) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         np.ascontiguousarray(indices),
         np.ascontiguousarray(A.data),
     )
+
+
+def _runtime():
+    execution = _executor.get()
+    return execution.runtime if execution is not None else None
+
+
+def _factorize(name, A, nB, *options):
+    execution = _executor.get()
+    if execution is not None:
+        return execution.factorize(name, A, nB, *options)
+    return getattr(_core, name)(*_csr_args(A), A.shape[0], int(nB), *options)

@@ -8,46 +8,61 @@ template <class T> struct Correction {
     idx_t n, rank;
     const T *Z, *G;
     real_t<T> shift;
-    std::vector<T> coefficients, a, omitted;
+    Executor exec;
+    std::vector<T> coefficients, weights, omitted;
 
-    Correction(idx_t n, idx_t rank, const T *Z, const T *G, real_t<T> shift)
-        : n(n), rank(rank), Z(Z), G(G), shift(shift) {}
+    Correction(idx_t n, idx_t rank, const T *Z, const T *G, real_t<T> shift, Executor exec = {})
+        : n(n), rank(rank), Z(Z), G(G), shift(shift), exec(exec) {}
+
+    // coefficients[j * w + c] = dot(Z_j, v[:, c]); one thread per basis vector.
+    void project(const T *v, idx_t w) {
+        exec.rows(rank, Executor::grain(n * w), [&](idx_t j) {
+            krylov::vector_dots(Z + j * n, v, n, w, &coefficients[j * w]);
+        });
+    }
+
+    // v[:, c] += sum_j a[j * w + c] Z_j, rows split among threads, j in order.
+    void accumulate(T *v, const T *a, idx_t w) {
+        exec.ranges(n, Executor::grain(rank * w), [&](idx_t first, idx_t last) {
+            for (idx_t j = 0; j < rank; ++j)
+                krylov::vector_axpy(v + first * w, a + j * w, Z + j * n + first, last - first, w);
+        });
+    }
+
+    void deflate(T *v, idx_t w) {
+        for (idx_t i = 0; i < rank * w; ++i) weights[i] = -coefficients[i];
+        accumulate(v, weights.data(), w);
+    }
 
     void operator()(const T *x, T *y, idx_t w) {
-        using namespace krylov;
         if (rank == 0) {
-            for (idx_t i = 0; i < n * w; ++i) y[i] = x[i] * shift;
+            exec.rows(n * w, Executor::vector_grain, [&](idx_t i) { y[i] = x[i] * shift; });
             return;
         }
         coefficients.resize(rank * w);
-        a.resize(w);
-        const auto project = [&](const T *v) {
-            for (idx_t j = 0; j < rank; ++j)
-                vector_dots(Z + j * n, v, n, w, &coefficients[j * w]);
-        };
-        const auto deflate = [&](T *v) {
-            for (idx_t j = 0; j < rank; ++j) {
-                for (idx_t c = 0; c < w; ++c) a[c] = -coefficients[j * w + c];
-                vector_axpy(v, a.data(), Z + j * n, n, w);
+        weights.resize(rank * w);
+        project(x, w);
+        for (idx_t j = 0; j < rank; ++j)
+            for (idx_t c = 0; c < w; ++c) {
+                T a = 0;
+                for (idx_t k = 0; k < rank; ++k) a += mul(G[j * rank + k], coefficients[k * w + c]);
+                weights[j * w + c] = a;
             }
-        };
-        project(x);
-        std::fill_n(y, n * w, T(0));
-        for (idx_t j = 0; j < rank; ++j) {
-            std::fill(a.begin(), a.end(), T(0));
-            for (idx_t k = 0; k < rank; ++k)
-                for (idx_t c = 0; c < w; ++c)
-                    a[c] += mul(G[j * rank + k], coefficients[k * w + c]);
-            vector_axpy(y, a.data(), Z + j * n, n, w);
-        }
+        exec.ranges(n, Executor::vector_grain, [&](idx_t first, idx_t last) {
+            std::fill(y + first * w, y + last * w, T(0));
+        });
+        accumulate(y, weights.data(), w);
         if (rank == n) return;
-        omitted.assign(x, x + n * w);
-        deflate(omitted.data());
+        omitted.resize(n * w);
+        std::copy_n(x, n * w, omitted.data());
+        deflate(omitted.data(), w);
         if (shift != 1) {
-            project(omitted.data());
-            deflate(omitted.data());
+            project(omitted.data(), w);
+            deflate(omitted.data(), w);
         }
-        axpy(y, T(shift), omitted.data(), n * w);
+        exec.ranges(n * w, Executor::vector_grain, [&](idx_t first, idx_t last) {
+            krylov::axpy(y + first, T(shift), omitted.data() + first, last - first);
+        });
     }
 };
 
