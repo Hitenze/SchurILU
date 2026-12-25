@@ -112,6 +112,7 @@ def ilutp(
     dtype: Optional[npt.DTypeLike] = None,
     *,
     backend: Optional[str] = None,
+    check_finite: bool = True,
 ) -> ILUTPResult:
     """Factor A[:, perm] using threshold dropping and column pivoting."""
     tol_L, tol_U = _pair("droptol", droptol, _real_nonneg)
@@ -120,7 +121,7 @@ def ilutp(
     if mband is not None:
         mband = _int_nonneg("mband", mband)
 
-    A, dtype = _factor_input(A, dtype)
+    A, dtype = _factor_input(A, dtype, check_finite=check_finite)
     n = A.shape[0]
     band = n if mband is None else mband
     if _backend._use_compiled(dtype, backend):

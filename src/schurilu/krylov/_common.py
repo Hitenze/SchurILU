@@ -280,8 +280,9 @@ def run_solver(steps, A, M, b, x0, dtype, tol, atol, maxiter, restart, callback,
             callback(np.ldexp(value, lift))
     if _backend._use_compiled(state.x.dtype, backend):
         matvec, verify, shift = native_matrix(A, len(b), state.x.dtype)
+        precond = None if M is None else native(M, len(b), state.x.dtype)
         return _backend._core.iterate(
-            matvec, native(M, len(b), state.x.dtype), verify,
+            matvec, precond, verify,
             np.ascontiguousarray(state.b, dtype=state.x.dtype), state.x, maxiter, restart,
             *state.tolerance, report, shift,
         )

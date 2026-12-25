@@ -276,7 +276,7 @@ for call in (lambda: si.ilut(A[:, :10]),
 <!-- output -->
 ```text
 Matrix A must be square, got shape (144, 10)
-Matrix A contains NaN or Inf entries in the working precision
+array must not contain infs or NaNs after conversion to float32
 A is complex but dtype float64 is real
 ```
 

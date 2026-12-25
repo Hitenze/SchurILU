@@ -81,7 +81,8 @@ template <class T> inline void axpy(T *y, T a, const T *x, idx_t n) {
 
 template <class T>
 inline void precondition(const Action<T> &M, const T *x, T *y, idx_t n, idx_t w = 1) {
-    M(x, y, w);
+    if (M) M(x, y, w);
+    else if (x != y) std::copy_n(x, n * w, y);
     check(y, n * w, "preconditioner returned NaN or Inf");
 }
 
@@ -251,6 +252,7 @@ void coefficients(const T *R, idx_t ld, T *g, idx_t k, bool breakdown) {
 // Flexible GMRES for one right-hand side. The caller computes the products of each step,
 // so that several right-hand sides can share them:
 //   start(); while (!done) { z() = M v(); w() = A z(); advance(); }
+// Without a preconditioner z() is v() itself and the caller only needs w() = A v().
 template <class T> class Fgmres {
     using R = real_t<T>;
     const System<T> &sys;
@@ -264,6 +266,8 @@ template <class T> class Fgmres {
     std::vector<T> V, Z, H, g, r;
     std::vector<Rotation<T>> rotations;
 
+    T *directions() { return sys.M ? Z.data() : V.data(); }
+
 public:
     bool done = false;
     idx_t info = 0;
@@ -274,7 +278,7 @@ public:
           r(n), rotations(m) {}
 
     const T *v() const { return V.data() + j * n; }
-    T *z() { return Z.data() + j * n; }
+    T *z() { return directions() + j * n; }
     T *w() { return V.data() + (j + 1) * n; }
 
     void start(const T *rhs, T *solution, Tolerance tol) {
@@ -303,7 +307,8 @@ public:
         if (breakdown || estimate <= tolerance(e) || k == m || used == limit) {
             coefficients(H.data(), m, g.data(), k, breakdown);
             std::fill(r.begin(), r.end(), T(0));
-            for (idx_t i = 0; i < k; ++i) axpy(r.data(), g[i], Z.data() + i * n, n);
+            const T *Zs = directions();
+            for (idx_t i = 0; i < k; ++i) axpy(r.data(), g[i], Zs + i * n, n);
             add_scaled(x, n, e - sys.matrix_shift, [&](idx_t i) { return r[i] * R(beta); });
             restart();
             return;
@@ -323,7 +328,7 @@ private:
         info = converged ? 0 : std::max<idx_t>(1, used);
         if (done) return;
         V.resize((m + 1) * n);
-        Z.resize(m * n);
+        if (sys.M) Z.resize(m * n);
         for (idx_t i = 0; i < n; ++i) V[i] = r[i] / R(beta);
         std::fill(g.begin(), g.end(), T(0));
         g[0] = T(1);

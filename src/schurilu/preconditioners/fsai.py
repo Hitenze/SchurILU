@@ -155,11 +155,11 @@ def _factor(A, backend=None):
 
 
 def fsai0(A: Union[spmatrix, npt.ArrayLike], *, repair: bool = False,
-          backend: Optional[str] = None) -> FSAI0Result:
+          backend: Optional[str] = None, check_finite: bool = True) -> FSAI0Result:
     """Build an FSAI(0) inverse for a Hermitian positive definite matrix."""
     if not isinstance(repair, (bool, np.bool_)):
         raise TypeError("repair must be a boolean")
-    A = ensure_csr(A, finite=True)
+    A = ensure_csr(A, finite=check_finite)
     if A.ndim != 2 or A.shape[0] != A.shape[1]:
         raise ValueError(f"Matrix A must be square, got shape {A.shape}")
     A = A.astype(get_dtype(A), copy=False)

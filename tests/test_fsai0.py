@@ -140,7 +140,7 @@ def test_fsai_rejects_rectangular_and_nonfinite(repair):
     with pytest.raises(ValueError, match="square"):
         fsai0(sparse.csr_matrix((3, 4)), repair=repair)
     for invalid in (np.nan, np.inf, -np.inf):
-        with pytest.raises(ValueError, match="NaN or Inf"):
+        with pytest.raises(ValueError, match="array must not contain infs or NaNs"):
             fsai0(sparse.csr_matrix([[invalid]]), repair=repair)
 
 

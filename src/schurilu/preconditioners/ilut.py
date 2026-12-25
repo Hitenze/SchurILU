@@ -35,6 +35,7 @@ def ilut(
     row_scale: str = "mean",
     drop_lower: str = "multiplier",
     backend: Optional[str] = None,
+    check_finite: bool = True,
 ) -> ILUResult:
     """Compute threshold ILU with separate drop and fill limits for B, E/F and S."""
     for name, flag in (("drop_fill", drop_fill), ("drop_row", drop_row)):
@@ -45,7 +46,7 @@ def ilut(
     if not isinstance(drop_lower, str) or drop_lower not in ("multiplier", "coefficient"):
         raise ValueError("drop_lower must be 'multiplier' or 'coefficient'")
     coefficient = drop_lower == "coefficient"
-    A, dtype = _factor_input(A, dtype)
+    A, dtype = _factor_input(A, dtype, check_finite=check_finite)
     n = A.shape[0]
     nB = check_nB(nB, n)
     tolerances = check_droptols(droptol)
