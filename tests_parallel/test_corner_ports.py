@@ -97,7 +97,7 @@ def test_long_pivot_rows_parallel_match_serial(name, kw, dtype):
             M, msgs = _quiet(getattr(parallel, name), A, **kw)
             assert msgs == ref_msgs
             if threads > 1:
-                assert M.setup_widths, "expected the parallel factorization"
+                assert M.setup_widths and M.setup_widths[0].size, "expected the parallel factorization"
             _factors_equal(M.factor, ref)
             np.testing.assert_array_equal(M(b), x_ref)
     finally:

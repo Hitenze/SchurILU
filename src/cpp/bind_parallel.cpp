@@ -86,12 +86,6 @@ Executor torch_executor(const LibraryPath &lib) {
     auto handle = loaded_library(lib);
     if (!handle) throw nb::import_error("PyTorch CPU library is not loaded");
     auto symbol = [handle](const char *name) { return dlsym(handle, name); };
-    static const bool fork_handler = [] {
-        if (pthread_atfork(nullptr, nullptr, [] { forked_process().store(true); }))
-            throw std::runtime_error("pthread_atfork failed");
-        return true;
-    }();
-    (void)fork_handler;
 #endif
     auto run = reinterpret_cast<Executor::ParallelFor>(symbol("torch_parallel_for"));
     auto count = reinterpret_cast<Executor::NumThreads>(symbol("torch_get_num_threads"));
@@ -224,6 +218,13 @@ template <class T> void bind_type(nb::class_<Executor> &cls) {
 } // namespace
 
 void bind_parallel(nb::module_ &m) {
+#ifndef _WIN32
+    // Registered when the extension loads, so a child forked after `import schurilu`
+    // runs serially even if it imports schurilu.parallel only after the fork.
+    static const bool fork_handler =
+        pthread_atfork(nullptr, nullptr, [] { forked_process().store(true); }) == 0;
+    (void)fork_handler;
+#endif
     nb::class_<Executor> cls(m, "_Executor");
     m.def("_torch_executor", &torch_executor);
     cls.def("forked", [](Executor) { return forked_process().load(); });
