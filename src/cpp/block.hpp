@@ -112,15 +112,15 @@ template <class T, class F> inline void for_solve_groups(idx_t w, F f) {
     });
 }
 
-// Y = A X, or Y -= A X.
+// Rows [begin, end) of Y = A X, or Y -= A X.
 template <class T, class I>
-void csr_multiply(idx_t rows, const I *ptr, const I *col, const T *val, const T *X, T *Y,
-                  idx_t w, bool subtract = false) {
+void csr_multiply_rows(idx_t begin, idx_t end, const I *ptr, const I *col, const T *val,
+                       const T *X, T *Y, idx_t w, bool subtract = false) {
     for_groups(w, [&](idx_t offset, auto width) {
         constexpr idx_t P = width();
         const T *x = X + offset;
         T *y = Y + offset;
-        for (idx_t i = 0; i < rows; ++i) {
+        for (idx_t i = begin; i < end; ++i) {
             auto sum = Lanes<T, P>::zero();
             for (idx_t k = ptr[i]; k < idx_t(ptr[i + 1]); ++k) sum.add(val[k], x + col[k] * w);
             if (subtract) {
@@ -132,6 +132,13 @@ void csr_multiply(idx_t rows, const I *ptr, const I *col, const T *val, const T 
             }
         }
     });
+}
+
+// Y = A X, or Y -= A X.
+template <class T, class I>
+void csr_multiply(idx_t rows, const I *ptr, const I *col, const T *val, const T *X, T *Y,
+                  idx_t w, bool subtract = false) {
+    csr_multiply_rows(idx_t(0), rows, ptr, col, val, X, Y, w, subtract);
 }
 
 // Y = A X for a dense n x n matrix stored by rows.
@@ -207,6 +214,45 @@ void upper_solve(idx_t m, bool restrict_cols, const I *Up, const I *Uj, const T 
             y.store(s);
             for (idx_t j = 0; j < P; ++j) x[i * w + j] = scalar_mul(s[j], D[i]);
         }
+    });
+}
+
+// Row i of the block sweeps above, for the parallel level schedules. Each entry
+// gets the same operations as in lower_solve / upper_solve with w columns.
+template <class T, class I>
+inline void lower_row(idx_t i, idx_t m, bool restrict_cols, const I *Lp, const I *Lj,
+                      const T *La, T *X, idx_t w) {
+    if (w == 1) return lower_row(i, m, restrict_cols, Lp, Lj, La, X);
+    for_solve_groups<T>(w, [&](idx_t offset, auto width, auto mode) {
+        constexpr Contraction M = decltype(mode)::value;
+        T *x = X + offset;
+        auto y = Lanes<T, width()>::load(x + i * w);
+        for (idx_t k = Lp[i]; k < idx_t(Lp[i + 1]); ++k) {
+            const idx_t j = Lj[k];
+            if (restrict_cols && j >= m) continue;
+            y.template subtract<M>(La[k], x + j * w);
+        }
+        y.store(x + i * w);
+    });
+}
+
+template <class T, class I>
+inline void upper_row(idx_t i, idx_t m, bool restrict_cols, const I *Up, const I *Uj,
+                      const T *Ua, const T *D, T *X, idx_t w) {
+    if (w == 1) return upper_row(i, m, restrict_cols, Up, Uj, Ua, D, X);
+    for_solve_groups<T>(w, [&](idx_t offset, auto width, auto mode) {
+        constexpr idx_t P = width();
+        constexpr Contraction M = decltype(mode)::value;
+        T *x = X + offset;
+        auto y = Lanes<T, P>::load(x + i * w);
+        for (idx_t k = Up[i]; k < idx_t(Up[i + 1]); ++k) {
+            const idx_t j = Uj[k];
+            if (restrict_cols && j >= m) continue;
+            y.template subtract<M>(Ua[k], x + j * w);
+        }
+        T s[P];
+        y.store(s);
+        for (idx_t j = 0; j < P; ++j) x[i * w + j] = scalar_mul(s[j], D[i]);
     });
 }
 

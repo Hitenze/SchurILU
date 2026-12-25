@@ -12,7 +12,7 @@ from scipy.sparse.linalg import ArpackError, LinearOperator, eigsh
 
 from schurilu import backend as _backend
 from schurilu._operators import apply_native, csr, solve_columns, vectors
-from schurilu.preconditioners._base import _magnitudes
+from schurilu.preconditioners._base import _factor_csr, _magnitudes
 from schurilu.utils._helpers import ensure_csr, get_dtype
 
 
@@ -119,10 +119,11 @@ def _factor(A, backend=None):
     n = A.shape[0]
     if backend == "cpp":
         try:
-            p, j, a = _backend._core.fsai0(*csr(A, A.dtype), n)
+            kernels = _backend._runtime() or _backend._core
+            p, j, a = kernels.fsai0(*csr(A, A.dtype), n)
         except ValueError as exc:
             raise LinAlgError(str(exc)) from exc
-        return FSAI0Result(csr_matrix((a, j, p), shape=A.shape), backend=backend)
+        return FSAI0Result(_factor_csr(p, j, a, n, a.dtype), backend=backend)
 
     indptr = np.empty(n + 1, dtype=np.int64)
     indices_list: list[int] = []

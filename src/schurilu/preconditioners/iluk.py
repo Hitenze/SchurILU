@@ -36,9 +36,8 @@ def iluk(
     levels = min(n, b), min(n, ef), min(n, s)
 
     if _backend._use_compiled(dtype, backend):
-        indptr, indices, data = _backend._csr_args(A)
-        arrays = _backend._core.iluk(
-            indptr, indices, data, n, int(nB),
+        arrays = _backend._factorize(
+            "iluk", A, nB,
             *levels, bool(modified),
         )
         result = _result_from_arrays(arrays, n, nB, dtype)

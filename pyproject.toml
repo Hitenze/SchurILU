@@ -7,7 +7,7 @@ build-backend = "scikit_build_core.build"
 
 [project]
 name = "schurilu"
-version = "0.2.0"
+version = "0.3.0.dev0"
 description = "Incomplete LU and Schur complement preconditioners for sparse linear systems."
 readme = "README.md"
 dynamic = ["license", "license-files"]
@@ -46,6 +46,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+parallel = ["torch>=2.10"]
 dev = [
     "pytest>=7.0.0",
     "pytest-cov>=4.0.0",

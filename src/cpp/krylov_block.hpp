@@ -153,8 +153,8 @@ public:
     bool step() override {
         const idx_t w = columns.size();
         if (!w) return false;
-        sys.M(R.data(), Z.data(), w);
-        check(Z.data(), n * w, "preconditioner returned NaN or Inf");
+        const Executor exec = sys.exec;
+        precondition(sys.M, R.data(), Z.data(), n, w, exec);
         idx_t fresh = 0;
         for (idx_t j = 0; j < w; ++j) {
             Column &c = columns[j];
@@ -174,18 +174,20 @@ public:
         }
 
         T rho[max_width], beta[max_width], alpha[max_width], curvature[max_width];
-        column_dots(R.data(), Z.data(), n, w, rho);
+        tiled_dots(R.data(), Z.data(), n, w, rho, exec);
         for (idx_t j = 0; j < w; ++j)
             if (columns[j].previous != T(0)) beta[j] = div(rho[j], columns[j].previous);
         if (!fresh)
-            column_axpy(Z.data(), beta, P.data(), n, w);
+            exec.ranges(n, std::max<idx_t>(1, Executor::vector_grain / w), [&](idx_t a, idx_t b) {
+                column_axpy(Z.data() + a * w, beta, P.data() + a * w, b - a, w);
+            });
         else if (fresh < w)
             for (idx_t j = 0; j < w; ++j)
                 if (columns[j].previous != T(0))
                     for (idx_t i = 0; i < n; ++i) Z[i * w + j] += mul(beta[j], P[i * w + j]);
         P.swap(Z);
         sys.A(P.data(), Q.data(), w);
-        column_dots(P.data(), Q.data(), n, w, curvature);
+        tiled_dots(P.data(), Q.data(), n, w, curvature, exec);
 
         int exponent[max_width];
         bool broken[max_width];
@@ -198,9 +200,12 @@ public:
             alpha[j] = broken[j] ? T(0) : div(rho[j], curvature[j]);
             if (broken[j]) finish(c, j, -c.k);
         }
-        update_columns(X.data(), R.data(), alpha, P.data(), Q.data(), exponent, n, w);
+        exec.ranges(n, std::max<idx_t>(1, Executor::vector_grain / w), [&](idx_t a, idx_t b) {
+            update_columns(X.data() + a * w, R.data() + a * w, alpha, P.data() + a * w,
+                           Q.data() + a * w, exponent, b - a, w);
+        });
         double norms[max_width];
-        column_lengths(R.data(), n, w, norms);
+        tiled_lengths(R.data(), n, w, norms, exec);
 
         std::vector<idx_t> places;
         for (idx_t j = 0; j < w; ++j) {

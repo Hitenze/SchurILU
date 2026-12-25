@@ -8,7 +8,7 @@ from scipy.sparse.linalg import LinearOperator
 
 from schurilu import backend as _backend
 from schurilu._operators import (
-    checked, native, python_action, scale_power2, takes_blocks, vector, vectors,
+    _ParallelPlan, checked, native, python_action, scale_power2, takes_blocks, vector, vectors,
 )
 from schurilu._params import check_int
 
@@ -250,10 +250,25 @@ def initial_state(A, b, x0, dtype, tol, atol) -> State:
     return State(b, x, Tolerance(absolute, tol_fraction * b_norm, tol_exp + b_exp - lift), lift)
 
 
-def native_matrix(A, n, dtype):
+def parallel_inputs(A, M):
+    """Unwrap a schurilu.parallel matrix plan; return (A, executor or None).
+
+    The executor of a parallel plan, given as A or as M, runs the products with A and the
+    vector operations of the compiled solvers.
+    """
+    runtime = None
+    if isinstance(A, _ParallelPlan) and A._matrix is not None:
+        runtime = A._executor
+        A = A._matrix
+    if isinstance(M, _ParallelPlan):
+        runtime = M._executor
+    return A, runtime
+
+
+def native_matrix(A, n, dtype, compact=False):
     """Descriptors of A for the iterations and for the residuals, and the scaling of the first."""
     A_work, shift = iteration_matrix(A, dtype)
-    matvec = native(A_work, n, dtype, inverse=False)
+    matvec = native(A_work, n, dtype, inverse=False, compact=compact)
     wide = np.result_type(dtype, np.float64)
     verify = None
     if dtype != wide or shift:
@@ -261,7 +276,7 @@ def native_matrix(A, n, dtype):
             apply = checked(A, n, wide, inverse=False)
             verify = python_action(lambda v: apply(v.astype(dtype)), takes_blocks(A, inverse=False))
         else:
-            verify = native(A, n, wide, inverse=False)
+            verify = native(A, n, wide, inverse=False, compact=compact)
     return matvec, verify, shift
 
 
@@ -269,6 +284,7 @@ def native_matrix(A, n, dtype):
 # yields (iterations, scaled residual norm, exponent, done) first at the start and then after
 # each iteration, and returns (x, info). Without reports a breakdown yields no valid norm.
 def run_solver(steps, A, M, b, x0, dtype, tol, atol, maxiter, restart, callback, backend):
+    A, runtime = parallel_inputs(A, M)
     if b.ndim == 2:
         return _solve_block(steps, A, M, b, x0, dtype, tol, atol, maxiter, restart, callback,
                             backend)
@@ -279,12 +295,12 @@ def run_solver(steps, A, M, b, x0, dtype, tol, atol, maxiter, restart, callback,
         def report(value):
             callback(np.ldexp(value, lift))
     if _backend._use_compiled(state.x.dtype, backend):
-        matvec, verify, shift = native_matrix(A, len(b), state.x.dtype)
+        matvec, verify, shift = native_matrix(A, len(b), state.x.dtype, runtime is not None)
         precond = None if M is None else native(M, len(b), state.x.dtype)
         return _backend._core.iterate(
             matvec, precond, verify,
             np.ascontiguousarray(state.b, dtype=state.x.dtype), state.x, maxiter, restart,
-            *state.tolerance, report, shift,
+            *state.tolerance, report, shift, runtime,
         )
     run = steps(A, M, state, maxiter, restart, report is not None)
     while True:

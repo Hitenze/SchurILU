@@ -28,10 +28,10 @@ Some practical notes:
   needs a Hermitian positive definite preconditioner. `fsai0` is one by
   construction; ILU(0) and ILU(k) of a symmetric matrix can be tried with
   `pcg` if you check `info`.
-- **Parallelism.** SchurILU runs each kernel on one thread. GeMSLR
-  (independent interior blocks) and FSAI(0) (applied by sparse products
-  only) have structure suited to parallel computing, but in SchurILU
-  their value is the algorithm, not thread-level speed. The C++ kernels
+- **Parallelism.** SchurILU runs each kernel on one thread, and
+  `schurilu.parallel` runs the C++ kernels on several CPU threads with the
+  same results, except for the last bits of large solves. GeMSLR (independent interior blocks) and FSAI(0) (applied
+  by sparse products only) have structure suited to parallel computing. The C++ kernels
   release Python's global interpreter lock, so you can run independent
   problems in separate threads.
 - **Licenses.** `ilutp` and `arms` are LGPL-2.1-only; everything else is
