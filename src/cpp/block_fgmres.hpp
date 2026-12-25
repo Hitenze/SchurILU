@@ -154,6 +154,11 @@ template <class T> class BlockSolver {
 public:
     Action<T> A, M;
     Action<W> wide_A; // for true residuals; A when empty
+    // Under schurilu.parallel: rows split over the threads, and with whole = true the dense
+    // products are single calls to a BLAS that threads them on the same pool. Results then
+    // depend on the thread count and differ from the serial solver at rounding level.
+    Executor exec{};
+    bool whole = false;
     int matrix_shift = 0;
     std::function<void(const std::vector<double> &, const std::vector<idx_t> &)> callback;
 
@@ -225,6 +230,25 @@ public:
     }
 
 private:
+    // f(first, last) over row ranges, on the threads when there are any.
+    template <class F> void over_rows(idx_t rows, idx_t width, const F &f) const {
+        exec.ranges(rows, std::max<idx_t>(64, Executor::grain(width)), f);
+    }
+
+    void gather(const T *X, idx_t w, T *Y) const { // columns to rows
+        over_rows(n, w, [&](idx_t a, idx_t b) {
+            for (idx_t i = a; i < b; ++i)
+                for (idx_t j = 0; j < w; ++j) Y[i * w + j] = X[j * n + i];
+        });
+    }
+
+    void scatter(const T *X, idx_t w, T *Y) const { // rows to columns
+        over_rows(n, w, [&](idx_t a, idx_t b) {
+            for (idx_t j = 0; j < w; ++j)
+                for (idx_t i = a; i < b; ++i) Y[j * n + i] = X[i * w + j];
+        });
+    }
+
     // Scaled residuals of the given columns.
     void residuals(const T *B, const std::vector<idx_t> &columns, const T *X, T *r, double *beta,
                    int *e) {
@@ -247,6 +271,16 @@ private:
 
     // X = X F for an n x k block and a k x r matrix, r <= k.
     void rotate(T *X, idx_t rows, idx_t ld, idx_t k, const T *F, idx_t r) {
+        if (whole && rows > 256) {
+            work.resize(rows * std::max(r, idx_t(1)));
+            la.gemm('N', 'N', rows, r, k, T(1), X, ld, F, k, T(0), work.data(), rows);
+            for (idx_t j = 0; j < r; ++j) {
+                const T *from = work.data() + j * rows;
+                T *to = X + j * ld;
+                over_rows(rows, 1, [&](idx_t a, idx_t b) { std::copy(from + a, from + b, to + a); });
+            }
+            return;
+        }
         const idx_t chunk = 256;
         work.resize(chunk * std::max(r, idx_t(1)));
         for (idx_t start = 0; start < rows; start += chunk) {
@@ -269,9 +303,12 @@ private:
             if (b) {
                 c.resize(b * r);
                 project(V, b, Q, r, c.data());
-                for (idx_t i = 0; i < n; i += 2048)
-                    la.gemm('N', 'N', std::min<idx_t>(2048, n - i), r, b, T(-1), V + i, n,
-                            c.data(), b, T(1), Q + i, n);
+                if (whole)
+                    la.gemm('N', 'N', n, r, b, T(-1), V, n, c.data(), b, T(1), Q, n);
+                else
+                    for (idx_t i = 0; i < n; i += 2048)
+                        la.gemm('N', 'N', std::min<idx_t>(2048, n - i), r, b, T(-1), V + i, n,
+                                c.data(), b, T(1), Q + i, n);
                 la.gemm('N', 'N', b, k, r, T(1), c.data(), b, C.data(), r, T(1), P.data(), b);
             }
             idx_t rank = r;
@@ -306,6 +343,10 @@ private:
 
     // C = X^H Y for blocks of k and r columns, by pieces of X that fit in cache.
     void project(const T *X, idx_t k, const T *Y, idx_t r, T *C) const {
+        if (whole) {
+            la.gemm('C', 'N', k, r, n, T(1), X, n, Y, n, T(0), C, k);
+            return;
+        }
         std::fill_n(C, k * r, T(0));
         for (idx_t i = 0; i < n; i += 512)
             la.gemm('C', 'N', k, r, std::min<idx_t>(512, n - i), T(1), X + i, n, Y + i, n, T(1),
@@ -406,14 +447,14 @@ private:
             }
             k = std::min(k, size - s);
 
-            to_rows(V + s * n, n, k, in.data());
+            gather(V + s * n, k, in.data());
             M(in.data(), out.data(), k);
             check(out.data(), n * k, "preconditioner returned NaN or Inf");
-            to_columns(out.data(), n, k, Z + s * n);
+            scatter(out.data(), k, Z + s * n);
             A(out.data(), in.data(), k);
             check(in.data(), n * k, "operator returned NaN or Inf");
             T *Q = V + b * n;
-            to_columns(in.data(), n, k, Q);
+            scatter(in.data(), k, Q);
             for (idx_t j = 0; j < k; ++j) {
                 double norm = length(Q + j * n, n);
                 int exponent = 0;
@@ -423,7 +464,9 @@ private:
                 }
                 scales[s + j] = norm > 0 ? std::ldexp(norm, exponent) : 1;
                 if (norm > 0)
-                    for (idx_t i = 0; i < n; ++i) Q[j * n + i] /= R(norm);
+                    over_rows(n, 1, [&](idx_t a, idx_t e) {
+                        for (idx_t i = a; i < e; ++i) Q[j * n + i] /= R(norm);
+                    });
             }
             const idx_t added = orthonormalize(b, Q, k, h, tail);
 

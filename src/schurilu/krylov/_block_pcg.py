@@ -7,7 +7,7 @@ from scipy.sparse import issparse
 from schurilu import backend as _backend
 from schurilu._operators import check_shape, native, on_columns, scale_power2
 
-from ._common import block_guess, tolerances, working_dtype
+from ._common import block_guess, parallel_inputs, tolerances, working_dtype
 
 
 class _Breakdown(ArithmeticError):
@@ -16,6 +16,7 @@ class _Breakdown(ArithmeticError):
 
 def block_pcg(A, B, x0, M, tol, maxiter, atol, callback, block_size, backend):
     """Block CG for the columns of B, in equal groups of at most block_size."""
+    A, runtime = parallel_inputs(A, M)
     n, k = B.shape
     dtype = working_dtype(A, B, M)
     start = None if x0 is None else block_guess(x0, B)
@@ -63,7 +64,7 @@ def block_pcg(A, B, x0, M, tol, maxiter, atol, callback, block_size, backend):
     active = np.flatnonzero(info)
     if maxiter and active.size:
         if compiled:
-            solve = _compiled_solver(A, A_wide, M, n, dtype)
+            solve = _compiled_solver(A, A_wide, M, n, dtype, runtime)
         else:
             matmat, psolve = _block_action(A, n, dtype, False), _block_action(M, n, dtype, True)
 
@@ -207,16 +208,20 @@ def _unscale(X, exponent, info, maxiter, limits, residual):
     return result
 
 
-def _compiled_solver(A, A_wide, M, n, dtype):
+def _compiled_solver(A, A_wide, M, n, dtype, runtime=None):
     wide = np.result_type(dtype, np.float64)
     explicit = issparse(A) or isinstance(A, np.ndarray)
-    verify = native(A_wide, n, wide, inverse=False) if explicit and dtype != wide else None
-    matvec, precond = _guarded(native(A, n, dtype, inverse=False)), _guarded(native(M, n, dtype))
+    compact = runtime is not None
+    verify = (native(A_wide, n, wide, inverse=False, compact=compact)
+              if explicit and dtype != wide else None)
+    matvec = _guarded(native(A, n, dtype, inverse=False, compact=compact))
+    precond = _guarded(native(M, n, dtype))
 
     def solve(B, X, limits, maxiter, report):
         x, info = _backend._core.block_pcg(
             matvec, precond, verify, np.ascontiguousarray(B).ravel(),
-            np.ascontiguousarray(X).ravel(), np.ascontiguousarray(limits), maxiter, report)
+            np.ascontiguousarray(X).ravel(), np.ascontiguousarray(limits), maxiter, report,
+            runtime)
         return x.reshape(X.shape), info
 
     return solve
