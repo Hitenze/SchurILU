@@ -46,6 +46,17 @@ Python on each application.
 
 ## ILU factorizations
 
+Every factorization (`ilu0`, `iluk`, `ilut`, `iluc`, `ilutp`, `fsai0`,
+`arms`, `GeMSLR` and `superlu`) first checks `A` for NaN and Inf, as
+`scipy.linalg` does. It raises
+`ValueError("array must not contain infs or NaNs")`. A finite value that
+overflows a requested `float32` or `complex64` dtype raises the same message
+with "after conversion to" and the dtype. Pass `check_finite=False` to skip
+the check when you know `A` is finite. This saves one pass over the
+entries. With NaN or Inf entries, results are then undefined. ILU factors
+can contain NaN (with a `RuntimeWarning`), and the ARMS and GeMSLR ordering
+steps still reject them.
+
 Use a square matrix with finite entries. The ILU routines accept SciPy sparse
 matrices and dense arrays. They support `float32`, `float64`, `complex64` and
 `complex128`. Integer and boolean inputs default to `float64`.

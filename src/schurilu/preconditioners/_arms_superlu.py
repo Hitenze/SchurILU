@@ -17,7 +17,7 @@ def _worker():
     from schurilu.preconditioners.superlu import superlu
 
     S = sparse.load_npz("schur.npz")
-    result = superlu(S, droptol=float(sys.argv[1]) or None)
+    result = superlu(S, droptol=float(sys.argv[1]) or None, check_finite=sys.argv[2] == "1")
     lu = result.lu
     sparse.save_npz("lower.npz", lu.L, compressed=False)
     sparse.save_npz("upper.npz", lu.U, compressed=False)
@@ -51,13 +51,14 @@ class ExportedLU:
         return x
 
 
-def isolated_superlu(S, droptol):
+def isolated_superlu(S, droptol, *, check_finite=True):
     with TemporaryDirectory() as tmp:
         directory = Path(tmp)
         sparse.save_npz(directory / "schur.npz", S, compressed=False)
         try:
             run = subprocess.run(
-                [sys.executable, str(Path(__file__).resolve()), str(droptol or 0.0)],
+                [sys.executable, str(Path(__file__).resolve()), str(droptol or 0.0),
+                 "1" if check_finite else "0"],
                 cwd=directory,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,

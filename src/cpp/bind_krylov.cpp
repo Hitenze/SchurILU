@@ -5,14 +5,15 @@
 using namespace schurilu::krylov;
 
 template <class T> static void bind_solvers(nb::module_ &m) {
-    m.def("iterate", [](nb::tuple a, nb::tuple precond, nb::object verify, In1<T> b,
+    m.def("iterate", [](nb::tuple a, nb::object precond, nb::object verify, In1<T> b,
                         In1<T> x0, idx_t limit, idx_t restart, double absolute,
                         double relative, int exponent, nb::object callback, int matrix_shift) {
         const idx_t n = b.shape(0);
         if (x0.shape(0) != b.shape(0) || limit < 0 || restart < 0 ||
             matrix_shift < 0 || matrix_shift > 2048)
             throw nb::value_error("invalid iteration dimensions");
-        System<T> sys{n, b.data(), parse_action<T>(a, n), parse_action<T>(precond, n),
+        auto M = precond.is_none() ? Action<T>{} : parse_action<T>(precond, n);
+        System<T> sys{n, b.data(), parse_action<T>(a, n), std::move(M),
                       {}, {absolute, relative, exponent}, {}, matrix_shift};
         if (!verify.is_none()) sys.wide_A = parse_action<Wide<T>>(verify, n);
         if (!callback.is_none()) {
@@ -29,7 +30,7 @@ template <class T> static void bind_solvers(nb::module_ &m) {
             info = restart ? fgmres(sys, x.data(), restart, limit) : pcg(sys, x.data(), limit);
         }
         return std::make_tuple(to_numpy(std::move(x)), info);
-    }, nb::arg("A"), nb::arg("M"), nb::arg("verify").none(), nb::arg("b").noconvert(),
+    }, nb::arg("A"), nb::arg("M").none(), nb::arg("verify").none(), nb::arg("b").noconvert(),
        nb::arg("x0").noconvert(), nb::arg("limit"), nb::arg("restart"), nb::arg("absolute"),
        nb::arg("relative"), nb::arg("exponent"), nb::arg("callback").none(), nb::arg("matrix_shift") = 0);
 

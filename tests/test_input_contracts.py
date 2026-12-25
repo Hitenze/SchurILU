@@ -158,7 +158,7 @@ def test_superlu_solve_shape_checked():
 
 @pytest.mark.parametrize("value", [np.nan, np.inf, -np.inf])
 def test_superlu_nonfinite_matrix(value):
-    with pytest.raises(ValueError, match="NaN or Inf"):
+    with pytest.raises(ValueError, match="array must not contain infs or NaNs"):
         superlu(sp.diags([1., value, 3.]))
 
 
@@ -187,5 +187,5 @@ def test_ilu_rejects_complex_to_real_cast(factor):
 
 @pytest.mark.parametrize("factor", [ilu0, iluk, ilut, ilutp])
 def test_ilu_checks_values_after_cast(factor):
-    with pytest.raises(ValueError, match="Inf"):
+    with pytest.raises(ValueError, match="infs or NaNs after conversion to float32"):
         factor([[1e100]], dtype=np.float32)

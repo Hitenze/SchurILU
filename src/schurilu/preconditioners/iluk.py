@@ -26,9 +26,10 @@ def iluk(
     dtype: Optional[npt.DTypeLike] = None,
     *,
     backend: Optional[str] = None,
+    check_finite: bool = True,
 ) -> ILUResult:
     """Compute level-of-fill ILU, eliminating the first nB rows."""
-    A, dtype = _factor_input(A, dtype)
+    A, dtype = _factor_input(A, dtype, check_finite=check_finite)
     n = A.shape[0]
     nB = check_nB(nB, n)
     b, ef, s = check_levels(lfil)

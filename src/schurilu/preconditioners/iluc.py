@@ -124,6 +124,7 @@ def iluc(
     *,
     symmetrize_pattern: bool = False,
     backend: Optional[str] = None,
+    check_finite: bool = True,
 ) -> ILUResult:
     """Compute a Crout ILU with row and column dropping."""
     rule = _drop_rule(drop)
@@ -131,7 +132,7 @@ def iluc(
     if not isinstance(symmetrize_pattern, (bool, np.bool_)):
         raise TypeError("symmetrize_pattern must be a boolean")
 
-    A, dtype = _factor_input(A, dtype, double_work=True)
+    A, dtype = _factor_input(A, dtype, double_work=True, check_finite=check_finite)
     n = A.shape[0]
     limit = n if lfil is None else min(n, check_int(lfil, "lfil"))
     if symmetrize_pattern:
