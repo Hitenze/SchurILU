@@ -641,9 +641,7 @@ def arms(
     if not isinstance(variant, str) or variant not in ("itsol", "armsc"):
         raise ValueError(f"variant must be 'itsol' or 'armsc', got {variant!r}")
     if variant == "itsol":
-        A = _canonical_csr(A, options.get("dtype"))
-        if check_finite:
-            _check_finite(A.data)
+        A = _canonical_csr(A, options.get("dtype"), check_finite)
         dtype = get_dtype(A, options.get("dtype"))
         with _backend.use_backend(_backend._resolve(backend, dtype)):
             return _arms_itsol(A, 10 if nlev is None else nlev, droptol, lfil,
@@ -725,11 +723,13 @@ def _arms_itsol(
         raise TypeError(f"unsupported dtype {dt}")
     if A.dtype.kind == "c" and dt.kind != "c":
         raise ValueError(f"A is complex but dtype {dt} is real")
-    A = A.astype(dt, copy=True)
+    narrowed = A.dtype != dt
+    with np.errstate(over="ignore"):
+        A = A.astype(dt, copy=True)
     A.eliminate_zeros()
     A.sort_indices()
     n = A.shape[0]
-    if check_finite:
+    if check_finite and narrowed:
         _check_finite(A.data, dt)
     nlev = check_int(nlev, "nlev")
     bsize = check_int(bsize, "bsize")

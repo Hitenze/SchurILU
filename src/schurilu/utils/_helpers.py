@@ -29,14 +29,20 @@ def ensure_csr(A: Union[spmatrix, npt.ArrayLike], finite: bool = False) -> csr_m
     return matrix
 
 
-def _canonical_csr(A, dtype=None) -> csr_matrix:
+def _canonical_csr(A, dtype=None, check_finite=False) -> csr_matrix:
+    """Canonical CSR storage; with check_finite, raise on NaN or Inf in A or after narrowing."""
     if not sparse.issparse(A):
-        return csr_matrix(A)
+        matrix = csr_matrix(A)
+        if check_finite:
+            _check_finite(matrix.data)
+        return matrix
     matrix = A
     if A.format in ("csr", "csc") and A.ndim == 2:
         # Some SciPy versions leave the cached ordering flags stale after setdiag.
         matrix = type(A)((A.data, A.indices, A.indptr), shape=A.shape, copy=False)
         if matrix.has_canonical_format:
+            if check_finite:
+                _check_finite(A.data)
             return A.tocsr()
     if not getattr(matrix, "has_canonical_format", False):
         target = get_dtype(matrix, dtype)
@@ -44,11 +50,22 @@ def _canonical_csr(A, dtype=None) -> csr_matrix:
             raise ValueError(f"A is complex but dtype {target} is real")
         work = np.result_type(matrix.dtype, target, np.float64)
         entries = matrix.tocoo(copy=True)
+        if check_finite:
+            _check_finite(entries.data)
         entries.data = entries.data.astype(work, copy=False)
         matrix = entries.tocsr()
         matrix.sum_duplicates()
-        return matrix.astype(target, copy=False)
-    return matrix.tocsr()
+        if work == target:
+            return matrix
+        with np.errstate(over="ignore"):
+            matrix = matrix.astype(target, copy=False)
+        if check_finite:
+            _check_finite(matrix.data, target)
+        return matrix
+    matrix = matrix.tocsr()
+    if check_finite:
+        _check_finite(matrix.data)
+    return matrix
 
 
 def get_dtype(
