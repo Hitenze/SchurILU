@@ -5,6 +5,7 @@ SchurILU is distributed under two licenses.
 | Component | License |
 | --- | --- |
 | [ARMS](/methods/arms/) and [ILUTP](/methods/ilutp/) | [LGPL-2.1-only](https://github.com/Hitenze/SchurILU/blob/main/LICENSE.LGPL-2.1-only) |
+| Threaded k-way partitioner (`src/cpp/parallel_partition.hpp`) | LGPL-2.1-only, as in ParGeMSLR |
 | Everything else, including shared utilities | [MIT](https://github.com/Hitenze/SchurILU/blob/main/LICENSE) |
 | This documentation (`web/`) | MIT, like every file not listed below |
 

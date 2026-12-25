@@ -162,6 +162,10 @@ With `ordering="nd"` the ordering itself is also computed on the threads:
 pieces split by a separator are ordered independently. The permutation is the
 same as `schurilu.nested_dissection(A, leaf_size, backend="cpp")` at any
 thread count.
+`sip.GeMSLR` also partitions the graph on the threads when it has at least
+16,384 vertices. This uses its own k-way method, so `M.factor.p` differs from
+`si.GeMSLR` on the same matrix. It depends on the matrix and not on the thread
+count. To use the serial partition, pass its `p` and `lev_ptr`.
 ILU(0) and triangular solves can group contiguous rows into a single task.
 On long wavefronts, each task waits only for blocks it reads.
 Multiple right-hand sides are distributed by column. To compare thread
