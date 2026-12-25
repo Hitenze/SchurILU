@@ -51,7 +51,7 @@ class ExportedLU:
         return x
 
 
-def isolated_superlu(S, droptol, check_finite=True):
+def isolated_superlu(S, droptol, *, check_finite=True):
     with TemporaryDirectory() as tmp:
         directory = Path(tmp)
         sparse.save_npz(directory / "schur.npz", S, compressed=False)
