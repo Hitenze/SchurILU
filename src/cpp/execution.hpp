@@ -25,6 +25,15 @@ struct Executor {
     ParallelFor parallel_for = nullptr;
     NumThreads num_threads = nullptr;
 
+    // Dense routines of the BLAS inside PyTorch's CPU library (MKL on x86-64), when it exports
+    // them. They run on PyTorch's own OpenMP threads, so they do not compete with them. Index
+    // 0..3 is float, double, complex<float>, complex<double>; all null when any is missing.
+    struct Blas {
+        void *gemm[4] = {}, *potrf[4] = {}, *geqrf[4] = {}, *orgqr[4] = {};
+        explicit operator bool() const { return gemm[0] != nullptr; }
+    };
+    Blas blas{};
+
     static constexpr idx_t vector_grain = 16384;
 
     static idx_t grain(idx_t width) {

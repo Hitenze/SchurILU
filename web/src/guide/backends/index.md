@@ -30,7 +30,8 @@ tolerance only.
 
 Each kernel runs on one thread. `schurilu.parallel`, which needs PyTorch,
 runs the compiled kernels on several CPU threads with the same results,
-except for the last bits of solves with 65,536 or more unknowns.
+except for the last bits of solves with 65,536 or more unknowns and of
+block FGMRES.
 The compiled kernels release Python's global interpreter lock while they work.
 
 ## Checking the installation

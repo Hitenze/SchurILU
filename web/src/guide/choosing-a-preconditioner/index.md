@@ -30,7 +30,8 @@ Some practical notes:
   `pcg` if you check `info`.
 - **Parallelism.** SchurILU runs each kernel on one thread, and
   `schurilu.parallel` runs the C++ kernels on several CPU threads with the
-  same results, except for the last bits of large solves. GeMSLR (independent interior blocks) and FSAI(0) (applied
+  same results, except for the last bits of large solves and of block FGMRES.
+  GeMSLR (independent interior blocks) and FSAI(0) (applied
   by sparse products only) have structure suited to parallel computing. The C++ kernels
   release Python's global interpreter lock, so you can run independent
   problems in separate threads.

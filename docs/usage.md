@@ -107,9 +107,24 @@ For large vectors (65,536 entries or more), the C++ FGMRES, FGMREZ and PCG
 under `schurilu.parallel` split vectors into fixed blocks of 8,192 entries
 for inner products and norms, and combine the partial sums in block order,
 so their results do not depend on the thread count. The serial solvers sum
-in one piece, so the last bits can differ between the two. Solves with
-right-hand sides of shape (n, k) keep the serial sums, so each column of
-`method="pseudo"` equals a separate serial solve of that column.
+in one piece, so the last bits can differ between the two. Each column of
+`method="pseudo"` uses the same sums as a single-vector solve, so it still
+equals a separate solve of that column.
+
+For right-hand sides of shape (n, k), the products with `A` and `M` use the
+thread pool for every method. Block PCG also splits its row updates and the
+sums of its small Gram matrices among threads, adding the partial sums in the
+serial order, so `method="block"` gives the serial C++ result at any thread
+count. With more than one thread, block FGMRES splits its dense products over
+the same threads in fixed blocks of 8,192 rows. Each block calls the BLAS inside
+PyTorch (MKL on x86-64, Accelerate on macOS), and the blocks' sums are added in
+block order, so repeating a solve with the same thread count gives the same
+bits. That BLAS also does the small dense steps and may divide them by thread
+count, so another thread count can change the last bits, and block FGMRES
+agrees with the serial solver to rounding, not bit for bit. With one thread,
+or where PyTorch has no BLAS that SchurILU can call, it uses SciPy's BLAS. In that second case set
+`OPENBLAS_NUM_THREADS=1`: idle OpenBLAS threads keep spinning and slow down
+PyTorch's threads.
 Without a preconditioner, native FGMRES stores a single Krylov basis.
 Small products and triangular sweeps with little parallel work run serially.
 With one thread, the factorizations call the serial kernels directly and

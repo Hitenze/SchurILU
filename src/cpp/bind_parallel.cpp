@@ -90,7 +90,21 @@ Executor torch_executor(const LibraryPath &lib) {
     auto run = reinterpret_cast<Executor::ParallelFor>(symbol("torch_parallel_for"));
     auto count = reinterpret_cast<Executor::NumThreads>(symbol("torch_get_num_threads"));
     if (!run || !count) throw nb::import_error("schurilu.parallel requires PyTorch >= 2.10");
-    return {run, count};
+    Executor exec{run, count};
+    Executor::Blas blas;
+    bool all = true;
+    const char *names[4][4] = {{"sgemm_", "dgemm_", "cgemm_", "zgemm_"},
+                               {"spotrf_", "dpotrf_", "cpotrf_", "zpotrf_"},
+                               {"sgeqrf_", "dgeqrf_", "cgeqrf_", "zgeqrf_"},
+                               {"sorgqr_", "dorgqr_", "cungqr_", "zungqr_"}};
+    void **slots[4] = {blas.gemm, blas.potrf, blas.geqrf, blas.orgqr};
+    for (int r = 0; r < 4; ++r)
+        for (int t = 0; t < 4; ++t) {
+            slots[r][t] = reinterpret_cast<void *>(symbol(names[r][t]));
+            all = all && slots[r][t];
+        }
+    if (all) exec.blas = blas;
+    return exec;
 }
 
 template <class T, class Kernel, class... Args>
@@ -228,6 +242,8 @@ void bind_parallel(nb::module_ &m) {
     nb::class_<Executor> cls(m, "_Executor");
     m.def("_torch_executor", &torch_executor);
     cls.def("forked", [](Executor) { return forked_process().load(); });
+    // Whether dense products run in PyTorch's own BLAS (see Executor::Blas).
+    cls.def_prop_ro("torch_blas", [](Executor exec) { return bool(exec.blas); });
     cls.def("team_size", [](Executor exec) {
         nb::gil_scoped_release release;
         std::vector<std::thread::id> ids(exec.threads());

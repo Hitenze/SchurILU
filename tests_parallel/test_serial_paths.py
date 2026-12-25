@@ -101,6 +101,12 @@ def _fgmres(A, b):
     return x
 
 
+def _blocks(A, B):
+    M, op = parallel.iluk(A, lfil=1), parallel.SpMV(A)
+    return (si.pcg(op, B, M=M, tol=1e-8, maxiter=60, method="block")[0],
+            si.fgmres(A, B, M=M, tol=1e-8, maxiter=60, method="pseudo")[0])
+
+
 def _built(A, b):
     return {name: build(A)(b) for name, build in FORK_BUILDERS.items()}
 
@@ -108,7 +114,8 @@ def _built(A, b):
 def _child(A, M, op, b, small, c, conn):
     try:
         conn.send((parallel._runtime.forked(), parallel._runtime.team_size(),
-                   M(b), _pcg(op, b, M)[0], _built(small, c), _fgmres(A, b)))
+                   M(b), _pcg(op, b, M)[0], _built(small, c), _fgmres(A, b),
+                   _blocks(small, np.column_stack([c, -2 * c + 1, c * c]))))
     except BaseException as exc:  # pragma: no cover - reported to the parent
         conn.send(exc)
     finally:
@@ -124,7 +131,8 @@ def test_forked_child_runs_serially(threads):
     M, op = parallel.iluk(A, ordering="nd"), parallel.SpMV(A)
     small = fd3d(20, 20, 20)
     c = np.random.default_rng(8).normal(size=small.shape[0])
-    expected = (M(b), _pcg(op, b, M)[0], _built(small, c), _fgmres(A, b))
+    expected = (M(b), _pcg(op, b, M)[0], _built(small, c), _fgmres(A, b),
+                _blocks(small, np.column_stack([c, -2 * c + 1, c * c])))
     torch.ones(1 << 20).sum()  # make sure torch's own pool has started
     context = multiprocessing.get_context("fork")
     parent, child = context.Pipe(duplex=False)
@@ -142,7 +150,7 @@ def test_forked_child_runs_serially(threads):
             process.kill()
     if isinstance(result, BaseException):
         raise result
-    forked, team, x, y, built, z = result
+    forked, team, x, y, built, z, blocks = result
     assert forked and team == 1
     np.testing.assert_array_equal(x, expected[0])
     np.testing.assert_array_equal(y, expected[1])
@@ -151,6 +159,9 @@ def test_forked_child_runs_serially(threads):
     for name, value in built.items():
         np.testing.assert_array_equal(value, expected[2][name])
     np.testing.assert_array_equal(z, expected[3])
+    # Block solves in the child run serially and match too.
+    for got, want in zip(blocks, expected[4]):
+        np.testing.assert_array_equal(got, want)
     assert not parallel._runtime.forked()
 
 
