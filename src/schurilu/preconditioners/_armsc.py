@@ -78,7 +78,7 @@ class _ArmsCResult(ARMSResult):
         return x2
 
 
-def _last_level(S, last, droptol, lfil, drop_fill):
+def _last_level(S, last, droptol, lfil, drop_fill, check_finite=True):
     if last == "superlu":
         if np.iscomplexobj(S.data):
             from schurilu.preconditioners._arms_superlu import (
@@ -90,7 +90,7 @@ def _last_level(S, last, droptol, lfil, drop_fill):
         errors = []
         for dt in [droptol, None] if droptol else [None]:
             try:
-                result = factor(S, droptol=dt)
+                result = factor(S, droptol=dt, check_finite=check_finite)
                 if not np.iscomplexobj(S.data):
                     lu = result.lu
                     if not np.isfinite(lu.U.data).all():
@@ -112,7 +112,7 @@ def _last_level(S, last, droptol, lfil, drop_fill):
             RuntimeWarning,
             stacklevel=4,
         )
-    result = ilut(S, droptol=droptol, lfil=lfil, drop_fill=drop_fill)
+    result = ilut(S, droptol=droptol, lfil=lfil, drop_fill=drop_fill, check_finite=check_finite)
     if not all(np.isfinite(a).all() for a in (result.L.data, result.U.data, result.D)):
         raise RuntimeError("ARMS last-level ILUT produced non-finite factors")
     return result, "ilut"
@@ -184,5 +184,5 @@ def _armsc(
         levels.append(_Level(p, q, nB, lower, upper, r.E, r.F))
         S = r.S.tocsr()
         S.sum_duplicates()
-    factor, solver = _last_level(S, last, droptol_last, lfil_last, drop_fill)
+    factor, solver = _last_level(S, last, droptol_last, lfil_last, drop_fill, check_finite)
     return _ArmsCResult(n, levels, factor, dtype, params, solver)
