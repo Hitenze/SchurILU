@@ -410,18 +410,18 @@ def _ilu(method, A, nB, ordering, leaf_size, readonly, check_finite, **options):
 @_no_backend
 def ilu0(A: _Matrix, nB: int | None = None, modified: bool = False, dtype: _DType = None,
          *, ordering: str = "wavefront", leaf_size: int = 64, readonly: bool = True,
-         check_finite: bool = True) -> _PreparedILU:
+         check_finite: bool = True, check_stability: bool = True) -> _PreparedILU:
     return _ilu(si.ilu0, A, nB, ordering, leaf_size, readonly, check_finite, modified=modified,
-                dtype=dtype)
+                dtype=dtype, check_stability=check_stability)
 
 
 @_no_backend
 def iluk(A: _Matrix, lfil: int | Sequence[int] = 1, nB: int | None = None,
          modified: bool = False, dtype: _DType = None, *, ordering: str = "wavefront",
          leaf_size: int = 64, readonly: bool = True,
-         check_finite: bool = True) -> _PreparedILU:
+         check_finite: bool = True, check_stability: bool = True) -> _PreparedILU:
     return _ilu(si.iluk, A, nB, ordering, leaf_size, readonly, check_finite, lfil=lfil,
-                modified=modified, dtype=dtype)
+                modified=modified, dtype=dtype, check_stability=check_stability)
 
 
 @_no_backend
@@ -430,10 +430,11 @@ def ilut(A: _Matrix, droptol: float | Sequence[float] = 1e-2, lfil: int | Sequen
          drop_fill: bool = True, *, drop_row: bool = True, row_scale: str = "mean",
          drop_lower: str = "multiplier", ordering: str = "wavefront",
          leaf_size: int = 64, readonly: bool = True,
-         check_finite: bool = True) -> _PreparedILU:
+         check_finite: bool = True, check_stability: bool = True) -> _PreparedILU:
     return _ilu(si.ilut, A, nB, ordering, leaf_size, readonly, check_finite, droptol=droptol,
                 lfil=lfil, modified=modified, dtype=dtype, drop_fill=drop_fill,
-                drop_row=drop_row, row_scale=row_scale, drop_lower=drop_lower)
+                drop_row=drop_row, row_scale=row_scale, drop_lower=drop_lower,
+                check_stability=check_stability)
 
 
 @_no_backend

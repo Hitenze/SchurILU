@@ -212,6 +212,14 @@ entries. With NaN or Inf entries, results are then undefined. ILU factors
 can contain NaN (with a `RuntimeWarning`), and the ARMS and GeMSLR ordering
 steps still reject them.
 
+After factoring, `ilu0`, `iluk`, `ilut`, `iluc` and `ilutp` run one
+triangular solve with a vector of ones and warn with a `RuntimeWarning` when
+the factors are finite but the solve overflows (an unstable factorization).
+This costs about one preconditioner application. `GeMSLR`, `arms` with
+`variant="armsc"` and the `sip` versions check the ILU factors they build the
+same way. Pass `check_stability=False` to skip it, for example when timing
+setup. The factors are the same either way.
+
 Use a square matrix with finite entries. The ILU routines accept SciPy sparse
 matrices and dense arrays. They support `float32`, `float64`, `complex64` and
 `complex128`. Integer and boolean inputs default to `float64`.

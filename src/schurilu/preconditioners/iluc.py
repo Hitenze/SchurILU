@@ -125,6 +125,7 @@ def iluc(
     symmetrize_pattern: bool = False,
     backend: Optional[str] = None,
     check_finite: bool = True,
+    check_stability: bool = True,
 ) -> ILUResult:
     """Compute a Crout ILU with row and column dropping."""
     rule = _drop_rule(drop)
@@ -152,7 +153,8 @@ def iluc(
             stacklevel=2,
         )
     _warn_replaced_pivots(result.n_pivot_replaced, result.first_pivot_replaced, "iluc")
-    _warn_unstable_solve(result, "iluc")
+    if check_stability:
+        _warn_unstable_solve(result, "iluc")
     return result
 
 

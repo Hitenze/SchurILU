@@ -27,6 +27,7 @@ def iluk(
     *,
     backend: Optional[str] = None,
     check_finite: bool = True,
+    check_stability: bool = True,
 ) -> ILUResult:
     """Compute level-of-fill ILU, eliminating the first nB rows."""
     A, dtype = _factor_input(A, dtype, check_finite=check_finite)
@@ -45,7 +46,8 @@ def iluk(
         symbolic = _symbolic_rows(nB, *levels, dtype.type(0))
         result = fixed_pattern(A, nB, modified, symbolic)
     _warn_replaced_pivots(result.n_pivot_replaced, result.first_pivot_replaced, "iluk")
-    _warn_unstable_solve(result, "iluk")
+    if check_stability:
+        _warn_unstable_solve(result, "iluk")
     return result
 
 
