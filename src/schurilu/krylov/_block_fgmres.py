@@ -51,7 +51,8 @@ def block_fgmres(A, B, x0, M, tol, maxiter, restart, atol, callback, block_size,
         shift, limits = _lift(A, B[:, j], X[:, j], relative[j], absolute[j])
         norms[j] = np.ldexp(limits.norm, limits.exponent + shift)
         groups.setdefault(shift, []).append((j, limits))
-    if callback is not None and k > block_size and X.any():  # norms of the waiting groups
+    if callback is not None and (k > block_size or len(groups) > 1) and X.any():
+        # Norms of the groups that wait.
         _, beta, exponents = _residuals(A, B, X)
         norms = np.ldexp(beta, exponents)
     compiled = _backend._use_compiled(X.dtype, backend) and n < 2**31

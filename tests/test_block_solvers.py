@@ -74,7 +74,8 @@ def _rhs(A, k, dtype=None, kind="random"):
 def _check(solver, A, B, **options):
     """Compare a block solve with one solve per column, for both widths of the C++ groups."""
     results = []
-    for width in (8, 1):
+    compiled = si.backend._use_compiled(np.float64, options.get("backend"))
+    for width in (8, 1) if compiled else (8,):
         with patch.object(_common, "_group_width", lambda *args: width):
             results.append(_check_columns(solver, A, B, **options))
     return results[0]
@@ -313,15 +314,19 @@ def test_invalid_blocks(solver, backend):
     A = _spd(np.float64)
     n = A.shape[0]
     B = np.ones((n, 3))
-    for options in ({"tol": [1e-6, 1e-6]}, {"tol": [1e-6, -1, 1e-6]}, {"atol": [1., np.nan, 1.]},
-                    {"tol": "small"}, {"x0": np.ones(n)}, {"x0": np.ones((n, 2))},
-                    {"x0": np.full((n, 3), np.nan)}, {"maxiter": -1}):
-        with pytest.raises(ValueError):
+    for options, message in (
+            ({"tol": [1e-6, 1e-6]}, "tol must be a number"),
+            ({"tol": [1e-6, -1, 1e-6]}, "tol must be finite"),
+            ({"atol": [1., np.nan, 1.]}, "atol must be finite"),
+            ({"tol": "small"}, "tol must be a number"),
+            ({"x0": np.ones(n)}, "x0 must have shape"), ({"x0": np.ones((n, 2))}, "x0 must have shape"),
+            ({"x0": np.full((n, 3), np.nan)}, "x0 contains NaN"), ({"maxiter": -1}, "maxiter")):
+        with pytest.raises(ValueError, match=message):
             solver(A, B, backend=backend, **options)
     B[2, 1] = np.inf
     with pytest.raises(ValueError, match="NaN or Inf"):
         solver(A, B, backend=backend)
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="b must be a vector"):
         solver(A, np.ones((n, 3, 1)), backend=backend)
     with pytest.raises(ValueError, match="preconditioner returned NaN or Inf"):
         solver(A, np.ones((n, 3)), M=lambda x: x * np.nan, backend=backend)
