@@ -121,8 +121,8 @@ PyTorch (MKL on x86-64, Accelerate on macOS), and the blocks' sums are added in
 block order, so repeating a solve with the same thread count gives the same
 bits. That BLAS also does the small dense steps and may divide them by thread
 count, so another thread count can change the last bits, and block FGMRES
-agrees with the serial solver to rounding, not bit for bit. With one thread, or where PyTorch has no
-BLAS that SchurILU can call, it uses SciPy's BLAS. In that second case set
+agrees with the serial solver to rounding, not bit for bit. With one thread,
+or where PyTorch has no BLAS that SchurILU can call, it uses SciPy's BLAS. In that second case set
 `OPENBLAS_NUM_THREADS=1`: idle OpenBLAS threads keep spinning and slow down
 PyTorch's threads.
 Without a preconditioner, native FGMRES stores a single Krylov basis.

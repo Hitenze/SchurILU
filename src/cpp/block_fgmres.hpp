@@ -156,8 +156,9 @@ public:
     Action<W> wide_A; // for true residuals; A when empty
     // Under schurilu.parallel: rows split over the threads. With split = true the dense products
     // are too, in fixed blocks of block_rows rows, one BLAS call per cache-sized piece, and the
-    // blocks' sums are added in block order. Results then do not depend on the thread count and
-    // differ from the serial solver at rounding level.
+    // blocks' sums are added in block order, so repeats with the same thread count give the same
+    // bits. The small dense steps still run in that BLAS, so another thread count can change the
+    // last bits; results differ from the serial solver at rounding level.
     Executor exec{};
     bool split = false;
     int matrix_shift = 0;
@@ -359,7 +360,8 @@ private:
                         T(1), sum, k);
         };
         if (!split) return add(0, n, C);
-        // One sum per fixed block, added in block order, so the thread count does not matter.
+        // One sum per fixed block, added in block order, so the order of this sum does not depend
+        // on the thread count.
         const idx_t size = k * r;
         std::vector<T> parts(((n + block_rows - 1) / block_rows) * size, T(0));
         over_blocks(n, [&](idx_t b, idx_t first, idx_t last) { add(first, last, &parts[b * size]); });
