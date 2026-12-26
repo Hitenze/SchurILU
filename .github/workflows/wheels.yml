@@ -136,6 +136,8 @@ jobs:
           tagged = github(f"commits/tags/v{version}")["sha"]
           if run["head_sha"] != tagged:
               sys.exit(f"Built from {run['head_sha']}, but v{version} is {tagged}")
+          if run["event"] == "push" and run["head_branch"] != f"v{version}":
+              sys.exit(f"Built for {run['head_branch']}, but the files are version {version}")
 
           # After an interrupted upload, only the missing files are uploaded.
           index = get("https://pypi.org/simple/schurilu/", Accept="application/vnd.pypi.simple.v1+json")
