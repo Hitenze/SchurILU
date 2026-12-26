@@ -246,5 +246,6 @@ float32 0
 | `dtype` | input type | Type of the returned factors: `float32`, `float64`, `complex64` or `complex128`. The factorization runs in double precision. |
 | `symmetrize_pattern` | `False` | Add explicit zeros at missing transpose positions before factoring (keyword only). |
 | `backend` | current default | `"auto"`, `"python"` or `"cpp"`; see [kernels](/guide/backends/). |
+| `check_finite`, `check_stability` | `True` | Check `A` for NaN and Inf, and the factors by a trial solve; see [skipping the checks](/guide/backends/#skipping-the-checks). |
 
 <References :entries='["li-saad-chow-2003", "saad-2003"]' />

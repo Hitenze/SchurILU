@@ -187,6 +187,7 @@ with `superlu` in place of SciPy's `splu`, with the same 27 iterations.
 | `ordering` | `"nd"` | Symmetric ordering: `"nd"` (or `"nested_dissection"`), `"amd"`, `"rcm"` or `"natural"`. |
 | `perm` | `None` | Explicit new-to-old permutation; overrides `ordering`. |
 | `diag_pivot_thresh` | `None` | SuperLU's threshold for accepting the diagonal as pivot; `None` keeps SciPy's default. |
+| `check_finite` | `True` | Check `A` for NaN and Inf; see [skipping the checks](/guide/backends/#skipping-the-checks). |
 
 `float32`, `float64`, `complex64` and `complex128` matrices keep their
 type; other types are converted to `float64`, or `complex128` if complex.

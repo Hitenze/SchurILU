@@ -196,5 +196,6 @@ interior. Here that extra fill does not reduce the iteration count.
 | `modified` | `False` | Add the dropped fill of each row to its pivot. |
 | `dtype` | input type | Working precision: `float32`, `float64`, `complex64` or `complex128`. |
 | `backend` | current default | `"auto"`, `"python"` or `"cpp"`; see [kernels](/guide/backends/). |
+| `check_finite`, `check_stability` | `True` | Check `A` for NaN and Inf, and the factors by a trial solve; see [skipping the checks](/guide/backends/#skipping-the-checks). |
 
 <References :entries='["saad-2003"]' />

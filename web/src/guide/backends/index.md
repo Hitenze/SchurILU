@@ -28,10 +28,10 @@ tolerance only.
 | k-way and spectral partitioning | k-way requires the extension. Spectral partitioning uses Python and SciPy. |
 | `superlu` | SciPy's `spilu` or `splu` |
 
-Each kernel runs on one thread. `schurilu.parallel`, which needs PyTorch,
-runs the compiled kernels on several CPU threads with the same results,
-except for the last bits of solves with 65,536 or more unknowns and of
-block FGMRES.
+Each kernel runs on one thread. [`schurilu.parallel`](/guide/parallel/),
+which needs PyTorch, runs the compiled kernels on several CPU threads. Its
+results are the same except in a
+[few cases](/guide/parallel/#comparison-with-the-serial-functions).
 The compiled kernels release Python's global interpreter lock while they work.
 
 ## Checking the installation
@@ -288,6 +288,46 @@ used by ILU(0) and ILU(k), and they count in ILUT's default row scale,
 the mean magnitude of the row's stored entries (`row_scale="mean"`).
 Call `A.eliminate_zeros()` first if you do not want that. (`ddpq` and
 the ITSOL variant of `arms` remove them internally.)
+
+### Skipping the checks {#skipping-the-checks}
+
+Two checks run by default and can be switched off, for example when you
+time the setup:
+
+- **`check_finite=False`**, for every factorization, skips the search for
+  NaN and Inf in `A`. Use it only when you know that `A` is finite.
+- **`check_stability=False`** skips a trial solve. After factoring,
+  `ilu0`, `iluk`, `ilut`, `iluc` and `ilutp` apply the factors once to a
+  vector of ones and warn when the result overflows although the factors
+  are finite, a sign of an
+  [unstable factorization](/primer/incomplete-factorizations/#stability).
+  `GeMSLR` and `arms(variant="armsc")` do this for the ILU factors they
+  build. The check costs about one application of the preconditioner and
+  does not change the factors.
+
+Each multiplier of this bidiagonal matrix is $-10^{10}$, so the factors are
+finite but the forward solve grows by $10^{10}$ per row:
+
+```python
+import warnings
+import numpy as np
+import schurilu as si
+from scipy.sparse import eye
+
+A = eye(40) - 1e10 * eye(40, k=-1)
+for check in (True, False):
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        M = si.ilu0(A, check_stability=check)
+    print(f"check_stability={check}: {len(caught)} warning(s), "
+          f"largest multiplier {np.abs(M.L.data).max():.0e}")
+```
+
+<!-- output -->
+```text
+check_stability=True: 1 warning(s), largest multiplier 1e+10
+check_stability=False: 0 warning(s), largest multiplier 1e+10
+```
 
 ## Data types
 

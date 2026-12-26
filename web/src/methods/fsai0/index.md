@@ -27,8 +27,8 @@ definite problems when you want a preconditioner whose application is
 made only of sparse products. Every row of $G$ is computed from its own
 small dense problem, and applying $G$ and $G^H$ needs no recurrences, so
 the method suits parallel and vector hardware. SchurILU's kernels run on
-one thread unless you use `schurilu.parallel`; the structure matters if you port the method or compare it
-with implementations that exploit it.
+one thread; `sip.fsai0` from [`schurilu.parallel`](/guide/parallel/) runs
+both the setup and the products on several CPU threads.
 
 FSAI(0) stores fewer entries than [ILU(0)](/methods/ilu0/) but usually
 needs more iterations; see the comparison [below](#usage). It is not
@@ -227,6 +227,7 @@ The result is an [`FSAI0Result`](/reference/api/#fsai0result) with
 | --- | --- | --- |
 | `repair` | `False` | Use the Hermitian part and shift the diagonal when the checks fail, instead of raising (keyword only). |
 | `backend` | current default | `"auto"`, `"python"` or `"cpp"`; see [kernels](/guide/backends/). |
+| `check_finite` | `True` | Check `A` for NaN and Inf; see [skipping the checks](/guide/backends/#skipping-the-checks). |
 
 FSAI(0) works in the type of `A`; integer input is converted to `float64`.
 

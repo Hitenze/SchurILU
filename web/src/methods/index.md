@@ -40,7 +40,8 @@ in double precision and returns its factors in the requested type.
 
 The structure column describes the algorithm: which parts are
 independent and could run in parallel. SchurILU's own kernels run on one
-thread unless you use `schurilu.parallel`, which needs PyTorch. "Python, C++" means both [kernels](/guide/backends/) are
+thread unless you use [`schurilu.parallel`](/guide/parallel/), which needs
+PyTorch. "Python, C++" means both [kernels](/guide/backends/) are
 available and give the same algorithm. ARMS, ILUTP and the threaded k-way
 partitioner behind `schurilu.parallel.GeMSLR` are licensed
 LGPL-2.1-only; see [license](/reference/license/).

@@ -166,6 +166,7 @@ complement with the pattern of the trailing block; see
 | `modified` | `False` | Add the dropped fill of each row to its pivot (MILU). |
 | `dtype` | input type | Working precision: `float32`, `float64`, `complex64` or `complex128`. Integer and boolean input uses `float64`. |
 | `backend` | current default | `"auto"`, `"python"` or `"cpp"`; see [kernels](/guide/backends/). |
+| `check_finite`, `check_stability` | `True` | Check `A` for NaN and Inf, and the factors by a trial solve; see [skipping the checks](/guide/backends/#skipping-the-checks). |
 
 ### Pivot handling
 

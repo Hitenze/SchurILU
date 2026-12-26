@@ -143,6 +143,7 @@ interior factors are computed only once.
 | Eigenvalue estimates | `planczos`, `arnoldi` | [Eigenvalues](/solvers/eigenvalues/) |
 | Orderings | `rcm`, `amd`, `nested_dissection`, `ddpq`, `reorder`, `permute` | [Orderings](/orderings/) |
 | Graph partitioning | `multilevel_partition`, `spectral_kway`, k-way helpers | [Partitioning](/orderings/partitioning/) |
+| Several CPU threads | `schurilu.parallel` | [Parallel](/guide/parallel/) |
 | Kernels and test matrices | `use_backend`, `set_backend`, `fd3d`, `rlap2d` | [Kernels](/guide/backends/), [API](/reference/api/#utilities) |
 
 ARMS, ILUTP and the threaded k-way partitioner behind
@@ -153,7 +154,8 @@ SchurILU is MIT. See [license](/reference/license/).
 
 - **Guide** (this section) is the operating manual:
   [getting started](/guide/getting-started/),
-  [kernels, data types and inputs](/guide/backends/), and
+  [kernels, data types and inputs](/guide/backends/),
+  [using several CPU threads](/guide/parallel/), and
   [choosing a preconditioner](/guide/choosing-a-preconditioner/).
 - **[Primer](/primer/)** is a short textbook: sparse systems and Krylov
   methods, preconditioning, incomplete factorizations, orderings, Schur

@@ -193,7 +193,8 @@ RCM's tree is a single chain: every elimination depends on the previous
 one. AMD and nested dissection store less than a third of RCM's fill.
 Nested dissection stores slightly more than AMD at this size, but its
 tree is about 40% lower, so more of the factorization can run in
-parallel.
+parallel, as with `ordering="nd"` in
+[`schurilu.parallel`](/guide/parallel/#orderings-for-parallel-ilu).
 
 `leaf_size` sets where dissection stops. At `leaf_size >= n` the whole
 graph is one leaf, ordered by AMD:

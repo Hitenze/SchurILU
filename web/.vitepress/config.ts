@@ -19,6 +19,7 @@ const guide: Page[] = [
     ["Overview", "/guide/"],
     ["Getting started", "/guide/getting-started/"],
     ["Kernels, data types and inputs", "/guide/backends/"],
+    ["Using several CPU threads", "/guide/parallel/"],
     ["Choosing a preconditioner", "/guide/choosing-a-preconditioner/"],
 ];
 
