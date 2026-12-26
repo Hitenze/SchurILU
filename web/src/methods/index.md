@@ -34,14 +34,16 @@ in double precision and returns its factors in the requested type.
 | ILUTP | Row-by-row elimination with column swaps | Python, C++ | LGPL-2.1-only |
 | Partial ILU, `TwoLevel` | Block elimination; $B$ splits into independent blocks when ordered by subdomain | Python, C++ | MIT |
 | ARMS | Recursive reduction: ddPQ ordering and partial ILU on each level | Python, C++ | LGPL-2.1-only |
-| GeMSLR | Multilevel domain decomposition: independent interior blocks per level, low-rank correction | Python, C++; k-way partitioning needs C++ | MIT |
+| GeMSLR | Multilevel domain decomposition: independent interior blocks per level, low-rank correction | Python, C++; k-way partitioning needs C++ | MIT; threaded partitioner LGPL-2.1-only |
 | FSAI(0) | Independent small problem per row; applied with two sparse products | Python, C++ | MIT |
 | SuperLU | Supernodal sparse LU | SciPy | MIT (wrapper) |
 
 The structure column describes the algorithm: which parts are
 independent and could run in parallel. SchurILU's own kernels run on one
-thread unless you use `schurilu.parallel`, which needs PyTorch. "Python, C++" means both [kernels](/guide/backends/) are
-available and give the same algorithm. ARMS and ILUTP are licensed
+thread unless you use [`schurilu.parallel`](/guide/parallel/), which needs
+PyTorch. "Python, C++" means both [kernels](/guide/backends/) are
+available and give the same algorithm. ARMS, ILUTP and the threaded k-way
+partitioner behind `schurilu.parallel.GeMSLR` are licensed
 LGPL-2.1-only; see [license](/reference/license/).
 
 ## Which one to try

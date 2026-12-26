@@ -316,6 +316,7 @@ Pass every option after `nlev` by keyword. Common to both variants:
 | `variant` | `"itsol"` | `"itsol"` or `"armsc"`. |
 | `pq_scan` | `"c"` (ITSOL), `"matlab"` (armsC) | Column scan order inside ddPQ; see [ddPQ](/orderings/ddpq/). |
 | `backend` | current default | `"auto"`, `"python"` or `"cpp"`; see [kernels](/guide/backends/). |
+| `check_finite`, `check_stability` | `True` | Check `A` for NaN and Inf, and for armsC the ILU factors by a trial solve; see [skipping the checks](/guide/backends/#skipping-the-checks). |
 
 ITSOL options:
 

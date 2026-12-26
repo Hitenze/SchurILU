@@ -225,6 +225,8 @@ $M^{-1}A = I - (LU)^{-1}R$, a large $(LU)^{-1}$ amplifies $R$.
 A cheap check is $\lVert (LU)^{-1} e \rVert_\infty$, one preconditioner
 application to the all-ones vector. It is a lower bound for
 $\lVert (LU)^{-1} \rVert_\infty$, so a large value proves instability.
+SchurILU makes this solve after each ILU factorization and warns if it
+overflows; see [skipping the checks](/guide/backends/#skipping-the-checks).
 
 The first demo shuffles the rows of a 2-D Laplacian. The system has the
 same solution and condition number as before, but almost every diagonal

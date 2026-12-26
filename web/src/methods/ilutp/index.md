@@ -205,5 +205,6 @@ ordering. `M.L`, `M.U` and `M.D` hold the factors of the permuted matrix.
 | `mband` | `None` | Search only columns right of the diagonal with `j - i < mband`; `None` searches the whole row, `0` or `1` disables pivoting. |
 | `dtype` | input type | Working precision: `float32`, `float64`, `complex64` or `complex128`. |
 | `backend` | current default | `"auto"`, `"python"` or `"cpp"`; see [kernels](/guide/backends/). |
+| `check_finite`, `check_stability` | `True` | Check `A` for NaN and Inf, and the factors by a trial solve; see [skipping the checks](/guide/backends/#skipping-the-checks). |
 
 <References :entries='["saad-1994", "saad-2003"]' />

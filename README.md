@@ -138,6 +138,8 @@ the published algorithms. To respect Yousef Saad's preference that implementatio
 of the same algorithm share a license, we chose [LGPL-2.1-only](LICENSE.LGPL-2.1-only)
 for both methods, matching [ITSOL 2.0](https://www-users.cse.umn.edu/~saad/software/ITSOL/COPYRIGHT.html).
 
+The threaded k-way partitioner keeps ParGeMSLR's LGPL-2.1.
+
 The rest of SchurILU, including shared utilities, remains under the MIT
 license. [LICENSE](LICENSE) lists the files covered by LGPL-2.1-only.
 See [NOTICE](NOTICE) for references and native dependencies.

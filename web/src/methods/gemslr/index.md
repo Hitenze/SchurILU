@@ -18,7 +18,7 @@ gets badly wrong, which is typical of indefinite problems.
 | Block factorization | ILUT (`droptol`, `lfil`) or ILU(k) (`level_k`) |
 | Correction | `rank_k` Schur vectors per level from thick-restart Arnoldi |
 | Kernels | Python and C++ |
-| License | MIT |
+| License | MIT; the threaded k-way partitioner behind `schurilu.parallel.GeMSLR` is LGPL-2.1-only (see [license](/reference/license/)) |
 
 ## When to use it
 
@@ -29,8 +29,8 @@ raising `rank_k` makes the Schur complement inverse more accurate at a
 storage cost linear in the separator size. (SchurILU rebuilds the whole
 preconditioner when you change it.) The domain blocks are independent,
 which is what makes the method parallel in its original setting.
-SchurILU runs on one process, so here the appeal is the robustness of the
-correction, not parallel speed.
+SchurILU runs in one process, on one thread or, with
+[`schurilu.parallel.GeMSLR`](/guide/parallel/), on several.
 
 For an incomplete factorization with its own multilevel reduction, see
 [ARMS](/methods/arms/). For the partitioners, see
@@ -285,6 +285,12 @@ Fiedler vector is not unique, such as the cube above, the spectral split
 can differ from run to run. If you need the same hierarchy every time,
 compute it once and pass `p` and `lev_ptr`.
 
+`schurilu.parallel.GeMSLR` partitions graphs of 16,384 or more vertices
+with its own threaded k-way method, so its hierarchy differs from that of
+`si.GeMSLR` on the same matrix. The hierarchy does not depend on the number
+of threads. The [parallel guide](/guide/parallel/#comparison-with-the-serial-functions)
+shows how to use the serial one instead.
+
 ### Result object
 
 `M.solve(b)` (or `M(b)`) applies the preconditioner to a vector of shape
@@ -320,6 +326,7 @@ array. `M.to_linear_operator()` wraps it for SciPy. Other attributes:
 | `arnoldi_seed` | `0` | Seed of the private random generator. |
 | `partition` | `"auto"` | `"auto"`, `"kway"` or `"spectral"`. |
 | `backend` | current default | `"auto"`, `"python"` or `"cpp"`; see [kernels](/guide/backends/). |
+| `check_finite`, `check_stability` | `True` | Check `A` for NaN and Inf, and the factors by a trial solve; see [skipping the checks](/guide/backends/#skipping-the-checks). |
 
 In C++ mode the block extraction, the ILU factorizations, the action of
 $K_l$ inside Arnoldi and the recursive solve run in compiled code. SciPy

@@ -144,6 +144,7 @@ and saves fewer iterations than the previous step: the usual trade-off.
 | `drop_lower` | `"multiplier"` | Compare lower entries after (`"multiplier"`) or before (`"coefficient"`) division by the pivot. |
 | `dtype` | input type | Working precision: `float32`, `float64`, `complex64` or `complex128`. |
 | `backend` | current default | `"auto"`, `"python"` or `"cpp"`; see [kernels](/guide/backends/). |
+| `check_finite`, `check_stability` | `True` | Check `A` for NaN and Inf, and the factors by a trial solve; see [skipping the checks](/guide/backends/#skipping-the-checks). |
 
 With `droptol=0` and `lfil=A.shape[0]`, ILUT reproduces the LU
 factorization without pivoting. To reproduce the threshold convention of

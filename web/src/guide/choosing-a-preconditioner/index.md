@@ -29,13 +29,15 @@ Some practical notes:
   construction; ILU(0) and ILU(k) of a symmetric matrix can be tried with
   `pcg` if you check `info`.
 - **Parallelism.** SchurILU runs each kernel on one thread, and
-  `schurilu.parallel` runs the C++ kernels on several CPU threads with the
-  same results, except for the last bits of large solves and of block FGMRES.
-  GeMSLR (independent interior blocks) and FSAI(0) (applied
-  by sparse products only) have structure suited to parallel computing. The C++ kernels
-  release Python's global interpreter lock, so you can run independent
-  problems in separate threads.
-- **Licenses.** `ilutp` and `arms` are LGPL-2.1-only; everything else is
+  [`schurilu.parallel`](/guide/parallel/) runs the C++ kernels on several
+  CPU threads. GeMSLR (independent interior blocks) and FSAI(0) (applied by
+  sparse products only) have structure suited to parallel computing; for
+  ILU, the [ordering](/guide/parallel/#orderings-for-parallel-ilu) decides
+  how much can run at once. The C++ kernels release Python's global
+  interpreter lock, so you can also run independent problems in separate
+  Python threads.
+- **Licenses.** `ilutp`, `arms` and the threaded k-way partitioner behind
+  `schurilu.parallel.GeMSLR` are LGPL-2.1-only; everything else is
   MIT. See [license](/reference/license/).
 
 ## Comparing methods on one matrix
@@ -98,7 +100,9 @@ on your own matrices.
 3. **Check the pivots.** `M.n_pivot_replaced` and the `RuntimeWarning`
    tell you whether tiny pivots were replaced. A handful is often
    harmless; many suggest [`ilutp`](/methods/ilutp/), a
-   [ddPQ](/orderings/ddpq/) ordering, or [ARMS](/methods/arms/).
+   [ddPQ](/orderings/ddpq/) ordering, or [ARMS](/methods/arms/). A warning
+   that the triangular solves overflow points to an
+   [unstable factorization](/primer/incomplete-factorizations/#stability).
 4. **Sweep the parameters.** Lower `droptol` by factors of ten and raise
    `lfil` with it (for example 10, 20, 40). Stop when the fill grows
    faster than the iterations fall: setup time and memory grow with fill,

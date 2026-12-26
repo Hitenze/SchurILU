@@ -17,6 +17,11 @@ Conventions that apply throughout:
   [data types](/guide/backends/#data-types).
 - **`backend`.** `None` uses the current default, otherwise `"auto"`,
   `"python"` or `"cpp"`; see [kernels](/guide/backends/).
+- **Checks.** `check_finite` and `check_stability` are on by default; see
+  [skipping the checks](/guide/backends/#skipping-the-checks).
+- **Several threads.** `schurilu.parallel` offers `ilu0`, `iluk`, `ilut`,
+  `fsai0`, `arms`, `GeMSLR`, `prepare` and `SpMV` on several CPU threads;
+  see [its guide](/guide/parallel/).
 - **Permutations** are new-to-old: `A[p][:, q]` puts row `p[i]` of `A` at
   position `i`.
 
@@ -91,6 +96,8 @@ def ilu0(
     dtype: Optional[npt.DTypeLike] = None,
     *,
     backend: Optional[str] = None,
+    check_finite: bool = True,
+    check_stability: bool = True,
 ) -> ILUResult:
 ```
 
@@ -104,6 +111,8 @@ ILU(0): incomplete LU on the sparsity pattern of `A`.
 | `modified` | `False` | MILU(0): compensate dropped fill on the diagonal so that row sums are preserved. |
 | `dtype` | input type | Working precision. |
 | `backend` | `None` | Kernel selection. |
+| `check_finite` | `True` | Raise `ValueError` when `A` contains NaN or Inf. |
+| `check_stability` | `True` | Warn when a trial solve with the factors overflows. |
 
 **Returns** an [`ILUResult`](#iluresult). Tiny pivots are replaced and
 counted in `n_pivot_replaced`.
@@ -120,6 +129,8 @@ def iluk(
     dtype: Optional[npt.DTypeLike] = None,
     *,
     backend: Optional[str] = None,
+    check_finite: bool = True,
+    check_stability: bool = True,
 ) -> ILUResult:
 ```
 
@@ -130,7 +141,7 @@ ILU(k): keeps fill entries up to level `lfil`. [Method page](/methods/iluk/)
 | `lfil` | `1` | Level of fill. One value, or `(B, E/F, S)` levels for a partial factorization; `(x, y)` means `(x, y, x)`. |
 | `nB` | `None` | Partial factorization, as in `ilu0`. |
 | `modified` | `False` | Modified ILU(k). |
-| `dtype`, `backend` | | As in `ilu0`. |
+| `dtype`, `backend`, `check_finite`, `check_stability` | | As in `ilu0`. |
 
 **Returns** an [`ILUResult`](#iluresult).
 
@@ -151,6 +162,8 @@ def ilut(
     row_scale: str = "mean",
     drop_lower: str = "multiplier",
     backend: Optional[str] = None,
+    check_finite: bool = True,
+    check_stability: bool = True,
 ) -> ILUResult:
 ```
 
@@ -167,7 +180,7 @@ Threshold ILU with a relative drop tolerance and a per-row fill limit.
 | `drop_row` | `True` | Filter the completed row by the threshold. |
 | `row_scale` | `"mean"` | Row scale for the threshold: the mean magnitude of the row's stored entries in `A` (`"mean"`) or their 2-norm (`"l2"`). |
 | `drop_lower` | `"multiplier"` | Compare lower entries after (`"multiplier"`) or before (`"coefficient"`) division by the pivot. |
-| `dtype`, `backend` | | As in `ilu0`. |
+| `dtype`, `backend`, `check_finite`, `check_stability` | | As in `ilu0`. |
 
 **Returns** an [`ILUResult`](#iluresult).
 
@@ -184,6 +197,8 @@ def iluc(
     *,
     symmetrize_pattern: bool = False,
     backend: Optional[str] = None,
+    check_finite: bool = True,
+    check_stability: bool = True,
 ) -> ILUResult:
 ```
 
@@ -196,7 +211,7 @@ dropping in both. [Method page](/methods/iluc/)
 | `lfil` | `100` | Entries kept per column of L and per row of U, besides the diagonal. `None` means no limit. |
 | `drop` | `0` | Dropping rule: `0` or `"itsol"` (pivot-based), `1` (row and column averages), `2`, `3`, `4` (inverse norm estimates), `"matlab"` (original row and column 2-norms). |
 | `symmetrize_pattern` | `False` | Add explicit zeros at missing transpose positions. |
-| `dtype`, `backend` | | As in `ilu0`. |
+| `dtype`, `backend`, `check_finite`, `check_stability` | | As in `ilu0`. |
 
 **Returns** an [`ILUResult`](#iluresult). There is no `nB`: Crout ILU
 always factors the whole matrix.
@@ -214,6 +229,8 @@ def ilutp(
     dtype: Optional[npt.DTypeLike] = None,
     *,
     backend: Optional[str] = None,
+    check_finite: bool = True,
+    check_stability: bool = True,
 ) -> ILUTPResult:
 ```
 
@@ -226,7 +243,7 @@ ILUT with threshold column pivoting. It factors `A[:, M.perm]`. LGPL-2.1-only.
 | `lfil` | `100` | Fill limit, one value or an `(L, U)` pair. |
 | `permtol` | `0.1` | Swap columns $i$ and $j$ when the candidate entry times `permtol` exceeds the diagonal in magnitude. `0` disables pivoting. |
 | `mband` | `None` | Search only candidate columns $j$ with $j - i$ below `mband`. `None` searches the whole remaining row; `0` disables pivoting. |
-| `dtype`, `backend` | | As in `ilu0`. |
+| `dtype`, `backend`, `check_finite`, `check_stability` | | As in `ilu0`. |
 
 **Returns** an [`ILUTPResult`](#ilutpresult).
 
@@ -235,7 +252,7 @@ ILUT with threshold column pivoting. It factors `A[:, M.perm]`. LGPL-2.1-only.
 <!-- no-run -->
 ```python
 def fsai0(A: Union[spmatrix, npt.ArrayLike], *, repair: bool = False,
-          backend: Optional[str] = None) -> FSAI0Result:
+          backend: Optional[str] = None, check_finite: bool = True) -> FSAI0Result:
 ```
 
 Factorized sparse approximate inverse $G^H G \approx A^{-1}$ on the lower
@@ -246,6 +263,7 @@ triangular pattern of a Hermitian positive definite `A`.
 | --- | --- | --- |
 | `repair` | `False` | `False` raises `LinAlgError` when `A` fails the Hermitian or positive definiteness check. `True` uses the Hermitian part and shifts the diagonal instead, with a warning. |
 | `backend` | `None` | Kernel selection. |
+| `check_finite` | `True` | As in `ilu0`. |
 
 **Returns** an [`FSAI0Result`](#fsai0result).
 
@@ -260,6 +278,8 @@ def superlu(
     ordering: str = "nd",
     perm: Optional[npt.ArrayLike] = None,
     diag_pivot_thresh: Optional[float] = None,
+    *,
+    check_finite: bool = True,
 ) -> SuperLUResult:
 ```
 
@@ -273,6 +293,7 @@ SciPy's SuperLU wrappers (`spilu`, `splu`). [Method page](/methods/superlu/)
 | `ordering` | `"nd"` | Symmetric ordering: `"nd"`, `"amd"`, `"rcm"` or `"natural"`. |
 | `perm` | `None` | Explicit permutation; overrides `ordering`. |
 | `diag_pivot_thresh` | `None` | Passed to SciPy when given. |
+| `check_finite` | `True` | As in `ilu0`. |
 
 **Returns** a [`SuperLUResult`](#superluresult). There is no `backend`
 argument: SciPy does the work.
@@ -289,6 +310,8 @@ def arms(
     lfil: Union[int, Sequence[int], None] = None,
     variant: str = "itsol",
     backend: Optional[str] = None,
+    check_finite: bool = True,
+    check_stability: bool = True,
     **options: Any,
 ) -> ARMSResult:
 ```
@@ -306,7 +329,8 @@ LGPL-2.1-only. [Method page](/methods/arms/)
 
 Pass everything after `nlev` by keyword. The seven ITSOL values apply to
 L, U, the two transformed couplings, the Schur complement, and the final
-L and U. **Returns** an [`ARMSResult`](#armsresult).
+L and U. `check_stability` applies to the ILU factors of armsC.
+**Returns** an [`ARMSResult`](#armsresult).
 
 ### GeMSLR {#gemslr}
 
@@ -333,6 +357,8 @@ class GeMSLR(
     partition: str = "auto",
     *,
     backend: Optional[str] = None,
+    check_finite: bool = True,
+    check_stability: bool = True,
 )
 ```
 
@@ -359,6 +385,7 @@ each Schur complement. Constructing the object builds the preconditioner.
 | `arnoldi_seed` | `0` | Seed of the private random generator. |
 | `partition` | `"auto"` | `"kway"` (needs the extension), `"spectral"`, or `"auto"`: k-way when the extension is available. |
 | `backend` | `None` | Kernel selection for blocks, ILU and solves. |
+| `check_finite`, `check_stability` | `True` | As in `ilu0`; the trial solve is made for each ILU factor. |
 
 Attributes and methods:
 

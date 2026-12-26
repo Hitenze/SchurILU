@@ -19,6 +19,7 @@ const guide: Page[] = [
     ["Overview", "/guide/"],
     ["Getting started", "/guide/getting-started/"],
     ["Kernels, data types and inputs", "/guide/backends/"],
+    ["Using several CPU threads", "/guide/parallel/"],
     ["Choosing a preconditioner", "/guide/choosing-a-preconditioner/"],
 ];
 
@@ -117,7 +118,7 @@ export default defineConfig({
         },
         footer: {
             message:
-                'MIT license; ARMS and ILUTP under LGPL-2.1-only. See <a href="' +
+                'MIT license; ARMS, ILUTP and the threaded k-way partitioner under LGPL-2.1-only. See <a href="' +
                 `${base}reference/license/">License</a>.`,
         },
     },

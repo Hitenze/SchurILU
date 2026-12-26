@@ -1,8 +1,8 @@
 SchurILU
 
-The following ARMS and ILUTP files are licensed under the GNU Lesser
-General Public License, version 2.1 only (LGPL-2.1-only). The full terms
-are in LICENSE.LGPL-2.1-only.
+The following files are licensed under the GNU Lesser General Public
+License, version 2.1 only (LGPL-2.1-only). The full terms are in
+LICENSE.LGPL-2.1-only.
 
     src/schurilu/preconditioners/arms.py
     src/schurilu/preconditioners/_armsc.py
@@ -13,6 +13,7 @@ are in LICENSE.LGPL-2.1-only.
     src/cpp/bind_arms.cpp
     src/cpp/bind_ilutp.hpp
     src/cpp/ilutp.hpp
+    src/cpp/parallel_partition.hpp
 
 The MIT license below applies to all other SchurILU source files.
 Third-party components retain their own licenses. See NOTICE.

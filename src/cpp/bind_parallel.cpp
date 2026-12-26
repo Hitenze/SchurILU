@@ -1,6 +1,8 @@
 #include "bind_operators.hpp"
+#include "bind_partition.hpp"
 #include "fsai.hpp"
 #include "parallel_factor.hpp"
+#include "parallel_partition.hpp"
 
 #include <memory>
 #include <set>
@@ -229,6 +231,55 @@ template <class T> void bind_type(nb::class_<Executor> &cls) {
     }, nb::arg("op"), nb::arg("prototype").noconvert(), nb::arg("cols") = -1);
 }
 
+// f(team, graph) with 32-bit vertices when they are enough.
+template <class J, class F>
+auto with_graph(Executor exec, idx_t n, const J *ptr, const J *col, const F &f) {
+    namespace pt = part::threaded;
+    const pt::Team team(exec);
+    if (std::max<idx_t>(n, ptr[n]) < (idx_t(1) << 30))
+        return f(team, pt::symmetric_graph<std::int32_t>(team, n, ptr, col));
+    return f(team, pt::symmetric_graph<std::int64_t>(team, n, ptr, col));
+}
+
+template <class J> void bind_threaded_partition(nb::class_<Executor> &cls) {
+    namespace bp = schurilu_bind_partition;
+    namespace pt = part::threaded;
+    cls.def("kway_partition", [](Executor exec, In1<J> p, In1<J> j, idx_t n, idx_t k, int method,
+                                 double ufactor, idx_t niter, idx_t ncuts, std::uint64_t seed,
+                                 bool contig) {
+        check_csr(n, 0, p, j, j.shape(0));
+        if (k < 1) throw nb::value_error("k must be >= 1");
+        const auto opt = bp::make_options(ufactor, niter, ncuts, seed, contig);
+        const auto meth = bp::make_method(method);
+        auto labels = [&] {
+            nb::gil_scoped_release release;
+            return with_graph(exec, n, p.data(), j.data(), [&](const auto &team, const auto &g) {
+                const auto where = pt::kway(team, g, k, meth, opt);
+                return std::vector<order::vid>(where.p.get(), where.p.get() + n);
+            });
+        }();
+        return to_numpy(std::move(labels));
+    });
+    cls.def("multilevel_kway", [](Executor exec, In1<J> p, In1<J> j, idx_t n, idx_t nlev, idx_t k,
+                                  idx_t minsep, int method, double ufactor, idx_t niter, idx_t ncuts,
+                                  std::uint64_t seed, bool contig) {
+        check_csr(n, 0, p, j, j.shape(0));
+        if (nlev < 1) throw nb::value_error("nlev must be >= 1");
+        if (k < 2) throw nb::value_error("k must be >= 2");
+        if (minsep < 0) throw nb::value_error("minsep must be >= 0");
+        const auto opt = bp::make_options(ufactor, niter, ncuts, seed, contig);
+        const auto meth = bp::make_method(method);
+        auto r = [&] {
+            nb::gil_scoped_release release;
+            return with_graph(exec, n, p.data(), j.data(), [&](const auto &team, const auto &g) {
+                return pt::multilevel_order(team, g, nlev, k, minsep, meth, opt);
+            });
+        }();
+        return std::make_tuple(to_numpy(std::move(r.perm)), to_numpy(std::move(r.lev_ptr)),
+                               to_numpy(std::move(r.dom_ptr)));
+    });
+}
+
 } // namespace
 
 void bind_parallel(nb::module_ &m) {
@@ -279,6 +330,8 @@ void bind_parallel(nb::module_ &m) {
         }();
         return to_numpy(std::move(perm));
     });
+    bind_threaded_partition<std::int32_t>(cls);
+    bind_threaded_partition<std::int64_t>(cls);
     bind_type<double>(cls);
     bind_type<float>(cls);
     bind_type<std::complex<double>>(cls);

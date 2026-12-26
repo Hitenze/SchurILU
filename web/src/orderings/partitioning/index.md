@@ -24,6 +24,8 @@ Import `kway_partition`, `multilevel_partition_kway` and
 `partition_edge_cut` from `schurilu.reordering`; this page documents
 their parameters. All of them use the pattern of $A + A^T$ with unit
 vertex and edge weights. License: MIT.
+[`schurilu.parallel.GeMSLR`](/guide/parallel/) partitions graphs of 16,384
+or more vertices with a separate threaded k-way partitioner, which is LGPL-2.1-only (see [license](/reference/license/)).
 
 ## When to use it
 
