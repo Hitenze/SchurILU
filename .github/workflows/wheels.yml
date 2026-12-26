@@ -2,6 +2,13 @@ name: Wheels
 
 on:
   workflow_dispatch:
+    inputs:
+      run_id:
+        description: >-
+          Upload the files of this earlier run to PyPI instead of building.
+          Leave empty to build without uploading.
+        required: false
+        type: string
   push:
     branches: [schurilu-0.2]
     tags: ['v*']
@@ -12,6 +19,7 @@ permissions:
 jobs:
   compiled:
     name: Compiled wheels on ${{ matrix.os }}
+    if: ${{ !inputs.run_id }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -30,6 +38,7 @@ jobs:
 
   pure:
     name: Pure-Python wheel and sdist
+    if: ${{ !inputs.run_id }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -57,3 +66,50 @@ jobs:
           name: pure-and-sdist
           path: dist/*
           if-no-files-found: error
+
+  # Runs for a pushed version tag, or by hand with the ID of an earlier run.
+  publish:
+    name: Upload to PyPI
+    needs: [compiled, pure]
+    if: >-
+      !cancelled() && !failure() &&
+      (inputs.run_id ||
+       (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')))
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/project/schurilu/
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+          run-id: ${{ inputs.run_id || github.run_id }}
+          github-token: ${{ github.token }}
+      - name: Check that the files were built from their version tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ inputs.run_id }}
+        run: |
+          ls -l dist
+          version=$(basename dist/schurilu-*.tar.gz .tar.gz)
+          version=${version#schurilu-}
+          tagged=$(gh api "repos/$GITHUB_REPOSITORY/commits/tags/v$version" --jq .sha)
+          built=$GITHUB_SHA
+          if [ -n "$RUN_ID" ]; then
+            built=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID" --jq \
+              'select(.path == ".github/workflows/wheels.yml" and .conclusion == "success") | .head_sha')
+          fi
+          echo "version $version, tag at $tagged, built from ${built:-no successful run of this workflow}"
+          [ "$built" = "$tagged" ]
+          for file in dist/*; do
+            case $file in
+              dist/schurilu-"$version"-*.whl | dist/schurilu-"$version".tar.gz) ;;
+              *) echo "Unexpected file: $file"; exit 1 ;;
+            esac
+          done
+      - uses: pypa/gh-action-pypi-publish@release/v1
