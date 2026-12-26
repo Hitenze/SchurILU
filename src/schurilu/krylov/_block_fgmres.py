@@ -215,6 +215,41 @@ def _least_squares(R, G):
     return np.linalg.lstsq(R, G, rcond=eps)[0]
 
 
+def _truncate(Y, T, G, gain, rest, limit, converged):
+    """Shorten the columns of Y, the solution of TY = G, that would spoil later residuals.
+
+    If A is singular, a residual that it cannot reduce fills the space with directions that A
+    maps to almost nothing, and the minimizers can be huge combinations of them. They would stay
+    in the solutions, and with them rounding errors above the tolerance. For such a column,
+    weigh these errors against the residual over the truncated solutions that reach a quarter of
+    the digits that can be gained. gain holds ||Az|| / ||z|| for each direction z, rest the least
+    residuals and limit the thresholds, for residuals of norm one.
+    """
+    eps = 8 * np.finfo(T.dtype).eps  # with room for the errors of several cycles
+    relative = np.where(gain > 0, gain / (gain.max() or 1), 1)
+    with np.errstate(over="ignore"):
+        large = eps * _norms(Y / relative[:, None]) > limit
+    if not (large & (limit > 0)).any():
+        return Y
+    U, s, Vh = svd((T * relative).astype(T.dtype), full_matrices=False)
+    s = np.maximum(s.astype(np.float64), np.finfo(np.float64).tiny)
+    for j in np.flatnonzero(large & (limit > 0)):
+        g = (U.conj().T @ G[:, j]).astype(np.result_type(T.dtype, np.float64))
+        left = np.sqrt(np.append(np.cumsum(abs(g[::-1]) ** 2)[::-1], 0) + rest[j] ** 2)
+        with np.errstate(over="ignore"):
+            errors = eps * s[0] * np.sqrt(np.append(0, np.cumsum((abs(g) / s) ** 2)))
+        left = np.maximum(left, errors)
+        least = max(left.min(), limit[j])
+        cost = np.where(left <= least ** .25, left / least + errors / limit[j], np.inf)
+        rank = int(np.argmin(cost))
+        # Prefer the smaller solution if it can reach the tolerance. Otherwise
+        # check a predicted full solution before discarding a large correction.
+        if rest[j] <= limit[j] < left[rank] and converged(j):
+            continue
+        Y[:, j] = Vh[:rank].conj().T @ (g[:rank] / s[:rank]) * relative
+    return Y
+
+
 def _weights(beta, threshold, dtype):
     """beta / threshold, bounded so that it can scale a small matrix."""
     limit = np.finfo(dtype).eps ** -2.
@@ -222,7 +257,7 @@ def _weights(beta, threshold, dtype):
         return np.minimum(beta / threshold, limit)
 
 
-def _cycle(matvec, psolve, R, beta, threshold, noise, V, Z, limit, deflation, report):
+def _cycle(matvec, psolve, R, beta, threshold, noise, V, Z, limit, deflation, report, accepts):
     """Extend one Krylov space from the unit residual columns R. Return (correction, steps).
 
     The cycle ends after ``limit`` block steps or when Z is full, so narrower blocks run longer.
@@ -290,7 +325,22 @@ def _cycle(matvec, psolve, R, beta, threshold, noise, V, Z, limit, deflation, re
             break
         if report is not None:
             report(estimate)
-    Y = _least_squares(T[:s, :s], G[:s]) / scale[:s, None]
+    Y = _least_squares(T[:s, :s], G[:s])
+    # Normalizing A z can hide a near-null direction. Also check for a
+    # coefficient whose roundoff alone could erase the entire unit residual.
+    eps = np.finfo(dtype).eps
+    if (pivots.min() <= eps ** .75 * pivots.max() or (estimate > .5 * beta).any()
+            or (np.abs(Y) * eps > scale[:s, None] / scale[:s].max()).any()):
+        size, exponents = _scaled_norms(Z[:, :s])[1:]
+        length = np.ldexp(size.astype(np.float64), exponents)
+        gain = np.where(T[:s, :s].any(axis=0), scale[:s] / np.where(length > 0, length, 1), 0)
+
+        def converged(j):
+            with np.errstate(over="ignore", invalid="ignore"):
+                return accepts(j, Z[:, :s] @ (Y[:, j] / scale[:s]).astype(dtype))
+
+        Y = _truncate(Y, T[:s, :s], G[:s], gain, estimate / beta, threshold / beta, converged)
+    Y = Y / scale[:s, None]
     return _gemm(Z[:, :s], np.asfortranarray(Y.astype(dtype))), step
 
 
@@ -329,9 +379,20 @@ def _solve_python(A, M, B, X, limits, maxiter, restart, deflation, callback):
             beta_all[active] = estimate
             callback(beta_all, exp_all)
 
+        def accepts(i, correction):
+            j = active[i]
+            trial = add_scaled(X[:, j], correction * real.type(beta[i]), exponents[i] - matrix_shift)
+            if not np.isfinite(trial).all():
+                return False
+            try:
+                r, e = true_residual(A, B[:, j], trial)
+            except ValueError:  # A trial product can overflow.
+                return False
+            return np.linalg.norm(r) <= limits[j].threshold(e)
+
         step, count = _cycle(
             matvec, psolve, np.asfortranarray(R / beta, dtype=dtype), beta, threshold, floor,
-            V, Z, maxiter - used, deflation, None if callback is None else report)
+            V, Z, maxiter - used, deflation, None if callback is None else report, accepts)
         used += count
         step *= beta.astype(real)
         for i, j in enumerate(active):

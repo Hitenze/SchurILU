@@ -149,7 +149,8 @@ template <class T> class BlockSolver {
     T *V, *Z, *theta, *H;
     std::vector<T> in, out, G, h, tail, corner, U, Vh, work;
     std::vector<R> sigma;
-    std::vector<double> scales;
+    std::vector<double> scales; // norms of A Z
+    std::vector<double> rests, targets; // least residuals and thresholds, for residuals of norm one
 
 public:
     Action<T> A, M;
@@ -211,14 +212,30 @@ public:
             }
             used += cycle(residual.data(), p, beta, threshold, floor, limit - used, report);
 
-            correct(step.data(), p);
-            for (idx_t i = 0; i < p; ++i) {
-                T *x = X + active[i] * n;
+            const auto update = [&](idx_t i, const T *delta, T *dest) {
+                const T *x = X + active[i] * n;
                 const int shift = e[i] - matrix_shift;
                 const R factor = std::ldexp(R(1), shift);
                 for (idx_t l = 0; l < n; ++l)
-                    x[l] = add_scaled(x[l], step[i * n + l] * R(beta[i]), shift, factor);
-            }
+                    dest[l] = add_scaled(x[l], delta[l] * R(beta[i]), shift, factor);
+            };
+            correct(step.data(), p, [&](idx_t i, const T *delta) {
+                // Try the full correction without changing X or reporting an extra step.
+                const idx_t j = active[i];
+                update(i, delta, out.data());
+                for (idx_t l = 0; l < n; ++l)
+                    if (!finite(out[l])) return false;
+                int exponent;
+                try {
+                    const double norm = true_residual(n, B + j * n, A, wide_A, out.data(),
+                                                      residual.data(), exponent);
+                    return norm <= limits[j].threshold(exponent);
+                } catch (const std::invalid_argument &) { // the trial product overflowed
+                    return false;
+                }
+            });
+            for (idx_t i = 0; i < p; ++i)
+                update(i, step.data() + i * n, X + active[i] * n);
             active.resize(p);
             residuals(B, active, X, residual.data(), beta.data(), e.data());
             for (idx_t i = 0; i < p; ++i) {
@@ -522,6 +539,11 @@ private:
             const bool singular = smallest <= deflation.rounding * largest;
             if (done || singular || !c || step == limit || s == size) {
                 directions = s;
+                rests.resize(p), targets.resize(p);
+                for (idx_t j = 0; j < p; ++j) {
+                    rests[j] = estimate[j] / beta[j];
+                    targets[j] = threshold[j] / beta[j];
+                }
                 return step;
             }
             report(estimate);
@@ -546,8 +568,85 @@ private:
         for (idx_t j = 0; j < cols; ++j) std::copy_n(block.data() + j * m, m, X + j * ld);
     }
 
+    // Shorten the columns of Y, the solution of S Y = G, that would spoil later residuals.
+    //
+    // If A is singular, a residual that it cannot reduce fills the space with directions that A
+    // maps to almost nothing, and the minimizers can be huge combinations of them. They would
+    // stay in the solutions, and with them rounding errors above the tolerance. For such a
+    // column, weigh these errors against the residual over the truncated solutions that reach
+    // a quarter of the digits that can be gained.
+    template <class Accept>
+    void truncate(idx_t s, idx_t p, std::vector<T> &Y, Accept accepts) {
+        // With room for the errors of several cycles.
+        const double eps = 8. * std::numeric_limits<R>::epsilon();
+        const double infinity = std::numeric_limits<double>::infinity();
+        const idx_t ldg = size + width;
+        std::vector<double> relative(s), g(s), left(s + 1), error(s + 1);
+        for (idx_t i = 0; i < s; ++i) { // the norms of A z / ||z||, over the largest of them
+            const T *column = H + i * size;
+            const double before = length(Z + i * n, n);
+            if (std::any_of(column, column + i + 1, [](T h) { return h != T(0); }))
+                relative[i] = scales[i] / (before > 0 ? before : 1);
+        }
+        const double largest = *std::max_element(relative.begin(), relative.end());
+        for (double &r : relative) r = r > 0 ? r / largest : 1;
+        std::vector<T> S, c(s);
+        const auto value = [&](idx_t i) {
+            return std::max(double(sigma[i]), std::numeric_limits<double>::min());
+        };
+        for (idx_t l = 0; l < p; ++l) {
+            double sum = 0;
+            for (idx_t i = 0; i < s; ++i) {
+                const double y = absval(Y[l * s + i]) / relative[i];
+                sum += y * y;
+            }
+            const double limit = targets[l];
+            if (!(limit > 0) || eps * std::sqrt(sum) <= limit) continue;
+            if (S.empty()) {
+                S.assign(s * s, T(0));
+                for (idx_t j = 0; j < s; ++j)
+                    for (idx_t i = 0; i <= j; ++i) S[j * s + i] = H[j * size + i] * R(relative[j]);
+                la.svd(S, s, s, U, sigma, Vh);
+            }
+            la.gemm('C', 'N', s, 1, s, T(1), U.data(), s, &G[l * ldg], ldg, T(0), c.data(), s);
+            left[s] = rests[l] * rests[l];
+            for (idx_t i = s - 1; i >= 0; --i) {
+                g[i] = absval(c[i]);
+                left[i] = left[i + 1] + g[i] * g[i];
+            }
+            double least = infinity, lowest = infinity;
+            sum = 0;
+            for (idx_t r = 0; r <= s; ++r) {
+                if (r) sum += (g[r - 1] / value(r - 1)) * (g[r - 1] / value(r - 1));
+                error[r] = eps * value(0) * std::sqrt(sum);
+                left[r] = std::max(std::sqrt(left[r]), error[r]);
+                least = std::min(least, left[r]);
+            }
+            least = std::max(least, limit);
+            idx_t rank = s;
+            for (idx_t r = 0; r <= s; ++r) {
+                const double cost = left[r] / least + error[r] / limit;
+                if (left[r] <= std::pow(least, .25) && cost < lowest) lowest = cost, rank = r;
+            }
+            // Prefer the smaller solution if it can reach the tolerance. Otherwise
+            // check a predicted full solution before discarding a large correction.
+            if (rests[l] <= limit && limit < left[rank]) {
+                work.assign(Y.begin() + l * s, Y.begin() + (l + 1) * s);
+                combine(work.data(), 1, in.data());
+                if (accepts(l, in.data())) continue;
+            }
+            for (idx_t i = 0; i < s; ++i) {
+                W y = 0;
+                for (idx_t r = 0; r < rank; ++r)
+                    y += mul(conjv(W(Vh[i * s + r])), W(c[r]) / value(r));
+                Y[l * s + i] = T(y * relative[i]);
+            }
+        }
+    }
+
     // X = Z Y with Y the least-squares solution of the last cycle.
-    void correct(T *X, idx_t p) {
+    template <class Accept>
+    void correct(T *X, idx_t p, Accept accepts) {
         const idx_t ldg = size + width, s = directions;
         const double eps = s * double(std::numeric_limits<R>::epsilon());
         std::vector<T> S(s * s), Y(s * p);
@@ -570,9 +669,25 @@ private:
                     c[l * s + i] = sigma[i] > eps * sigma[0] ? c[l * s + i] / sigma[i] : T(0);
             la.gemm('C', 'N', s, p, s, T(1), Vh.data(), s, c.data(), s, T(0), Y.data(), s);
         }
+        // Normalizing A z can hide a near-null direction. Also check for a
+        // coefficient whose roundoff alone could erase the entire unit residual.
+        const double precision = std::numeric_limits<R>::epsilon();
+        const double largest_scale = *std::max_element(scales.begin(), scales.begin() + s);
+        bool risky = smallest <= std::pow(precision, .75) * largest;
+        for (idx_t l = 0; l < p && !risky; ++l) {
+            risky = rests[l] > .5;
+            for (idx_t i = 0; i < s && !risky; ++i)
+                risky = absval(Y[l * s + i]) * precision > scales[i] / largest_scale;
+        }
+        if (risky) truncate(s, p, Y, accepts);
+        combine(Y.data(), p, X);
+    }
+
+    void combine(T *Y, idx_t p, T *X) {
+        const idx_t s = directions;
         for (idx_t l = 0; l < p; ++l)
             for (idx_t i = 0; i < s; ++i) Y[l * s + i] = T(W(Y[l * s + i]) / scales[i]);
-        la.gemm('N', 'N', n, p, s, T(1), Z, n, Y.data(), s, T(0), X, n);
+        la.gemm('N', 'N', n, p, s, T(1), Z, n, Y, s, T(0), X, n);
     }
 };
 

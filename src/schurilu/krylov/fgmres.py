@@ -120,7 +120,7 @@ def _fgmres(A, b, x0, M, tol, maxiter, restart, atol, callback, *, complex_work,
     if deflation is not None and deflation not in DEFLATION:
         raise ValueError(f"deflation must be one of {tuple(DEFLATION)}, got {deflation!r}")
     if use_block(b, x0, dtype, method, block_size, deflation=deflation):
-        return block_fgmres(A, b, x0, M, tol, maxiter, restart, atol, callback, block_size or 8,
+        return block_fgmres(A, b, x0, M, tol, maxiter, restart, atol, callback, int(block_size or 8),
                             deflation or "step", dtype, backend)
     return run_solver(_iterations, A, M, b, x0, dtype, tol, atol, maxiter, restart, callback, backend)
 

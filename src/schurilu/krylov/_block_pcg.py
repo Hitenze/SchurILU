@@ -5,9 +5,15 @@ from scipy.linalg import cho_factor, cho_solve, solve_triangular
 from scipy.sparse import issparse
 
 from schurilu import backend as _backend
-from schurilu._operators import check_shape, native, on_columns, scale_power2
+from schurilu._operators import (
+    check_shape, checked, native, on_columns, python_action, scale_power2, takes_blocks,
+)
+from schurilu.utils._helpers import _canonical_csr
 
-from ._common import block_guess, parallel_inputs, tolerances, working_dtype
+from ._common import (
+    Tolerance, block_guess, parallel_inputs, scaled_vector, tolerances, true_residual,
+    working_dtype,
+)
 
 
 class _Breakdown(ArithmeticError):
@@ -15,7 +21,11 @@ class _Breakdown(ArithmeticError):
 
 
 def block_pcg(A, B, x0, M, tol, maxiter, atol, callback, block_size, backend):
-    """Block CG for the columns of B, in equal groups of at most block_size."""
+    """Block CG for the columns of B, in equal groups of at most block_size.
+
+    The iterations run on a system scaled by powers of two. Return None if this would lose
+    entries of A or of a start that seems to solve its system. Separate solves scale less.
+    """
     A, runtime = parallel_inputs(A, M)
     n, k = B.shape
     dtype = working_dtype(A, B, M)
@@ -29,21 +39,32 @@ def block_pcg(A, B, x0, M, tol, maxiter, atol, callback, block_size, backend):
     check_shape(M, n)
 
     wide = np.result_type(dtype, np.float64)
+    if issparse(A) and A.format != "csr":
+        A = _canonical_csr(A, wide)  # sums duplicates in dtype wide
+    original = A
     A, a_exp = _scaled_operator(A, dtype)
+    if A is None:
+        return None
     A_wide = _widened(A, wide)
     if dtype == wide:
         A = A_wide
     b_exp = _exponents(B)
     rhs = scale_power2(B.astype(wide), -b_exp)
     lost = np.zeros(k, dtype=bool)
+    solved = np.full(k, np.nan)  # residual norms of starts checked with the given system
     if start is None:
         X = np.zeros((n, k), dtype=dtype)
     else:
-        # Scale by the larger one of b and A x0. If b would be lost, start from zero.
+        # Scale by the larger one of b and A x0. If b would be lost, start from zero, unless
+        # x0 solves the system. The size of A x0 is not known if A is an operator.
         x_exp = _exponents(start) + a_exp
         zero = ~start.any(axis=0)
         limit = np.finfo(dtype)
         lost = ~zero & rhs.any(axis=0) & (x_exp - b_exp > -limit.minexp - limit.nmant)
+        for j in np.flatnonzero(lost):
+            solved[j] = _solved(original, B[:, j], start[:, j].astype(dtype), relative[j],
+                                absolute[j])
+        lost &= np.isnan(solved)
         if maxiter and lost.any():
             start = np.where(lost, 0, start)
             zero |= lost
@@ -60,7 +81,24 @@ def block_pcg(A, B, x0, M, tol, maxiter, atol, callback, block_size, backend):
     norms = _norms(rhs if start is None else residual(rhs, X))
     if not np.isfinite(norms).all():
         raise ValueError("residual contains NaN or Inf")
-    info = np.where((norms <= limits) & ~lost, 0, max(1, maxiter)).astype(np.int64)
+    checked_start = ~np.isnan(solved)
+    with np.errstate(over="ignore", under="ignore"):
+        norms[checked_start] = np.ldexp(solved, -b_exp)[checked_start]
+    settled = (norms <= limits) & ~lost | checked_start
+    # Even if A and X round-trip, an underflow in A @ X can hide a residual
+    # when the scaled tolerance itself is subnormal or zero.
+    tiny = np.finfo(dtype).tiny
+    tiny_limit = limits < tiny
+    if maxiter and ((norms < np.sqrt(tiny)) & ~settled).any():
+        # Separate solves normalize the residual before its square can underflow.
+        return None
+    if start is not None:
+        rounded = (scale_power2(X.astype(wide), b_exp - a_exp) != start).any(axis=0)
+        for j in np.flatnonzero(settled & ~checked_start & (rounded | (tiny_limit & ~zero))):
+            if np.isnan(_solved(original, B[:, j], start[:, j].astype(dtype), relative[j],
+                                absolute[j])):
+                return None
+    info = np.where(settled, 0, max(1, maxiter)).astype(np.int64)
     active = np.flatnonzero(info)
     if maxiter and active.size:
         if compiled:
@@ -81,10 +119,32 @@ def block_pcg(A, B, x0, M, tol, maxiter, atol, callback, block_size, backend):
                 callback(scaled)
 
             X[:, group], info[group] = solve(rhs[:, group], X[:, group], limits[group], maxiter,
-                                             report if callback else None)
+                                             report if callback is not None else None)
 
-    X = _unscale(X, b_exp - a_exp, info, maxiter, limits, lambda V, j: residual(rhs[:, j], V))
-    return X, info
+    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+        result = scale_power2(X, b_exp - a_exp).astype(dtype)
+        rounded = (scale_power2(result, a_exp - b_exp) != X).any(axis=0)
+    for j in np.flatnonzero((info == 0) & ~settled & (rounded | tiny_limit)):
+        if not np.isfinite(result[:, j]).all() or np.isnan(
+                _solved(original, B[:, j], result[:, j], relative[j], absolute[j])):
+            info[j] = max(1, maxiter)
+    if start is not None:
+        kept = settled if maxiter else np.ones(k, dtype=bool)
+        result[:, kept] = start[:, kept]
+    return result, info
+
+
+def _solved(A, b, x, tol, atol):
+    """Residual norm of x if it meets the tolerance in the system as given, otherwise NaN."""
+    scaled, exponent = scaled_vector(b.astype(np.result_type(x, np.float64)))
+    limit = Tolerance(atol, tol * np.linalg.norm(scaled), exponent)
+    try:
+        r, exponent = true_residual(A, b, x)
+    except ValueError:  # A x overflows
+        return np.nan
+    norm = np.linalg.norm(r)
+    with np.errstate(over="ignore"):
+        return np.ldexp(norm, exponent) if norm <= limit(exponent) else np.nan
 
 
 def _exponents(V):
@@ -130,9 +190,8 @@ def _diverged(V):
 
 
 def _scaled_operator(A, dtype):
-    """Return A as CSR, dense or unchanged, times 2**-shift if its entries are extreme."""
+    """Return an explicit A times 2**-shift if its entries are extreme, None if some get lost."""
     if issparse(A):
-        A = A.tocsr()
         values = A.data
     elif isinstance(A, np.ndarray):
         values = A
@@ -143,7 +202,14 @@ def _scaled_operator(A, dtype):
     shift = int(_exponents(values.reshape(-1, 1))[0])
     if abs(shift) <= np.finfo(dtype).maxexp // 4:
         return A, 0
-    scaled = scale_power2(values.astype(np.result_type(values, np.float64)), -shift)
+    with np.errstate(under="ignore"):
+        scaled = scale_power2(values.astype(np.result_type(values, np.float64)), -shift)
+    # A subnormal coefficient can disappear as soon as it is multiplied by
+    # a normalized vector. Check both components in the iteration dtype.
+    tiny = np.finfo(dtype).tiny
+    if ((values.real != 0) & (np.abs(scaled.real) < tiny)).any() or (
+            np.iscomplexobj(values) and ((values.imag != 0) & (np.abs(scaled.imag) < tiny)).any()):
+        return None, 0
     if not issparse(A):
         return scaled, shift
     A = A.copy()
@@ -178,7 +244,7 @@ def _widened(A, wide):
 
 
 def _residual(A, n, dtype):
-    """Residual in at least double precision when A is an explicit matrix from _widened."""
+    """Residual in at least double precision. An explicit A comes from _widened."""
     explicit = issparse(A) or isinstance(A, np.ndarray)
     wide = np.result_type(dtype, np.float64)
     if explicit:
@@ -186,7 +252,7 @@ def _residual(A, n, dtype):
         def apply(X):
             return A @ X.astype(wide)
     else:
-        apply = _block_action(A, n, dtype, False)
+        apply = _block_action(A, n, wide, False)
 
     def residual(B, X):
         with np.errstate(over="ignore", invalid="ignore"):
@@ -195,25 +261,14 @@ def _residual(A, n, dtype):
     return residual
 
 
-def _unscale(X, exponent, info, maxiter, limits, residual):
-    """Undo the column scaling. Check columns again where the result was rounded."""
-    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
-        result = scale_power2(X, exponent).astype(X.dtype)
-        back = scale_power2(result, -exponent)
-    for j in np.flatnonzero((back != X).any(axis=0) & (info == 0)):
-        if np.isfinite(back[:, j]).all():
-            if _norms(residual(back[:, [j]].astype(X.dtype), [j]))[0] <= limits[j]:
-                continue
-        info[j] = max(1, maxiter)
-    return result
-
-
 def _compiled_solver(A, A_wide, M, n, dtype, runtime=None):
     wide = np.result_type(dtype, np.float64)
     explicit = issparse(A) or isinstance(A, np.ndarray)
     compact = runtime is not None
-    verify = (native(A_wide, n, wide, inverse=False, compact=compact)
-              if explicit and dtype != wide else None)
+    verify = None
+    if dtype != wide:
+        verify = (native(A_wide, n, wide, inverse=False, compact=compact) if explicit
+                  else _wide_action(A, n, dtype, wide))
     matvec = _guarded(native(A, n, dtype, inverse=False, compact=compact))
     precond = _guarded(native(M, n, dtype))
 
@@ -225,6 +280,17 @@ def _compiled_solver(A, A_wide, M, n, dtype, runtime=None):
         return x.reshape(X.shape), info
 
     return solve
+
+
+def _wide_action(A, n, dtype, wide):
+    """Descriptor of an operator that gets vectors in dtype and may return more accurate ones."""
+    descriptor = _guarded(python_action(checked(A, n, wide, inverse=False, owned=True),
+                                        takes_blocks(A, inverse=False)))
+
+    def narrow(apply):
+        return lambda x, *width: apply(x.astype(dtype), *width).astype(wide, copy=False)
+
+    return ("callback", *(apply and narrow(apply) for apply in descriptor[1:]))
 
 
 def _guarded(descriptor):
@@ -462,11 +528,16 @@ def _solve(matmat, psolve, residual, B, X, limits, maxiter, report):
                     save = (estimate <= bound) & (estimate < 0.1 * met_size)
                     met[:, save], met_size[save] = D[:, save], estimate[save]
                     norms[columns] = np.ldexp(estimate, exponent)
+                    try:
+                        Q, Z, zeta = _basis(T, scale, psolve)
+                    except _Breakdown:
+                        if report is not None:
+                            report(norms)
+                        raise
+                    if not Q.shape[1]:
+                        break  # reported below with recomputed norms
                     if report is not None:
                         report(norms)
-                    Q, Z, zeta = _basis(T, scale, psolve)
-                    if not Q.shape[1]:
-                        break
                     follow = -xi @ _product(W, Z) if flexible else zeta.conj().T
                     S = Z + S @ follow.astype(dtype)
                     sigma = zeta @ sigma

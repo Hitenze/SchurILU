@@ -204,6 +204,21 @@ public:
     }
 };
 
+// The quotient can overflow before the step is scaled back. Lift both the
+// denominator and A p so that the residual update is unchanged.
+template <class T>
+T cg_step(T rho, T curvature, T *Ap, idx_t n, idx_t stride, int &exponent) {
+    using R = real_t<T>;
+    constexpr R tiny = std::numeric_limits<R>::min();
+    if (std::real(curvature) < tiny && std::abs(std::imag(curvature)) < tiny) {
+        constexpr int lift = std::numeric_limits<R>::digits + 1;
+        curvature = scale(curvature, lift);
+        for (idx_t i = 0; i < n; ++i) Ap[i * stride] = scale(Ap[i * stride], lift);
+        exponent += lift;
+    }
+    return div(rho, curvature);
+}
+
 template <class T>
 idx_t pcg(const System<T> &sys, T *x, idx_t limit) {
     using W = Wide<T>;
@@ -252,8 +267,8 @@ idx_t pcg(const System<T> &sys, T *x, idx_t limit) {
             }
             return -k;
         }
-        T alpha = div(rho, curvature);
-        const int step_exp = e - sys.matrix_shift;
+        int step_exp = e - sys.matrix_shift;
+        T alpha = cg_step(rho, curvature, Ap.data(), n, 1, step_exp);
         double sum = tiles.sum<double>([&](idx_t first, idx_t size) {
             add_scaled(x + first, size, step_exp, [&](idx_t i) { return mul(alpha, p[first + i]); });
             for (idx_t i = first; i < first + size; ++i) r[i] -= mul(alpha, Ap[i]);

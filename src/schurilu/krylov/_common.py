@@ -98,7 +98,8 @@ def use_block(b, x0, dtype, method, block_size, **options) -> bool:
             if value is not None:
                 raise ValueError(f'{name} is not an option of method="pseudo"')
         return False
-    dtype = np.result_type(dtype, getattr(x0, "dtype", dtype))
+    if x0 is not None:
+        dtype = np.result_type(dtype, np.asarray(x0).dtype)
     supported = dtype.char not in "gG"
     if method == "block" and not supported:
         raise TypeError(f'method="block" does not support dtype {dtype}')
@@ -158,8 +159,19 @@ def lift_exponent(A, dtype, b_exp=0, *, tiny_rhs=False, x=None):
         return 0
     x_exp = max(0, vector_exponent(x)) if x is not None else 0
     headroom = int(matrix.shape[1]).bit_length() + 2
-    exponent = max(exponent, b_exp + limits.minexp,
-                   a_exp + x_exp + headroom - limits.maxexp)
+    bound = a_exp + x_exp
+    room = limits.maxexp - headroom
+    if x_exp and a_exp < room and bound > room + exponent:
+        # The largest entry of x can multiply a tiny column of A. The crude
+        # bound would then prevent lifting a subnormal coefficient, and the
+        # reciprocal of the curvature in CG could overflow.
+        if issparse(matrix) and not getattr(matrix, "has_canonical_format", False):
+            matrix = matrix.copy()  # abs may sum duplicates in place
+        with np.errstate(over="ignore", invalid="ignore"):
+            product = abs(matrix) @ abs(x)
+        if np.isfinite(product).all():
+            bound = max(a_exp, vector_exponent(product))
+    exponent = max(exponent, b_exp + limits.minexp, bound - room)
     return min(exponent, 0)
 
 
@@ -256,6 +268,8 @@ def parallel_inputs(A, M):
     The executor of a parallel plan, given as A or as M, runs the products with A and the
     vector operations of the compiled solvers.
     """
+    if A is None:  # only M=None stands for the identity
+        raise TypeError("expected a matrix, callable, or object with solve or matvec")
     runtime = None
     if isinstance(A, _ParallelPlan) and A._matrix is not None:
         runtime = A._executor
@@ -273,7 +287,7 @@ def native_matrix(A, n, dtype, compact=False):
     verify = None
     if dtype != wide or shift:
         if matvec[0] == "callback":
-            apply = checked(A, n, wide, inverse=False)
+            apply = checked(A, n, wide, inverse=False, owned=True)
             verify = python_action(lambda v: apply(v.astype(dtype)), takes_blocks(A, inverse=False))
         else:
             verify = native(A, n, wide, inverse=False, compact=compact)

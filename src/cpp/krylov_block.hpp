@@ -197,7 +197,8 @@ public:
             broken[j] = !finite(rho[j]) || !finite(curvature[j]) || std::real(rho[j]) <= 0 ||
                         std::real(curvature[j]) <= 0;
             exponent[j] = c.e - sys.matrix_shift;
-            alpha[j] = broken[j] ? T(0) : div(rho[j], curvature[j]);
+            alpha[j] = broken[j] ? T(0) : cg_step(rho[j], curvature[j], Q.data() + j,
+                                                  n, w, exponent[j]);
             if (broken[j]) finish(c, j, -c.k);
         }
         exec.ranges(n, std::max<idx_t>(1, Executor::vector_grain / w), [&](idx_t a, idx_t b) {

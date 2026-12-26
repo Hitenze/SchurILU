@@ -54,7 +54,8 @@ def pcg(
         block iterations. "auto" is "block" in single and double precision.
     block_size : int, default 8
         Largest group for "block". Columns are solved in groups of equal size.
-        16 can pay off for hard problems and needs more memory.
+        16 can pay off for hard problems and needs more memory. A group that breaks down goes
+        on in halves, each with its own iterations and calls of the callback.
 
     info is 0 for a column whose recomputed residual meets its tolerance, a positive iteration
     count without convergence and -i for breakdown at iteration i: A or M is not positive
@@ -65,7 +66,10 @@ def pcg(
     right = block_rhs(b)
     dtype = working_dtype(A, right, M)
     if use_block(right, x0, dtype, method, block_size):
-        return block_pcg(A, right, x0, M, tol, maxiter, atol, callback, block_size or 8, backend)
+        result = block_pcg(A, right, x0, M, tol, maxiter, atol, callback, int(block_size or 8),
+                           backend)
+        if result is not None:
+            return result
     return run_solver(_pcg, A, M, right, x0, dtype, tol, atol, maxiter, 0, callback, backend)
 
 
@@ -82,6 +86,7 @@ def _pcg(A, M, state, maxiter, restart, reports):
         return x, 0 if rnorm <= threshold else 1
 
     r = r.astype(x.dtype)
+    precision = np.finfo(x.dtype)
     p = None
     rho_prev = None
     for k in range(1, maxiter + 1):
@@ -103,8 +108,16 @@ def _pcg(A, M, state, maxiter, restart, reports):
                 rnorm = norm(verified)
             yield k, rnorm, exponent, True
             return x, -k
+        step_exp = exponent - matrix_shift
+        # The quotient can overflow before the step is scaled back. Lift
+        # both the denominator and A p so that the residual update is unchanged.
+        if curvature.real < precision.tiny and abs(curvature.imag) < precision.tiny:
+            lift = precision.nmant + 2
+            curvature = x.dtype.type(scale_power2(curvature, lift))
+            Ap = scale_power2(Ap, lift)
+            step_exp += lift
         alpha = rho / curvature
-        x = add_scaled(x, alpha * p, exponent - matrix_shift)
+        x = add_scaled(x, alpha * p, step_exp)
         r = r - alpha * Ap
         rnorm = norm(r)
         rho_prev = rho
