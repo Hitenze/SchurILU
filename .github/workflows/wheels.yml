@@ -2,6 +2,13 @@ name: Wheels
 
 on:
   workflow_dispatch:
+    inputs:
+      run_id:
+        description: >-
+          Upload the files of this earlier run to PyPI instead of building.
+          Leave empty to build without uploading.
+        required: false
+        type: string
   push:
     branches: [schurilu-0.2]
     tags: ['v*']
@@ -12,6 +19,7 @@ permissions:
 jobs:
   compiled:
     name: Compiled wheels on ${{ matrix.os }}
+    if: ${{ !inputs.run_id }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -30,6 +38,7 @@ jobs:
 
   pure:
     name: Pure-Python wheel and sdist
+    if: ${{ !inputs.run_id }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -57,3 +66,91 @@ jobs:
           name: pure-and-sdist
           path: dist/*
           if-no-files-found: error
+
+  # Runs for a pushed version tag, or by hand with the ID of an earlier run.
+  publish:
+    name: Upload to PyPI
+    needs: [compiled, pure]
+    if: >-
+      !cancelled() && !failure() &&
+      (inputs.run_id ||
+       (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')))
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/project/schurilu/
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: artifacts
+          run-id: ${{ inputs.run_id || github.run_id }}
+          github-token: ${{ github.token }}
+      - name: Collect the files to upload
+        id: collect
+        shell: python3 {0}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ inputs.run_id || github.run_id }}
+        run: |
+          import hashlib, json, os, sys
+          from pathlib import Path
+          from urllib.request import Request, urlopen
+
+          def get(url, **headers):
+              with urlopen(Request(url, headers=headers), timeout=60) as response:
+                  return json.load(response)
+
+          def github(path):
+              url = f"{os.environ['GITHUB_API_URL']}/repos/{os.environ['GITHUB_REPOSITORY']}/{path}"
+              return get(url, Authorization=f"Bearer {os.environ['GH_TOKEN']}")
+
+          run_id = os.environ["RUN_ID"]
+          run = github(f"actions/runs/{run_id}")
+          if run["path"] != ".github/workflows/wheels.yml":
+              sys.exit(f"Run {run_id} is not a run of the Wheels workflow")
+
+          # Each build job uploads one artifact. This job may have failed in the
+          # given run: its files can still be uploaded, or the rest of them.
+          jobs = github(f"actions/runs/{run_id}/jobs?per_page=100")["jobs"]
+          builds = {job["name"]: job["conclusion"] for job in jobs if job["name"] != "Upload to PyPI"}
+          artifacts = sorted(path.name for path in Path("artifacts").iterdir())
+          print("Build jobs:", builds)
+          print("Artifacts:", artifacts)
+          if set(builds.values()) != {"success"} or len(artifacts) != len(builds):
+              sys.exit("Every build job must have succeeded and left its artifact")
+
+          files = {path.name: path for path in Path("artifacts").glob("*/*")}
+          sdists = [name for name in files if name.endswith(".tar.gz")]
+          version = sdists[0][len("schurilu-"):-len(".tar.gz")] if sdists else None
+          if f"schurilu-{version}-py3-none-any.whl" not in files:
+              sys.exit("The sdist or the pure-Python wheel is missing")
+          for name in files:
+              if name != f"schurilu-{version}.tar.gz" and not (
+                  name.startswith(f"schurilu-{version}-") and name.endswith(".whl")
+              ):
+                  sys.exit(f"Unexpected file: {name}")
+          tagged = github(f"commits/tags/v{version}")["sha"]
+          if run["head_sha"] != tagged:
+              sys.exit(f"Built from {run['head_sha']}, but v{version} is {tagged}")
+          if run["event"] == "push" and run["head_branch"] != f"v{version}":
+              sys.exit(f"Built for {run['head_branch']}, but the files are version {version}")
+
+          # After an interrupted upload, only the missing files are uploaded.
+          index = get("https://pypi.org/simple/schurilu/", Accept="application/vnd.pypi.simple.v1+json")
+          published = {file["filename"]: file["hashes"]["sha256"] for file in index["files"]}
+          Path("dist").mkdir()
+          for name, path in sorted(files.items()):
+              sha256 = hashlib.sha256(path.read_bytes()).hexdigest()
+              if name not in published:
+                  path.rename(Path("dist", name))
+              elif published[name] != sha256:
+                  sys.exit(f"PyPI already has another {name}")
+              print("on PyPI" if name in published else "upload ", sha256, name)
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              print("count", len(list(Path("dist").iterdir())), sep="=", file=output)
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        if: steps.collect.outputs.count != '0'
