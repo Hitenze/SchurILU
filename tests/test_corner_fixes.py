@@ -303,21 +303,58 @@ def test_milu_long_rows_match_dense_reference():
                                              (np.float32, 125), (np.complex128, 1021)])
 @pytest.mark.parametrize("func, kw", [(schurilu.ilu0, {}), (schurilu.iluk, dict(lfil=0))])
 def test_milu_long_row_whose_sum_overflows(func, kw, dtype, exponent):
-    """The pivot is s/16 of the row lower: s - s/16 * (1 + 8) = 7/16 s."""
+    """The second pivot is s - s/16 * (1 + 8) = 7/16 s."""
     s = np.ldexp(np.finfo(dtype).dtype.type(1), exponent)
     A = np.eye(10, dtype=dtype) * s
     A[0] = s
     A[1, 0] = s / 16
-    # Another row whose kept entries alone overflow, while the whole sum does not.
-    B = A.copy()
-    B[0, 4:] = -s
-    B[1, 2:4] = s / 4
+    # 17 > 8 * 2 triggers the long-row path. The two kept entries sum to
+    # 8*s, although the full upper row sums to 4*s.
+    B = np.eye(18, dtype=dtype) * s
+    B[0, 1:4] = [4*s, -4*s, 4*s]
+    B[0, 4::2], B[0, 5::2] = s, -s
+    B[1, 0], B[1, 3] = s / 16, s / 4
     with np.errstate(over="raise", invalid="raise"):
         rp, rc, _ = _both(func, A, modified=True, **kw)
         qp, qc, _ = _both(func, B, modified=True, **kw)
     for result in (rp, rc):
         np.testing.assert_allclose(result.D[1] * s, 16 / 7, rtol=1e-6)
-    for result in (qp, qc):  # 1 - 1/16 + 6/16
-        np.testing.assert_allclose(result.D[1] * s, 16 / 21, rtol=1e-6)
+    for result in (qp, qc):  # 1 - 4/16 + 4/16
+        np.testing.assert_allclose(result.D[1] * s, 1, rtol=1e-6)
     _bitwise(rp.D, rc.D)
     _bitwise(qp.D, qc.D)
+
+
+@pytest.mark.parametrize("dtype, exponent", [(np.float32, 125), (np.float64, 1021),
+                                             (np.complex64, 125), (np.complex128, 1021)])
+@pytest.mark.parametrize("func, kw", [(schurilu.ilu0, {}), (schurilu.iluk, dict(lfil=0))])
+def test_milu_dropped_sum_overflows_before_cancellation(func, kw, dtype, exponent):
+    s = np.ldexp(np.finfo(dtype).dtype.type(1), exponent)
+    A = np.eye(10, dtype=dtype) * s
+    A[0, :6] = A[1, 0] = 2 * s
+    A[0, 6:] = -2 * s
+    # Four dropped +2*s entries cancel four -2*s entries. The kept update
+    # leaves -s on the diagonal. With B, only the final diagonal fits.
+    B = np.eye(10, dtype=dtype) * s
+    B[0] = B[1, 0] = s
+    B[1, 1] = 2 * s
+    for matrix, pivot in ((A, -1), (B, -7)):
+        with np.errstate(over="raise", invalid="raise"):
+            rp, rc, _ = _both(func, matrix, modified=True, **kw)
+        _bitwise(rp.D, rc.D)
+        np.testing.assert_allclose(rp.D[1] * s, 1 / pivot, rtol=4 * np.finfo(dtype).eps)
+
+
+@pytest.mark.parametrize("func, kw", [(schurilu.ilu0, {}), (schurilu.iluk, dict(lfil=0))])
+def test_milu_cancellation_between_short_rows(func, kw):
+    s = 2.**1021
+    A = np.eye(5, dtype=np.complex128) * s
+    A[0, 1] = A[2, 0] = s
+    A[2, 1] = 2 * s
+    A[0, 3:] = 4 * s * (1 + 1j)
+    A[1, 3:] = -A[0, 3:]
+    # Both multipliers are one. Column 1 is kept even after it is eliminated.
+    with np.errstate(over="raise", invalid="raise"):
+        rp, rc, _ = _both(func, A, modified=True, nB=2, **kw)
+    _bitwise(rp.S.data, rc.S.data)
+    assert rp.S[0, 0] == s
