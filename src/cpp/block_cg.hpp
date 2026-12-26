@@ -783,15 +783,21 @@ template <class T> struct BlockCG {
                         correction.size[j] = estimate[j];
                     }
                 for (idx_t j = 0; j < m; ++j) norms[columns[j]] = std::ldexp(estimate[j], e[j]);
-                if (callback) callback(norms);
                 for (idx_t j = 0; j < s; ++j) {
                     size[j] = std::sqrt(std::real(H[j][j]));
                     scale_q[j] = std::sqrt(scale_q[j]);
                 }
                 std::vector<T> old_s, old_w;
                 if (flexible) old_s.swap(S), old_w.swap(Y);
-                const auto zeta = basis(s, size, scale_q, !flexible);
-                if (!zeta.rows) return true;
+                Dense<W> zeta;
+                try {
+                    zeta = basis(s, size, scale_q, !flexible);
+                } catch (const Breakdown &) {
+                    if (callback) callback(norms);
+                    throw;
+                }
+                if (!zeta.rows) return true;  // solve reports this step with recomputed norms
+                if (callback) callback(norms);
                 if (flexible) {
                     const auto h = product(old_w.data(), s, S.data(), zeta.rows, n, exec);
                     krylov::update(n, old_s.data(), multiply(xi, h), S.data(), S.data(), -1, exec);

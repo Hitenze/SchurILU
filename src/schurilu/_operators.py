@@ -117,13 +117,20 @@ def _uses_matvec(op, inverse):
     return isinstance(op, LinearOperator) and not (inverse and hasattr(op, "solve"))
 
 
-def checked(op, n, dtype, inverse=True):
-    """The action of op on a vector or, if takes_blocks(op, inverse), also on an (n, k) array."""
+def checked(op, n, dtype, inverse=True, *, owned=False):
+    """The action of op on a vector or, if takes_blocks(op, inverse), also on an (n, k) array.
+
+    A user operator may overwrite its input. It gets a copy unless the caller passes arrays
+    that it does not use again (owned).
+    """
     apply = action(op, inverse)
     apply_block = op.matmat if _uses_matvec(op, inverse) else apply
     what = "preconditioner" if inverse else "operator"
+    copy = not (owned or issparse(op) or isinstance(op, np.ndarray))
 
     def call(x):
+        if copy:
+            x = np.array(x, order="C")
         if x.ndim == 1:
             y = vector(apply(x), n, f"{what} output")
         else:
@@ -148,7 +155,7 @@ def on_columns(op, n, dtype, inverse=True):
 
     def call(X):
         if blocks and X.shape[1] > 1:
-            return np.array(apply(np.array(X, order="C")))
+            return np.array(apply(X))
         Y = np.empty_like(X, dtype=dtype)
         for j in range(X.shape[1]):
             Y[:, j] = apply(np.ascontiguousarray(X[:, j]))
@@ -185,7 +192,8 @@ def native(op, n, dtype, inverse=True, *, compact=False):
         return ("csr", csr(op, dtype, compact=compact))
     if isinstance(op, np.ndarray) and op.ndim == 2:
         return ("dense", np.ascontiguousarray(op, dtype=dtype).ravel())
-    return python_action(checked(op, n, dtype, inverse), takes_blocks(op, inverse))
+    # Compiled code passes a new array to every call.
+    return python_action(checked(op, n, dtype, inverse, owned=True), takes_blocks(op, inverse))
 
 
 def python_action(apply, blocks=False):

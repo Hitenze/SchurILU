@@ -52,13 +52,22 @@ def planczos(
         # Multiply by the plan's matrix in native code on its thread pool.
         runtime, A = A._executor, A._matrix
     A, a_exp = lift_matrix(A, dtype)
-    M, m_exp = lift_matrix(M, dtype)
+    m_runtime = None
+    if isinstance(M, _ParallelPlan) and M._matrix is not None:
+        lifted, m_exp = lift_matrix(M._matrix, dtype)
+        if m_exp:
+            m_runtime, M = M._executor, lifted
+    else:
+        M, m_exp = lift_matrix(M, dtype)
     if compiled:
         n = len(start)
         product = native(A, n, dtype, inverse=False)
         if runtime is not None:
             product = ("parallel", runtime, product)
-        d, e = _backend._core.planczos(product, native(M, n, dtype), np.ascontiguousarray(start), m)
+        inverse = native(M, n, dtype)
+        if m_runtime is not None:
+            inverse = ("parallel", m_runtime, inverse)
+        d, e = _backend._core.planczos(product, inverse, np.ascontiguousarray(start), m)
     else:
         d, e = _tridiagonal(A, start, M, m, dtype)
     eigs = np.asarray(d) if len(d) == 1 else eigh_tridiagonal(d, e, eigvals_only=True)

@@ -215,6 +215,37 @@ def _least_squares(R, G):
     return np.linalg.lstsq(R, G, rcond=eps)[0]
 
 
+def _truncate(Y, T, G, gain, rest, limit):
+    """Shorten the columns of Y, the solution of TY = G, that would spoil later residuals.
+
+    If A is singular, a residual that it cannot reduce fills the space with directions that A
+    maps to almost nothing, and the minimizers can be huge combinations of them. They would stay
+    in the solutions, and with them rounding errors above the tolerance. For such a column,
+    weigh these errors against the residual over the truncated solutions that reach half of the
+    digits that can be gained. gain holds ||Az|| / ||z|| for each direction z, rest the least
+    residuals and limit the thresholds, for residuals of norm one.
+    """
+    eps = 8 * np.finfo(T.dtype).eps  # with room for the errors of several cycles
+    relative = np.where(gain > 0, gain / (gain.max() or 1), 1)
+    with np.errstate(over="ignore"):
+        large = eps * _norms(Y / relative[:, None]) > limit
+    if not (large & (limit > 0)).any():
+        return Y
+    U, s, Vh = svd((T * relative).astype(T.dtype), full_matrices=False)
+    s = np.maximum(s.astype(np.float64), np.finfo(np.float64).tiny)
+    for j in np.flatnonzero(large & (limit > 0)):
+        g = (U.conj().T @ G[:, j]).astype(np.result_type(T.dtype, np.float64))
+        left = np.sqrt(np.append(np.cumsum(abs(g[::-1]) ** 2)[::-1], 0) + rest[j] ** 2)
+        with np.errstate(over="ignore"):
+            errors = eps * s[0] * np.sqrt(np.append(0, np.cumsum((abs(g) / s) ** 2)))
+        left = np.maximum(left, errors)
+        least = max(left.min(), limit[j])
+        cost = np.where(left <= np.sqrt(least), left / least + errors / limit[j], np.inf)
+        rank = int(np.argmin(cost))
+        Y[:, j] = Vh[:rank].conj().T @ (g[:rank] / s[:rank]) * relative
+    return Y
+
+
 def _weights(beta, threshold, dtype):
     """beta / threshold, bounded so that it can scale a small matrix."""
     limit = np.finfo(dtype).eps ** -2.
@@ -290,7 +321,13 @@ def _cycle(matvec, psolve, R, beta, threshold, noise, V, Z, limit, deflation, re
             break
         if report is not None:
             report(estimate)
-    Y = _least_squares(T[:s, :s], G[:s]) / scale[:s, None]
+    Y = _least_squares(T[:s, :s], G[:s])
+    if singular or (estimate > .5 * beta).any():
+        size, exponents = _scaled_norms(Z[:, :s])[1:]
+        length = np.ldexp(size.astype(np.float64), exponents)
+        gain = np.where(T[:s, :s].any(axis=0), scale[:s] / np.where(length > 0, length, 1), 0)
+        Y = _truncate(Y, T[:s, :s], G[:s], gain, estimate / beta, threshold / beta)
+    Y = Y / scale[:s, None]
     return _gemm(Z[:, :s], np.asfortranarray(Y.astype(dtype))), step
 
 

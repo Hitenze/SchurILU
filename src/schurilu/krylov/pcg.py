@@ -54,7 +54,8 @@ def pcg(
         block iterations. "auto" is "block" in single and double precision.
     block_size : int, default 8
         Largest group for "block". Columns are solved in groups of equal size.
-        16 can pay off for hard problems and needs more memory.
+        16 can pay off for hard problems and needs more memory. A group that breaks down goes
+        on in halves, each with its own iterations and calls of the callback.
 
     info is 0 for a column whose recomputed residual meets its tolerance, a positive iteration
     count without convergence and -i for breakdown at iteration i: A or M is not positive
@@ -65,7 +66,10 @@ def pcg(
     right = block_rhs(b)
     dtype = working_dtype(A, right, M)
     if use_block(right, x0, dtype, method, block_size):
-        return block_pcg(A, right, x0, M, tol, maxiter, atol, callback, block_size or 8, backend)
+        result = block_pcg(A, right, x0, M, tol, maxiter, atol, callback, int(block_size or 8),
+                           backend)
+        if result is not None:
+            return result
     return run_solver(_pcg, A, M, right, x0, dtype, tol, atol, maxiter, 0, callback, backend)
 
 
