@@ -269,7 +269,45 @@ def test_start_in_extended_precision_as_a_list(solver, dtype):
     np.testing.assert_array_equal(X, Y)
 
 
-# Singular systems ---------------------------------------------------------------------
+# Singular and nearly singular systems -------------------------------------------------
+
+@pytest.mark.parametrize("dtype, exponent, tol", [(np.float32, -20, 1e-5), (np.float64, -49, 1e-9)])
+@pytest.mark.parametrize("n", [2, 3])
+def test_fgmres_keeps_a_large_accurate_correction(backend, dtype, exponent, tol, n):
+    # The first solution starts with [1/d, -1/d]. Its size alone is a poor
+    # estimate of the rounding error. For n=3 the small pivot precedes the last step.
+    d = 2.**exponent
+    A = np.array([[d, 0, 0], [1, 1, 0], [0, 4*d, 1]], dtype=dtype)[:n, :n].copy()
+    B = np.eye(n, dtype=dtype)[:, :2]
+    norms = []
+    X, info = si.fgmres(A, B, tol=tol, maxiter=20, callback=norms.append, backend=backend)
+    assert not info.any() and (residuals(A, B, X) <= tol).all()
+    assert len(norms) <= n
+
+
+def test_fgmres_keeps_a_large_solution_next_to_an_inconsistent_column(backend):
+    A = np.array([[2.**-50, 0., 0.], [0., 0., 0.], [0., 1., 1.]])
+    B = np.eye(3)[:, :2]
+    X, info = si.fgmres(A, B, tol=1e-9, maxiter=20, backend=backend)
+    assert info[0] == 0 and info[1] == 20
+    assert residuals(A, B, X)[0] <= 1e-9
+
+
+@pytest.mark.parametrize("seed, nullity, deflation", [(27725, 3, "step"), (28020, 2, "rank")])
+def test_fgmres_near_null_directions_after_normalization(backend, seed, nullity, deflation):
+    # A z can be tiny before normalization even when the triangular least-squares
+    # system has no small pivot. Only the last column is inconsistent.
+    rng = np.random.default_rng(seed)
+    Q = np.linalg.qr(rng.standard_normal((45, 45)))[0]
+    U = Q[:, :-nullity]
+    A = (U * np.geomspace(1., 40., U.shape[1])) @ U.T
+    B = U @ rng.standard_normal((U.shape[1], 4))
+    B[:, -1:] += 3 * Q[:, -nullity:] @ rng.standard_normal((nullity, 1))
+    X, info = si.fgmres(A, B, tol=1e-9, maxiter=300, restart=10, deflation=deflation,
+                        backend=backend)
+    np.testing.assert_array_equal(info, [0, 0, 0, 300])
+    assert (residuals(A, B, X)[:3] <= 1.01e-9 * np.linalg.norm(B[:, :3], axis=0)).all()
+
 
 def neumann(m):
     return sp.diags([-1., np.r_[1., np.full(m - 2, 2.), 1.], -1.], [-1, 0, 1], shape=(m, m))
