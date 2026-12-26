@@ -21,8 +21,7 @@ only shares the work of applying $A$ and $M^{-1}$.
 | License | MIT | MIT |
 
 ::: info
-Several right-hand sides need a SchurILU version newer than 0.2.0. Until
-it is released, [install from source](/guide/getting-started/#installation).
+Several right-hand sides need SchurILU 0.3.0 or later.
 :::
 
 ## When to use it

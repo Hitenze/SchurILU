@@ -7,20 +7,21 @@ threads: it runs the C++ kernels on the thread pool of
 Krylov solvers, which then use the same threads.
 
 ::: info
-`schurilu.parallel` needs a SchurILU version newer than 0.2.0. Until it is
-released, install from source as shown below.
+`schurilu.parallel` needs SchurILU 0.3.0 or later.
 :::
 
 ## Installation
 
 The module needs Python 3.10 or later, the compiled extension and
 PyTorch 2.10 or later. Install PyTorch first, then SchurILU with the
-`parallel` extra, from a clone of the repository:
+`parallel` extra:
 
 ```sh
 python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
-python -m pip install ".[parallel]"
+python -m pip install "schurilu[parallel]"
 ```
+
+From a clone of the repository, use `".[parallel]"` in the second line.
 
 The first line installs PyTorch's CPU build, which is all SchurILU uses.
 If you skip it, pip on Linux x86-64 downloads the much larger CUDA build.

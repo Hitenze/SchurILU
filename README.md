@@ -3,14 +3,14 @@
 [![Python 3.8+](https://img.shields.io/badge/Python-3.8%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![NumPy 1.20+](https://img.shields.io/badge/NumPy-1.20%2B-167B9A?logo=numpy&logoColor=white)](https://numpy.org/)
 [![SciPy 1.6+](https://img.shields.io/badge/SciPy-1.6%2B-654FF0?logo=scipy&logoColor=white)](https://scipy.org/)
-[![Optional C++17 backend](https://img.shields.io/badge/C%2B%2B17-optional-B85C00?logo=cplusplus&logoColor=white)](docs/usage.md#choosing-the-kernels)
+[![Optional C++17 backend](https://img.shields.io/badge/C%2B%2B17-optional-B85C00?logo=cplusplus&logoColor=white)](https://github.com/Hitenze/SchurILU/blob/main/docs/usage.md#choosing-the-kernels)
 [![MIT and LGPL-2.1-only](https://img.shields.io/badge/License-MIT%20%2B%20LGPL--2.1--only-218739)](#licensing)
 
 SchurILU provides classical and multilevel incomplete LU (ILU) preconditioners
 for sparse linear systems in Python. With partial ILU, you can change the
 Schur complement solver while reusing the interior factors and coupling blocks.
 
-[Usage guide](docs/usage.md) · [Examples](examples/) · [Methods](#methods) · [Related papers](#related-papers)
+[Usage guide](https://github.com/Hitenze/SchurILU/blob/main/docs/usage.md) · [Examples](https://github.com/Hitenze/SchurILU/tree/main/examples) · [Methods](#methods) · [Related papers](#related-papers)
 
 ## Installation
 
@@ -40,7 +40,7 @@ python -m pip install "schurilu[parallel]"
 From this checkout, use `".[parallel]"` in the second line. For a GPU or
 another build, install PyTorch from pytorch.org first. On Linux x86-64, the
 second line alone would pull the CUDA build from PyPI, about 5 GB. Then use
-`import schurilu.parallel as sip`. The [parallel interface](docs/usage.md#parallel-cpu-preconditioners) uses
+`import schurilu.parallel as sip`. The [parallel interface](https://github.com/Hitenze/SchurILU/blob/main/docs/usage.md#parallel-cpu-preconditioners) uses
 PyTorch's CPU threads for sparse products, Krylov solvers, ILU, FSAI,
 ARMS and GeMSLR. The base install keeps its NumPy and SciPy dependencies.
 
@@ -63,7 +63,7 @@ print(f"backend={M.backend}, info={info}, relative residual={residual:.2e}")
 ```
 
 `info == 0` indicates convergence in the original system. Both calls accept
-[`backend`](docs/usage.md#choosing-the-kernels) values `"auto"` (default), `"python"` and `"cpp"`.
+[`backend`](https://github.com/Hitenze/SchurILU/blob/main/docs/usage.md#choosing-the-kernels) values `"auto"` (default), `"python"` and `"cpp"`.
 With the C++ backend, pass `M` directly to avoid a Python callback at each
 iteration. For SciPy solvers, use `M.to_linear_operator()`.
 
@@ -102,17 +102,17 @@ With sparse LU it converges in **27 iterations**, before the first restart.
 
 | Method | API |
 |---|---|
-| [Classical and modified ILU](docs/usage.md#ilu-factorizations) | `ilu0`, `iluk`, `ilut` |
-| [Partial ILU](docs/usage.md#schur-complements-and-iluresult) | `nB`, `with_schur_solver` |
-| [Crout ILU and ILUT with column pivoting](docs/usage.md#ilut-crout-ilu-and-ilutp) | `iluc`, `ilutp` |
-| [Multilevel preconditioners](docs/usage.md#arms) | `arms`, [`GeMSLR`](docs/usage.md#gemslr-and-graph-partitioning) |
-| [Sparse approximate inverse and SuperLU](docs/usage.md#fsai0-and-superlu) | `fsai0`, `superlu` |
-| [Krylov methods](docs/usage.md#solvers-and-right-hand-sides), one or [several right-hand sides](docs/usage.md#several-right-hand-sides) | `fgmres`, `fgmrez`, `pcg`, `solve`, `planczos`, `arnoldi` |
-| [Reordering](docs/usage.md#reordering-utilities) | `ddpq`, `rcm`, `amd`, `nested_dissection`, `permute` |
+| [Classical and modified ILU](https://github.com/Hitenze/SchurILU/blob/main/docs/usage.md#ilu-factorizations) | `ilu0`, `iluk`, `ilut` |
+| [Partial ILU](https://github.com/Hitenze/SchurILU/blob/main/docs/usage.md#schur-complements-and-iluresult) | `nB`, `with_schur_solver` |
+| [Crout ILU and ILUT with column pivoting](https://github.com/Hitenze/SchurILU/blob/main/docs/usage.md#ilut-crout-ilu-and-ilutp) | `iluc`, `ilutp` |
+| [Multilevel preconditioners](https://github.com/Hitenze/SchurILU/blob/main/docs/usage.md#arms) | `arms`, [`GeMSLR`](https://github.com/Hitenze/SchurILU/blob/main/docs/usage.md#gemslr-and-graph-partitioning) |
+| [Sparse approximate inverse and SuperLU](https://github.com/Hitenze/SchurILU/blob/main/docs/usage.md#fsai0-and-superlu) | `fsai0`, `superlu` |
+| [Krylov methods](https://github.com/Hitenze/SchurILU/blob/main/docs/usage.md#solvers-and-right-hand-sides), one or [several right-hand sides](https://github.com/Hitenze/SchurILU/blob/main/docs/usage.md#several-right-hand-sides) | `fgmres`, `fgmrez`, `pcg`, `solve`, `planczos`, `arnoldi` |
+| [Reordering](https://github.com/Hitenze/SchurILU/blob/main/docs/usage.md#reordering-utilities) | `ddpq`, `rcm`, `amd`, `nested_dissection`, `permute` |
 
 ## Examples and tests
 
-[ILU sparsity](examples/01_ilu_basics.py) · [FGMRES convergence](examples/02_preconditioned_gmres.py) · [GeMSLR rank](examples/03_gemslr_preconditioner.py) · [Schur solvers](examples/04_schur_solver.py)
+[ILU sparsity](https://github.com/Hitenze/SchurILU/blob/main/examples/01_ilu_basics.py) · [FGMRES convergence](https://github.com/Hitenze/SchurILU/blob/main/examples/02_preconditioned_gmres.py) · [GeMSLR rank](https://github.com/Hitenze/SchurILU/blob/main/examples/03_gemslr_preconditioner.py) · [Schur solvers](https://github.com/Hitenze/SchurILU/blob/main/examples/04_schur_solver.py)
 
 ```bash
 python -m pip install -e ".[dev,examples]"
@@ -121,7 +121,7 @@ SCHURILU_BACKEND=python python -m pytest -q
 ```
 
 For the optional SuiteSparse tests, set `SCHURILU_MATRIX_DIR` to the directory
-containing the [Matrix Market files](tests/test_one_step.py).
+containing the [Matrix Market files](https://github.com/Hitenze/SchurILU/blob/main/tests/test_one_step.py).
 
 ## Related papers
 
@@ -135,11 +135,11 @@ containing the [Matrix Market files](tests/test_one_step.py).
 
 We independently implemented ARMS and ILUTP in Python and C++ based on
 the published algorithms. To respect Yousef Saad's preference that implementations
-of the same algorithm share a license, we chose [LGPL-2.1-only](LICENSE.LGPL-2.1-only)
+of the same algorithm share a license, we chose [LGPL-2.1-only](https://github.com/Hitenze/SchurILU/blob/main/LICENSE.LGPL-2.1-only)
 for both methods, matching [ITSOL 2.0](https://www-users.cse.umn.edu/~saad/software/ITSOL/COPYRIGHT.html).
 
 The threaded k-way partitioner keeps ParGeMSLR's LGPL-2.1.
 
 The rest of SchurILU, including shared utilities, remains under the MIT
-license. [LICENSE](LICENSE) lists the files covered by LGPL-2.1-only.
-See [NOTICE](NOTICE) for references and native dependencies.
+license. [LICENSE](https://github.com/Hitenze/SchurILU/blob/main/LICENSE) lists the files covered by LGPL-2.1-only.
+See [NOTICE](https://github.com/Hitenze/SchurILU/blob/main/NOTICE) for references and native dependencies.

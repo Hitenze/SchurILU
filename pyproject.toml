@@ -7,13 +7,13 @@ build-backend = "scikit_build_core.build"
 
 [project]
 name = "schurilu"
-version = "0.3.0.dev0"
+version = "0.3.0"
 description = "Incomplete LU and Schur complement preconditioners for sparse linear systems."
 readme = "README.md"
 dynamic = ["license", "license-files"]
 requires-python = ">=3.8"
 authors = [
-    {name = "Tianshi Xu", email = "txu41@emory.edu"}
+    {name = "Tianshi Xu", email = "tianshi.xu@uky.edu"}
 ]
 keywords = [
     "linear-algebra",
