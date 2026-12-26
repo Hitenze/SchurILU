@@ -56,6 +56,8 @@ def _canonical_csr(A, dtype=None, check_finite=False) -> csr_matrix:
         matrix = entries.tocsr()
         matrix.sum_duplicates()
         if work == target:
+            if check_finite:
+                _check_finite(matrix.data)  # sums of duplicates can overflow
             return matrix
         with np.errstate(over="ignore"):
             matrix = matrix.astype(target, copy=False)

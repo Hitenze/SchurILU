@@ -108,3 +108,14 @@ def test_armsc_last_level_skips_the_check(last):
             assert "infs or NaNs" not in str(error)
         except RuntimeError:
             pass
+
+
+@pytest.mark.parametrize("backend_name", BACKENDS)
+@pytest.mark.parametrize("name", list(FACTORIZATIONS))
+@pytest.mark.parametrize("value", [1e308, 1e308j])
+def test_duplicates_overflow_in_double_precision(backend_name, name, value):
+    data = np.array([value, value, 1.0])
+    for A in (sparse.coo_matrix((data, ([0, 0, 1], [0, 0, 1])), shape=(2, 2)),
+              sparse.csr_matrix((data, np.array([0, 0, 1]), np.array([0, 2, 3])), shape=(2, 2))):
+        with pytest.raises(ValueError, match=MESSAGE):
+            FACTORIZATIONS[name](A, backend=backend_name)

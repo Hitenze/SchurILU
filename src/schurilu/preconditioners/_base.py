@@ -147,25 +147,45 @@ def _warn_replaced_pivots(count: int, first: int, name: str) -> None:
 
 
 def _warn_unstable_solve(result, name: str) -> None:
-    """Warn when finite factors still overflow in the triangular solves (pivot growth)."""
-    n = result.n
+    """Warn when finite factors still overflow in the triangular solves (pivot growth).
+
+    The right-hand side has the size of the pivots, so that the scaling of A cancels.
+    """
+    n = result.nB
     if n == 0:
         return
-    D = np.asarray(result.D)
+    D = result._diagonal()
     if not (np.isfinite(D).all() and np.isfinite(result.L.data).all()
             and np.isfinite(result.U.data).all()):
         return
     dtype = result.dtype
-    y = np.ones(n, dtype=dtype)
-    with np.errstate(all="ignore"):
+    precision = np.finfo(dtype)
+
+    def unstable(rhs, shift):
+        y = np.zeros(result.n, dtype=dtype)
+        y[:n] = np.ldexp(rhs, -shift) if shift else rhs
         if result.backend == "cpp" and dtype in _backend._SUPPORTED:
             y = result._solve_compiled(y)
         else:
             result._forward(y)
             result._backward(y)
-    limit = np.sqrt(np.finfo(y.dtype).max)
+        # Scaling the trial right-hand side scales the solution by the same amount.
+        limit = np.ldexp(np.sqrt(precision.max), -shift)
+        return not np.isfinite(y).all() or np.max(_magnitudes(y[:n])) > limit
+
     with np.errstate(all="ignore"):
-        bad = not np.isfinite(y).all() or float(np.max(_magnitudes(y))) > limit
+        pivots = 1 / _magnitudes(D[:n])
+        # The reciprocal of a rounded inverse pivot can just exceed the dtype's range.
+        np.minimum(pivots, precision.max, out=pivots)
+        shift = max(0, int(np.frexp(np.max(pivots))[1]) - precision.maxexp // 2)
+        if shift and np.min(pivots) < np.ldexp(precision.tiny, shift):
+            # No common scale leaves room for sums of large pivots and keeps
+            # the small ones normal. Probe the two groups separately.
+            small = pivots < np.ldexp(precision.tiny, shift)
+            bad = (unstable(np.where(small, 0, pivots), shift)
+                   or unstable(np.where(small, pivots, 0), 0))
+        else:
+            bad = unstable(pivots, shift)
     if bad:
         warnings.warn(
             f"{name}: the factors are finite but the triangular solves overflow "

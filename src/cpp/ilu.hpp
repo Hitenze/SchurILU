@@ -69,6 +69,32 @@ template <bool WithLevels, class T> struct FixedWork {
 
     explicit FixedWork(idx_t n) : row(n), level(n, -1) {}
 
+    // Retry an overflowing MILU sum with room for every dropped product.
+    template <class Output> T scaled_diagonal(idx_t i, const Output &out) {
+        using R = real_t<T>;
+        R largest = 0;
+        for (idx_t j : lower) {
+            level[j] = 0;  // restore the pattern for the second pass
+            row[j] = scalar_mul(row[j], out.D[j]);
+            largest = std::max({largest, std::abs(std::real(row[j])), std::abs(std::imag(row[j]))});
+        }
+        // At most n * lower.size() products, with up to two terms per component.
+        int bits, exponent;
+        std::frexp(double(row.size()) * lower.size(), &bits);
+        std::frexp(largest, &exponent);
+        const R a = std::ldexp(R(1), -bits - 1), b = std::ldexp(R(1), -std::max(0, exponent));
+        T dropped = 0;
+        for (idx_t j : lower) {
+            auto U = out.upper_row(j);
+            const T multiplier = row[j] * b;
+            for (idx_t k = 0; k < U.size; ++k)
+                if (level[U.idx[k]] < 0) dropped -= scalar_mul(U.val[k] * a, multiplier);
+        }
+        for (idx_t j : lower) level[j] = -1;
+        // Include the diagonal before undoing the scaling.
+        return (row[i] * a * b + dropped) / b / a;
+    }
+
     template <class I, class Output>
     void factor(idx_t i, idx_t nB, const I *ptr, const I *col, const T *val,
                 idx_t fillB, idx_t fillEF, idx_t fillS, bool modified, Output &out) {
@@ -156,7 +182,7 @@ template <bool WithLevels, class T> struct FixedWork {
                 }
             }
         }
-        if (modified) row[i] += dropped;
+        if (modified) row[i] = finite(dropped) ? row[i] + dropped : scaled_diagonal(i, out);
         if (i < nB) {
             bool replaced;
             out.D[i] = inverse_pivot(row[i], val + start, end - start, 0., replaced,

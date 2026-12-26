@@ -296,13 +296,15 @@ time the setup:
 
 - **`check_finite=False`**, for every factorization, skips the search for
   NaN and Inf in `A`. Use it only when you know that `A` is finite.
-- **`check_stability=False`** skips a trial solve. After factoring,
-  `ilu0`, `iluk`, `ilut`, `iluc` and `ilutp` apply the factors once to a
-  vector of ones and warn when the result overflows although the factors
-  are finite, a sign of an
+- **`check_stability=False`** skips a trial solve on the factored leading
+  block. After factoring, `ilu0`, `iluk`, `ilut`, `iluc` and `ilutp` use
+  the pivot magnitudes as the right-hand side so the scale of the matrix
+  cancels out. They probe large and small pivots separately if necessary.
+  Overflow or excessive growth with finite factors triggers a warning
+  about an
   [unstable factorization](/primer/incomplete-factorizations/#stability).
   `GeMSLR` and `arms(variant="armsc")` do this for the ILU factors they
-  build. The check costs about one application of the preconditioner and
+  build. The check usually costs one application of the preconditioner and
   does not change the factors.
 
 Each multiplier of this bidiagonal matrix is $-10^{10}$, so the factors are
