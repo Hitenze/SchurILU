@@ -104,7 +104,7 @@ Graph<I> symmetric_graph(const Team& team, vid n, const J* Ap, const J* Aj) {
     team.blocks(n, size, [&](vid first, vid last, vid, vid) {
         for (vid i = first; i < last; ++i) {
             if (!symmetric.load(std::memory_order_relaxed)) return;
-            for (J k = Ap[i] + 1; k < Ap[i + 1]; ++k)
+            for (vid k = vid(Ap[i]) + 1; k < vid(Ap[i + 1]); ++k)
                 if (Aj[k - 1] >= Aj[k]) symmetric.store(false, std::memory_order_relaxed);
         }
     });

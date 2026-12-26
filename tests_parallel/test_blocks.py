@@ -95,10 +95,15 @@ def _assert_same(got, expected):
         np.testing.assert_array_equal(a, b)
 
 
-def _residuals(A, B, X):
-    B2 = B.reshape(B.shape[0], -1)
-    R = B2 - A @ X.reshape(B2.shape)
-    return np.linalg.norm(R, axis=0), np.linalg.norm(B2, axis=0)
+def _checked_residuals(A, B, X, info, tol):
+    """Check the given system even when the two solves agree bit for bit."""
+    wide = np.result_type(X.dtype, np.float64)
+    B2 = B.reshape(B.shape[0], -1).astype(wide)
+    R = B2 - A.astype(wide) @ X.reshape(B2.shape)
+    r, b = np.linalg.norm(R, axis=0), np.linalg.norm(B2, axis=0)
+    solved = np.asarray(info).ravel() == 0
+    assert np.all(r[solved] <= 1.01 * tol * b[solved])
+    return r, b
 
 
 def _assert_close(got, expected, A, B, tol):
@@ -107,8 +112,8 @@ def _assert_close(got, expected, A, B, tol):
     assert x.dtype == y.dtype and x.shape == y.shape and info.shape == info2.shape
     assert np.all(np.isfinite(x))
     assert abs(len(norms) - len(norms2)) <= 2
-    rx, b = _residuals(A, B, x)
-    ry, _ = _residuals(A, B, y)
+    rx, b = _checked_residuals(A, B, x, info, tol)
+    ry, _ = _checked_residuals(A, B, y, info2, tol)
     eps = np.finfo(x.real.dtype).eps
     assert np.all(rx <= 5 * ry + 100 * eps * b)
     # A column may converge one step earlier or later; it must still meet the tolerance.
@@ -126,6 +131,7 @@ def _exact(solver, options, threads):
 def _assert_matches(got, expected, A, B, tol, exact):
     if exact:
         _assert_same(got, expected)
+        _checked_residuals(A, B, got[0], got[1], tol)
     else:
         _assert_close(got, expected, A, B, tol)
 
@@ -229,7 +235,7 @@ def test_singular_and_indefinite(threads):
             expected = _solve(si.pcg, A, B, M, tol=1e-8, maxiter=50, method=method)
             for _ in threads():
                 got = _solve(si.pcg, parallel.SpMV(A), B, M, tol=1e-8, maxiter=50, method=method)
-                _assert_same(got, expected)
+                _assert_matches(got, expected, A, B, 1e-8, exact=True)
             # Breakdowns are reported per column (negative info) the same way.
             assert expected[1].shape == (6,)
 
@@ -269,6 +275,7 @@ def test_pseudo_columns_equal_separate_solves_with_tiles(threads):
             (si.pcg, {}), (si.fgmres, {"restart": 10}))
         for run, kw in runs:
             X, info = run(A, B, M=M, tol=1e-8, maxiter=40, method="pseudo", **kw)
+            _checked_residuals(A, B, X, info, 1e-8)
             for j in range(B.shape[1]):
                 x, i = run(A, B[:, j], M=M, tol=1e-8, maxiter=40, **kw)
                 np.testing.assert_array_equal(X[:, j], x)
@@ -321,12 +328,12 @@ def test_concurrent_callers(two_threads):
     for w in workers:
         w.join()
     for i, ((x, info), (y, info2)) in enumerate(zip(results, expected)):
+        rx, b = _checked_residuals(A, blocks[i], x, info, 1e-8)
         if i % 2:  # pseudo: the serial result exactly
             np.testing.assert_array_equal(x, y)
             np.testing.assert_array_equal(info, info2)
         else:
             assert np.array_equal(info == 0, info2 == 0)
-            rx, b = _residuals(A, blocks[i], x)
             assert np.all(rx <= 1.5e-8 * b)
 
 

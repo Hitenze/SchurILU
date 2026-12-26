@@ -2,7 +2,6 @@
 #include "arms_solve.hpp"
 #include "gemslr.hpp"
 #include <nanobind/stl/string.h>
-#include <mutex>
 
 namespace {
 
@@ -186,35 +185,15 @@ template <class T> Action<T> parse_action(nb::handle desc, idx_t n, Executor exe
             // The conjugate transpose is built on the first apply that runs on
             // more than one thread; one thread uses the serial scatter. Both give
             // each entry the same sum, in the same order.
-            struct Adjoint {
-                std::once_flag once;
-                CsrBuilder<T> H;
-                explicit Adjoint(idx_t n) : H(n) {}
-            };
-            auto adjoint = std::make_shared<Adjoint>(n);
+            auto adjoint = std::make_shared<Adjoint<T>>();
             return [L, n, adjoint, tmp = std::vector<T>()](const T *x, T *y, idx_t w) mutable {
                 if (L.exec.threads() == 1) {
                     normal_multiply(n, L.ptr, L.col, L.val, x, y, w);
                     return;
                 }
-                std::call_once(adjoint->once, [&] {
-                    auto &H = adjoint->H;
-                    for (idx_t j = 0; j < L.ptr[n]; ++j) ++H.ptr[L.col[j] + 1];
-                    std::partial_sum(H.ptr.begin(), H.ptr.end(), H.ptr.begin());
-                    H.idx.resize(L.ptr[n]);
-                    H.val.resize(L.ptr[n]);
-                    auto offset = H.ptr;
-                    for (idx_t i = 0; i < n; ++i) {
-                        for (idx_t j = L.ptr[i]; j < L.ptr[i + 1]; ++j) {
-                            const idx_t dst = offset[L.col[j]]++;
-                            H.idx[dst] = i;
-                            H.val[dst] = conjv(L.val[j]);
-                        }
-                    }
-                });
+                const auto &H = adjoint->of(L);
                 tmp.resize(n * w);
                 L(x, tmp.data(), w);
-                const auto &H = adjoint->H;
                 Csr<T> A{L.rows, H.ptr.data(), H.idx.data(), H.val.data(), L.exec};
                 A(tmp.data(), y, w);
             };

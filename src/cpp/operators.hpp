@@ -73,6 +73,39 @@ template <class T, class I = idx_t> struct Csr {
     }
 };
 
+// The conjugate transpose of a square matrix, built on first use. It is kept only once
+// complete, so the next call starts over if an allocation fails.
+template <class T> class Adjoint {
+    std::mutex mutex;
+    std::unique_ptr<const CsrBuilder<T>> built;
+
+public:
+    const CsrBuilder<T> &of(const Csr<T> &L) {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (!built) built = std::make_unique<const CsrBuilder<T>>(transpose(L));
+        return *built;
+    }
+
+private:
+    static CsrBuilder<T> transpose(const Csr<T> &L) {
+        const idx_t n = L.rows;
+        CsrBuilder<T> H(n);
+        for (idx_t j = 0; j < L.ptr[n]; ++j) ++H.ptr[L.col[j] + 1];
+        std::partial_sum(H.ptr.begin(), H.ptr.end(), H.ptr.begin());
+        H.idx.resize(L.ptr[n]);
+        H.val.resize(L.ptr[n]);
+        auto offset = H.ptr;
+        for (idx_t i = 0; i < n; ++i) {
+            for (idx_t j = L.ptr[i]; j < L.ptr[i + 1]; ++j) {
+                const idx_t dst = offset[L.col[j]]++;
+                H.idx[dst] = i;
+                H.val[dst] = conjv(L.val[j]);
+            }
+        }
+        return H;
+    }
+};
+
 template <class T> struct Triangles {
     idx_t n, k;
     Csr<T> L, U;
