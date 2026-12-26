@@ -89,6 +89,31 @@ def test_warning_does_not_depend_on_the_scale_of_the_matrix(func, kw, backend, d
 
 
 @pytest.mark.parametrize("backend", BACKENDS)
+@pytest.mark.parametrize("dtype, large, small, step, n", [
+    (np.float32, 120, -32, 16, 8),  # the probe and its limit must scale together
+    (np.float32, 120, -120, 16, 8),  # a common shift would erase the small block
+    (np.float64, 1000, -900, 32, 18),
+])
+def test_growth_next_to_a_large_pivot(backend, dtype, large, small, step, n):
+    # The final component of a solve with ones overflows for both scales.
+    for shift in (0, max(-64, np.finfo(dtype).minexp - small)):
+        A = sparse.block_diag(([2.**(large + shift)],
+                               _growth(n, 2.**step) * 2.**(small + shift))).astype(dtype)
+        result, messages = _run(schurilu.ilu0, A, backend=backend)
+        assert any("triangular solves overflow" in m for m in messages)
+        with np.errstate(over="ignore", invalid="ignore"):
+            assert np.isinf(result.solve(np.ones(n + 1, dtype=dtype))[-1])
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_mixed_scales_without_growth(backend):
+    # The first block needs room for a sum, the last pivot must remain visible.
+    A = sparse.block_diag((_growth(2, 1.) * 2.**127, [2.**-126])).astype(np.float32)
+    _, messages = _run(schurilu.ilu0, A, backend=backend)
+    assert not messages
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
 def test_partial_factors_are_checked_on_the_leading_block(backend):
     for scale in (1e-300, 1, 1e290):
         _, messages = _run(schurilu.ilu0, fd3d(6, 6) * scale, nB=20, backend=backend)

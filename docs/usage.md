@@ -216,10 +216,13 @@ entries. With NaN or Inf entries, results are then undefined. ILU factors
 can contain NaN (with a `RuntimeWarning`), and the ARMS and GeMSLR ordering
 steps still reject them.
 
-After factoring, `ilu0`, `iluk`, `ilut`, `iluc` and `ilutp` run one
-triangular solve with a vector of ones and warn with a `RuntimeWarning` when
-the factors are finite but the solve overflows (an unstable factorization).
-This costs about one preconditioner application. `GeMSLR`, `arms` with
+After factoring, `ilu0`, `iluk`, `ilut`, `iluc` and `ilutp` check the
+triangular solves on the factored leading block. The trial right-hand side
+uses the pivot magnitudes so that uniform scaling of the matrix cancels
+out. If the magnitudes span too wide a range, the check probes large and
+small pivots separately. It issues a `RuntimeWarning` if finite factors
+produce overflow or excessive growth in the solve.
+This usually costs one preconditioner application. `GeMSLR`, `arms` with
 `variant="armsc"` and the `sip` versions check the ILU factors they build the
 same way. Pass `check_stability=False` to skip it, for example when timing
 setup. The factors are the same either way.
