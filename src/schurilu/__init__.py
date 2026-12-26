@@ -35,7 +35,7 @@ from schurilu.reordering import (
     unweighted_laplacian,
 )
 
-__version__ = "0.3.0.dev0"
+__version__ = "0.3.0"
 
 __all__ = [
     "backend",

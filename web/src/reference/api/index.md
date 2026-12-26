@@ -5,7 +5,7 @@ This page lists every public name in `schurilu` (the names in
 partitioning helpers in `schurilu.reordering`. Signatures are copied from
 the source. Each entry links to the page that explains the method. The
 solver options for several right-hand sides and [`solve`](#solve) are
-newer than version 0.2.0.
+new in version 0.3.0.
 
 Conventions that apply throughout:
 
