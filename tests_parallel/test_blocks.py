@@ -96,8 +96,9 @@ def _assert_same(got, expected):
 
 
 def _residuals(A, B, X):
-    B2 = B.reshape(B.shape[0], -1)
-    R = B2 - A @ X.reshape(B2.shape)
+    wide = np.result_type(X.dtype, np.float64)
+    B2 = B.reshape(B.shape[0], -1).astype(wide)
+    R = B2 - A.astype(wide) @ X.reshape(B2.shape)
     return np.linalg.norm(R, axis=0), np.linalg.norm(B2, axis=0)
 
 
@@ -111,6 +112,9 @@ def _assert_close(got, expected, A, B, tol):
     ry, _ = _residuals(A, B, y)
     eps = np.finfo(x.real.dtype).eps
     assert np.all(rx <= 5 * ry + 100 * eps * b)
+    # info = 0 promises the tolerance, whatever the other solve reached.
+    for flags, r in ((info.ravel(), rx), (info2.ravel(), ry)):
+        assert np.all(r[flags == 0] <= 1.01 * tol * b[flags == 0])
     # A column may converge one step earlier or later; it must still meet the tolerance.
     for i, j, r, s in zip(info.ravel(), info2.ravel(), rx, b):
         assert np.sign(i) == np.sign(j) or (j == 0 and r <= 1.5 * tol * s) or \

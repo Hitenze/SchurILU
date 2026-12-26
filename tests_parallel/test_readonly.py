@@ -178,7 +178,8 @@ def test_prepare_readonly_choice(name, backend, readonly):
     assert M.readonly is readonly
     np.testing.assert_array_equal(M(b), expected)
     arrays = [a for a in _factor_arrays(f, set()) if a.dtype.kind in "fc"]
-    assert arrays
+    if name == "ilutp":
+        arrays.append(getattr(f, "perm"))
     if readonly:
         shared = [a for a in arrays if overlaps(a, plan_arrays(M))]
         assert shared and not any(a.flags.writeable for a in shared)

@@ -207,7 +207,6 @@ def _memory_spans(arrays):
 
 def _freeze(desc, factor):
     """Mark the arrays a plan reads, and the factor arrays that hold them, read-only."""
-    desc = _unwrap(desc)
     arrays = list(_descriptor_arrays(desc))
     shares = _memory_spans(arrays)
     for array in _factor_arrays(factor, set()):
@@ -215,7 +214,6 @@ def _freeze(desc, factor):
             array.flags.writeable = False
     for array in arrays:
         array.flags.writeable = False
-    return desc
 
 
 class _Plan(_ParallelPlan):
@@ -308,8 +306,10 @@ class Prepared(_Plan):
         if not isinstance(readonly, (bool, np.bool_)):
             raise TypeError("readonly must be True or False")
         self.readonly = bool(readonly)
-        self._op = _freeze(desc, factor) if self.readonly else _snapshot(desc)
+        self._op = _unwrap(desc) if self.readonly else _snapshot(desc)
         super().__init__((self.n, self.n), self.dtype)
+        if self.readonly:  # not before the plan exists, which can fail
+            _freeze(self._op, factor)
 
     def _descriptor(self, dtype):
         return self._op if dtype == self.dtype else _snapshot(self._op, dtype)
@@ -340,8 +340,8 @@ class _PreparedILU(Prepared):
             # Plan from a private copy, which with_schur_solver reuses, so later
             # changes to factor reach neither.
             own = copy.copy(factor)
-            for name in ("L", "D", "U", "E", "F"):
-                value = getattr(own, name)
+            for name in ("L", "D", "U", "E", "F", "perm"):  # perm: ILUTP
+                value = getattr(own, name, None)
                 if value is not None:
                     setattr(own, name, value.copy())
             super().__init__(own, readonly=True, **options)
@@ -380,10 +380,14 @@ def _permute(A, p):
 
 
 def _ilu(method, A, nB, ordering, leaf_size, readonly, check_finite, **options):
-    options["dtype"] = _dtype(options.get("dtype"))
-    # The factorization checks the values and converts them to dtype; the
-    # orderings read only the pattern.
-    A = _canonical_csr(_array(A, matrix=True))
+    A = _array(A, matrix=True)
+    dtype = options["dtype"] = get_dtype(A, _dtype(options.get("dtype")))
+    # Sum duplicates in double precision, as the serial functions do. The factorization
+    # checks the values and converts them to dtype; the orderings read only the pattern.
+    if issparse(A):
+        A = _canonical_csr(A, np.result_type(A.dtype, dtype, np.float64))
+    else:
+        A = _canonical_csr(A)
     n = A.shape[0]
     if A.shape != (n, n):
         raise ValueError("Matrix A must be square")

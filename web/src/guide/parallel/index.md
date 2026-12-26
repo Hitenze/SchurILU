@@ -70,7 +70,8 @@ others would take longer than the work.
 | `sip.arms`, `sip.GeMSLR` | The work inside each level; `sip.GeMSLR` also partitions large graphs |
 | `sip.prepare(factor)` | Solves with a factor you already have, such as one from `si.iluc` or `si.ilutp` |
 | `sip.SpMV(A)` | Products with `A`, as `op @ b` or as the operator `A` of a solver without preconditioner |
-| `si.pcg`, `si.fgmres`, `si.fgmrez`, `si.planczos` | Products with `A` and `M`, and vector operations on long vectors, when `M` or `A` is one of the objects above |
+| `si.pcg`, `si.fgmres`, `si.fgmrez` | Products with `A` and `M`, and vector operations on long vectors, when `M` or `A` is one of the objects above |
+| `si.planczos` | Products with `A` if `A` is a `sip.SpMV`, and with `M` if `M` is one of the objects above; everything else on one thread |
 
 The functions take the same parameters as those in `schurilu`, except
 `backend`: the C++ kernels always run. The result `M` has `solve(b)`,
