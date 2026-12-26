@@ -36,6 +36,7 @@ def ilut(
     drop_lower: str = "multiplier",
     backend: Optional[str] = None,
     check_finite: bool = True,
+    check_stability: bool = True,
 ) -> ILUResult:
     """Compute threshold ILU with separate drop and fill limits for B, E/F and S."""
     for name, flag in (("drop_fill", drop_fill), ("drop_row", drop_row)):
@@ -64,7 +65,8 @@ def ilut(
         norm = _row_norm2 if row_scale == "l2" else _row_mean_abs
         result = _factor(A, nB, tolerances, limits, modified, drop_fill, drop_row, norm, coefficient)
     _warn_replaced_pivots(result.n_pivot_replaced, result.first_pivot_replaced, "ilut")
-    _warn_unstable_solve(result, "ilut")
+    if check_stability:
+        _warn_unstable_solve(result, "ilut")
     return result
 
 

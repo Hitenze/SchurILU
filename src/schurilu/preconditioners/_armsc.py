@@ -78,7 +78,7 @@ class _ArmsCResult(ARMSResult):
         return x2
 
 
-def _last_level(S, last, droptol, lfil, drop_fill, check_finite=True):
+def _last_level(S, last, droptol, lfil, drop_fill, check_finite=True, check_stability=True):
     if last == "superlu":
         if np.iscomplexobj(S.data):
             from schurilu.preconditioners._arms_superlu import (
@@ -112,7 +112,8 @@ def _last_level(S, last, droptol, lfil, drop_fill, check_finite=True):
             RuntimeWarning,
             stacklevel=4,
         )
-    result = ilut(S, droptol=droptol, lfil=lfil, drop_fill=drop_fill, check_finite=check_finite)
+    result = ilut(S, droptol=droptol, lfil=lfil, drop_fill=drop_fill, check_finite=check_finite,
+                  check_stability=check_stability)
     if not all(np.isfinite(a).all() for a in (result.L.data, result.U.data, result.D)):
         raise RuntimeError("ARMS last-level ILUT produced non-finite factors")
     return result, "ilut"
@@ -132,6 +133,7 @@ def _armsc(
     drop_fill: bool = False,
     pq_scan: str = "matlab",
     check_finite: bool = True,
+    check_stability: bool = True,
 ) -> ARMSResult:
     n = A.shape[0]
     if A.ndim != 2 or A.shape[1] != n:
@@ -174,7 +176,7 @@ def _armsc(
             break
         A1 = permute(S, p, q)
         r = ilut(A1, droptol=droptol, lfil=lfil, nB=nB, drop_fill=drop_fill,
-                 check_finite=check_finite)
+                 check_finite=check_finite, check_stability=check_stability)
         LB = r.L[:nB, :nB].tocsr()
         UB = r.U[:nB, :nB].tocsr()
         empty = csr_matrix((nB, nB), dtype=dtype)
@@ -184,5 +186,6 @@ def _armsc(
         levels.append(_Level(p, q, nB, lower, upper, r.E, r.F))
         S = r.S.tocsr()
         S.sum_duplicates()
-    factor, solver = _last_level(S, last, droptol_last, lfil_last, drop_fill, check_finite)
+    factor, solver = _last_level(S, last, droptol_last, lfil_last, drop_fill, check_finite,
+                                 check_stability)
     return _ArmsCResult(n, levels, factor, dtype, params, solver)

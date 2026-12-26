@@ -25,6 +25,7 @@ def ilu0(
     *,
     backend: Optional[str] = None,
     check_finite: bool = True,
+    check_stability: bool = True,
 ) -> ILUResult:
     """Compute a full or partial ILU(0) factorization."""
     A, dtype = _factor_input(A, dtype, check_finite=check_finite)
@@ -37,5 +38,6 @@ def ilu0(
     else:
         result = fixed_pattern(A, nB, modified)
     _warn_replaced_pivots(result.n_pivot_replaced, result.first_pivot_replaced, "ilu0")
-    _warn_unstable_solve(result, "ilu0")
+    if check_stability:
+        _warn_unstable_solve(result, "ilu0")
     return result

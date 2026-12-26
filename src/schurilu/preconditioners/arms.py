@@ -635,6 +635,7 @@ def arms(
     variant: str = "itsol",
     backend: Optional[str] = None,
     check_finite: bool = True,
+    check_stability: bool = True,
     **options: Any,
 ) -> ARMSResult:
     """Build a multilevel ARMS preconditioner using ITSOL or armsC ordering."""
@@ -658,6 +659,7 @@ def arms(
             1e-2 if droptol is None else droptol,
             100 if lfil is None else lfil,
             check_finite=check_finite,
+            check_stability=check_stability,
             **options,
         )
 

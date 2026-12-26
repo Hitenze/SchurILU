@@ -113,6 +113,7 @@ def ilutp(
     *,
     backend: Optional[str] = None,
     check_finite: bool = True,
+    check_stability: bool = True,
 ) -> ILUTPResult:
     """Factor A[:, perm] using threshold dropping and column pivoting."""
     tol_L, tol_U = _pair("droptol", droptol, _real_nonneg)
@@ -133,7 +134,8 @@ def ilutp(
         U = csr_matrix((ua, uj, up), shape=A.shape)
         result = ILUTPResult(L, d, U, perm, swaps, zeros, backend="cpp", first_zero=first)
         _warn_replaced_pivots(result.n_pivot_replaced, result.first_pivot_replaced, "ilutp")
-        _warn_unstable_solve(result, "ilutp")
+        if check_stability:
+            _warn_unstable_solve(result, "ilutp")
         return result
     pivoting = permtol > 0 and band > 0
 
@@ -165,7 +167,8 @@ def ilutp(
     U = _pack(U_pos, U_vals, n, dtype)
     result = ILUTPResult(L, dinv, U, col, npiv, nzero, backend="python", first_zero=first)
     _warn_replaced_pivots(result.n_pivot_replaced, result.first_pivot_replaced, "ilutp")
-    _warn_unstable_solve(result, "ilutp")
+    if check_stability:
+        _warn_unstable_solve(result, "ilutp")
     return result
 
 

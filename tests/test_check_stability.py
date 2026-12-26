@@ -1,0 +1,73 @@
+"""check_stability=False skips the trial solve after factoring and changes no factor."""
+import importlib
+import warnings
+
+import numpy as np
+import pytest
+from scipy import sparse
+
+import schurilu
+from schurilu import backend as _backend
+from schurilu.utils import fd3d
+
+FACTORS = [
+    (schurilu.ilu0, {}), (schurilu.iluk, dict(lfil=1)), (schurilu.ilut, dict(droptol=0.0)),
+    (schurilu.iluc, dict(droptol=0.0)), (schurilu.ilutp, dict(droptol=0.0, permtol=0.0)),
+]
+
+
+def _growth(n=40, factor=1e10):
+    return (sparse.eye(n) - factor * sparse.eye(n, k=-1)).tocsr()
+
+
+def _run(func, A, **kw):
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        result = func(A, **kw)
+    return result, [str(w.message) for w in caught]
+
+
+def _same(a, b):
+    for x, y in ((a.L.data, b.L.data), (np.asarray(a.D), np.asarray(b.D)), (a.U.data, b.U.data)):
+        assert x.dtype == y.dtype
+        np.testing.assert_array_equal(x, y)
+
+
+BACKENDS = ["python"] + (["cpp"] if _backend.compiled_available() else [])
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+@pytest.mark.parametrize("func, kw", FACTORS)
+def test_switch_off_skips_warning_and_keeps_factors(func, kw, backend):
+    on, messages = _run(func, _growth(), backend=backend, **kw)
+    assert any("triangular solves overflow" in m for m in messages)
+    off, messages = _run(func, _growth(), backend=backend, check_stability=False, **kw)
+    assert not any("triangular solves overflow" in m for m in messages)
+    _same(on, off)
+
+
+@pytest.fixture
+def trial_solves(monkeypatch):
+    calls = []
+    for name in ("ilu0", "iluk", "ilut", "iluc", "ilutp"):
+        module = importlib.import_module(f"schurilu.preconditioners.{name}")
+        real = module._warn_unstable_solve
+        monkeypatch.setattr(module, "_warn_unstable_solve",
+                            lambda result, name, real=real: (calls.append(name), real(result, name)))
+    return calls
+
+
+@pytest.mark.parametrize("build", [
+    lambda A, **kw: schurilu.GeMSLR(A, nlev=2, rank_k=2, **kw),
+    lambda A, **kw: schurilu.GeMSLR(A, nlev=2, rank_k=2, ilu_type="iluk", **kw),
+    lambda A, **kw: schurilu.arms(A, nlev=2, variant="armsc", last="ilut", **kw),
+], ids=["gemslr-ilut", "gemslr-iluk", "armsc"])
+def test_multilevel_methods_pass_the_switch_on(build, trial_solves):
+    A = fd3d(12, 12, 4)
+    on = build(A)
+    assert trial_solves
+    trial_solves.clear()
+    off = build(A, check_stability=False)
+    assert trial_solves == []
+    b = np.ones(A.shape[0])
+    np.testing.assert_array_equal(on.solve(b), off.solve(b))

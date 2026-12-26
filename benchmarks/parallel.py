@@ -15,14 +15,16 @@ import schurilu.parallel as sip
 from schurilu.utils import fd3d
 
 CASES: dict[str, tuple[Callable[..., sip.Prepared], dict[str, Any]]] = {
-    "ilu0": (sip.ilu0, {}),
-    "multicolor": (sip.ilu0, {"ordering": "multicolor"}),
-    "iluk": (sip.iluk, {"ordering": "nd", "lfil": 1}),
-    "ilut": (sip.ilut, {"ordering": "nd", "droptol": .01, "lfil": 8}),
+    "ilu0": (sip.ilu0, {"check_stability": False}),
+    "multicolor": (sip.ilu0, {"ordering": "multicolor", "check_stability": False}),
+    "iluk": (sip.iluk, {"ordering": "nd", "lfil": 1, "check_stability": False}),
+    "ilut": (sip.ilut, {"ordering": "nd", "droptol": .01, "lfil": 8,
+                       "check_stability": False}),
     "fsai0": (sip.fsai0, {}),
     "arms": (sip.arms, {"nlev": 3, "lfil": 10}),
-    "armsc": (sip.arms, {"nlev": 3, "variant": "armsc", "tol_ind": .85, "last": "ilut"}),
-    "gemslr": (sip.GeMSLR, {"nlev": 3, "rank_k": 4, "lfil": 10}),
+    "armsc": (sip.arms, {"nlev": 3, "variant": "armsc", "tol_ind": .85, "last": "ilut",
+                        "check_stability": False}),
+    "gemslr": (sip.GeMSLR, {"nlev": 3, "rank_k": 4, "lfil": 10, "check_stability": False}),
 }
 
 
