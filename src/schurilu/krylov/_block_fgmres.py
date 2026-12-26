@@ -221,8 +221,8 @@ def _truncate(Y, T, G, gain, rest, limit):
     If A is singular, a residual that it cannot reduce fills the space with directions that A
     maps to almost nothing, and the minimizers can be huge combinations of them. They would stay
     in the solutions, and with them rounding errors above the tolerance. For such a column,
-    weigh these errors against the residual over the truncated solutions that reach half of the
-    digits that can be gained. gain holds ||Az|| / ||z|| for each direction z, rest the least
+    weigh these errors against the residual over the truncated solutions that reach a quarter of
+    the digits that can be gained. gain holds ||Az|| / ||z|| for each direction z, rest the least
     residuals and limit the thresholds, for residuals of norm one.
     """
     eps = 8 * np.finfo(T.dtype).eps  # with room for the errors of several cycles
@@ -240,7 +240,7 @@ def _truncate(Y, T, G, gain, rest, limit):
             errors = eps * s[0] * np.sqrt(np.append(0, np.cumsum((abs(g) / s) ** 2)))
         left = np.maximum(left, errors)
         least = max(left.min(), limit[j])
-        cost = np.where(left <= np.sqrt(least), left / least + errors / limit[j], np.inf)
+        cost = np.where(left <= least ** .25, left / least + errors / limit[j], np.inf)
         rank = int(np.argmin(cost))
         Y[:, j] = Vh[:rank].conj().T @ (g[:rank] / s[:rank]) * relative
     return Y
@@ -322,7 +322,8 @@ def _cycle(matvec, psolve, R, beta, threshold, noise, V, Z, limit, deflation, re
         if report is not None:
             report(estimate)
     Y = _least_squares(T[:s, :s], G[:s])
-    if singular or (estimate > .5 * beta).any():
+    if (pivots.min() <= np.finfo(dtype).eps ** .75 * pivots.max()
+            or (estimate > .5 * beta).any()):
         size, exponents = _scaled_norms(Z[:, :s])[1:]
         length = np.ldexp(size.astype(np.float64), exponents)
         gain = np.where(T[:s, :s].any(axis=0), scale[:s] / np.where(length > 0, length, 1), 0)

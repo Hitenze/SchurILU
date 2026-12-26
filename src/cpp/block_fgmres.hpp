@@ -150,7 +150,7 @@ template <class T> class BlockSolver {
     std::vector<T> in, out, G, h, tail, corner, U, Vh, work;
     std::vector<R> sigma;
     std::vector<double> scales; // norms of A Z
-    bool stalled = false; // the last cycle was singular or hardly reduced a residual
+    bool stalled = false; // the last cycle was nearly singular or hardly reduced a residual
     std::vector<double> rests, targets; // least residuals and thresholds, for residuals of norm one
 
 public:
@@ -525,7 +525,8 @@ private:
             if (done || singular || !c || step == limit || s == size) {
                 directions = s;
                 rests.resize(p), targets.resize(p);
-                stalled = singular;
+                stalled = smallest <= std::pow(double(std::numeric_limits<R>::epsilon()), .75)
+                                      * largest;
                 for (idx_t j = 0; j < p; ++j) {
                     rests[j] = estimate[j] / beta[j];
                     stalled |= rests[j] > .5;
@@ -561,7 +562,7 @@ private:
     // maps to almost nothing, and the minimizers can be huge combinations of them. They would
     // stay in the solutions, and with them rounding errors above the tolerance. For such a
     // column, weigh these errors against the residual over the truncated solutions that reach
-    // half of the digits that can be gained.
+    // a quarter of the digits that can be gained.
     void truncate(idx_t s, idx_t p, std::vector<T> &Y) {
         // With room for the errors of several cycles.
         const double eps = 8. * std::numeric_limits<R>::epsilon();
@@ -612,7 +613,7 @@ private:
             idx_t rank = s;
             for (idx_t r = 0; r <= s; ++r) {
                 const double cost = left[r] / least + error[r] / limit;
-                if (left[r] <= std::sqrt(least) && cost < lowest) lowest = cost, rank = r;
+                if (left[r] <= std::pow(least, .25) && cost < lowest) lowest = cost, rank = r;
             }
             for (idx_t i = 0; i < s; ++i) {
                 W y = 0;
