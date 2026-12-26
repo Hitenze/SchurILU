@@ -146,7 +146,13 @@ template <bool WithLevels, class T> struct FixedWork {
                                   [](const auto &a, const auto &b) { return a.first < b.first; });
                     T kept = 0;
                     for (const auto &entry : kept_entries) kept += entry.second;
-                    dropped -= scalar_mul(out.row_sum[j] - kept, multiplier);
+                    const T gone = out.row_sum[j] - kept;
+                    if (finite(gone)) {
+                        dropped -= scalar_mul(gone, multiplier);
+                    } else {  // the sums overflow, their terms need not
+                        for (idx_t k = 0; k < U.size; ++k)
+                            if (level[U.idx[k]] < 0) dropped -= scalar_mul(U.val[k], multiplier);
+                    }
                 }
             } else {
                 for (idx_t k = 0; k < U.size; ++k) {

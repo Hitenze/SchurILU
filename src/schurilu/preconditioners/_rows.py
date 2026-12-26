@@ -31,8 +31,9 @@ class RowFactors:
         if i < self.nB:
             self.U.append({j: row[j] for j in upper})
             total = self.D.dtype.type(0)
-            for j in upper:
-                total += row[j]
+            with np.errstate(over="ignore", invalid="ignore"):
+                for j in upper:
+                    total += row[j]
             self.row_sum[i] = total
             self.D[i], replaced = _inverse_pivot(row[i], original, tol, floor_only)
             if replaced:
@@ -72,13 +73,23 @@ def fixed_pattern(A, nB, modified, symbolic=None):
             if modified and len(pivot_row) > 8 * (len(lower) - position + len(upper_cols)):
                 # Long pivot row: the dropped sum is the row sum minus the kept entries,
                 # added in ascending column order (the compiled backend does the same).
-                kept = zero
+                kept = []
                 for col in sorted(chain(lower[position + 1:], (i,), upper_cols)):
                     u = pivot_row.get(col)
                     if u is not None:
                         row[col] += -u * multiplier
-                        kept += u
-                dropped -= (factors.row_sum[j] - kept) * multiplier
+                        kept.append(u)
+                gone = zero
+                with np.errstate(over="ignore", invalid="ignore"):
+                    for u in kept:
+                        gone += u
+                    gone = factors.row_sum[j] - gone
+                if np.isfinite(gone):
+                    dropped -= gone * multiplier
+                else:  # the sums overflow, their terms need not
+                    for col, u in pivot_row.items():
+                        if col not in row:
+                            dropped -= u * multiplier
                 continue
             for col, u in pivot_row.items():
                 if col in row:

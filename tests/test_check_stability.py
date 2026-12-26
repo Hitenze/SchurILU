@@ -71,3 +71,27 @@ def test_multilevel_methods_pass_the_switch_on(build, trial_solves):
     assert trial_solves == []
     b = np.ones(A.shape[0])
     np.testing.assert_array_equal(on.solve(b), off.solve(b))
+
+
+@pytest.mark.parametrize("dtype, scales", [(np.float32, (1e-30, 1e-20, 1, 1e20)),
+                                           (np.float64, (1e-300, 1e-160, 1, 1e160, 1e290)),
+                                           (np.complex128, (1e-160j, 1e290))])
+@pytest.mark.parametrize("backend", BACKENDS)
+@pytest.mark.parametrize("func, kw", FACTORS)
+def test_warning_does_not_depend_on_the_scale_of_the_matrix(func, kw, backend, dtype, scales):
+    for scale in scales:
+        for A in (np.eye(1), fd3d(6, 6), sparse.diags(np.logspace(-8, 8, 36)) @ fd3d(6, 6)):
+            _, messages = _run(func, sparse.csr_matrix(A * scale).astype(dtype), backend=backend,
+                               **kw)
+            assert not messages
+        _, messages = _run(func, (_growth() * scale).astype(dtype), backend=backend, **kw)
+        assert any("triangular solves overflow" in m for m in messages)
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_partial_factors_are_checked_on_the_leading_block(backend):
+    for scale in (1e-300, 1, 1e290):
+        _, messages = _run(schurilu.ilu0, fd3d(6, 6) * scale, nB=20, backend=backend)
+        assert not messages
+        _, messages = _run(schurilu.ilu0, _growth(80) * scale, nB=40, backend=backend)
+        assert any("triangular solves overflow" in m for m in messages)

@@ -147,17 +147,25 @@ def _warn_replaced_pivots(count: int, first: int, name: str) -> None:
 
 
 def _warn_unstable_solve(result, name: str) -> None:
-    """Warn when finite factors still overflow in the triangular solves (pivot growth)."""
-    n = result.n
+    """Warn when finite factors still overflow in the triangular solves (pivot growth).
+
+    The right-hand side has the size of the pivots, so that the scaling of A cancels.
+    """
+    n = result.nB
     if n == 0:
         return
-    D = np.asarray(result.D)
+    D = result._diagonal()
     if not (np.isfinite(D).all() and np.isfinite(result.L.data).all()
             and np.isfinite(result.U.data).all()):
         return
     dtype = result.dtype
-    y = np.ones(n, dtype=dtype)
+    y = np.zeros(result.n, dtype=dtype)
     with np.errstate(all="ignore"):
+        pivots = 1 / _magnitudes(D[:n])
+        pivots[~np.isfinite(pivots)] = 0
+        # Leave room for sums of large entries.
+        shift = max(0, int(np.frexp(np.max(pivots))[1]) - np.finfo(dtype).maxexp // 2)
+        y[:n] = np.ldexp(pivots, -shift) if shift else pivots
         if result.backend == "cpp" and dtype in _backend._SUPPORTED:
             y = result._solve_compiled(y)
         else:
@@ -165,7 +173,7 @@ def _warn_unstable_solve(result, name: str) -> None:
             result._backward(y)
     limit = np.sqrt(np.finfo(y.dtype).max)
     with np.errstate(all="ignore"):
-        bad = not np.isfinite(y).all() or float(np.max(_magnitudes(y))) > limit
+        bad = not np.isfinite(y).all() or float(np.max(_magnitudes(y[:n]))) > limit
     if bad:
         warnings.warn(
             f"{name}: the factors are finite but the triangular solves overflow "

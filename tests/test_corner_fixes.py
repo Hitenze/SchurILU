@@ -297,3 +297,27 @@ def test_milu_long_rows_match_dense_reference():
         M = schurilu.ilu0(A, modified=True, backend=name)
         np.testing.assert_allclose(M.U.toarray(), np.triu(W, 1), rtol=1e-12, atol=1e-12)
         np.testing.assert_allclose(1 / M.D, np.diag(W), rtol=1e-12)
+
+
+@pytest.mark.parametrize("dtype, exponent", [(np.float64, 1021), (np.float64, 900),
+                                             (np.float32, 125), (np.complex128, 1021)])
+@pytest.mark.parametrize("func, kw", [(schurilu.ilu0, {}), (schurilu.iluk, dict(lfil=0))])
+def test_milu_long_row_whose_sum_overflows(func, kw, dtype, exponent):
+    """The pivot is s/16 of the row lower: s - s/16 * (1 + 8) = 7/16 s."""
+    s = np.ldexp(np.finfo(dtype).dtype.type(1), exponent)
+    A = np.eye(10, dtype=dtype) * s
+    A[0] = s
+    A[1, 0] = s / 16
+    # Another row whose kept entries alone overflow, while the whole sum does not.
+    B = A.copy()
+    B[0, 4:] = -s
+    B[1, 2:4] = s / 4
+    with np.errstate(over="raise", invalid="raise"):
+        rp, rc, _ = _both(func, A, modified=True, **kw)
+        qp, qc, _ = _both(func, B, modified=True, **kw)
+    for result in (rp, rc):
+        np.testing.assert_allclose(result.D[1] * s, 16 / 7, rtol=1e-6)
+    for result in (qp, qc):  # 1 - 1/16 + 6/16
+        np.testing.assert_allclose(result.D[1] * s, 16 / 21, rtol=1e-6)
+    _bitwise(rp.D, rc.D)
+    _bitwise(qp.D, qc.D)
