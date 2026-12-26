@@ -145,8 +145,9 @@ interior factors are computed only once.
 | Graph partitioning | `multilevel_partition`, `spectral_kway`, k-way helpers | [Partitioning](/orderings/partitioning/) |
 | Kernels and test matrices | `use_backend`, `set_backend`, `fd3d`, `rlap2d` | [Kernels](/guide/backends/), [API](/reference/api/#utilities) |
 
-ARMS and ILUTP are licensed LGPL-2.1-only; the rest of SchurILU is MIT.
-See [license](/reference/license/).
+ARMS, ILUTP and the threaded k-way partitioner behind
+`schurilu.parallel.GeMSLR` are licensed LGPL-2.1-only; the rest of
+SchurILU is MIT. See [license](/reference/license/).
 
 ## How this documentation is organized
 

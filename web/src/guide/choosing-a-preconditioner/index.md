@@ -35,7 +35,8 @@ Some practical notes:
   by sparse products only) have structure suited to parallel computing. The C++ kernels
   release Python's global interpreter lock, so you can run independent
   problems in separate threads.
-- **Licenses.** `ilutp` and `arms` are LGPL-2.1-only; everything else is
+- **Licenses.** `ilutp`, `arms` and the threaded k-way partitioner behind
+  `schurilu.parallel.GeMSLR` are LGPL-2.1-only; everything else is
   MIT. See [license](/reference/license/).
 
 ## Comparing methods on one matrix

@@ -155,6 +155,19 @@ def test_pattern_is_symmetrized(two_threads):
     np.testing.assert_array_equal(labels(C, 4), ref)
 
 
+@pytest.mark.parametrize("index", [np.int32, np.int64])
+def test_rows_in_any_order(index, two_threads):
+    def part(ptr, col, k):
+        return parallel._runtime.kway_partition(np.array(ptr, index), np.array(col, index), len(ptr) - 1, k,
+                                                1, 30.0, 10, 1, 0, False)
+
+    np.testing.assert_array_equal(part([0, 0, 1, 3], [2, 1, 0], 2), part([0, 0, 1, 3], [2, 0, 1], 2))
+    # A symmetric pattern with every row reversed.
+    A = fd3d(30, 30, 30)
+    backwards = np.concatenate([row[::-1] for row in np.split(A.indices, A.indptr[1:-1])])
+    np.testing.assert_array_equal(part(A.indptr, backwards, 4), part(A.indptr, A.indices, 4))
+
+
 def test_index_types_agree(two_threads):
     A = irregular()
     np.testing.assert_array_equal(labels(A, 5, index=np.int32), labels(A, 5, index=np.int64))

@@ -98,8 +98,16 @@ Graph<I> symmetric_graph(const Team& team, vid n, const J* Ap, const J* Aj) {
     g.n = g.tvw = n;
     g.ptr = Array<vid>(n + 1);
     const vid size = team.free_size(n);
-    // A symmetric pattern with sorted rows only loses its diagonal.
+    // A symmetric pattern with sorted rows only loses its diagonal. The binary
+    // searches need every row sorted, so that is settled first.
     std::atomic<bool> symmetric{true};
+    team.blocks(n, size, [&](vid first, vid last, vid, vid) {
+        for (vid i = first; i < last; ++i) {
+            if (!symmetric.load(std::memory_order_relaxed)) return;
+            for (J k = Ap[i] + 1; k < Ap[i + 1]; ++k)
+                if (Aj[k - 1] >= Aj[k]) symmetric.store(false, std::memory_order_relaxed);
+        }
+    });
     team.blocks(n, size, [&](vid first, vid last, vid, vid) {
         for (vid i = first; i < last; ++i) {
             if (!symmetric.load(std::memory_order_relaxed)) return;
@@ -107,7 +115,6 @@ Graph<I> symmetric_graph(const Team& team, vid n, const J* Ap, const J* Aj) {
             bool ok = true;
             for (J k = Ap[i]; k < Ap[i + 1]; ++k) {
                 const J j = Aj[k];
-                ok = ok && (k == Ap[i] || Aj[k - 1] < j);
                 if (vid(j) == i) continue;
                 ++len;
                 const J *lo = Aj + Ap[j], *hi = Aj + Ap[j + 1];

@@ -18,7 +18,7 @@ gets badly wrong, which is typical of indefinite problems.
 | Block factorization | ILUT (`droptol`, `lfil`) or ILU(k) (`level_k`) |
 | Correction | `rank_k` Schur vectors per level from thick-restart Arnoldi |
 | Kernels | Python and C++ |
-| License | MIT |
+| License | MIT; the threaded k-way partitioner behind `schurilu.parallel.GeMSLR` is LGPL-2.1-only (see [license](/reference/license/)) |
 
 ## When to use it
 
