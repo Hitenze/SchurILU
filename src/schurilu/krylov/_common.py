@@ -159,8 +159,19 @@ def lift_exponent(A, dtype, b_exp=0, *, tiny_rhs=False, x=None):
         return 0
     x_exp = max(0, vector_exponent(x)) if x is not None else 0
     headroom = int(matrix.shape[1]).bit_length() + 2
-    exponent = max(exponent, b_exp + limits.minexp,
-                   a_exp + x_exp + headroom - limits.maxexp)
+    bound = a_exp + x_exp
+    room = limits.maxexp - headroom
+    if x_exp and a_exp < room and bound > room + exponent:
+        # The largest entry of x can multiply a tiny column of A. The crude
+        # bound would then prevent lifting a subnormal coefficient, and the
+        # reciprocal of the curvature in CG could overflow.
+        if issparse(matrix) and not getattr(matrix, "has_canonical_format", False):
+            matrix = matrix.copy()  # abs may sum duplicates in place
+        with np.errstate(over="ignore", invalid="ignore"):
+            product = abs(matrix) @ abs(x)
+        if np.isfinite(product).all():
+            bound = max(a_exp, vector_exponent(product))
+    exponent = max(exponent, b_exp + limits.minexp, bound - room)
     return min(exponent, 0)
 
 

@@ -86,6 +86,7 @@ def _pcg(A, M, state, maxiter, restart, reports):
         return x, 0 if rnorm <= threshold else 1
 
     r = r.astype(x.dtype)
+    precision = np.finfo(x.dtype)
     p = None
     rho_prev = None
     for k in range(1, maxiter + 1):
@@ -107,8 +108,16 @@ def _pcg(A, M, state, maxiter, restart, reports):
                 rnorm = norm(verified)
             yield k, rnorm, exponent, True
             return x, -k
+        step_exp = exponent - matrix_shift
+        # The quotient can overflow before the step is scaled back. Lift
+        # both the denominator and A p so that the residual update is unchanged.
+        if curvature.real < precision.tiny and abs(curvature.imag) < precision.tiny:
+            lift = precision.nmant + 2
+            curvature = x.dtype.type(scale_power2(curvature, lift))
+            Ap = scale_power2(Ap, lift)
+            step_exp += lift
         alpha = rho / curvature
-        x = add_scaled(x, alpha * p, exponent - matrix_shift)
+        x = add_scaled(x, alpha * p, step_exp)
         r = r - alpha * Ap
         rnorm = norm(r)
         rho_prev = rho

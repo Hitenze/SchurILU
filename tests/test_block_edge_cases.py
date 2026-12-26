@@ -135,8 +135,9 @@ def test_missing_matrix(solver, start, M, backend, method):
 
 # Scaling and starts -------------------------------------------------------------------
 
-@pytest.mark.parametrize("e", [100, 300, 500, 600, 900])
+@pytest.mark.parametrize("e", [100, 300, 500, 600, 850, 872, 873, 900])
 def test_entries_far_apart(e, backend):
+    # At e=873 both A and X0 round-trip, but their scaled product rounds to zero.
     A = np.diag([2.**e, 2.**-200])
     X0 = np.array([[0., 0.], [2.**200, 2.**200]])
     for matrix in (A, sp.csr_matrix(A), sp.coo_matrix(A)):
@@ -145,6 +146,38 @@ def test_entries_far_apart(e, backend):
                          backend=backend)
         assert not info.any() and (residuals(A, np.zeros((2, 2)), X) <= 1e-3).all()
         assert norms and norms[-1].shape == (2,)
+
+
+@pytest.mark.parametrize("dtype, exponent", [(np.float32, 120), (np.float64, 1000)])
+def test_scaled_product_of_a_start_underflows(backend, dtype, exponent):
+    # Only the start is scaled. Half the smallest subnormal rounds to zero.
+    A = np.diag([np.nextafter(dtype(0), dtype(1)), dtype(1)])
+    X0 = np.array([[2.**exponent, 0.], [0., 0.]], dtype=dtype)
+    B = np.zeros_like(X0)
+    for matrix in (A, sp.csr_matrix(A), sp.coo_matrix(A)):
+        X, info = si.pcg(matrix, B, x0=X0, maxiter=0, backend=backend)
+        np.testing.assert_array_equal(X, X0)
+        np.testing.assert_array_equal(info, [1, 0])
+        X, info = si.pcg(matrix, B, x0=X0, maxiter=1, backend=backend)
+        np.testing.assert_array_equal(X, B)
+        np.testing.assert_array_equal(info, [0, 0])
+
+
+@pytest.mark.parametrize("dtype, large, small", [(np.float32, 114, -149),
+                                                (np.complex128, 1010, -1074)])
+def test_pcg_step_with_subnormal_curvature(backend, dtype, large, small):
+    # The large diagonal limits the common scaling. The quotient in CG can
+    # overflow although the step cancelling the second component is finite.
+    A = np.diag(np.array([2.**large, 2.**small], dtype=dtype))
+    X0 = np.array([[0., 0.], [2.**large, 1.]], dtype=dtype)
+    B = np.zeros_like(X0)
+    for method in ("block", "pseudo"):
+        X, info = si.pcg(A, B, x0=X0, maxiter=1, method=method, backend=backend)
+        np.testing.assert_array_equal(X, B)
+        np.testing.assert_array_equal(info, [0, 0])
+    x, info = si.pcg(A, B[:, 0], x0=X0[:, 0], maxiter=1, backend=backend)
+    np.testing.assert_array_equal(x, B[:, 0])
+    assert info == 0
 
 
 def test_start_is_returned_unchanged(backend):

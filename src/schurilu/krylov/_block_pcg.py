@@ -85,10 +85,16 @@ def block_pcg(A, B, x0, M, tol, maxiter, atol, callback, block_size, backend):
     with np.errstate(over="ignore", under="ignore"):
         norms[checked_start] = np.ldexp(solved, -b_exp)[checked_start]
     settled = (norms <= limits) & ~lost | checked_start
+    # Even if A and X round-trip, an underflow in A @ X can hide a residual
+    # when the scaled tolerance itself is subnormal or zero.
+    tiny = np.finfo(dtype).tiny
+    tiny_limit = limits < tiny
+    if maxiter and ((norms < np.sqrt(tiny)) & ~settled).any():
+        # Separate solves normalize the residual before its square can underflow.
+        return None
     if start is not None:
-        # The scaled start may have lost small entries.
-        for j in np.flatnonzero(settled & ~checked_start & (
-                scale_power2(X.astype(wide), b_exp - a_exp) != start).any(axis=0)):
+        rounded = (scale_power2(X.astype(wide), b_exp - a_exp) != start).any(axis=0)
+        for j in np.flatnonzero(settled & ~checked_start & (rounded | (tiny_limit & ~zero))):
             if np.isnan(_solved(original, B[:, j], start[:, j].astype(dtype), relative[j],
                                 absolute[j])):
                 return None
@@ -115,12 +121,17 @@ def block_pcg(A, B, x0, M, tol, maxiter, atol, callback, block_size, backend):
             X[:, group], info[group] = solve(rhs[:, group], X[:, group], limits[group], maxiter,
                                              report if callback is not None else None)
 
-    X = _unscale(X, b_exp - a_exp, info, maxiter, limits, lambda V, j: residual(rhs[:, j], V))
+    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+        result = scale_power2(X, b_exp - a_exp).astype(dtype)
+        rounded = (scale_power2(result, a_exp - b_exp) != X).any(axis=0)
+    for j in np.flatnonzero((info == 0) & ~settled & (rounded | tiny_limit)):
+        if not np.isfinite(result[:, j]).all() or np.isnan(
+                _solved(original, B[:, j], result[:, j], relative[j], absolute[j])):
+            info[j] = max(1, maxiter)
     if start is not None:
         kept = settled if maxiter else np.ones(k, dtype=bool)
-        X[:, kept] = start[:, kept]
-        info[settled] = 0
-    return X, info
+        result[:, kept] = start[:, kept]
+    return result, info
 
 
 def _solved(A, b, x, tol, atol):
@@ -191,9 +202,13 @@ def _scaled_operator(A, dtype):
     shift = int(_exponents(values.reshape(-1, 1))[0])
     if abs(shift) <= np.finfo(dtype).maxexp // 4:
         return A, 0
-    scaled = scale_power2(values.astype(np.result_type(values, np.float64)), -shift)
-    finite = np.isfinite(values)  # others are reported later
-    if (scale_power2(scaled, shift) != values)[finite].any():
+    with np.errstate(under="ignore"):
+        scaled = scale_power2(values.astype(np.result_type(values, np.float64)), -shift)
+    # A subnormal coefficient can disappear as soon as it is multiplied by
+    # a normalized vector. Check both components in the iteration dtype.
+    tiny = np.finfo(dtype).tiny
+    if ((values.real != 0) & (np.abs(scaled.real) < tiny)).any() or (
+            np.iscomplexobj(values) and ((values.imag != 0) & (np.abs(scaled.imag) < tiny)).any()):
         return None, 0
     if not issparse(A):
         return scaled, shift
@@ -244,19 +259,6 @@ def _residual(A, n, dtype):
             return B.astype(wide) - apply(X)
 
     return residual
-
-
-def _unscale(X, exponent, info, maxiter, limits, residual):
-    """Undo the column scaling. Check columns again where the result was rounded."""
-    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
-        result = scale_power2(X, exponent).astype(X.dtype)
-        back = scale_power2(result, -exponent)
-    for j in np.flatnonzero((back != X).any(axis=0) & (info == 0)):
-        if np.isfinite(back[:, j]).all():
-            if _norms(residual(back[:, [j]].astype(X.dtype), [j]))[0] <= limits[j]:
-                continue
-        info[j] = max(1, maxiter)
-    return result
 
 
 def _compiled_solver(A, A_wide, M, n, dtype, runtime=None):
