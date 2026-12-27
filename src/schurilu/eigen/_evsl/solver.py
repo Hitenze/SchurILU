@@ -35,7 +35,7 @@ from schurilu.eigen._evsl._filter import RatFilter, find_pol
 from schurilu.eigen._evsl._hermitian import HermitianPencil
 from schurilu.eigen._evsl._lsrat import LSRatFilter
 from schurilu.eigen._evsl._operators import OperatorPencil, _real_output, as_operator
-from schurilu.eigen._evsl._ops import Pencil
+from schurilu.eigen._evsl._ops import Pencil, column_norms
 from schurilu.eigen._evsl._refine import check_refinement, refine_pairs
 from schurilu.eigen._evsl._solvers import (complete_slice, lanczos_nr, lanczos_tr,
                                          subspace_iteration)
@@ -349,7 +349,7 @@ def _original_pairs(A: Any, M: Any, lam: np.ndarray, X: np.ndarray,
     X = X / nrm
     MX = MX / nrm
     R = A @ X - MX * lam
-    res = np.linalg.norm(R, axis=0) if layout is None else layout.column_norms(R)
+    res = column_norms(R) if layout is None else layout.column_norms(R)
     ok = res < tol
     if not ok.all():
         bad = lam[~ok]

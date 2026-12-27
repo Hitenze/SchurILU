@@ -4,6 +4,7 @@
 
 import numpy as np
 import scipy.linalg as sla
+import scipy.sparse as sp
 import pytest
 
 import schurilu.eigen as ae
@@ -178,3 +179,22 @@ def test_check_dd_keeps_the_last_usable_partition():
         r = ae.schurcheb(A, a=0., b=w[-1] + 1., neig=16, ndom=2, check_dd=True)
     assert r.info["ndom"] == 4
     np.testing.assert_allclose(r.eigenvalues, w, atol=1e-11)
+
+
+@pytest.mark.parametrize("n", [1, 2, 3, 5, 9])
+def test_default_partition_of_small_matrices(n):
+    G = np.random.default_rng(n).standard_normal((n, n))
+    path = sp.diags([-1, 2, -1], [-1, 0, 1], shape=(n, n)).tocsr()
+    M = sp.diags(np.arange(1., n + 1)).tocsr()
+    for A in (path, sp.csr_matrix(G + G.T)):
+        for mass in (None, M):
+            w = sla.eigh(A.toarray(), None if mass is None else M.toarray(), eigvals_only=True)
+            r = ae.schurcheb(A, mass, w[0] - 1., w[-1] + 1.)
+            np.testing.assert_allclose(r.eigenvalues, w, atol=1e-10)
+            assert r.info["converged"]
+            assert len(ae.schurcheb(A, mass, w[0] - 2., w[0] - 1.).eigenvalues) == 0
+
+
+def test_a_strict_partition_reports_missing_interior_unknowns():
+    with pytest.raises(ValueError, match="interior"):
+        decompose(sp.csr_matrix(np.ones((6, 6))), None, 3, strict=True)

@@ -25,8 +25,10 @@ ends at the largest requested sample or earlier convergence.
   sample dimension for the preceding iterate and the last increment.
 - `samples` and `prob` give the selected depths and their probabilities.
   `steps` and `info` describe each column. A positive status records the
-  truncation depth. On convergence the solution stays fixed at later
-  requested depths. Nonpositive curvature raises a breakdown error.
+  truncation depth. A column converges at a relative residual of `tol`, by
+  default 32 machine epsilons, and stays fixed at later requested depths.
+  Rounding can keep an ill-conditioned column above it.
+  Nonpositive curvature raises a breakdown error.
 - Each column uses the scalar recurrence. The native backend can batch
   products while preserving independent states. Overlapping depths are
   captured once. No run is restarted to obtain a prefix.

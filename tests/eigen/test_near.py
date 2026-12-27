@@ -133,3 +133,19 @@ def test_near_failures_and_short_budget():
         r = eigen.near(A, 4, 72.55, m=5, maxiter=1)
     assert not r.info["converged"]
     assert r.info["matvecs"] == 5 and np.all(r.residuals <= r.info["tol"])
+
+
+@pytest.mark.parametrize("scale", [0., 2.])
+@pytest.mark.parametrize("cond", [1e2, 1e4, 1e6, 1e10])
+@pytest.mark.filterwarnings("ignore:shift-invert Lanczos did not converge")
+def test_stiffness_proportional_to_an_ill_conditioned_mass(scale, cond):
+    for seed in range(3):
+        rng = np.random.default_rng(seed)
+        Q = np.linalg.qr(rng.standard_normal((40, 40)))[0]
+        M = (Q * cond**-rng.random(40)) @ Q.T
+        M = (M + M.T) / 2
+        r = eigen.near(scale * M, 3, .3, M=M)
+        np.testing.assert_allclose(r.eigenvalues, np.full(3, scale), atol=1e-14 * cond)
+        V = r.eigenvectors
+        np.testing.assert_allclose(V.T @ M @ V, np.eye(3), atol=1e-6)
+        assert cond > 1e4 or r.info["converged"]

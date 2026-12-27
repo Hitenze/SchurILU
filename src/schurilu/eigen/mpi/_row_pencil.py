@@ -10,6 +10,7 @@ from scipy.special import ndtri
 
 from schurilu import backend as _backend
 from schurilu.distributed import RowOperator
+from schurilu.distributed._layout import _checked_same
 from schurilu.eigen._evsl._dos import lanczos_bounds
 from schurilu.eigen._evsl._filter import RatFilter
 from schurilu.eigen._evsl._hermitian import complex_norm, norm_estimate
@@ -33,6 +34,38 @@ def _root_operation(layout, callback):
         y = root_call(layout.comm, lambda: callback(rhs))
         return layout.scatter(y)
     return apply
+
+
+def _matrix_series(op, c, cc, dd, x):
+    """`apply_series` for explicit local rows, with one check before the
+    products and one after them instead of several per product."""
+    layout, rows = op.layout, op._local_rows
+
+    def prepare():
+        w = np.array(x, dtype=np.result_type(np.asarray(x).dtype, op.dtype), order="C")
+        if w.ndim not in (1, 2) or w.shape[0] != layout.nloc:
+            raise ValueError(f"expected {layout.nloc} local rows, got shape {w.shape}")
+        full = np.empty((layout.n,) + w.shape[1:], w.dtype)
+        return (w, [full, layout._partition(w.shape[1:])]), (w.shape[1:], w.dtype.str)
+
+    w1, target = _checked_same(layout.comm, "mass polynomial", prepare)
+    w0, y, error = None, c[0] * w1, None
+    for j in range(1, len(c)):
+        # A rank whose local work failed still takes part in the exchanges.
+        layout.comm.Allgatherv(w1, target)
+        if error is not None:
+            continue
+        try:
+            w2 = rows @ target[0] - cc * w1
+            w2 = w2 / dd if j == 1 else 2.0 / dd * w2 - w0
+            y += c[j] * w2
+            w0, w1 = w1, w2
+        except Exception as exc:
+            error = exc
+    if error is None and not np.isfinite(y).all():
+        error = ValueError("the products must be finite")
+    layout.agree(error, "mass polynomial")
+    return y
 
 
 class RowPencil(DPencil):
@@ -121,6 +154,8 @@ class RowPencil(DPencil):
             self._binv = c, cc, dd
         self.stats[name + "_deg"] = len(c) - 1
         self.stats[name + "_err"] = err
+        if self.B._local_rows is not None:
+            return lambda x: _matrix_series(self.B, c, cc, dd, x)
         return lambda x: cheb_apply_dist(self.B, c, cc, dd, x)
 
     @property

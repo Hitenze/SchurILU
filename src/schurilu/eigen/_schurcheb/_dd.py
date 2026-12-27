@@ -57,21 +57,11 @@ def _labels(G: sp.csr_matrix, ndom: int, method: str, seed: int) -> np.ndarray:
 
 
 def decompose(A: sp.csr_matrix, M: Optional[sp.csr_matrix], ndom: int,
-              partition: Union[str, Tuple[Any, Any]] = "auto", seed: int = 0) -> DomainDecomposition:
-    n = A.shape[0]
+              partition: Union[str, Tuple[Any, Any]] = "auto", seed: int = 0,
+              strict: bool = False) -> DomainDecomposition:
     if not isinstance(partition, str):
         return _user_partition(A, M, partition)
-    G = _pattern(A, M)
-    if ndom == 1:
-        labels = np.zeros(n, dtype=np.int64)
-    else:
-        labels = _labels(G, ndom, partition, seed)
-    coo = G.tocoo()
-    cut = labels[coo.row] != labels[coo.col]
-    interface = np.zeros(n, dtype=bool)
-    interface[coo.row[cut]] = True
-    if not interface.any():
-        interface[anchor(labels)] = True
+    labels, interface, _ = split_graph(_pattern(A, M), ndom, partition, seed, strict)
     order = []
     dom_ptr = [0]
     for d in np.unique(labels):
@@ -81,11 +71,32 @@ def decompose(A: sp.csr_matrix, M: Optional[sp.csr_matrix], ndom: int,
         order.append(idx)
         dom_ptr.append(dom_ptr[-1] + idx.size)
     n_int = dom_ptr[-1]
-    if n_int == 0:
-        raise ValueError("the domain decomposition has no interior unknowns; use a smaller ndom")
     order.append(np.flatnonzero(interface))
     perm = np.concatenate(order).astype(np.int64)
     return DomainDecomposition(perm, np.asarray(dom_ptr, dtype=np.int64), n_int)
+
+
+def split_graph(G: sp.csr_matrix, ndom: int, partition: str, seed: int,
+                strict: bool = False) -> Tuple[np.ndarray, np.ndarray, int]:
+    """Part of every vertex, a mask of the interface and the number of parts.
+
+    Small or dense graphs can lose all their interior vertices to the
+    interface. Use fewer parts then, unless ``strict``.
+    """
+    n = G.shape[0]
+    coo = G.tocoo()
+    ndom = min(ndom, n)
+    while True:
+        labels = np.zeros(n, dtype=np.int64) if ndom == 1 else _labels(G, ndom, partition, seed)
+        interface = np.zeros(n, dtype=bool)
+        interface[coo.row[labels[coo.row] != labels[coo.col]]] = True
+        if n > 1 and not interface.any():
+            interface[anchor(labels)] = True
+        if not interface.all():
+            return labels, interface, ndom
+        if strict or ndom == 1:
+            raise ValueError("the domain decomposition has no interior unknowns")
+        ndom //= 2
 
 
 def anchor(labels: np.ndarray) -> int:

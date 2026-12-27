@@ -25,7 +25,11 @@ from typing import Any, Callable, List, Optional, Tuple
 import numpy as np
 import scipy.sparse as sp
 
+from schurilu._operators import scale_power2
+from schurilu.eigen._evsl._ops import SQUARES
 from schurilu.eigen._kernels import csr_matvec
+from schurilu.eigen._params import component_maximum
+from schurilu.eigen.mpi._row_type import row_type
 
 
 def _mpi():
@@ -101,10 +105,10 @@ class RowDist:
         tail = Xloc.shape[1:]
         k = int(np.prod(tail)) if tail else 1
         out = np.empty((self.n,) + tail, dtype=np.float64)
-        MPI = _mpi()
-        cnt = self.counts * k
-        dsp = self.offsets[:-1] * k
-        self.comm.Allgatherv(Xloc, [out, (cnt, dsp), MPI.DOUBLE])
+        if k:
+            with row_type(k) as kind:
+                self.comm.Allgatherv([Xloc, self.nloc, kind],
+                                     [out, (self.counts, self.offsets[:-1]), kind])
         return out
 
     def gather_root(self, Xloc: np.ndarray, root: int = 0) -> Optional[np.ndarray]:
@@ -113,35 +117,45 @@ class RowDist:
             return np.array(Xloc, copy=True)
         tail = Xloc.shape[1:]
         k = int(np.prod(tail)) if tail else 1
-        MPI = _mpi()
         out = np.empty((self.n,) + tail, dtype=np.float64) if self.comm.Get_rank() == root else None
-        rb = [out, (self.counts * k, self.offsets[:-1] * k), MPI.DOUBLE] if out is not None else None
-        self.comm.Gatherv(Xloc, rb, root=root)
+        if k:
+            with row_type(k) as kind:
+                rb = None if out is None else [out, (self.counts, self.offsets[:-1]), kind]
+                self.comm.Gatherv([Xloc, self.nloc, kind], rb, root=root)
         return out
 
     def scatter_root(self, X: Optional[np.ndarray], tail: Tuple[int, ...], root: int = 0) -> np.ndarray:
         if self.comm.Get_size() == 1:
             return np.ascontiguousarray(X, dtype=np.float64)
         k = int(np.prod(tail)) if tail else 1
-        MPI = _mpi()
         out = np.empty((self.nloc,) + tuple(tail), dtype=np.float64)
-        sb = None
-        if self.comm.Get_rank() == root:
-            sb = [np.ascontiguousarray(X, dtype=np.float64),
-                  (self.counts * k, self.offsets[:-1] * k), MPI.DOUBLE]
-        self.comm.Scatterv(sb, out, root=root)
+        if k:
+            with row_type(k) as kind:
+                sb = None
+                if self.comm.Get_rank() == root:
+                    sb = [np.ascontiguousarray(X, dtype=np.float64),
+                          (self.counts, self.offsets[:-1]), kind]
+                self.comm.Scatterv(sb, [out, self.nloc, kind], root=root)
         return out
 
 
 # -- collectives on distributed blocks -----------------------------------------------
 def allsum(comm: Any, x: Any) -> np.ndarray:
     """Sum of a scalar or array over ``comm`` (same result on every process)."""
+    return _allreduce(comm, x, "SUM")
+
+
+def allmax(comm: Any, x: Any) -> np.ndarray:
+    return _allreduce(comm, x, "MAX")
+
+
+def _allreduce(comm: Any, x: Any, op: str) -> np.ndarray:
     buf = np.array(x, dtype=np.float64, copy=True)
     if comm.Get_size() == 1:
         return buf
     shape = buf.shape
     buf = np.ascontiguousarray(buf.reshape(-1))
-    comm.Allreduce(_mpi().IN_PLACE, buf, op=_mpi().SUM)
+    comm.Allreduce(_mpi().IN_PLACE, buf, op=getattr(_mpi(), op))
     return buf.reshape(shape)
 
 
@@ -175,7 +189,14 @@ def gdot(comm: Any, X: np.ndarray, Y: np.ndarray) -> Any:
 
 def gcolnorms(comm: Any, X: np.ndarray) -> np.ndarray:
     """2-norms of the columns of a row-distributed block."""
-    return np.sqrt(np.maximum(allsum(comm, np.einsum("ij,ij->j", X, X)), 0.0))
+    with np.errstate(over="ignore", invalid="ignore"):
+        squares = allsum(comm, np.einsum("ij,ij->j", X, X))
+    if np.all((SQUARES[0] < squares) & (squares < SQUARES[1])):
+        return np.sqrt(squares)
+    peaks = allmax(comm, component_maximum(X, axis=0))
+    e = np.frexp(np.where(np.isfinite(peaks), peaks, 0.))[1]
+    Y = scale_power2(X, -e)
+    return np.ldexp(np.sqrt(allsum(comm, np.einsum("ij,ij->j", Y, Y))), e)
 
 
 def bcast_array(comm: Any, x: Optional[np.ndarray], root: int = 0) -> np.ndarray:
@@ -301,13 +322,16 @@ class DistCSR:
         tail = X.shape[1:]
         G = np.empty((self.ghost_cols.size,) + tail, dtype=np.float64)
         reqs = []
-        for q, s, e in self.recv:
-            reqs.append(self.comm.Irecv(G[s:e], source=q, tag=self.TAG))
         bufs = []
-        for q, idx in self.send:
-            b = np.ascontiguousarray(X[idx])
-            bufs.append(b)
-            reqs.append(self.comm.Isend(b, dest=q, tag=self.TAG))
+        k = X.shape[1] if tail else 1
+        if k:
+            with row_type(k) as kind:
+                for q, s, e in self.recv:
+                    reqs.append(self.comm.Irecv([G[s:e], e - s, kind], source=q, tag=self.TAG))
+                for q, idx in self.send:
+                    b = np.ascontiguousarray(X[idx])
+                    bufs.append(b)
+                    reqs.append(self.comm.Isend([b, idx.size, kind], dest=q, tag=self.TAG))
         Y = csr_matvec(self.local, X, self.backend)
         MPI.Request.Waitall(reqs)
         if self.ghost is not None:

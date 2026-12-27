@@ -14,11 +14,24 @@ import scipy.linalg as sla
 from scipy.sparse.linalg import splu
 
 from schurilu import backend as _backend
+from schurilu._operators import scale_power2
 from schurilu.eigen._kernels import csr_matvec
+from schurilu.eigen._params import component_maximum
 
 EPS = np.finfo(np.float64).eps
 # ``x^T B x`` below ``-NEG_TOL * |x| |Bx|`` is not rounding: B is not positive definite.
 NEG_TOL = 1e-10
+SQUARES = 1e-200, 1e250  # range of a squared norm without lost digits
+
+
+def column_norms(R: np.ndarray) -> np.ndarray:
+    with np.errstate(over="ignore", invalid="ignore"):
+        norms = np.linalg.norm(R, axis=0)
+    if np.all((np.sqrt(SQUARES[0]) < norms) & (norms < np.sqrt(SQUARES[1]))):
+        return norms
+    peaks = component_maximum(R, axis=0)
+    e = np.frexp(np.where(np.isfinite(peaks), peaks, 0.))[1]
+    return np.ldexp(np.linalg.norm(scale_power2(R, -e), axis=0), e)
 
 
 class NotPositiveDefiniteError(ValueError):
@@ -137,7 +150,10 @@ class Pencil:
     def colnorms(self, R: np.ndarray) -> np.ndarray:
         if self.residual_scale is not None:
             R = R * self.residual_scale[:, None]
-        return np.linalg.norm(R, axis=0)
+        return column_norms(R)
+
+    def peak(self, x: np.ndarray) -> float:
+        return float(component_maximum(x))
 
     def eigh(self, G: np.ndarray, H: Optional[np.ndarray] = None) -> Any:
         """Symmetric (``H=None``) or symmetric-definite small dense eigenproblem;
@@ -171,7 +187,7 @@ class Pencil:
 
 
 def borth(Q: np.ndarray, BQ: np.ndarray, x: np.ndarray, pencil: Any,
-          reorth_tol: float = 1.0 / np.sqrt(2.0)) -> Tuple[np.ndarray, np.ndarray, np.ndarray, float, float]:
+          reorth_tol: float = 1.0 / np.sqrt(2.0), scaled: bool = False) -> Tuple[np.ndarray, np.ndarray, np.ndarray, float, float]:
     """Two-pass Gram-Schmidt of ``x`` against B-orthonormal ``Q`` (``BQ = B Q``).
 
     Returns ``(x, Bx, coefficients, norm_before, norm_after)`` (B norms).
@@ -179,7 +195,17 @@ def borth(Q: np.ndarray, BQ: np.ndarray, x: np.ndarray, pencil: Any,
     or row-distributed vectors).
     """
     Bx = pencil.bmul(x)
-    nrm0 = pencil.sqrt_bnorm(pencil.dot(x, Bx), x, Bx)
+    with np.errstate(over="ignore", invalid="ignore"):
+        q = pencil.dot(x, Bx)
+    if not (SQUARES[0] < abs(q) < SQUARES[1] or scaled):
+        # Squares of a vector in extreme units leave the floating point range.
+        peak = pencil.peak(x)
+        if 0. < peak < np.inf:
+            e = int(np.frexp(peak)[1])
+            x, Bx, h, before, after = borth(Q, BQ, scale_power2(x, -e), pencil, reorth_tol, True)
+            return (scale_power2(x, e), scale_power2(Bx, e), scale_power2(h, e),
+                    float(np.ldexp(before, e)), float(np.ldexp(after, e)))
+    nrm0 = pencil.sqrt_bnorm(q, x, Bx)
     if Q.shape[1] == 0:
         return x, Bx, np.zeros(0), nrm0, nrm0
     h = np.atleast_1d(pencil.dot(BQ, x))

@@ -71,7 +71,9 @@ def row_pencil(A: Any, M: Any, layout: RowLayout, *,
         def apply(x):
             return base @ x.real + 1j * (base @ x.imag)
 
-        return RowOperator(layout, apply, matmat=apply, dtype=np.complex128)
+        op = RowOperator(layout, apply, matmat=apply, dtype=np.complex128)
+        op._local_rows = base._local_rows
+        return op
 
     A, M = adapt(A), None if M is None else adapt(M)
     if hermitian:

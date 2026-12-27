@@ -10,14 +10,14 @@ from schurilu._operators import checked, scale_power2
 from schurilu._params import check_int
 from schurilu.krylov import LanczosResult, PCGSnapshots
 from schurilu.krylov._common import block_rhs, rhs, working_dtype
-from schurilu.krylov.snapshots import _Recorder, _sample
+from schurilu.krylov.snapshots import _Recorder, _sample, snapshot_tolerance
 from ._operator import as_row_operator
 from ._pcg import _normalized, _pcg, _powers, _preconditioner_signature, _require_hermitian
 
 
 def pcg_snapshots(A, b, M=None, *, base: int, maxiter: int, depths=None,
                   probabilities=None, nsamples: int = 1, seed: int = 0,
-                  tol=0., atol=0., backend: Optional[str] = None, comm=None) -> PCGSnapshots:
+                  tol=None, atol=0., backend: Optional[str] = None, comm=None) -> PCGSnapshots:
     """Collect the same PCG depths on every rank, retaining only local rows."""
     op = as_row_operator(A, comm=comm)
     rows = op.layout
@@ -41,7 +41,7 @@ def pcg_snapshots(A, b, M=None, *, base: int, maxiter: int, depths=None,
 
     # Keep the original operator's Hermitian declarations for PCG validation.
     x, status = _pcg(A, b, M=M, method="pseudo", maxiter=int(rec.depths[-1]),
-                     tol=tol, atol=atol, backend=backend, comm=comm, _observe=observe)
+                     tol=snapshot_tolerance(tol, dtype), atol=atol, backend=backend, comm=comm, _observe=observe)
     return rows.checked("finish snapshots", rec.finish, x, status)
 
 

@@ -52,11 +52,12 @@ this bound is the maximum `‖b‖₂ ‖b − A x‖₂ / s` over predicted col
 It excludes kernel approximation and roundoff. Small negative variances
 within numerical uncertainty are clipped to zero and counted.
 
-- Two classes use univariate Gauss–Hermite quadrature of order 48 on
-  the difference of independent logits. The integral evaluates the less
-  likely class directly to preserve small probabilities. `probability_error` is the
-  absolute change from half that order. Increase `quadrature` to check
-  integration accuracy.
+- Two classes integrate the difference of independent logits by
+  Gauss–Legendre quadrature with `quadrature=16` nodes on each of 20 panels.
+  The panels adapt to the mean and variance, so a large latent variance
+  loses no accuracy. The integral evaluates the less likely class directly to
+  preserve small probabilities. `probability_error` is the absolute change
+  from half that order.
 - Three or more classes use antithetic Gaussian draws and a stable softmax.
   `samples=512` counts independent pairs. `probability_error` estimates
   the Monte Carlo standard error for each point and class. The seed

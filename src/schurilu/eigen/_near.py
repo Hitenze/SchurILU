@@ -60,14 +60,19 @@ class _ShiftSpace:
         if not np.isfinite(before) or before < 0:
             raise ValueError("M must be positive definite with finite products")
         norm = np.sqrt(before)
-        h = self.dot(Q, Mx)
-        x = x - Q @ h
-        after = self.norm(x)
-        if after < norm / np.sqrt(2.):
-            correction = self.dot(Q, self.solver.mass(x))
+        h = np.zeros(Q.shape[1], dtype=self.dtype)
+        after = norm
+        # Usually two passes suffice. When A is close to a multiple of M the
+        # rest consists of rounding errors and takes a few more.
+        for _ in range(5):
+            last = after
+            correction = self.dot(Q, Mx)
             x = x - Q @ correction
             h = h + correction
-            after = self.norm(x)
+            Mx = self.solver.mass(x)
+            after = np.sqrt(max(0., np.real(self.dot(x, Mx))))
+            if not after < last / np.sqrt(2.):
+                break
         return x, h, norm, after
 
     def project(self, H, G=None):

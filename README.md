@@ -202,7 +202,7 @@ SchurILU has no dedicated paper. If you use SchurILU for kernel matrix
 computations in your research, please consider citing the relevant papers below.
 
 - [H2Pack](https://doi.org/10.1145/3412850) for parallel H² matrix operations and [Xing and Chow](https://doi.org/10.1137/19M1258700) for the proxy point method.
-- [HiGP](https://doi.org/10.21105/joss.08621) for the HiGP kernel backend and Gaussian process routines.
+- [HiGP](https://doi.org/10.21105/joss.08621) for kernel matrix and Gaussian process software.
 - [AFN](https://doi.org/10.1137/23M1565139) for the adaptive factorized Nyström preconditioner.
 - [PTSS](https://arxiv.org/abs/2510.24587) for preconditioned truncated single-sample estimators.
 

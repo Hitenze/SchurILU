@@ -35,14 +35,15 @@ precision, then cast to the joint dtype of the kernel and right-hand side.
 
 When the kernel has a distributed row layout, all construction and products
 are collective. A rank holds only its own rows of the low-rank factor.
-Construction sums a rank-by-rank Gram matrix, and each application sums
-the rank-by-number-of-right-hand-sides projection. Covariance parameter
+Construction gathers one rank-by-rank triangle per process, and each
+application sums the rank-by-number-of-right-hand-sides projection, twice
+in the inverse when the noise is small. Covariance parameter
 changes require rebuilding the numerical factors.
 
-The inverse normally uses the Woodbury formula. When the retained signal
-spans the full sample space and its smallest eigenvalue exceeds the noise,
-the implementation uses normalized eigenvectors directly. This avoids
-subtracting nearly equal vectors before dividing by a small variance.
+The low-rank columns are stored as an orthonormal basis and singular
+values. The inverse acts on that basis and on its complement separately,
+so a noise variance far below the signal costs no accuracy beyond the
+condition number of P.
 
 ## Control variates
 

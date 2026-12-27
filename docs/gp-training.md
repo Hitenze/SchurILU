@@ -68,8 +68,8 @@ rebuild its numeric factors when the kernel changes.
   only. Scores are combined by probe across classes before computing
   these errors. A solve-only preconditioner accelerates PCG, while
   preconditioned quadrature requires `factor`, `solve` and `logdet`.
-  For single-precision training kernels, a tight PCG tolerance promotes
-  the trace solves to double precision. The original kernel still supplies
+  The trace solves run in double precision for single-precision training
+  kernels too. The original kernel still supplies
   all products. Fixed-precision providers may require a float64 kernel to
   meet the requested tolerance.
 - `method="ptss"` applies [finite-depth corrections](truncation.md) to

@@ -198,10 +198,9 @@ def logdet_gradient(A, *, parameters=None, derivatives=None, P=None,
                 check_int(maxiter, "maxiter", 1))
     width, rt, limit = plan.all("gradient options", controls)
     plan.same((width, rt, limit), "gradient options")
-    # A single-precision iterate cannot generally attain a sub-epsilon
-    # residual. Keep the original operator, including its product precision.
-    if rt < np.finfo(plan.dtype).eps:
-        plan.dtype = np.result_type(plan.dtype, np.float64)
+    # A single-precision iterate can stall well above its epsilon. Iterate
+    # in float64 and keep the original operator with its product precision.
+    plan.dtype = np.result_type(plan.dtype, np.float64)
     diff = _Differentials(plan, A, P, parameters, derivatives, control_variate)
     solver = (krylov if plan.rows is None else distributed).pcg
 

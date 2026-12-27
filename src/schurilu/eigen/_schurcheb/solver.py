@@ -27,6 +27,7 @@ import scipy.linalg as sla
 import scipy.sparse as sp
 
 from schurilu import backend as _backend
+from schurilu.eigen._evsl._ops import column_norms
 from schurilu.eigen._params import check_int, check_interval, check_pencil, check_positive
 from schurilu.eigen._result import DDQualityWarning, EigResult
 from schurilu.eigen._schurcheb._dd import decompose
@@ -142,7 +143,8 @@ class SchurCheb:
     Parameters
     ----------
     A, M : sparse symmetric matrices, ``M`` SPD or ``None`` for ``M = I``.
-    ndom : number of subdomains of the domain decomposition.
+    ndom : number of subdomains of the domain decomposition. Small or dense
+        matrices use fewer when these would leave no interior unknowns.
     partition : ``"auto"``, ``"kway"``, ``"spectral"`` or ``(perm, dom_ptr)``.
     seed : seed of the partitioner and of the Krylov start vectors.
     """
@@ -162,11 +164,11 @@ class SchurCheb:
             self._setup(self.ndom)  # validate a user partition now
 
     # -- set up ---------------------------------------------------------------
-    def _setup(self, ndom: int) -> SplitPencil:
+    def _setup(self, ndom: int, strict: bool = False) -> SplitPencil:
         if not isinstance(self.partition, str):
             ndom = self.ndom  # A fixed user partition cannot be refined.
         if ndom not in self._splits:
-            dd = decompose(self.A, self.M, ndom, self.partition, self.seed)
+            dd = decompose(self.A, self.M, ndom, self.partition, self.seed, strict)
             self._splits[ndom] = SplitPencil(self.A, self.M, dd)
         return self._splits[ndom]
 
@@ -303,12 +305,12 @@ class SchurCheb:
         times["projected_solve"] = times["rayleigh_ritz"] - times["project"]
 
         # residuals of all Ritz pairs (info["ritz_residuals"], always computed)
-        res_all = np.linalg.norm(AQ @ Y - (MQ @ Y) * w, axis=0)
+        res_all = column_norms(AQ @ Y - (MQ @ Y) * w)
         QY = Q @ Y
-        length = np.linalg.norm(QY, axis=0)
+        length = column_norms(QY)
         slack = edge_slack(a, b, size_a, length)
         inside = (w >= a - slack) & (w <= b + slack)
-        errors = res_all / residual_scale(a, b, size_a, length, np.linalg.norm(MQ @ Y, axis=0))
+        errors = res_all / residual_scale(a, b, size_a, length, column_norms(MQ @ Y))
         nconv = int(np.count_nonzero(errors[inside] <= residual_tol))
         warn_residuals(errors[inside], residual_tol, 3)
         truncated = bool(np.any(beyond <= b + slack[-1]))
@@ -369,6 +371,8 @@ class SchurCheb:
 
         S = make_shifted(split, sigma, self.backend, interior)
         nc = S.n
+        if nc == 0:    # 1x1 matrix
+            return np.ones((1, 1)), 0, True
         k = min(neig, nc)
         mm = 2 * neig if m is None else m
         mm = min(max(mm, k + 1), nc)
@@ -408,7 +412,7 @@ class SchurCheb:
             if ndom >= self.A.shape[0]:
                 break
             try:
-                split = self._setup(ndom)
+                split = self._setup(ndom, strict=True)
             except ValueError:    # no interior unknowns are left
                 break
         lam = _min_eig_interior(split)

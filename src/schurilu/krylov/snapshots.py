@@ -101,16 +101,22 @@ class _Recorder:
                             status, self.base, self.maxiter)
 
 
+def snapshot_tolerance(tol, dtype):
+    return 32*float(np.finfo(dtype).eps) if tol is None else tol
+
+
 def pcg_snapshots(A, b, M=None, *, base: int, maxiter: int, depths=None,
                   probabilities=None, nsamples: int = 1, seed: int = 0,
-                  tol=0., atol=0., backend: Optional[str] = None) -> PCGSnapshots:
+                  tol=None, atol=0., backend: Optional[str] = None) -> PCGSnapshots:
     """Collect selected PCG increments in a single run from zero.
 
     Each column has an independent scalar recurrence, even when products
     are batched. Sample j targets x_j - x_{j-1}. The first sampleable
     depth is base+1. Positive weights are normalized over the whole tail.
     Supplying explicit depths allows deterministic quadrature/testing.
-    The recurrence stops at the largest sampled depth or convergence.
+    The recurrence stops at the largest sampled depth or at a relative
+    residual of tol, by default 32 eps of the working precision. With tol=0
+    it can break down on rounding errors after convergence.
     """
     data = _sample(base, maxiter, depths, probabilities, nsamples, seed)
     B = block_rhs(b)
@@ -119,6 +125,7 @@ def pcg_snapshots(A, b, M=None, *, base: int, maxiter: int, depths=None,
     if B.ndim == 1:
         B = B[:, None]
     dtype = working_dtype(A, B, M)
+    tol = snapshot_tolerance(tol, dtype)
     recorder = _Recorder(data, B.shape, dtype, np.ndim(b) == 1)
     op, runtime = parallel_inputs(A, M)
     x, info = _solve_block(_pcg, op, M, B, None, dtype, tol, atol, int(recorder.depths[-1]),

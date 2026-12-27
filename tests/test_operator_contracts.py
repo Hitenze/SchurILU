@@ -11,6 +11,7 @@ from schurilu.eigen._evsl._operators import _columnwise, as_operator
 class Diagonal:
     """Overwrite inputs and return the same workspace on successive calls."""
     dtype = np.dtype(float)
+    accepts_blocks = True
 
     def __init__(self, n=20):
         self.d = np.arange(1., n+1)
@@ -106,3 +107,22 @@ def test_distributed_operator_rejected_by_local_solver():
     d.layout = object()
     with pytest.raises(TypeError, match="distributed"):
         si.eigen.solve(d, (1., 3.))
+
+
+@pytest.mark.parametrize("solver", [si.pcg, si.fgmres])
+def test_matmat_needs_an_opt_in(solver):
+    d = np.arange(1., 21.)
+
+    class Product:
+        shape, dtype = (20, 20), np.dtype(float)
+
+        def matvec(self, x):
+            return d*x
+
+        def matmat(self, X):
+            raise NotImplementedError("sparse products only")
+
+    B = np.random.default_rng(0).normal(size=(20, 3))
+    X, info = solver(Product(), B, tol=1e-10)
+    np.testing.assert_array_equal(info, 0)
+    np.testing.assert_allclose(d[:, None]*X, B, atol=1e-8)

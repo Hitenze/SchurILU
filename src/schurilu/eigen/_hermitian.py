@@ -9,9 +9,9 @@ import numpy as np
 import scipy.sparse as sp
 from scipy.sparse.linalg import LinearOperator
 
-from schurilu._operators import takes_blocks
+from schurilu._operators import scale_power2, takes_blocks
 from schurilu.eigen._params import (SYM_TOL, as_symmetric_csr, check_int, check_operator_metadata,
-                                   check_spd)
+                                   check_spd, component_maximum)
 
 
 def hermitian_mode(value):
@@ -112,6 +112,11 @@ def check_products(A, M, layout=None):
 
         X = draw(3413) + 1j * draw(3414)
         Y = op @ X
+        peak = component_maximum(Y)
+        if layout is not None:
+            peak = layout.max(peak)
+        if 0. < peak < np.inf:
+            Y = scale_power2(Y, -int(np.frexp(peak)[1]))
         if layout is None:
             G = X.conj().T @ Y
             scale = np.linalg.norm(X) * np.linalg.norm(Y)

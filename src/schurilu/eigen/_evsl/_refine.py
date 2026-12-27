@@ -8,6 +8,8 @@ from typing import Any, Dict, Optional, Tuple
 import numpy as np
 import scipy.linalg as la
 
+from schurilu.eigen._evsl._ops import column_norms
+
 
 def check_refinement(value: Any) -> str:
     if not isinstance(value, str) or value not in ("none", "check", "ritz"):
@@ -77,7 +79,7 @@ def refine_pairs(mode: str, A: Any, M: Any, values: np.ndarray, X: np.ndarray,
     MY = Y if M is None else np.array(M @ Y, copy=True)
     R = A @ Y - MY * mu
     report["products"] += len(values)
-    res = np.linalg.norm(R, axis=0) if layout is None else layout.column_norms(R)
+    res = column_norms(R) if layout is None else layout.column_norms(R)
     if not np.all(res < tol):
         report.update(status="residual_rejected")
         return original

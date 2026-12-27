@@ -17,6 +17,8 @@ from typing import Any, List, Optional, Sequence
 
 import numpy as np
 
+from schurilu.eigen.mpi._row_type import row_type
+
 
 def mpi():
     try:
@@ -218,13 +220,15 @@ class Halo:
         shape = (self.n_need,) if X.ndim == 1 else (self.n_need, k)
         if self.comm.size == 1:
             return np.empty(shape)
-        MPI = mpi()
         send = np.ascontiguousarray(X[self._send_idx]).ravel()
         recv = np.empty(self.n_need * k)
-        sc, rc = self._scounts * k, self._rcounts * k
+        if k == 0:
+            return np.empty(shape)
+        sc, rc = self._scounts, self._rcounts
         sd = np.concatenate([[0], np.cumsum(sc)[:-1]])
         rd = np.concatenate([[0], np.cumsum(rc)[:-1]])
-        self.comm.Alltoallv([send, (sc, sd), MPI.DOUBLE], [recv, (rc, rd), MPI.DOUBLE])
+        with row_type(k) as kind:
+            self.comm.Alltoallv([send, (sc, sd), kind], [recv, (rc, rd), kind])
         recv = recv.reshape((self.n_need,) + ((k,) if X.ndim == 2 else ()))
         out = np.empty(shape)
         out[self._recv_order] = recv
@@ -282,28 +286,29 @@ def allgather_rows(comm, rows: np.ndarray, X: np.ndarray, n: int) -> np.ndarray:
     comm.Allgatherv(np.ascontiguousarray(rows, dtype=np.int64),
                     [allrows, (counts, displ), MPI.INT64_T])
     buf = np.empty(int(counts.sum()) * k)
-    comm.Allgatherv(X.ravel(), [buf, (counts * k, displ * k), MPI.DOUBLE])
+    with row_type(k) as kind:
+        comm.Allgatherv([X.ravel(), rows.size, kind], [buf, (counts, displ), kind])
     out = np.empty((n, k))
     out[allrows] = buf.reshape(-1, k)
     return out
 
 
 def alltoall_blocks(comm, pieces: Sequence[np.ndarray]) -> List[np.ndarray]:
-    """Send ``pieces[r]`` (float64, any shape with the same trailing size convention)
-    to rank ``r``; return the list of pieces received from each rank.
-
-    Each piece is a 2-D array; shapes are exchanged first.
+    """Send the 2-D block ``pieces[r]`` to rank ``r`` and return the block
+    received from each rank. Shapes are exchanged first.
     """
     p = comm.size
     if p == 1:
         return [np.array(pieces[0], dtype=np.float64)]
     MPI = mpi()
     shapes = comm.alltoall([np.shape(x) for x in pieces])
-    send = np.concatenate([np.ascontiguousarray(x, dtype=np.float64).ravel() for x in pieces])
-    sc = np.array([np.size(x) for x in pieces], dtype=np.int64)
-    rc = np.array([int(np.prod(s)) for s in shapes], dtype=np.int64)
-    sd = np.concatenate([[0], np.cumsum(sc)[:-1]])
-    rd = np.concatenate([[0], np.cumsum(rc)[:-1]])
-    recv = np.empty(int(rc.sum()))
-    comm.Alltoallv([send, (sc, sd), MPI.DOUBLE], [recv, (rc, rd), MPI.DOUBLE])
-    return [recv[rd[r]:rd[r] + rc[r]].reshape(shapes[r]) for r in range(p)]
+    send = [np.ascontiguousarray(x, dtype=np.float64) for x in pieces]
+    recv = [np.empty(s) for s in shapes]
+    requests = []
+    for start, blocks in ((comm.Irecv, recv), (comm.Isend, send)):
+        for r in range(p):
+            if blocks[r].size:
+                with row_type(blocks[r].shape[1]) as kind:
+                    requests.append(start([blocks[r], len(blocks[r]), kind], r, 0))
+    MPI.Request.Waitall(requests)
+    return recv
