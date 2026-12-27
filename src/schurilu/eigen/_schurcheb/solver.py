@@ -95,6 +95,15 @@ def row_sum_norm(X: sp.spmatrix) -> float:
     return float(np.max(np.asarray(abs(X).sum(axis=1)), initial=0.))
 
 
+def edge_slack(a: float, b: float, size: float, length: np.ndarray) -> np.ndarray:
+    """Rounding error allowed to an eigenvalue on an end of ``[a, b]``.
+
+    ``v^T A v`` carries an error of the order ``eps ||A|| ||v||^2``, which
+    exceeds ``eps |b|`` at the low end of a spectrum.
+    """
+    return 100 * np.finfo(float).eps * (max(abs(a), abs(b)) + size * length ** 2)
+
+
 def residual_scale(a: float, b: float, size: float, length: np.ndarray,
                    mass: np.ndarray) -> np.ndarray:
     """``max(|a|, |b|) ||M v||``, at most ``||A|| ||v||`` for a very wide interval."""
@@ -289,15 +298,15 @@ class SchurCheb:
 
         # residuals of all Ritz pairs (info["ritz_residuals"], always computed)
         res_all = np.linalg.norm(AQ @ Y - (MQ @ Y) * w, axis=0)
-        slack = 100 * np.finfo(float).eps * max(abs(a), abs(b))
-        inside = (w >= a - slack) & (w <= b + slack)
         QY = Q @ Y
         length = np.linalg.norm(QY, axis=0)
         size_a = row_sum_norm(self.A)
+        slack = edge_slack(a, b, size_a, length)
+        inside = (w >= a - slack) & (w <= b + slack)
         errors = res_all / residual_scale(a, b, size_a, length, np.linalg.norm(MQ @ Y, axis=0))
         nconv = int(np.count_nonzero(errors[inside] <= residual_tol))
         warn_residuals(errors[inside], residual_tol, 3)
-        truncated = bool(np.any(beyond <= b + slack))
+        truncated = bool(np.any(beyond <= b + slack[-1]))
         if truncated:
             warn_truncated(neig, 3)
         V = Vall = None

@@ -56,7 +56,7 @@ from schurilu.eigen._schurcheb._inexact import interior_options, make_shifted
 from schurilu.eigen._schurcheb._interior import clear_of_poles, coupled_rows, interior_modes
 from schurilu.eigen._schurcheb._structure import ShiftStructure
 from schurilu.eigen._schurcheb.solver import (
-    MODE_MARGIN, _min_eig_interior, chebyshev_nodes, projection_bytes, residual_scale, row_sum_norm,
+    MODE_MARGIN, _min_eig_interior, chebyshev_nodes, edge_slack, projection_bytes, residual_scale, row_sum_norm,
     warn_residuals, warn_truncated)
 from schurilu.eigen.mpi._schurcheb_comm import (
     Grid, agree, allgather_rows, alltoall_blocks, collect_error, get_comm, local_operators, mpi,
@@ -539,6 +539,9 @@ class SchurCheb:
             raise err
         poles, modes = _mode_columns(grid, loc, low, nvec)
         blocks: List[np.ndarray] = [modes]
+        MPI = mpi()
+        # Row sums of a symmetric matrix give its 1-norm.
+        size_a = float(world.allreduce(row_sum_norm(st.A), op=MPI.MAX))
         shifts = clear_of_poles(chebyshev_nodes(a, b, nnode), poles, b - a)
         times["interior_modes"] = time.perf_counter() - t0
 
@@ -588,7 +591,6 @@ class SchurCheb:
         matvecs = int(grid.row.allreduce(matvecs))
         istat_info = None
         if isolver != "lu":
-            MPI = mpi()
             tot = world.allreduce(istats[:3], op=MPI.SUM)
             istat_info = dict(solves=int(tot[0]), iterations=int(tot[1]), failures=int(tot[2]),
                               maxiter=interior["maxiter"], restart=interior["restart"],
@@ -640,7 +642,7 @@ class SchurCheb:
                                                            for X in (QY, MY)])))
         times["rayleigh_ritz"] = time.perf_counter() - t0
 
-        slack = 100 * np.finfo(float).eps * max(abs(a), abs(b))
+        slack = edge_slack(a, b, size_a, length)
         inside = (w >= a - slack) & (w <= b + slack)
         V = Vall = None
         if eigvecs:
@@ -654,13 +656,10 @@ class SchurCheb:
                 Vall[lay.perm] = Vp
             V = Vall[:, inside]
             times["gather"] = time.perf_counter() - t0
-        MPI = mpi()
-        # Row sums of a symmetric matrix give its 1-norm.
-        size_a = float(world.allreduce(row_sum_norm(st.A), op=MPI.MAX))
         errors = res_all / residual_scale(a, b, size_a, length, mass)
         nconv = int(np.count_nonzero(errors[inside] <= residual_tol))
         warn_residuals(errors[inside], residual_tol, 3)
-        truncated = bool(np.any(beyond <= b + slack))
+        truncated = bool(np.any(beyond <= b + slack[-1]))
         if truncated:
             warn_truncated(neig, 3)
         shifts_info = world.allgather(loc.structure.report())

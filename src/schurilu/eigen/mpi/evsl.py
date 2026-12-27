@@ -29,10 +29,11 @@ import numpy as np
 import scipy.sparse as sp
 
 from schurilu import backend as _backend
-from schurilu.eigen._evsl._dos import ProbeCounts, slice_interval
+from schurilu.eigen._evsl._dos import ProbeCounts
 from schurilu.eigen._evsl._refine import check_refinement, refine_pairs
 from schurilu.eigen._evsl.solver import (_GENERALIZED, _STANDARD, _check_options, _merge,
-                                      _method_name, _original_pairs, _SliceSolver)
+                                      _method_name, _original_pairs, _SliceSolver, cut_slices,
+                                      edge_slack, spectral_range)
 from schurilu.eigen._params import check_int, check_interval, check_pencil, check_positive
 from schurilu.eigen._result import EigResult
 from schurilu.eigen._shift import ShiftSolver, shift_options
@@ -308,9 +309,7 @@ def evsl(A: Any, M: Optional[Any] = None, a: float = 0.0, b: float = 1.0,
             lmin, lmax = comm.bcast(lb, root=0)
         else:
             lmin, lmax = bounds
-        width = 1e-10 * max(abs(lmin), abs(lmax), np.finfo(np.float64).tiny ** 0.5)
-        if lmax - lmin < width:          # one-point spectrum, as in the serial driver
-            lmin, lmax = lmin - width, lmax + width
+        lmin, lmax = spectral_range(lmin, lmax, a, b)
         times["bounds"] = time.perf_counter() - t0
         tol = max(tol, 1e3 * np.finfo(np.float64).eps * max(abs(lmin), abs(lmax)))
         info: Dict[str, Any] = dict(method=method, backend=backend, lmin=lmin, lmax=lmax,
@@ -327,7 +326,7 @@ def evsl(A: Any, M: Optional[Any] = None, a: float = 0.0, b: float = 1.0,
             info["shift_solver"] = dict(application="group_root", shifts=[],
                                         method="callback" if solve_shift is not None else "sparse_lu",
                                         tolerance=shift_tol)
-        slack = float(100 * np.finfo(np.float64).eps * max(abs(a), abs(b), lmax - lmin))
+        slack = edge_slack(a, b, lmin, lmax)
         if b < lmin - slack or a > lmax + slack:
             info.update(ecount=0.0, slices=np.array([a, b]), slice_results=[], dos=dos,
                         matvecs=int(allsum(comm, dp.matvecs if lay.is_leader else 0)),
@@ -374,9 +373,7 @@ def evsl(A: Any, M: Optional[Any] = None, a: float = 0.0, b: float = 1.0,
             try:
                 ecount = D_.count(aa, bb_)
                 npts = 100 * nslices if dos == "lanczos" else int(10 * max(ecount, 1.0))
-                slices = (slice_interval(D_, aa, bb_, nslices, npts) if bb_ > aa
-                          else np.linspace(a, b, nslices + 1))
-                slices[0], slices[-1] = a, b
+                slices = cut_slices(D_, a, b, lmin, lmax, nslices, npts)
                 sl = (ecount, slices)
             except Exception as e:  # noqa: BLE001 - re-raised on every process
                 exc = e

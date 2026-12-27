@@ -280,6 +280,8 @@ Each callback result is checked for shape, finiteness and residual.
 `shift_tol` bounds the relative residual per nonzero right-hand side
 (absolute for a zero column). Its default for callbacks is `1e-8`.
 Set it explicitly to check the built-in shifted sparse LU solves as well.
+Those may exceed it by the rounding error of a backward stable solve,
+`128 eps (‖A‖₁ + |z| ‖M‖₁) ‖x‖`, which matters only next to an eigenvalue.
 Checked solves disable diagonal scaling so the callback and residual
 refer to the original coordinates. A failed check raises an exception.
 Even a small inner residual can perturb a sensitive rational filter.

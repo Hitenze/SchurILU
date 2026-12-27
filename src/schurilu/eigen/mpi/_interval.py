@@ -8,10 +8,12 @@ import warnings
 
 import numpy as np
 
-from schurilu.eigen._evsl._dos import lanczos_bounds, slice_interval
+from schurilu.eigen._evsl._dos import lanczos_bounds
 from schurilu.eigen._evsl._operators import _real_output
 from schurilu.eigen._evsl._refine import refine_pairs
-from schurilu.eigen._evsl.solver import _GENERALIZED, _STANDARD, _merge, _original_pairs
+from schurilu.eigen._evsl.solver import (
+    _GENERALIZED, _STANDARD, _merge, _original_pairs, cut_slices, edge_slack,
+    spectral_range)
 from schurilu.eigen._hermitian import complex_output
 from schurilu.eigen._params import scaled_start
 from schurilu.eigen._result import EigResult
@@ -57,12 +59,8 @@ def _estimate(dp, info, a, b, nslices, deg, nvec, damping):
     def partition():
         count = density.count(left, right)
         stderr = density.count_stderr(left, right)
-        if right <= left:
-            cuts = np.linspace(a, b, nslices + 1)
-        else:
-            npts = 100 * nslices if method == "lanczos" else int(10 * max(count, 1.))
-            cuts = slice_interval(density, left, right, nslices, npts)
-            cuts[0], cuts[-1] = a, b
+        npts = 100 * nslices if method == "lanczos" else int(10 * max(count, 1.))
+        cuts = cut_slices(density, a, b, lo, hi, nslices, npts)
         return count, stderr, cuts
 
     ecount, err, slices = dp.comm.bcast(root_call(dp.comm, partition), root=0)
@@ -98,10 +96,7 @@ def solve_rows(dp, root, algorithm, *, a, b, nslices, tol, bounds, dos, dos_deg,
         dp.setup_shift(root, solve_shift, shift_tol)
     if bounds is None:
         bounds = lanczos_bounds(dp, rng=np.random.default_rng([dp.seed, 0]))
-    lo, hi = bounds
-    width = 1e-10 * max(abs(lo), abs(hi), np.sqrt(np.finfo(float).tiny))
-    if hi - lo < width:
-        lo, hi = lo - width, hi + width
+    lo, hi = spectral_range(*bounds, a, b)
     tol = max(opts["tol"] if tol is None else tol,
               1e3 * np.finfo(float).eps * max(abs(lo), abs(hi)))
     times = dict(bounds=time.perf_counter() - start, dos=0., slices=0.)
@@ -113,7 +108,7 @@ def solve_rows(dp, root, algorithm, *, a, b, nslices, tol, bounds, dos, dos_deg,
                 slice_groups=np.zeros(nslices, dtype=int), bsolve=[dp.bsolve_mode],
                 dos=dos or opts["dos"], dos_deg=dos_deg or opts["dos_deg"], dos_nvec=0,
                 ecount=0., ecount_stderr=0., slices=np.array([a, b]))
-    slack = 100 * np.finfo(float).eps * max(abs(a), abs(b), hi - lo)
+    slack = edge_slack(a, b, lo, hi)
     if b < lo - slack or a > hi + slack:
         records, vectors = [], []
         if grouped:

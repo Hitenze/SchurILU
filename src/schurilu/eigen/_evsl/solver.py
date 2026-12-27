@@ -141,6 +141,38 @@ def _method_name(method: str) -> str:
     return _ALIASES[key]
 
 
+# Values closer than this, relative to the spectral radius, are not told
+# apart by a filter: its rounding error would exceed its variation.
+_RESOLUTION = 1e-10
+
+
+def spectral_range(lmin: float, lmax: float, a: float, b: float) -> Tuple[float, float]:
+    """Bounds wide enough to be mapped onto [-1, 1].
+
+    A spectrum of one point (``A = lambda M``) has no width of its own, and
+    ``A = 0`` has no scale either. The interval then supplies one.
+    """
+    width = _RESOLUTION * max(abs(lmin), abs(lmax), _RESOLUTION * max(abs(a), abs(b)))
+    return (lmin - width, lmax + width) if lmax - lmin < width else (lmin, lmax)
+
+
+def edge_slack(a: float, b: float, lmin: float, lmax: float) -> float:
+    """Rounding error allowed to an eigenvalue on an end of ``[a, b]``."""
+    return 1e3 * float(np.finfo(np.float64).eps) * max(abs(a), abs(b), abs(lmin), abs(lmax))
+
+
+def cut_slices(density: Any, a: float, b: float, lmin: float, lmax: float, nslices: int,
+               npts: int) -> np.ndarray:
+    """Slices of ``[a, b]``, one if its part of the spectrum is too narrow to divide."""
+    left, right = max(a, lmin), min(b, lmax)
+    if right - left <= 100 * _RESOLUTION * max(abs(lmin), abs(lmax)):
+        # The remaining slices are empty.
+        return np.r_[a, np.full(nslices, b)]
+    cuts = slice_interval(density, left, right, nslices, npts)
+    cuts[0], cuts[-1] = a, b
+    return cuts
+
+
 @dataclass(frozen=True)
 class _SliceSolver:
     """One filter and convergence policy for serial and distributed slices."""
@@ -165,15 +197,19 @@ class _SliceSolver:
     def run(self, pencil, i, slices, lmin, lmax, D_, ecount, rng, tol, v0=None):
         n, nslices = pencil.n, len(slices) - 1
         opts = (_GENERALIZED if pencil.generalized else _STANDARD)[self.method]
-        pad = 1e-8 * (lmax - lmin)
+        pad = max(1e-8 * (lmax - lmin), _RESOLUTION * max(abs(lmin), abs(lmax)))
         sa, sb = float(slices[i]), float(slices[i + 1])
         # Filter and accept on a slightly wider interval, so an eigenvalue
         # lying exactly on a slice end is inside for this slice, not on the
         # filter's edge; copies from neighbouring slices are merged later.
         fa, fb = sa - pad, sb + pad
-        if fb < lmin or fa > lmax:
+        if fb < lmin or fa > lmax or (i and sa == sb):
             rec = SliceResult((sa, sb), np.zeros(0), np.zeros(0), 0, 0, 0, True)
             return rec, np.empty((pencil.nloc, 0), dtype=pencil.dtype)
+        # The margin must stay visible in the variation of a rational filter,
+        # also when the interval reaches far beyond the spectrum.
+        spread = max(lmax - lmin, 1e-2 * max(abs(lmin), abs(lmax)))
+        fa, fb = max(fa, lmin - spread), min(fb, lmax + spread)
         if self.nev is not None:
             k = self.nev
         elif pencil.generalized:
@@ -466,12 +502,7 @@ def evsl(A: Any, M: Optional[Any] = None, a: float = 0.0, b: float = 1.0,
         lmin, lmax = lanczos_bounds(pencil, lanm=50, maxit=200, tol=1e-8, rng=rng)
     else:
         lmin, lmax = bounds
-    # A spectrum of one point (A = lambda M) has no width for the filters to
-    # map onto [-1, 1]; widen it a little.  Every eigenpair is then wanted or
-    # none is, and the identity filter picks them up.
-    width = 1e-10 * max(abs(lmin), abs(lmax), float(np.finfo(np.float64).tiny) ** 0.5)
-    if lmax - lmin < width:
-        lmin, lmax = lmin - width, lmax + width
+    lmin, lmax = spectral_range(lmin, lmax, a, b)
     times["bounds"] = time.perf_counter() - t0
     # A residual far below rounding level of the spectrum can never be reached.
     tol = max(tol, 1e3 * float(np.finfo(np.float64).eps) * max(abs(lmin), abs(lmax)))
@@ -484,7 +515,7 @@ def evsl(A: Any, M: Optional[Any] = None, a: float = 0.0, b: float = 1.0,
         info.update(pencil.stats)
     elif getattr(pencil, "bsolve_kind", "") == "poly":
         info.update(bsolve_deg=pencil.bpoly.deg, bsolve_err=pencil.bpoly.err)
-    slack = float(100 * np.finfo(np.float64).eps * max(abs(a), abs(b), lmax - lmin))
+    slack = edge_slack(a, b, lmin, lmax)
     if b < lmin - slack or a > lmax + slack:
         if shift_tol is not None:
             info["shift_solver"] = pencil.shift_solver.report()
@@ -506,9 +537,7 @@ def evsl(A: Any, M: Optional[Any] = None, a: float = 0.0, b: float = 1.0,
                          _counts=counts)
     ecount = D_.count(aa, bb)
     npts = 100 * nslices if dos == "lanczos" else int(10 * max(ecount, 1.0))
-    slices = (slice_interval(D_, aa, bb, nslices, npts) if bb > aa
-              else np.linspace(a, b, nslices + 1))
-    slices[0], slices[-1] = a, b
+    slices = cut_slices(D_, a, b, lmin, lmax, nslices, npts)
     times["dos"] = time.perf_counter() - t0
     info.update(ecount=ecount, ecount_stderr=counts.stderr(), dos_nvec=dos_nvec,
                 slices=slices, dos=dos)
