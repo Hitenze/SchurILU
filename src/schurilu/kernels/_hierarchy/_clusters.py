@@ -126,6 +126,21 @@ class ClusterTree:
         dist = np.linalg.norm(gap)
         return dist > 0. and dist >= eta*diam
 
+    def graded(self, t, partners):
+        """Split partners until each part is a leaf or lies at least its own diameter from t."""
+        box, parts = self.boxes[t], []
+        nodes = np.asarray(partners, dtype=np.int64)
+        while len(nodes):
+            low, high = self.boxes[nodes, 0], self.boxes[nodes, 1]
+            gap = np.maximum(0., np.maximum(box[0]-high, low-box[1]))
+            size = np.linalg.norm(high-low, axis=1)
+            dist = np.linalg.norm(gap, axis=1)
+            done = (nodes >= self.leaves) | ((dist > 0.) & (dist >= size))
+            parts.append(nodes[done])
+            nodes = nodes[~done]
+            nodes = np.concatenate((2*nodes, 2*nodes+1))
+        return np.sort(np.concatenate(parts)) if parts else nodes
+
     @property
     def nbytes(self):
         return self.perm.nbytes + sum(a.nbytes for a in

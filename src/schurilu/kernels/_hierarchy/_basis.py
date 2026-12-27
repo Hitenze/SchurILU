@@ -1,6 +1,7 @@
 """Numerical skeletons for nested, strongly or weakly admissible kernel blocks."""
 from __future__ import annotations
 
+import functools
 from dataclasses import dataclass
 from typing import Any
 
@@ -146,32 +147,57 @@ class NestedBasis:
             raise MemoryError("local hierarchy exceeds max_bytes")
         self.nbytes += amount
 
-    def _samples(self, nodes, width):
-        """Fit at evenly spaced IDs, validate at disjoint interval midpoints."""
+    def _spread(self, lo, hi, width):
+        """Evenly spaced IDs and up to 32 midpoints of the gaps between them."""
+        count = min(hi-lo, width)
+        if count == hi-lo:
+            return np.arange(lo, hi), np.empty(0, dtype=np.intp)
+        ids = lo + (hi-lo-1)*np.arange(count)//(count-1)
+        gaps = np.flatnonzero(np.diff(ids) > 1)
+        ncheck = min(32, len(gaps))  # at least one unsampled row
+        pick = gaps[(2*np.arange(ncheck) + 1)*len(gaps)//(2*ncheck)]
+        return ids, (ids[pick] + ids[pick+1])//2
+
+    def _samples(self, nodes, width, graded):
+        """Fitting and validation points of each node.
+
+        Weakly admissible partners can touch the node. Even spacing can then
+        step over the only points that interact strongly with it, so those
+        partners are validated on parts that shrink toward the node, down to
+        whole leaves. A node that fails is fitted on these parts.
+        """
         tree = self.tree
 
         def proxy_ids():
-            partners = {s for t in nodes for s in self.links.exterior[t]}
+            spread = functools.lru_cache(None)(self._spread)
             ids, checks = {}, {}
-            for s in sorted(partners):
-                lo, hi = tree.lo[s], tree.hi[s]
-                count = min(hi-lo, width)
-                self.max_sample_size = max(self.max_sample_size, int(count))
-                if count == hi-lo:
-                    ids[s] = np.arange(lo, hi)
-                    checks[s] = np.empty(0, dtype=np.intp)
-                else:
-                    seq = lo + (hi-lo-1)*np.arange(count)//(count-1)
-                    ids[s] = seq
-                    gaps = np.flatnonzero(np.diff(seq) > 1)
-                    ncheck = min(32, len(gaps))  # at least one unsampled row
-                    pick = gaps[(2*np.arange(ncheck) + 1)*len(gaps)//(2*ncheck)]
-                    checks[s] = (seq[pick] + seq[pick+1])//2
+            for t in nodes:
+                partners = self.links.exterior[t]
+                close = tree.graded(t, partners) if self.storage == "hss" and partners else ()
+                parts = [(int(tree.lo[s]), int(tree.hi[s]), width) for s in partners]
+                fine = [(int(tree.lo[s]), int(tree.hi[s]), width) for s in close]
+                sets = [spread(*p) for p in (parts + fine if graded else parts)]
+                fit = np.concatenate([x for x, _ in sets]) if sets else np.empty(0, dtype=np.intp)
+                check = np.concatenate([x for _, x in sets]) if sets else fit
+                if graded:
+                    fit = np.unique(fit)
+                    check = np.setdiff1d(check, fit)
+                elif fine:
+                    near = np.setdiff1d(np.concatenate([spread(*p)[0] for p in fine]), fit)
+                    limit = 16*width
+                    if len(near) > limit:
+                        near = near[np.arange(limit)*len(near)//limit]
+                    check = np.union1d(check, near)
+                ids[t], checks[t] = fit, check
+                size = max((len(spread(*p)[0]) for p in parts), default=0)
+                if graded:
+                    size = max(size, len(fit))
+                self.max_sample_size = max(self.max_sample_size, size)
             if not ids:
                 return {}, {}, np.empty(0, dtype=np.intp)
             flat = np.unique(np.concatenate(list(ids.values())+list(checks.values())))
-            return ({s:np.searchsorted(flat, x) for s, x in ids.items()},
-                    {s:np.searchsorted(flat, x) for s, x in checks.items()}, flat)
+            return ({t: np.searchsorted(flat, x) for t, x in ids.items()},
+                    {t: np.searchsorted(flat, x) for t, x in checks.items()}, flat)
         positions, validation, ids = self.team.checked("proxy indices", proxy_ids)
         self.peak_sample_rows = max(self.peak_sample_rows, len(ids))
         return positions, validation, tree.samples(ids)
@@ -189,8 +215,7 @@ class NestedBasis:
             self.skeletons[t] = C[:0].copy()
             return True
         lookup, holdout, proxy = samples
-        Y = proxy[np.concatenate([lookup[s] for s in partners])]
-        check = np.concatenate([holdout[s] for s in partners])
+        Y, check = proxy[lookup[t]], holdout[t]
         fit_tol = self.tol/4 if len(check) else self.tol
         U, take, error, capped = _interpolate(self._signals(C, Y), fit_tol, self.max_rank)
         if len(check) and len(take) < len(C):
@@ -220,8 +245,9 @@ class NestedBasis:
             children = (tree.children[depth].pull(self.skeletons)
                         if depth < tree.depth else {})
             width = self.sample_size
+            graded = False
             while True:
-                samples = self._samples(nodes, width)
+                samples = self._samples(nodes, width, graded)
 
                 def level():
                     repeat = []
@@ -238,4 +264,7 @@ class NestedBasis:
                 nodes = self.team.checked("nested interpolation", level)
                 if not self.team.maximum(len(nodes)):
                     break
-                width *= 2
+                if self.storage == "hss" and not graded:
+                    graded = True
+                else:
+                    width *= 2

@@ -105,7 +105,12 @@ cores together.
 basis construction to every off-diagonal sibling interaction. The only
 dense near blocks are the diagonal leaves. Unlike H², touching clusters
 are also approximated. This can raise the required rank, especially in
-higher dimensions. Compare `S.storage_stats()` and `S.check_error()`
+higher dimensions. Points next to a cluster can carry most of its
+interaction when the length scale is a few point spacings. Validation
+therefore also uses parts of each partner that shrink toward the cluster,
+down to whole leaves. A cluster that fails is fitted on up to `sample_size`
+points of each part before the sample count is doubled.
+Compare `S.storage_stats()` and `S.check_error()`
 against the strongly admissible version on the intended data. A rank cap
 limits storage but may spoil positive definiteness even if K is SPD.
 Use an explicitly blocked operator if compression is not helpful.

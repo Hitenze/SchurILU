@@ -61,3 +61,20 @@ def test_proxy_validation_recovers_missing_directions():
     sol = H.factorize().solve(B)
     assert np.linalg.norm(H @ sol - B)/np.linalg.norm(B) < 2.e-10
     assert np.linalg.norm(K @ sol - B)/np.linalg.norm(B) < 2.e-3
+
+
+@pytest.mark.parametrize("n,d,scale", [(4000, 1, 1.e-3), (2000, 1, 2.e-3), (1500, 2, .03)])
+@pytest.mark.parametrize("kind", ["gaussian", "matern32"])
+def test_short_range_interactions_across_cluster_boundaries(n, d, scale, kind):
+    # A few point spacings: only the points next to a cluster interact with it.
+    rng = np.random.default_rng(0)
+    K = kernels.matrix(rng.random((n, d)), kind=kind, length_scale=scale, noise=.01)
+    H = kernels.hss(K, compression_tol=1.e-6)
+    assert H.check_error(5) < 1.e-6
+    b = rng.normal(size=n)
+    assert np.linalg.norm(K @ H.solve(b) - b) < 1.e-4*np.linalg.norm(b)
+
+
+def test_regular_grid_with_a_short_length_scale():
+    K = kernels.matrix(np.linspace(0., 1., 4000)[:, None], length_scale=5.e-3, noise=.01)
+    assert kernels.hss(K, compression_tol=1.e-6).check_error(5) < 1.e-6
