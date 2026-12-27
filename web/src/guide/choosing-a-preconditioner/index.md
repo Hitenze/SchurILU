@@ -37,8 +37,8 @@ Some practical notes:
   interpreter lock, so you can also run independent problems in separate
   Python threads.
 - **Licenses.** `ilutp`, `arms` and the threaded k-way partitioner behind
-  `schurilu.parallel.GeMSLR` are LGPL-2.1-only; everything else is
-  MIT. See [license](/reference/license/).
+  `schurilu.parallel.GeMSLR` are LGPL-2.1-only; the other
+  preconditioners are MIT. See [license](/reference/license/).
 
 ## Comparing methods on one matrix
 

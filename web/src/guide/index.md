@@ -150,9 +150,9 @@ interior factors are computed only once.
 | Several CPU threads | `schurilu.parallel` | [Parallel](/guide/parallel/) |
 | Kernels and test matrices | `use_backend`, `set_backend`, `fd3d`, `rlap2d` | [Kernels](/guide/backends/), [API](/reference/api/#utilities) |
 
-ARMS, ILUTP and the threaded k-way partitioner behind
-`schurilu.parallel.GeMSLR` are licensed LGPL-2.1-only; the rest of
-SchurILU is MIT. See [license](/reference/license/).
+ARMS, ILUTP, the threaded k-way partitioner behind
+`schurilu.parallel.GeMSLR` and the EVSL, pEVSL and SchurCheb eigensolvers
+are licensed LGPL-2.1-only; the rest of SchurILU is MIT. See [license](/reference/license/).
 
 ## How this documentation is organized
 
