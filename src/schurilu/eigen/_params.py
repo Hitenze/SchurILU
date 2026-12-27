@@ -166,6 +166,20 @@ def check_positive(value: Any, name: str) -> float:
     return value
 
 
+def residual_limits(w: Any, size: Any, mass: Any = 1.) -> np.ndarray:
+    """Default residual limits ``max(1e-8 |lambda| ||M x||, 1e-12 ||A|| ||x||)``.
+
+    ``size`` is ``||A|| ||x||`` and ``mass`` is ``||M x||``. The second term keeps
+    eigenvalues close to zero within reach of the rounding error.
+    """
+    return np.maximum(1e-8 * np.abs(w) * mass, 1e-12 * np.asarray(size))
+
+
+def check_tol(tol: Optional[float]) -> Optional[float]:
+    """An absolute residual limit, or None for residual_limits. Zero selects eps."""
+    return None if tol is None else check_nonneg(tol, "tol") or float(np.finfo(np.float64).eps)
+
+
 def check_nonneg(value: Any, name: str) -> float:
     value = check_real(value, name)
     if value < 0:

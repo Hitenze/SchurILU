@@ -50,6 +50,10 @@ class ShiftSolver:
         self.tol = check_positive(tol, "shift_tol")
         self.records: Dict[complex, Dict[str, Any]] = {}
         self._factors: Dict[complex, Any] = {}
+        # Row sums bound the 2-norm of a Hermitian matrix.
+        self._size = None if callback is not None else tuple(
+            1. if X is None else float(np.max(np.asarray(abs(X).sum(axis=1)), initial=0.))
+            for X in (A, M))
 
     def prepare(self, poles: np.ndarray) -> None:
         """Release any sparse factors from previous slices."""
@@ -112,8 +116,15 @@ class ShiftSolver:
         R = _real_product(self.A, X) - z * self.mass(X) - B
         num, den = self._norms(R), self._norms(B)
         # Use the absolute residual on a zero right hand side.
-        rel = num / np.where(den > 0, den, 1.)
-        if not np.all(rel <= self.tol) or not np.all(np.isfinite(den)):
+        den = np.where(den > 0, den, 1.)
+        rel = num / den
+        limit = self.tol * den
+        if self._size is not None:
+            # Close to an eigenvalue the solution is large. A backward stable
+            # factorization then cannot reduce the residual below this size.
+            limit = limit + (128 * np.finfo(float).eps * (self._size[0] + abs(z) * self._size[1])
+                             * self._norms(X))
+        if not np.all(num <= limit) or not np.all(np.isfinite(den)):
             raise ValueError(f"solve_shift at z={z} failed the residual check "
                              f"({np.max(rel):.3g} > shift_tol={self.tol:.3g})")
         rec["solves"] += 1

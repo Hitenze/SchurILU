@@ -37,7 +37,7 @@ class _RootShift:
 
 
 def near(A: Any, k: int, sigma: float, *, M: Any = None, comm: Any = None,
-         solve_shift: Any = None, shift_tol: float = 1e-8, tol: float = 1e-8,
+         solve_shift: Any = None, shift_tol: float = 1e-8, tol: Optional[float] = None,
          m: Optional[int] = None, maxiter: int = 100, seed: int = 0, v0: Any = None,
          check_multiplicity: bool = True, eigvecs: bool = True,
          hermitian: bool = False) -> Union[EigResult, RowEigResult]:

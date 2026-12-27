@@ -12,9 +12,10 @@ from schurilu import backend as _backend
 from schurilu.distributed import RowOperator
 from schurilu.eigen._evsl._dos import lanczos_bounds
 from schurilu.eigen._evsl._filter import RatFilter
-from schurilu.eigen._evsl._hermitian import complex_norm
+from schurilu.eigen._evsl._hermitian import complex_norm, norm_estimate
 from schurilu.eigen._evsl._lsrat import LSRatFilter
-from schurilu.eigen._evsl._mass import _interpolate, _mass_options
+from schurilu.eigen._evsl._mass import (_mass_options, check_probe, factor_probe,
+                                        mass_series, positive_bounds)
 from schurilu.eigen._evsl._operators import _columnwise
 from schurilu.eigen._evsl._ops import _factor_spd
 from schurilu.eigen._params import check_int, check_positive
@@ -57,6 +58,9 @@ class RowPencil(DPencil):
         self._solve: Any = None
         self._sqrt: Any = None
         self._binv = None
+        self._factor: Any = None
+        self._exact = False
+        self._size: Optional[float] = None
         self.stats: Dict[str, Any] = {}
 
     def setup_mass(self, root, bsolve, bsqrt, tol, cap):
@@ -75,6 +79,8 @@ class RowPencil(DPencil):
         if self.bsolve_mode == "lu":
             lu = root_call(self.comm, lambda: _factor_spd(root[1]))
             self._solve = _root_operation(self.layout, lambda x: lu.solve(x))
+            self._factor = None if lu is None else (root[1], lu)
+            self._exact = bool(self.comm.bcast(bsqrt is None, root=0))
         elif self.bsolve_mode == "user":
             self._solve = self._callback(bsolve)
         if sqrt_mode == "user":
@@ -98,18 +104,19 @@ class RowPencil(DPencil):
         op = RowOperator(self.layout, func, dtype=self.dtype)
         return op.__matmul__
 
-    def _polynomial(self, name, exponent):
+    def _polynomial(self, name, exponent, fallback=True):
         if "mass_bounds" not in self.stats:
             mass = RowPencil(self.B, None, self.seed)
             rng = np.random.default_rng([self.seed, 8])
             lo, hi = lanczos_bounds(mass, rng=rng, tol=1e-10)
-            if not (np.isfinite(lo) and np.isfinite(hi) and min(lo, hi) > 0):
-                raise ValueError(f"M must be positive definite, estimated bounds [{lo:g}, {hi:g}]")
             self.stats.update(mass_bounds=(lo, hi), mass_bound_matvecs=mass.matvecs)
-        lo, hi = self.stats["mass_bounds"]
-        coeff = root_call(self.comm, lambda: _interpolate(lo, hi, exponent,
-                                                          self.mass_tol, self.mass_cap))
-        c, cc, dd, err = self.comm.bcast(coeff, root=0)
+        lo, hi = positive_bounds(self.stats["mass_bounds"], exponent)
+        coeff = root_call(self.comm, lambda: mass_series(lo, hi, exponent, self.mass_tol,
+                                                         self.mass_cap, fallback))
+        series = self.comm.bcast(coeff, root=0)
+        if series is None:
+            return None
+        c, cc, dd, err = series
         if name == "bsolve":
             self._binv = c, cc, dd
         self.stats[name + "_deg"] = len(c) - 1
@@ -119,7 +126,14 @@ class RowPencil(DPencil):
     @property
     def inv_sqrt(self):
         if self.B is not None and self._sqrt is None:
-            self._sqrt = self._polynomial("bsqrt", -0.5)
+            self._sqrt = self._polynomial("bsqrt", -0.5, not self._exact)
+            if self._sqrt is None:
+                probe = root_call(self.comm, lambda: factor_probe(*self._factor))
+                if self.comm.bcast(probe is not None, root=0):
+                    self._sqrt = _root_operation(self.layout, lambda g: probe(g))
+            if self._sqrt is None:
+                self._sqrt = self._polynomial("bsqrt", -0.5)
+            check_probe(self.stats.get("bsqrt_err", 0.))
         return self._sqrt
 
     def bsolve(self, X: np.ndarray) -> np.ndarray:
@@ -147,9 +161,15 @@ class RowPencil(DPencil):
             return self.layout.column_norms(R)
         return super().colnorms(R)
 
+    def _mass_norm(self):
+        if self._size is None:
+            x = self.random(np.random.default_rng([self.seed, 9]))
+            self._size = norm_estimate(self.B, x, self.layout.norm)
+        return self._size
+
     def sqrt_bnorm(self, xBx, x, Bx):
         if self.dtype.kind == "c":
-            return complex_norm(xBx, x, Bx, self.layout)
+            return complex_norm(xBx, x, Bx, self.n, self._mass_norm, self.layout)
         return super().sqrt_bnorm(xBx, x, Bx)
 
     def random(self, rng: Any, k: Optional[int] = None) -> np.ndarray:

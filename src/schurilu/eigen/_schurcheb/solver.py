@@ -30,12 +30,16 @@ from schurilu import backend as _backend
 from schurilu.eigen._params import check_int, check_interval, check_pencil, check_positive
 from schurilu.eigen._result import DDQualityWarning, EigResult
 from schurilu.eigen._schurcheb._dd import decompose
+from schurilu.eigen._schurcheb._interior import (
+    clear_of_poles, coupled_rows, interior_modes, negative_eigenvalues)
 from schurilu.eigen._schurcheb._schur import SplitLike, SplitPencil
 from schurilu.eigen.linalg import orthonormalize, trlan
 
 _PARTITIONS = ("auto", "kway", "spectral")
 _KRYLOV = ("trlan", "arpack")
 _ORTH = ("mgs", "cholqr")
+# A pole of S(sigma) just above b slows the interpolation as well.
+MODE_MARGIN = 0.5
 
 
 def chebyshev_nodes(a: float, b: float, nnode: int) -> np.ndarray:
@@ -48,32 +52,6 @@ def chebyshev_nodes(a: float, b: float, nnode: int) -> np.ndarray:
         return np.array([0.5 * (a + b)])
     i = np.arange(nnode)
     return 0.5 * (a + b) + 0.5 * (b - a) * np.cos(i * np.pi / (nnode - 1))
-
-
-def _is_spd(B: sp.spmatrix) -> Optional[bool]:
-    """Whether the symmetric ``B`` is positive definite, from an unpivoted LDL^T.
-
-    ``True``/``False`` from the signs of the pivots of a symmetric-mode sparse
-    LU with no pivoting; ``None`` when that factorization fails or is not
-    accurate (then the caller must decide another way).
-    """
-    from scipy.sparse.linalg import splu
-
-    try:
-        lu = splu(B.tocsc(), permc_spec="MMD_AT_PLUS_A", diag_pivot_thresh=0.0,
-                  options=dict(SymmetricMode=True))
-    except RuntimeError:          # exactly singular pivot: not positive definite
-        return False
-    if not np.array_equal(lu.perm_r, lu.perm_c):
-        return None
-    if np.any(lu.U.diagonal() <= 0):
-        return False
-    x = np.random.default_rng(0).standard_normal(B.shape[0])
-    y = lu.solve(x)
-    r = np.linalg.norm(B @ y - x)
-    if not np.isfinite(r) or r > 1e-8 * (abs(B).sum(axis=0).max() * np.linalg.norm(y)):
-        return None
-    return True
 
 
 def _min_eig_block(Bj: sp.spmatrix, Mj: sp.spmatrix) -> float:
@@ -94,7 +72,7 @@ def _min_eig_block(Bj: sp.spmatrix, Mj: sp.spmatrix) -> float:
                                   return_eigenvectors=False)))
     except RuntimeError:
         lam0 = np.inf
-    if np.isfinite(lam0) and lam0 > 0 and _is_spd(Bj):
+    if np.isfinite(lam0) and lam0 > 0 and negative_eigenvalues(Bj) == 0:
         return lam0
     v0 = np.random.default_rng(0).standard_normal(Bj.shape[0])
     w = eigsh(Bj.tocsc(), k=1, M=Mj.tocsc(), which="SA", v0=v0, ncv=min(Bj.shape[0], 40),
@@ -110,6 +88,41 @@ def _min_eig_interior(split: SplitLike) -> float:
         s = slice(int(dd.dom_ptr[j]), int(dd.dom_ptr[j + 1]))
         lam = min(lam, _min_eig_block(split.B[s, s], split.MB[s, s]))
     return lam
+
+
+def row_sum_norm(X: sp.spmatrix) -> float:
+    """Infinity norm, equal to the 1-norm for a symmetric matrix."""
+    return float(np.max(np.asarray(abs(X).sum(axis=1)), initial=0.))
+
+
+def edge_slack(a: float, b: float, size: float, length: np.ndarray) -> np.ndarray:
+    """Rounding error allowed to an eigenvalue on an end of ``[a, b]``.
+
+    ``v^T A v`` carries an error of the order ``eps ||A|| ||v||^2``, which
+    exceeds ``eps |b|`` at the low end of a spectrum.
+    """
+    return 100 * np.finfo(float).eps * (max(abs(a), abs(b)) + size * length ** 2)
+
+
+def residual_scale(a: float, b: float, size: float, length: np.ndarray,
+                   mass: np.ndarray) -> np.ndarray:
+    """``max(|a|, |b|) ||M v||``, at most ``||A|| ||v||`` for a very wide interval."""
+    return np.minimum(max(abs(a), abs(b)) * mass, size * length)
+
+
+def warn_residuals(errors: np.ndarray, tol: float, stacklevel: int) -> None:
+    bad = int(np.count_nonzero(~(errors <= tol)))
+    if bad:
+        warnings.warn(f"{bad} of {len(errors)} eigenpairs have a relative residual above "
+                      f"residual_tol={tol:g} (largest {np.max(errors):.1e}), eigenvalues may be "
+                      "missing. Try more nodes, node_vectors or subdomains",
+                      RuntimeWarning, stacklevel=stacklevel + 1)
+
+
+def warn_truncated(neig: int, stacklevel: int) -> None:
+    warnings.warn(f"[a, b] reaches past the neig={neig} smallest eigenvalues, the result does "
+                  "not hold all of the interval. Raise neig", RuntimeWarning,
+                  stacklevel=stacklevel + 1)
 
 
 def projection_bytes(rank: int, limit: Optional[int]) -> int:
@@ -170,7 +183,8 @@ class SchurCheb:
               interior_solver: str = "lu", interior_tol: Optional[float] = 1e-12,
               interior_maxiter: int = 500, interior_restart: int = 50,
               ilu_droptol: float = 1e-2, ilu_fill: int = 100,
-              max_projected_bytes: Optional[int] = None) -> EigResult:
+              max_projected_bytes: Optional[int] = None,
+              residual_tol: float = 1e-5) -> EigResult:
         """Return the eigenpairs in ``[a, b]`` among the ``neig`` smallest Ritz pairs.
 
         ``interior_solver``: ``"lu"`` (exact sparse LU, default, as the C++ code)
@@ -180,8 +194,13 @@ class SchurCheb:
         iterating). Each right-hand side gets at most ``interior_maxiter``
         FGMRES steps, restarting every ``interior_restart`` steps.
         These limits are separate from the node eigensolver's ``maxiter``.
+        ``tol`` applies to the node eigensolver. TRLan takes it relative to
+        ``max(|a|, |b|) ‖M‖₁``, at most ``‖A‖₁``, and ARPACK to its Ritz values.
         ``max_projected_bytes`` limits the two projected matrices together.
         Basis storage and dense eigensolver workspace are additional.
+        ``residual_tol`` bounds ``‖A v - λ M v‖ / (max(|a|, |b|) ‖M v‖)`` for a
+        returned pair to count as converged. It does not change the computation. Larger errors give a warning, as does an interval that
+        holds more than ``neig`` eigenvalues.
         """
         from schurilu.eigen._schurcheb._inexact import interior_options
 
@@ -201,6 +220,7 @@ class SchurCheb:
         maxiter = check_int(maxiter, "maxiter", 1)
         tol = check_positive(tol, "tol")
         orth_block = check_int(orth_block, "orth_block", 1)
+        residual_tol = check_positive(residual_tol, "residual_tol")
 
         times: Dict[str, float] = {}
         t0 = time.perf_counter()
@@ -220,13 +240,22 @@ class SchurCheb:
         nvec = max(nvec, neig)
 
         rng = np.random.default_rng(self.seed)
-        shifts = chebyshev_nodes(a, b, nnode)
         blocks: List[np.ndarray] = []
+        t0 = time.perf_counter()
+        poles, modes = self._interior_modes(split, a, b, nvec, interior_solver)
+        if len(poles):
+            blocks.append(np.vstack([modes.toarray(), np.zeros((nc, len(poles)))]))
+        times["interior_modes"] = time.perf_counter() - t0
+        # S(sigma) has the units of A.
+        size_a = row_sum_norm(self.A)
+        size_m = 1. if self.M is None else row_sum_norm(self.M)
+        node_tol = tol * min(max(abs(a), abs(b)) * size_m, size_a) if krylov == "trlan" else tol
+        shifts = clear_of_poles(chebyshev_nodes(a, b, nnode), poles, b - a)
         matvecs = 0
         unconverged: List[float] = []
         t0 = time.perf_counter()
         for sigma in shifts:
-            X, nmv, ok = self._solve_node(split, sigma, neig, m, krylov, maxiter, tol, rng,
+            X, nmv, ok = self._solve_node(split, sigma, neig, m, krylov, maxiter, node_tol, rng,
                                           nvec, interior, istats)
             blocks.append(X)
             matvecs += nmv
@@ -267,17 +296,27 @@ class SchurCheb:
             warnings.warn(f"the search space has rank {r} < neig = {neig}", RuntimeWarning,
                           stacklevel=3)
         times["project"] = time.perf_counter() - t0
-        w, Y = sla.eigh(G, H, subset_by_index=[0, kk - 1])
+        # One Ritz pair more than returned shows whether neig cuts the interval short.
+        w, Y = sla.eigh(G, H, subset_by_index=[0, min(kk, r - 1)])
+        beyond, w, Y = w[kk:], w[:kk], Y[:, :kk]
         times["rayleigh_ritz"] = time.perf_counter() - t0
         times["projected_solve"] = times["rayleigh_ritz"] - times["project"]
 
         # residuals of all Ritz pairs (info["ritz_residuals"], always computed)
         res_all = np.linalg.norm(AQ @ Y - (MQ @ Y) * w, axis=0)
-        slack = 100 * np.finfo(float).eps * max(abs(a), abs(b))
+        QY = Q @ Y
+        length = np.linalg.norm(QY, axis=0)
+        slack = edge_slack(a, b, size_a, length)
         inside = (w >= a - slack) & (w <= b + slack)
+        errors = res_all / residual_scale(a, b, size_a, length, np.linalg.norm(MQ @ Y, axis=0))
+        nconv = int(np.count_nonzero(errors[inside] <= residual_tol))
+        warn_residuals(errors[inside], residual_tol, 3)
+        truncated = bool(np.any(beyond <= b + slack[-1]))
+        if truncated:
+            warn_truncated(neig, 3)
         V = Vall = None
         if eigvecs:
-            Vall = Q @ Y
+            Vall = QY
             V = Vall[:, inside]
         info: Dict[str, Any] = {
             "ritz_values": w,
@@ -298,10 +337,23 @@ class SchurCheb:
             "matvecs": matvecs,
             "unconverged_shifts": unconverged,
             "interior": (istats if interior_solver != "lu" else None),
+            "relative_residuals": errors[inside],
+            "residual_tol": residual_tol,
+            "nconv": nconv,
+            "truncated": truncated,
+            "converged": (nconv == np.count_nonzero(inside) and not unconverged and kk == neig
+                          and not truncated and not istats["failures"]),
             "times": times,
         }
         return EigResult(w[inside].copy(), V,
                          res_all[inside].copy() if residuals else None, info)
+
+    @staticmethod
+    def _interior_modes(split: SplitLike, a: float, b: float, limit: int, solver: str):
+        """Interior eigenvectors up to and slightly above ``b``."""
+        width = b - a
+        return interior_modes(split.B, split.MB, coupled_rows(split.F, split.MF),
+                              b + MODE_MARGIN * width, width, limit, solver == "lu")
 
     def _solve_node(self, split: SplitPencil, sigma: float, neig: int, m: Optional[int],
                     krylov: str, maxiter: int, tol: float, rng: np.random.Generator,
@@ -355,7 +407,10 @@ class SchurCheb:
             ndom *= 2
             if ndom >= self.A.shape[0]:
                 break
-            split = self._setup(ndom)
+            try:
+                split = self._setup(ndom)
+            except ValueError:    # no interior unknowns are left
+                break
         lam = _min_eig_interior(split)
         if lam <= b:
             warnings.warn(f"the interior blocks have an eigenvalue {lam:g} <= b = {b:g}; "
@@ -373,7 +428,8 @@ def schurcheb(A: Any, M: Optional[Any] = None, a: float = 0.0, b: float = 2.0,
               backend: Optional[str] = None, interior_solver: str = "lu",
               interior_tol: Optional[float] = 1e-12, interior_maxiter: int = 500,
               interior_restart: int = 50, ilu_droptol: float = 1e-2,
-              ilu_fill: int = 100, max_projected_bytes: Optional[int] = None) -> EigResult:
+              ilu_fill: int = 100, max_projected_bytes: Optional[int] = None,
+              residual_tol: float = 1e-5) -> EigResult:
     """Eigenvalues of the pencil ``(A, M)`` in ``[a, b]`` by SchurCheb.
 
     Like the C++ Schurcheb, the solver computes the ``neig`` smallest Ritz pairs
@@ -401,4 +457,4 @@ def schurcheb(A: Any, M: Optional[Any] = None, a: float = 0.0, b: float = 2.0,
                         verbose=verbose, interior_solver=interior_solver,
                         interior_maxiter=interior_maxiter, interior_restart=interior_restart,
                         interior_tol=interior_tol, ilu_droptol=ilu_droptol, ilu_fill=ilu_fill,
-                        max_projected_bytes=max_projected_bytes)
+                        max_projected_bytes=max_projected_bytes, residual_tol=residual_tol)

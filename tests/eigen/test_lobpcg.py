@@ -123,7 +123,7 @@ def test_ill_conditioned_metric_with_nullspace_constraint():
     M = sp.diags(weights)
     A = sp.diags(d * weights)
     r = eigen.extreme(A, 3, M=M, constraints=np.eye(n)[:, 0],
-                      preconditioner=lambda v: v / weights, maxiter=150)
+                      preconditioner=lambda v: v / weights, tol=1e-8, maxiter=150)
     assert r.converged
     w, X = r
     np.testing.assert_allclose(w, d[1:4], atol=1e-10)

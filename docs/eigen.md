@@ -32,7 +32,7 @@ linear solvers applies an approximate **inverse**. Keep the two roles separate.
 | Smallest or largest Hermitian eigenpairs | `si.eigen.extreme(A, k, which="SA", M=M)` | [TRLan or LOBPCG](distributed-extreme.md). Add `preconditioner=P` for an inverse action. Use `constraints=Y` to exclude a subspace. |
 | General real or complex matrix | `si.eigen.eigs(A, k, left=True)` | [Krylov–Schur](distributed-eigs.md), preserving real Schur pairs. For a target use `sigma=`. An adjoint action is required for left vectors. |
 | Search an interval, including repeated eigenvalues | `si.eigen.solve(A, (a, b), M=M)` | EVSL-style spectrum slicing. Check warnings and the individual slice records. |
-| Find the low end of a spectrum with a domain decomposition | `si.eigen.solve(A, (a, b), M=M, solver="schurcheb", neig=k)` | Keep the pairs inside the interval among the `k` smallest projected values. A small `k` can omit pairs. |
+| Find the low end of a spectrum with a domain decomposition | `si.eigen.solve(A, (a, b), M=M, solver="schurcheb", neig=k)` | Keep the pairs inside the interval among the `k` smallest projected values. A small `k` can omit pairs, which gives a warning. |
 | Extreme eigenpairs of a real symmetric operator | `si.eigen.trlan(matvec, n, nev=k, which="SA")` | Thick-restart Lanczos. `"LA"` selects the largest algebraic values. Inspect the returned `TRLanResult.converged`. |
 | Eigenvalues closest to a real target | `si.eigen.near(A, k, sigma, M=M)` | Shift-invert iteration with sparse LU or a supplied shifted solve. |
 | Estimate the number in an interval | `si.eigen.eigenvalue_count(A, M, a, b)` | Stochastic spectral density estimate, subject to sampling and smoothing error. |
@@ -63,8 +63,9 @@ By default, TRLan searches for missed directions from a fresh random start
 when requesting several pairs or supplying `v0`. It repeats the search if
 the leading eigenvalues change. This is a probabilistic check. It costs extra
 operator products, including a direct residual check after independent restarts.
-TRLan uses a positive `tol` as an absolute tolerance in the operator's
-units. Setting `tol=0` selects float64 machine epsilon.
+By default TRLan accepts a residual of `1e-8` times the eigenvalue, or `1e-12`
+times the largest Ritz value for an eigenvalue close to zero. A positive `tol`
+is absolute in the operator's units. Setting `tol=0` selects float64 machine epsilon.
 Use `check_multiplicity=False` for a residual-only stopping rule when that
 tradeoff is appropriate.
 
@@ -98,7 +99,8 @@ materializes a matrix-free operator to compute the full spectrum.
 
 Explicit matrices use a reusable sparse LU. Supply `solve_shift(z, rhs)`
 for a matrix-free operator. See the shifted-solve protocol below. The
-absolute residual tolerance `tol` applies to each original eigenpair.
+residual limit applies to each original eigenpair. It is relative to the
+eigenvalue by default and absolute for a given `tol`.
 The first solve estimates a power of two that brings the inverse products
 close to the scale of the input vectors. Lanczos uses this same multiplier
 throughout the search. `info["inverse_scale_exponent"]` gives its base-two
@@ -154,9 +156,12 @@ Both drivers also offer `rational="ls"`. Use `dos="kpm"` or
 Polynomial methods accept a SciPy `LinearOperator` or a function `x -> A @ x`
 with `n`. For an operator mass matrix pass `bsolve="poly"` or a function
 implementing `M⁻¹`. An optional `bsqrt` applies a factor `W` satisfying
-`W Wᵀ = M⁻¹`. A kernel matrix implemented by a blocked product can use this
-path without assembling the full matrix. Choose `bounds` yourself only when
-they enclose the spectrum.
+`W Wᵀ = M⁻¹`. It draws the probes of the Lanczos density estimate. By
+default a polynomial applies `M^(-1/2)`. If `M` is too ill-conditioned for
+it, an explicit `M` uses its factors, and an operator `M` uses the best
+available polynomial, with a warning if its error exceeds 5%. A kernel matrix
+implemented by a blocked product can use this path without assembling the
+full matrix. Choose `bounds` yourself only when they enclose the spectrum.
 
 ```python
 op = lambda x: A @ x
@@ -244,7 +249,8 @@ or `bsqrt(x)` callback takes local vectors with row operators and full vectors
 on rank zero with explicit matrices. Check `info["bsolve_err"]` for the
 relative error sampled across the estimated mass spectrum when using a
 polynomial. An insufficient `bsolve_deg` for the requested `bsolve_tol`
-raises an error.
+raises an error for the mass solve. The polynomial for density probes has
+its error in `info["bsqrt_err"]`.
 
 Pass `hermitian=True` to `spectrum_bounds` or `spectral_density` for
 complex Hermitian pencils in serial or MPI. Both use complex128 vectors,
@@ -280,6 +286,8 @@ Each callback result is checked for shape, finiteness and residual.
 `shift_tol` bounds the relative residual per nonzero right-hand side
 (absolute for a zero column). Its default for callbacks is `1e-8`.
 Set it explicitly to check the built-in shifted sparse LU solves as well.
+Those may exceed it by the rounding error of a backward stable solve,
+`128 eps (‖A‖₁ + |z| ‖M‖₁) ‖x‖`, which matters only next to an eigenvalue.
 Checked solves disable diagonal scaling so the callback and residual
 refer to the original coordinates. A failed check raises an exception.
 Even a small inner residual can perturb a sensitive rational filter.
@@ -300,8 +308,23 @@ r = solver.solve(a=0.0, b=0.2, neig=10, nnode=8, check_dd=True)
 print(r.info["ritz_values"], r.info["unconverged_shifts"])
 ```
 
-This class reuses the partition across intervals. It needs explicit matrices
-with a nonempty interface. The default partitioner uses the compiled k-way
+This class reuses the partition across intervals and needs explicit matrices.
+The search space also holds the eigenvectors of the interior blocks up to half an
+interval length above `b`, at most `node_vectors` of them. They supply
+eigenvectors that vanish on the interface, such as those on a part of the graph
+that no interface unknown reaches, and values close to a pole of the Schur
+complement. With `interior_solver="ilu"` connected parts with more than 600
+rows and an interface neighbor are left out to avoid their fill.
+
+`info["converged"]` requires that every returned pair satisfies
+`‖A v - λ M v‖ <= residual_tol max(|a|, |b|) ‖M v‖`, by default with
+`residual_tol=1e-5`, that the interval holds no more than `neig` eigenvalues
+and that the inner solves succeeded. The driver warns otherwise.
+`info["relative_residuals"]` gives the left side divided by the scale on the right
+and `info["nconv"]` the number of pairs within the limit. For smaller
+errors raise `nnode` or `node_vectors`.
+
+The default partitioner uses the compiled k-way
 partitioner when installed and the spectral partitioner otherwise. The choice
 is independent of the numerical backend. Set `partition="spectral"` to use
 the same partitioning algorithm on both types of installation.
@@ -344,7 +367,7 @@ A single application with `interior_tol=None` skips FGMRES and its step
 limits. The Schur complement depends on
 each shift. A precomputed Schur complement at zero generally cannot be reused
 for all shifts. Check partition warnings and the final residuals. The Krylov
-tolerance controls the node solves, not the accuracy of the final interpolation.
+tolerance `tol`, relative to `max(|a|, |b|) ‖M‖₁`, controls the node solves, not the accuracy of the final interpolation.
 
 ### Explicit row input for MPI SchurCheb
 
@@ -395,12 +418,15 @@ eigenvectors occupy columns in the original order. `eigvecs=False` omits the
 vectors. The reported residuals use `‖A v − λ M v‖₂` in the original coordinates.
 Inspect `info` for timings, the selected backend, and driver diagnostics.
 
-EVSL uses an absolute residual tolerance with a roundoff floor reported as
-`info["tol"]`. If a slice cannot converge the driver warns and can return a
+The default residual limits follow the scale of the problem. `extreme`, `near`
+and `eigs` accept a pair with a residual of at most `1e-8 |λ| ‖M x‖`, or
+`1e-12 ‖A‖ ‖x‖` for eigenvalues close to zero. EVSL multiplies the default of
+its method (`1e-6` to `1e-10`) by `max(|a|, |b|) ‖M x‖` and keeps a roundoff floor.
+A given `tol` is absolute in all of them. `info["tol"]` reports the largest
+limit in use. If a slice cannot converge the driver warns and can return a
 partial or empty result. A small residual certifies an individual approximate
 pair. It cannot establish the total multiplicity. The default completeness
-check is a bounded additional search. For very large scales, review the
-choice of units and absolute tolerance.
+check is a bounded additional search.
 
 ### Orthogonality across slices
 

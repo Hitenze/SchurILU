@@ -166,6 +166,14 @@ def test_check_dd_and_small_ndom():
         assert r.info["ndom"] >= COMM.size
 
 
+def test_check_dd_keeps_the_last_usable_partition():
+    A = laplacian(4, 4)
+    w = np.linalg.eigvalsh(A.toarray())
+    with pytest.warns(ae.DDQualityWarning):
+        r = schurcheb(A, None, 0., w[-1] + 1., neig=16, ndom=2, check_dd=True)
+    np.testing.assert_allclose(r.eigenvalues, w, atol=1e-11)
+
+
 def test_empty_interval_and_no_vectors():
     A = laplacian(12, 12)
     r = schurcheb(A, None, -2.0, -1.0, neig=4, ndom=4, nnode=3)
@@ -185,8 +193,13 @@ def test_errors_are_raised_on_every_process():
             SchurCheb(A, ncol=COMM.size + 1 if COMM.size % (COMM.size + 1) else 7)
     with pytest.raises(TypeError):
         schurcheb(A, None, 0.0, 1.0, comm="world")
-    with pytest.raises(ValueError, match="interface"):
-        schurcheb(sp.identity(30, format="csr"), None, 0.0, 2.0, ndom=4, nnode=2)
+
+
+def test_identity():
+    r = schurcheb(sp.identity(30, format="csr"), None, 0.0, 2.0, neig=30, ndom=4, nnode=2)
+    np.testing.assert_allclose(r.eigenvalues, np.ones(30), rtol=1e-14)
+    with pytest.raises(ValueError, match="interior"):
+        schurcheb(sp.csr_matrix([[2.]]), None, 0.0, 2.0, comm=MPI.COMM_SELF)
 
 
 def test_comm_self_runs_alone():

@@ -95,7 +95,7 @@ def _eliminate(A, U, node):
         except np.linalg.LinAlgError as exc:
             raise np.linalg.LinAlgError(
                 f"compressed HSS matrix is not positive definite to working precision at node {node}, "
-                "tighten compression or use an explicit positive shift") from exc
+                "reduce compression_tol, increase sample_size or use an explicit positive shift") from exc
         W = _solve(L, H[r:, :r]).T.copy()
     S = H[:r, :r] - W @ W.T
     return _Elimination(Q, L, W), (S, R)

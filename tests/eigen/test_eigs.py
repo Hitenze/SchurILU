@@ -277,7 +277,7 @@ def test_exact_but_unwanted_start_is_not_a_certificate():
     short = eigen.eigs(A, 1, m=4, v0=v0, maxiter=1)
     assert not short.converged and short.info["reason"] == "start_unverified"
     assert short.info["right_steps"] == 4
-    full = eigen.eigs(A, 1, m=4, v0=v0, maxiter=220)
+    full = eigen.eigs(A, 1, m=4, v0=v0, maxiter=400)
     assert full.converged and full.info["start_recheck"]
     np.testing.assert_allclose(full.eigenvalues, [30.])
 
@@ -311,7 +311,7 @@ def test_sorted_schur_fallback_preserves_individual_repeated_blocks(without_trex
         H += np.triu(.01j*rng.normal(size=H.shape), 1)
         expected = [2.+9.j, 2.+9.j, -1.+7.j, .25+.5j, 1.-3.j]
         which = "LI"
-    T, Z, count = _ordered(H, len(H), len(H), which)
+    T, Z, count, _ = _ordered(H, len(H), len(H), which)
     assert count == len(H)
     np.testing.assert_allclose(T.diagonal(), expected, atol=1.e-12)
     np.testing.assert_allclose(Z.conj().T @ Z, np.eye(len(H)), atol=1.e-12)

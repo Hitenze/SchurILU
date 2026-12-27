@@ -30,7 +30,7 @@ np.testing.assert_allclose(A @ Q, Q @ r.info["schur_form"], atol=1e-9)
 |---|---|
 | `LM` or `SM` | Largest or smallest magnitude |
 | `LR` or `SR` | Largest or smallest real part |
-| `LI` or `SI` | Largest or smallest imaginary part, using the absolute imaginary part for real Schur blocks |
+| `LI` or `SI` | Largest or smallest imaginary part. Real arithmetic uses the absolute imaginary part and offers `SI` only with `m=n` |
 
 The driver accepts upper- and lowercase codes. A real operator with a
 real starting vector and real or absent shift uses
@@ -88,19 +88,34 @@ column norms `info["schur_residuals"]` of `A Q - Q T`.
 verification products and counts real and imaginary calls separately for
 a real black box.
 
+The default residual limit is `1e-8 |λ|`, or `1e-12 ‖A‖` for an eigenvalue
+close to zero, with ‖A‖ estimated from the products of the search. A given
+`tol` is an absolute limit. `info["tol"]` holds the largest limit in use.
 `info["verified_residuals"]` counts pairs with all requested eigenvector
-residuals at or below `tol`. `nconv` caps that count at the estimated
+residuals within it. `nconv` caps that count at the estimated
 numerical rank of each requested eigenvector matrix. For this diagnostic
 the driver discards singular values at or below `4 * sqrt(eps)` times
 the largest. `info` reports `eigenvector_rank` and `eigenvector_condition`
 for the right basis and the same fields prefixed by `left_` on request.
 The rank test can flag a very ill-conditioned diagonalizable matrix.
 `ill_conditioned_eigenvectors` means the residuals pass but the vectors
-are nearly dependent. `converged` also requires Schur residuals at or
-below `tol` and `schur_orthogonality_error` at most `1e-8` (largest entry
+are nearly dependent. `converged` also requires Schur residuals
+within that limit and `schur_orthogonality_error` at most `1e-8` (largest entry
 of `QᴴQ - I` in magnitude). On an unfinished search inspect `info["reason"]`
 and the true residual arrays. Interior values can be slow to resolve
 with `SM`.
+
+Small residuals do not show that the pairs are the requested ones. After the
+first search the driver keeps the selection and repeats the search in its
+complement from new random directions. It also resolves the next Ritz value
+up to its distance from the selection. `selection_unverified` means that
+`maxiter` ended this check. The check is probabilistic for matrices with
+very ill-conditioned eigenvectors. Do not set `m` much below its default there.
+
+The eigenvalues of a real matrix with the smallest absolute imaginary part lie
+inside the spectrum, where a converged pair does not rule out a better one.
+Use `sigma` for a target, or convert the matrix to complex to select the most
+negative imaginary parts with `SI`.
 
 ## Shifted search
 

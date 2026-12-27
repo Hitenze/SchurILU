@@ -75,7 +75,7 @@ def test_single_step_cycles_can_retain_the_requested_pairs(check):
         return d*x
 
     A = LinearOperator((6, 6), matvec=action, dtype=float)
-    r = eigen.extreme(A, 3, m=1, maxiter=100, check_multiplicity=check)
+    r = eigen.extreme(A, 3, m=1, tol=1e-8, maxiter=100, check_multiplicity=check)
     assert r.converged and r.nconv == 3
     assert len(products) == r.matvecs <= r.info["budget"] == 100
     np.testing.assert_allclose(r.eigenvalues, d[:3], atol=1.e-10)

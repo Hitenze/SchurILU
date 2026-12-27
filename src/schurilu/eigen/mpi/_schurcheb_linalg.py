@@ -189,7 +189,8 @@ class DistSpace:
 
 
 def dtrlan(comm, matvec: Callable[[np.ndarray], np.ndarray], nloc: int, n: int, nev: int, *,
-           which: str = "SA", m: Optional[int] = None, maxiter: int = 100, tol: float = 1e-8,
+           which: str = "SA", m: Optional[int] = None, maxiter: int = 100,
+           tol: Optional[float] = None,
            tr_factor: float = 0.25, v0: Optional[np.ndarray] = None,
            rand: Optional[Callable[[], np.ndarray]] = None,
            nreturn: Optional[int] = None) -> TRLanResult:

@@ -50,10 +50,14 @@ from schurilu.distributed import RowLayout
 from schurilu.eigen._kernels import csr_matvec
 from schurilu.eigen._params import check_int, check_interval, check_pencil, check_positive
 from schurilu.eigen._result import DDQualityWarning, EigResult
-from schurilu.eigen._schurcheb._dd import DomainDecomposition, _labels, _pattern, _user_partition
+from schurilu.eigen._schurcheb._dd import (
+    DomainDecomposition, _labels, _pattern, _user_partition, anchor)
 from schurilu.eigen._schurcheb._inexact import interior_options, make_shifted
+from schurilu.eigen._schurcheb._interior import clear_of_poles, coupled_rows, interior_modes
 from schurilu.eigen._schurcheb._structure import ShiftStructure
-from schurilu.eigen._schurcheb.solver import _min_eig_interior, chebyshev_nodes, projection_bytes
+from schurilu.eigen._schurcheb.solver import (
+    MODE_MARGIN, _min_eig_interior, chebyshev_nodes, edge_slack, projection_bytes, residual_scale, row_sum_norm,
+    warn_residuals, warn_truncated)
 from schurilu.eigen.mpi._schurcheb_comm import (
     Grid, agree, allgather_rows, alltoall_blocks, collect_error, get_comm, local_operators, mpi,
     root_eigh, split_range, sum_all)
@@ -121,6 +125,8 @@ def _build_layout(A: sp.csr_matrix, M: Optional[sp.csr_matrix], ndom: int, nrow:
         cut = labels[coo.row] != labels[coo.col]
         interface = np.zeros(n, dtype=bool)
         interface[coo.row[cut]] = True
+        if not interface.any():
+            interface[anchor(labels)] = True
         ulab, counts = np.unique(labels, return_counts=True)
         sizes = counts.astype(np.float64)
     grp_of_lab = dict(zip(ulab.tolist(), _group_of_labels(sizes, nrow).tolist()))
@@ -160,9 +166,6 @@ def _build_layout(A: sp.csr_matrix, M: Optional[sp.csr_matrix], ndom: int, nrow:
         grp_dom.append(len(dom_ptr) - 1)
         grp_int.append(dom_ptr[-1])
     n_int = dom_ptr[-1]
-    if n_int == n:
-        raise ValueError("the domain decomposition has no interface unknowns; "
-                         "use ndom >= 2 on a connected problem")
     if n_int == 0:
         raise ValueError("the domain decomposition has no interior unknowns; use a smaller ndom")
     grp_if = [0]
@@ -434,7 +437,10 @@ class SchurCheb:
             ndom *= 2
             if ndom >= self.n:
                 break
-            st = self._setup(grid, ndom)
+            try:
+                st = self._setup(grid, ndom)
+            except ValueError:    # no interior unknowns are left
+                break
         lam = lam_min(st)
         if lam <= b:
             warnings.warn(f"the interior blocks have an eigenvalue {lam:g} <= b = {b:g}; "
@@ -451,7 +457,8 @@ class SchurCheb:
               interior_solver: str = "lu", interior_tol: Optional[float] = 1e-12,
               interior_maxiter: int = 500, interior_restart: int = 50,
               ilu_droptol: float = 1e-2, ilu_fill: int = 100,
-              max_projected_bytes: Optional[int] = None) -> Union[EigResult, RowEigResult]:
+              max_projected_bytes: Optional[int] = None,
+              residual_tol: float = 1e-5) -> Union[EigResult, RowEigResult]:
         """Return the eigenpairs in ``[a, b]`` among the ``neig`` smallest Ritz pairs.
 
         Collective over ``comm``. With a layout the result is a RowEigResult.
@@ -479,11 +486,12 @@ class SchurCheb:
                 node_vectors = check_int(node_vectors, "node_vectors", 1)
             if max_projected_bytes is not None:
                 max_projected_bytes = check_int(max_projected_bytes, "max_projected_bytes")
+            residual_tol = check_positive(residual_tol, "residual_tol")
         except Exception as exc:
             error = exc
         agree(world, error)
         options = (a, b, neig, nnode, m, check_dd, krylov, maxiter, tol, orth, orth_block,
-                   node_vectors, eigvecs, residuals, interior, max_projected_bytes)
+                   node_vectors, eigvecs, residuals, interior, max_projected_bytes, residual_tol)
         if any(v != options for v in world.allgather(options)):
             raise ValueError("SchurCheb solve options must agree on all ranks")
         ncol = _resolve_ncol(world.size, self.ncol, nnode)
@@ -496,11 +504,11 @@ class SchurCheb:
         grid = self._grids[ncol]
         return self._solve(grid, a, b, neig, nnode, m, check_dd, krylov, maxiter, tol,
                            orth, orth_block, node_vectors, eigvecs, residuals, verbose,
-                           interior, max_projected_bytes)
+                           interior, max_projected_bytes, residual_tol)
 
     def _solve(self, grid: Grid, a, b, neig, nnode, m, check_dd, krylov, maxiter, tol,
                orth, orth_block, node_vectors, eigvecs, residuals, verbose,
-               interior=None, max_projected_bytes=None) -> Union[EigResult, RowEigResult]:
+               interior=None, max_projected_bytes=None, residual_tol=1e-5) -> Union[EigResult, RowEigResult]:
         world = self.comm
         talk = verbose and world.rank == 0
         times: Dict[str, float] = {}
@@ -515,17 +523,36 @@ class SchurCheb:
         neig = min(neig, n)
         nvec = 2 * neig if node_vectors is None else check_int(node_vectors, "node_vectors", 1)
         nvec = max(nvec, neig)
-        shifts = chebyshev_nodes(a, b, nnode)
+        isolver = "lu" if not interior else interior["solver"]
         nodes_ptr = split_range(nnode, grid.ncol)
         my_nodes = range(int(nodes_ptr[grid.column]), int(nodes_ptr[grid.column + 1]))
 
+        # -- interior modes out of reach of the interface vectors -----------
+        t0 = time.perf_counter()
+        exc = None
+        try:
+            low = _group_modes(grid, loc, a, b, nvec, isolver)
+        except Exception as e:  # noqa: BLE001 - shared with every process below
+            exc = e
+        err = collect_error(world, exc)
+        if err is not None:
+            raise err
+        poles, modes = _mode_columns(grid, loc, low, nvec)
+        blocks: List[np.ndarray] = [modes]
+        MPI = mpi()
+        # Row sums of a symmetric matrix give its 1-norm. S(sigma) has its units.
+        size_a, size_m = (1. if X is None else float(world.allreduce(row_sum_norm(X), op=MPI.MAX))
+                          for X in (st.A, st.M))
+        node_tol = tol * min(max(abs(a), abs(b)) * size_m, size_a) if krylov == "trlan" else tol
+        shifts = clear_of_poles(chebyshev_nodes(a, b, nnode), poles, b - a)
+        times["interior_modes"] = time.perf_counter() - t0
+
         # -- each column: its Chebyshev nodes -------------------------------
         t0 = time.perf_counter()
-        blocks: List[np.ndarray] = []
         matvecs = 0
         unconverged: List[float] = []
         istats = np.zeros(4, dtype=np.int64)    # interior solves, iterations, failures, ILU nnz
-        err: Optional[BaseException] = None
+        err = None
         for inode in my_nodes:
             sigma = float(shifts[inode])
             exc = None
@@ -538,7 +565,7 @@ class SchurCheb:
                 break
             exc = None
             try:
-                X, ok = self._solve_node(grid, S, inode, nc, neig, m, krylov, maxiter, tol, nvec)
+                X, ok = self._solve_node(grid, S, inode, nc, neig, m, krylov, maxiter, node_tol, nvec)
                 if not np.isfinite(X).all():
                     raise FloatingPointError(f"nonfinite node vectors at sigma={sigma:g}")
             except Exception as e:
@@ -564,10 +591,8 @@ class SchurCheb:
         times["nodes"] = time.perf_counter() - t0
         local_values = matvecs * loc.halo.n_need
         matvecs = int(grid.row.allreduce(matvecs))
-        isolver = "lu" if not interior else interior["solver"]
         istat_info = None
         if isolver != "lu":
-            MPI = mpi()
             tot = world.allreduce(istats[:3], op=MPI.SUM)
             istat_info = dict(solves=int(tot[0]), iterations=int(tot[1]), failures=int(tot[2]),
                               maxiter=interior["maxiter"], restart=interior["restart"],
@@ -585,7 +610,7 @@ class SchurCheb:
 
         # -- redistribute: rows of every group over the columns -------------
         t0 = time.perf_counter()
-        Xcol = (np.hstack(blocks) if blocks else np.zeros((loc.nb + loc.nc_loc, 0)))
+        Xcol = np.hstack(blocks)
         X = np.hstack(alltoall_blocks(grid.row, [Xcol[idx] for idx in st.pieces]))
         times["redistribute"] = time.perf_counter() - t0
 
@@ -608,27 +633,37 @@ class SchurCheb:
                           stacklevel=3)
         w, Y = root_eigh(grid.all, lambda: sla.eigh(
             symmetric_inplace(G, width).T, symmetric_inplace(H, width).T,
-            subset_by_index=[0, kk - 1], overwrite_a=True, overwrite_b=True))
+            subset_by_index=[0, min(kk, r - 1)], overwrite_a=True, overwrite_b=True))
+        beyond, w, Y = w[kk:], w[:kk], Y[:, :kk]
         times["projected_solve"] = time.perf_counter() - t0 - times["project"]
         R = AQ @ Y - (MQ @ Y) * w
         res_all = np.sqrt(sum_all(grid.all, np.einsum("ij,ij->j", R, R)))
+        QY = Q @ Y
+        MY = MQ @ Y
+        length, mass = np.sqrt(sum_all(grid.all, np.stack([np.einsum("ij,ij->j", X, X)
+                                                           for X in (QY, MY)])))
         times["rayleigh_ritz"] = time.perf_counter() - t0
 
-        slack = 100 * np.finfo(float).eps * max(abs(a), abs(b))
+        slack = edge_slack(a, b, size_a, length)
         inside = (w >= a - slack) & (w <= b + slack)
         V = Vall = None
         if eigvecs:
             # all neig Ritz vectors, as the serial info["ritz_vectors"]
             t0 = time.perf_counter()
             if st.output is not None:
-                Vall = st.output.apply(Q @ Y)
+                Vall = st.output.apply(QY)
             else:
-                Vp = allgather_rows(grid.all, st.rows, Q @ Y, n)
+                Vp = allgather_rows(grid.all, st.rows, QY, n)
                 Vall = np.empty_like(Vp)
                 Vall[lay.perm] = Vp
             V = Vall[:, inside]
             times["gather"] = time.perf_counter() - t0
-        MPI = mpi()
+        errors = res_all / residual_scale(a, b, size_a, length, mass)
+        nconv = int(np.count_nonzero(errors[inside] <= residual_tol))
+        warn_residuals(errors[inside], residual_tol, 3)
+        truncated = bool(np.any(beyond <= b + slack[-1]))
+        if truncated:
+            warn_truncated(neig, 3)
         shifts_info = world.allgather(loc.structure.report())
         counts = world.allgather((local_values, st.halo.n_need * r,
                                   st.output.halo.n_need * kk if eigvecs and st.output else 0))
@@ -657,6 +692,12 @@ class SchurCheb:
             "shift_structure": {k: sum(row[k] for row in shifts_info) for k in shifts_info[0]},
             "matvecs": matvecs,
             "unconverged_shifts": unconverged,
+            "relative_residuals": errors[inside],
+            "residual_tol": residual_tol,
+            "nconv": nconv,
+            "truncated": truncated,
+            "converged": (nconv == np.count_nonzero(inside) and not unconverged and kk == neig
+                          and not truncated and not (istat_info and istat_info["failures"])),
             "times": times,
             "nprocs": world.size,
             "ncol": grid.ncol,
@@ -670,9 +711,7 @@ class SchurCheb:
         }
         res = res_all[inside].copy() if residuals else None
         if self.layout is not None:
-            info.update(row_distributed=True, ritz_vectors=None, local_ritz_vectors=Vall,
-                        nconv=int(inside.sum()), converged=not unconverged and kk == neig
-                        and not (istat_info and istat_info["failures"]))
+            info.update(row_distributed=True, ritz_vectors=None, local_ritz_vectors=Vall)
             return RowEigResult(w[inside].copy(), V, res, info, self.layout)
         return EigResult(w[inside].copy(), V, res, info)
 
@@ -706,6 +745,35 @@ class SchurCheb:
         return np.vstack([S.extend(Z), Z]), ok
 
 
+def _group_modes(grid: Grid, loc: _LocalSplit, a: float, b: float, limit: int, solver: str):
+    """Interior modes of this process's share of its group's subdomains."""
+    ptr = loc.dd.dom_ptr
+    mine = [np.arange(ptr[j], ptr[j + 1]) for j in range(grid.column, len(ptr) - 1, grid.ncol)]
+    idx = np.concatenate(mine) if mine else np.zeros(0, dtype=np.int64)
+    F, MF = loc.F[idx], sp.csr_matrix(loc.MF)[idx]
+    width = b - a
+    w, X = interior_modes(loc.B.tocsr()[idx][:, idx], loc.MB.tocsr()[idx][:, idx],
+                          coupled_rows(F, MF), b + MODE_MARGIN * width, width, limit,
+                          solver == "lu")
+    return idx, w, X
+
+
+def _mode_columns(grid: Grid, loc: _LocalSplit, low, limit: int):
+    """All mode values, and the lowest modes with one column on all groups of a process column."""
+    idx, w, X = low
+    everyone = grid.all.allgather(w)
+    rank = np.repeat(np.arange(len(everyone)), [len(v) for v in everyone])
+    place = np.concatenate([np.arange(len(v)) for v in everyone])
+    values = np.concatenate(everyone)
+    pick = np.argsort(values, kind="stable")[:limit]
+    keep = np.sort(place[pick[rank[pick] == grid.all.rank]])
+    counts = grid.col.allgather(len(keep))
+    first = sum(counts[:grid.col.rank])
+    out = np.zeros((loc.nb + loc.nc_loc, sum(counts)))
+    out[idx, first:first + len(keep)] = X[:, keep].toarray()
+    return values, out
+
+
 def _row_owner(lay: _Layout, grid: Grid) -> np.ndarray:
     """Rank in ``grid.all`` owning each row (parallel order) after redistribution."""
     owner = np.empty(lay.n, dtype=np.int64)
@@ -731,7 +799,8 @@ def schurcheb(A: Any, M: Optional[Any] = None, a: float = 0.0, b: float = 2.0,
               backend: Optional[str] = None, interior_solver: str = "lu",
               interior_tol: Optional[float] = 1e-12, interior_maxiter: int = 500,
               interior_restart: int = 50, ilu_droptol: float = 1e-2,
-              ilu_fill: int = 100, max_projected_bytes: Optional[int] = None) -> Union[EigResult, RowEigResult]:
+              ilu_fill: int = 100, max_projected_bytes: Optional[int] = None,
+              residual_tol: float = 1e-5) -> Union[EigResult, RowEigResult]:
     """Eigenvalues of the pencil ``(A, M)`` in ``[a, b]`` by SchurCheb on MPI processes.
 
     Same arguments, defaults and result as :func:`schurilu.eigen.schurcheb`, plus
@@ -753,6 +822,7 @@ def schurcheb(A: Any, M: Optional[Any] = None, a: float = 0.0, b: float = 2.0,
                             verbose=verbose, interior_solver=interior_solver,
                             interior_maxiter=interior_maxiter, interior_restart=interior_restart,
                             interior_tol=interior_tol, ilu_droptol=ilu_droptol,
-                            ilu_fill=ilu_fill, max_projected_bytes=max_projected_bytes)
+                            ilu_fill=ilu_fill, max_projected_bytes=max_projected_bytes,
+                            residual_tol=residual_tol)
     finally:
         solver.free()

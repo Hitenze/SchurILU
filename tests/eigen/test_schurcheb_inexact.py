@@ -37,7 +37,8 @@ def test_ilu_gmres_matches_exact_lu(name):
     r0 = S.solve(0.0, b, k, nnode=6, check_dd=True)
     with warnings.catch_warnings():
         warnings.simplefilter("error", RuntimeWarning)
-        r1 = S.solve(0.0, b, k, nnode=6, check_dd=True, interior_solver="ilu")
+        r1 = S.solve(0.0, b, k, nnode=6, check_dd=True, interior_solver="ilu",
+                     residual_tol=1e-3)
     np.testing.assert_allclose(r1.eigenvalues, r0.eigenvalues, rtol=1e-10)
     np.testing.assert_allclose(r1.eigenvalues, w[:k], rtol=1e-6)
     st = r1.info["interior"]

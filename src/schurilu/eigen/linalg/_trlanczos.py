@@ -9,8 +9,8 @@ Appl. 22 (2000), Xu et al., SISC 2024, for the use inside SchurCheb).
 Every new Krylov vector
 is fully reorthogonalized with two-pass Gram-Schmidt, so the projected matrix
 is kept as a dense symmetric matrix (tridiagonal plus the restart "arrow").
-Convergence uses an absolute tolerance on the estimated residual
-``|beta * s_last|``. After an independent restart the requested pairs
+Convergence uses a limit on the estimated residual ``|beta * s_last|``,
+by default relative to the Ritz value. After an independent restart the requested pairs
 are also checked against the original operator.
 
 The vectors live in a :class:`VectorSpace`: the inner products, the random
@@ -30,7 +30,7 @@ from scipy.linalg import norm
 
 from schurilu._operator_checks import real_product
 
-from schurilu.eigen._params import check_int, check_nonneg
+from schurilu.eigen._params import check_int, check_nonneg, check_tol, residual_limits
 from schurilu.eigen.linalg._orth import cgs2_column
 
 __all__ = ["TRLanResult", "trlan", "VectorSpace", "SequentialSpace"]
@@ -46,6 +46,9 @@ class TRLanResult:
     matvecs: int
     # Populated when the independent restart already verified every pair.
     residuals: Optional[np.ndarray] = None
+    tol: float = 0.
+    # Largest Ritz value in magnitude, an estimate of the operator's norm.
+    size: float = 0.
 
 
 def _vector(x: np.ndarray, n: int, name: str) -> np.ndarray:
@@ -115,7 +118,7 @@ class SequentialSpace:
 
 def trlan(matvec: Callable[[np.ndarray], np.ndarray], n: int, nev: int, *,
           which: str = "SA", m: Optional[int] = None, maxiter: int = 100,
-          tol: float = 1e-8, tr_factor: float = 0.25, v0: Optional[np.ndarray] = None,
+          tol: Optional[float] = None, tr_factor: float = 0.25, v0: Optional[np.ndarray] = None,
           rng: Optional[np.random.Generator] = None, nreturn: Optional[int] = None,
           space: Optional[Any] = None, check_multiplicity: bool = True) -> TRLanResult:
     """Return ``nev`` eigenpairs of the symmetric operator ``x -> matvec(x)``.
@@ -126,8 +129,10 @@ def trlan(matvec: Callable[[np.ndarray], np.ndarray], n: int, nev: int, *,
     subspace holds the kept Ritz vectors plus these ``m`` vectors (at most ``n``).
     ``maxiter`` is the number of cycles.  When the first cycle already spans the
     whole space the operator is formed explicitly and solved densely.
-    Positive ``tol`` is absolute in the operator's units. Zero selects
-    float64 machine epsilon.
+    By default a pair converges with a residual of at most ``1e-8 |theta|``, or
+    ``1e-12`` times the largest Ritz value in magnitude for a pair close to
+    zero. A positive ``tol`` is absolute in the operator's units and zero selects
+    float64 machine epsilon. The result holds the largest limit as ``tol``.
     Up to ``nreturn`` (default ``nev``) Ritz pairs are returned. Those beyond the
     first ``nev`` come from the final subspace and need not be converged.
     A single starting vector can miss repeated eigenvalues. When requesting
@@ -156,7 +161,7 @@ def trlan(matvec: Callable[[np.ndarray], np.ndarray], n: int, nev: int, *,
     tr_factor = check_nonneg(tr_factor, "tr_factor")
     if tr_factor > 1.0:
         raise ValueError("tr_factor must not exceed 1")
-    tol = check_nonneg(tol, "tol") or float(np.finfo(np.float64).eps)
+    tol = check_tol(tol)
     if space is None:
         space = SequentialSpace(n, rng if rng is not None else np.random.default_rng(0))
         if v0 is not None:
@@ -179,7 +184,9 @@ def trlan(matvec: Callable[[np.ndarray], np.ndarray], n: int, nev: int, *,
         w, U = space.eigh(S)
         nr = nev if nreturn is None else max(nev, min(int(nreturn), n))
         idx = np.arange(nr) if which == "SA" else np.arange(n - 1, n - 1 - nr, -1)
-        return TRLanResult(w[idx], space.local_rows(U)[:, idx].copy(), True, nev, 0, n)
+        top = residual_limits(w[idx[:nev]], np.max(np.abs(w))) if tol is None else tol
+        return TRLanResult(w[idx], space.local_rows(U)[:, idx].copy(), True, nev, 0, n,
+                           tol=float(np.max(top)), size=float(np.max(np.abs(w))))
 
     # Internal Hermitian spaces use complex bases and restart couplings.
     # The public real matvec interface keeps its strict float64 checks.
@@ -195,6 +202,7 @@ def trlan(matvec: Callable[[np.ndarray], np.ndarray], n: int, nev: int, *,
     trlen = 0
     matvecs = 0
     anorm = 0.0
+    limit = np.zeros(0)
     eps = np.finfo(np.float64).eps
     theta = np.zeros(0)
     Y = np.zeros((0, 0))
@@ -237,10 +245,11 @@ def trlan(matvec: Callable[[np.ndarray], np.ndarray], n: int, nev: int, *,
             theta, Y = theta[::-1], Y[:, ::-1]
         beta = H[msz, msz - 1].real if msz < n else 0.0
         anorm = max(anorm, float(np.max(np.abs(theta))))
+        limit = residual_limits(theta, anorm) if tol is None else np.full(msz, tol)
         # Leave room for the residual of retained vectors after a fresh start.
         # Half the smallest positive tolerance rounds to zero. A zero
         # estimate still qualifies for the independent residual check.
-        conv = np.abs(beta * Y[msz - 1, :]) <= (0.5 * tol if verify else tol)
+        conv = np.abs(beta * Y[msz - 1, :]) <= (0.5 * limit if verify else limit)
         lead = 0
         while lead < min(nev, msz) and conv[lead]:
             lead += 1
@@ -254,8 +263,8 @@ def trlan(matvec: Callable[[np.ndarray], np.ndarray], n: int, nev: int, *,
             # Retain the wanted Ritz vectors and search their orthogonal
             # complement from an independent direction. Repeat on a change
             # anywhere in the list, even if the cutoff itself did not move.
-            gap = max(tol, 64 * eps * anorm)
-            if not verify or (v0 is None and abs(theta[0] - theta[nev - 1]) <= gap):
+            gap = np.maximum(limit[:nev], 64 * eps * anorm)
+            if not verify or (v0 is None and abs(theta[0] - theta[nev - 1]) <= np.max(gap)):
                 ok = True
                 break
             changed = previous is None or np.any(np.abs(theta[:nev] - previous) > gap)
@@ -316,11 +325,12 @@ def trlan(matvec: Callable[[np.ndarray], np.ndarray], n: int, nev: int, *,
                 res = matvec(X[:, j]) - theta[j] * X[:, j]
                 matvecs += 1
                 measured[j] = space.norm(res)
-                if not (measured[j] <= tol):
+                if not (measured[j] <= limit[j]):
                     lead = j
                     ok = False
                     break
             else:
                 if nr == nev:
                     residuals = measured
-    return TRLanResult(theta[:nr].copy(), X, ok, lead, it, matvecs, residuals)
+    return TRLanResult(theta[:nr].copy(), X, ok, lead, it, matvecs, residuals,
+                       float(np.max(limit[:nev])), anorm)

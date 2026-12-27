@@ -36,6 +36,7 @@ from scipy.sparse.linalg import LinearOperator
 from schurilu import backend as _backend
 from schurilu._operator_checks import real_product
 from schurilu._operators import takes_blocks
+from schurilu.eigen._evsl._mass import PROBE_TOL, check_probe, factor_probe
 from schurilu.eigen._evsl._ops import Pencil, _factor_spd
 from schurilu.eigen._hermitian import complex_output
 from schurilu.eigen._params import as_symmetric_csr, check_operator_metadata
@@ -171,6 +172,9 @@ class PolyFunction:
                                     maxit=200, tol=1e-10, rng=rng)
         else:
             lo, hi = (float(t) for t in bounds)
+        if kind == "isqrt" and hi > 0 and -1e-3 * hi < lo <= 1e-8 * hi:
+            # The lower bound of an ill-conditioned B is lost in its own error margin.
+            lo = 1e-8 * hi
         if not hi > 0 or not lo > 0:
             raise ValueError(f"B must be positive definite; its spectrum estimate is [{lo:g}, {hi:g}]")
         if hi <= lo:
@@ -215,8 +219,9 @@ class OperatorPencil(Pencil):
 
     ``bsqrt``: an operator ``W`` with ``W W^T = B^{-1}`` (for example
     ``B^{-1/2}`` or ``L^{-T}`` from ``B = L L^T``), used for the start vectors
-    of the Lanczos density of states: ``None`` (a polynomial for
-    ``B^{-1/2}``, built on first use), ``"poly"`` or a function.
+    of the Lanczos density of states: a function, ``"poly"`` (a polynomial for
+    ``B^{-1/2}``, built on first use) or ``None``, which replaces an inaccurate
+    polynomial by the factors of ``B`` when there are any.
     """
 
     def __init__(self, A: Operand, B: Optional[Operand] = None, *, n: Optional[int] = None,
@@ -297,9 +302,14 @@ class OperatorPencil(Pencil):
             if callable(spec):
                 self._inv_sqrt = _columnwise(spec)
             else:
-                self._inv_sqrt = PolyFunction(self.B, "isqrt", tol=min(self._poly_tol, 1e-10),
-                                              max_deg=max(self._poly_deg, 500), rng=self._rng,
-                                              backend=self.backend)
+                p = PolyFunction(self.B, "isqrt", tol=min(self._poly_tol, 1e-10),
+                                 max_deg=max(self._poly_deg, 500), rng=self._rng,
+                                 backend=self.backend)
+                if p.err > PROBE_TOL and self._lu is not None and spec is None:
+                    self._inv_sqrt = factor_probe(self.B, self._lu)
+                if self._inv_sqrt is None:
+                    check_probe(p.err)
+                    self._inv_sqrt = p
         return self._inv_sqrt
 
     def dense(self) -> tuple:

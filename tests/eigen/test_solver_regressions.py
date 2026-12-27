@@ -44,7 +44,7 @@ def test_explicit_identity_mass(method):
 def test_residual_on_the_original_pencil():
     A = 1.e8 * ae.utils.laplacian(40)
     M = 1.e8 * sp.eye(40)
-    r = ae.evsl(A, M, 1., 2., "PSI", dos="kpm", dos_deg=30, dos_nvec=2)
+    r = ae.evsl(A, M, 1., 2., "PSI", tol=1e-10, dos="kpm", dos_deg=30, dos_nvec=2)
     w = ae.utils.laplacian_eigenvalues(40, interval=(1., 2.))
     assert r.info["tol"] == 1.e-10
     check_pairs(r, w, A, M)
@@ -55,7 +55,7 @@ def test_no_false_convergence_near_the_roundoff_limit():
     M = 1.e10 * sp.eye(40)
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always", RuntimeWarning)
-        r = ae.evsl(A, M, 1., 2., "PSI", dos="kpm", dos_deg=30, dos_nvec=2, seed=2)
+        r = ae.evsl(A, M, 1., 2., "PSI", tol=1e-10, dos="kpm", dos_deg=30, dos_nvec=2, seed=2)
     actual = np.linalg.norm(A @ r.eigenvectors - (M @ r.eigenvectors) * r.eigenvalues, axis=0)
     assert np.all(actual < r.info["tol"]), actual
     exact = ae.utils.laplacian_eigenvalues(40, interval=(1., 2.))

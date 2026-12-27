@@ -39,6 +39,11 @@ def bnorm_from(xBx: float, x: np.ndarray, Bx: np.ndarray) -> float:
     return 0.0
 
 
+def symmetric_lu(B: sp.spmatrix):
+    return splu(B.tocsc(), permc_spec="MMD_AT_PLUS_A", diag_pivot_thresh=0.0,
+                options=dict(SymmetricMode=True))
+
+
 def _factor_spd(B: sp.csr_matrix):
     """Sparse LU of an SPD matrix, ordered for symmetric matrices.
 
@@ -48,10 +53,8 @@ def _factor_spd(B: sp.csr_matrix):
     solves 2.4x faster).  The factor is checked on a random right-hand side;
     if it is not accurate (``B`` not SPD enough), the default pivoting LU is used.
     """
-    Bc = B.tocsc()
     try:
-        lu = splu(Bc, permc_spec="MMD_AT_PLUS_A", diag_pivot_thresh=0.0,
-                  options=dict(SymmetricMode=True))
+        lu = symmetric_lu(B)
         if np.array_equal(lu.perm_r, lu.perm_c):
             # Symmetric permutation, no pivoting: B = L U with U = D L^T, and
             # the pivots D are positive exactly when B is positive definite.
@@ -67,7 +70,7 @@ def _factor_spd(B: sp.csr_matrix):
     except RuntimeError:
         pass
     try:
-        return splu(Bc)
+        return splu(B.tocsc())
     except RuntimeError as exc:
         raise ValueError("B is singular; EVSL needs an SPD B") from exc
 

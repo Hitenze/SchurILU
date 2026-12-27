@@ -37,3 +37,18 @@ def test_adaptive_sampling_with_different_local_retry_counts():
     assert D.check_error() < 5.e-6
     np.testing.assert_allclose(D @ B[r.rows], (S @ B)[r.rows], atol=3.e-10)
     np.testing.assert_allclose(D.solve(B[r.rows]), S.solve(B)[r.rows], atol=3.e-9)
+
+
+def test_short_range_interactions_across_ranks():
+    r = dist.RowLayout.from_global_size(1500)
+    rng = np.random.default_rng(0)
+    X = rng.random((1500, 1))
+    b = rng.normal(size=1500)
+    opts = dict(length_scale=2.5e-3, noise=.01)
+    S = kernels.hss(kernels.matrix(X, **opts))
+    D = kernels.hss(kernels.matrix(X[r.rows], layout=r, **opts))
+    assert D.check_error(5) < 1.e-6
+    assert D.storage_stats()["resampled_nodes"] == S.storage_stats()["resampled_nodes"]
+    np.testing.assert_allclose(D @ b[r.rows], (S @ b)[r.rows], atol=1.e-10)
+    x = D.solve(b[r.rows])
+    np.testing.assert_allclose(x, S.solve(b)[r.rows], atol=1.e-7)

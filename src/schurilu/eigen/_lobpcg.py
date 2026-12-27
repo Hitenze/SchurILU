@@ -12,7 +12,7 @@ import scipy.linalg as la
 import scipy.sparse as sp
 
 from ._block_space import BlockMap, BlockSpace, _dtype
-from ._params import check_int, check_nonneg
+from ._params import check_int, check_tol, residual_limits
 
 _EPS = np.finfo(float).eps
 
@@ -45,7 +45,7 @@ def _options(n, k, which, tol, m, maxiter, seed, tr_factor, check_multiplicity, 
         raise ValueError("k == n requires allow_dense=True")
     if not isinstance(check_multiplicity, (bool, np.bool_)):
         raise TypeError("check_multiplicity must be a boolean")
-    return (k, which, check_nonneg(tol, "tol") or _EPS, check_int(maxiter, "maxiter", 0),
+    return (k, which, check_tol(tol), check_int(maxiter, "maxiter", 0),
             check_int(seed, "seed"), bool(check_multiplicity), bool(allow_dense))
 
 
@@ -144,6 +144,12 @@ def _project(H, G, width, largest, active):
     return w[:width], Y, F
 
 
+def _growth(space, X, AX):
+    lengths = space.norms(X)
+    keep = lengths > 0.
+    return float(np.max(space.norms(AX)[keep] / lengths[keep], initial=0.))
+
+
 def _ritz(space, Z, AZ, MZ, width, largest, active):
     H = _projected_form(space, Z, AZ, "A")
     G = _projected_form(space, Z, MZ, "M")
@@ -199,7 +205,11 @@ def lobpcg(A, k, *, which, M, preconditioner, constraints, tol, m, maxiter, v0,
     width = X.shape[1]
     target = min(width, k+1)
     largest = which == "LA"
-    w, vectors, directions = _ritz(space, X, op(X), MX, width, largest, np.arange(width))
+    AX = op(X)
+    # The largest amplification seen estimates the norm of A. The initial
+    # block holds a random direction unless the caller supplied every column.
+    size = 0. if tol is not None else _growth(space, X, AX)
+    w, vectors, directions = _ritz(space, X, AX, MX, width, largest, np.arange(width))
     rank_drops = 0
     restarts = 0
     stalled = False
@@ -217,12 +227,17 @@ def lobpcg(A, k, *, which, M, preconditioner, constraints, tol, m, maxiter, v0,
             if Q.shape[1]:
                 R = R - MQ @ space.dot(Q, R)
             projected = space.norms(R)
-            ready = bool(np.all(projected[:target] <= tol))
+            if tol is None:
+                size = max(size, _growth(space, X, AX))
+                limit = residual_limits(w, size * space.norms(X), space.norms(MX))
+            else:
+                limit = np.full(width, tol)
+            ready = bool(np.all(projected[:target] <= limit[:target]))
             if not (ready or step == maxiter or stalled or (step and step % 20 == 0)):
                 break
         if ready or step == maxiter or stalled:
             break
-        active = np.flatnonzero(projected > tol)
+        active = np.flatnonzero(projected > limit)
         W = R[:, active]
         if prec is not None:
             W = prec(W)
@@ -238,14 +253,17 @@ def lobpcg(A, k, *, which, M, preconditioner, constraints, tol, m, maxiter, v0,
                 stalled = True
             continue
         Z = np.hstack([X, D, W])
-        AZ = np.hstack([AX, AD, op(W)])
+        AW = op(W)
+        if tol is None:
+            size = max(size, _growth(space, W, AW))
+        AZ = np.hstack([AX, AD, AW])
         MZ = np.hstack([MX, MD, MW])
         w, vectors, directions = _ritz(space, Z, AZ, MZ, width, largest, active)
         step += 1
 
     metric = _projected_form(space, X[:, :k], MX[:, :k], "M")
     orthogonality = float(np.max(np.abs(metric - np.eye(k))))
-    nconv = int(np.count_nonzero(true[:k] <= tol))
+    nconv = int(np.count_nonzero(true[:k] <= limit[:k]))
     converged = ready and nconv == k and orthogonality <= 1.e-8
     if orthogonality > 1.e-8:
         reason = "orthogonality_check"
@@ -257,7 +275,7 @@ def lobpcg(A, k, *, which, M, preconditioner, constraints, tol, m, maxiter, v0,
         reason = "rank_deficient"
     else:
         reason = "iteration_limit"
-    info = dict(method="lobpcg", which=which, tol=tol, seed=seed, nconv=nconv,
+    info = dict(method="lobpcg", which=which, tol=float(np.max(limit[:k])), seed=seed, nconv=nconv,
                 converged=converged, reason=reason, matvecs=op.products,
                 mass_products=0 if mass is None else mass.products,
                 preconditioner_products=0 if prec is None else prec.products,

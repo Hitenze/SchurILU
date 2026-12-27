@@ -10,18 +10,37 @@ import scipy.linalg as sla
 import scipy.sparse as sp
 
 from schurilu.eigen._evsl._dos import lanczos_bounds
-from schurilu.eigen._evsl._mass import _interpolate, _mass_options, apply_series
+from schurilu.eigen._evsl._mass import (_mass_options, apply_series, check_probe, factor_probe,
+                                        mass_series, positive_bounds)
 from schurilu.eigen._evsl._operators import _columnwise
-from schurilu.eigen._evsl._ops import NEG_TOL, NotPositiveDefiniteError, Pencil, _factor_spd
+from schurilu.eigen._evsl._ops import EPS, NEG_TOL, NotPositiveDefiniteError, Pencil, _factor_spd
 
 
-def complex_norm(q, x, Bx, layout=None):
-    """Accept only roundoff-size violations of a real nonnegative xᴴ M x."""
+def norm_estimate(M, x, norm=np.linalg.norm):
+    """Euclidean norm of ``M`` from below, by a few power steps."""
+    size = 0.
+    for _ in range(10):
+        x = M @ (x / norm(x))
+        size = max(size, float(norm(x)))
+        if not size or not np.isfinite(size):
+            break
+    return size
+
+
+def complex_norm(q, x, Bx, n, size, layout=None):
+    """Accept only roundoff-size violations of a real nonnegative xᴴ M x.
+
+    Forming M x commits errors of order eps ||M|| ||x||, which can exceed
+    ||M x|| when M is ill-conditioned. ``size()`` returns ||M||.
+    """
     if not np.isfinite(q):
         raise ValueError("nonfinite mass inner product")
     if q.real < 0 or abs(q.imag) > NEG_TOL * q.real:
         norm = np.linalg.norm if layout is None else layout.norm
-        floor = NEG_TOL * norm(x) * norm(Bx)
+        nx, nb = norm(x), norm(Bx)
+        floor = NEG_TOL * nx * nb
+        if max(abs(q.imag), -q.real) > floor:
+            floor = max(floor, 8 * EPS * np.sqrt(n) * size() * nx * nx)
         if abs(q.imag) > floor:
             raise ValueError("M is not Hermitian, xᴴ M x has a nonzero imaginary part")
         if q.real < -floor:
@@ -43,26 +62,31 @@ class HermitianPencil(Pencil):
         self.bsolve_kind = "none"
         self._solve: Any = None
         self._sqrt: Any = None
+        self._lu: Any = None
+        self._size: Optional[float] = None
         self.stats: dict[str, Any] = {}
         if M is not None:
             self.bsolve_kind, sqrt = _mass_options(bsolve, bsqrt, not sp.issparse(M))
             if self.bsolve_kind == "lu":
-                self._solve = _factor_spd(M).solve
+                lu = _factor_spd(M)
+                self._solve = lu.solve
+                self._lu = lu if bsqrt is None else None
             elif self.bsolve_kind == "user":
                 self._solve = _columnwise(bsolve, hermitian=True)
             if sqrt == "user":
                 self._sqrt = _columnwise(bsqrt, hermitian=True)
 
-    def _polynomial(self, name, exponent):
+    def _polynomial(self, name, exponent, fallback=True):
         if "mass_bounds" not in self.stats:
             mass = HermitianPencil(self.B)
             rng = np.random.default_rng([self.seed, 8])
             lo, hi = lanczos_bounds(mass, rng=rng, tol=1e-10)
-            if not (np.isfinite(lo) and np.isfinite(hi) and min(lo, hi) > 0):
-                raise ValueError(f"M must be positive definite, estimated bounds [{lo:g}, {hi:g}]")
             self.stats.update(mass_bounds=(lo, hi), mass_bound_matvecs=mass.matvecs)
-        lo, hi = self.stats["mass_bounds"]
-        c, cc, dd, err = _interpolate(lo, hi, exponent, self._tol, self._cap)
+        lo, hi = positive_bounds(self.stats["mass_bounds"], exponent)
+        series = mass_series(lo, hi, exponent, self._tol, self._cap, fallback)
+        if series is None:
+            return None
+        c, cc, dd, err = series
         self.stats[name + "_deg"] = len(c) - 1
         self.stats[name + "_err"] = err
         return lambda x: apply_series(self.B, c, cc, dd, x)
@@ -70,7 +94,12 @@ class HermitianPencil(Pencil):
     @property
     def inv_sqrt(self):
         if self.B is not None and self._sqrt is None:
-            self._sqrt = self._polynomial("bsqrt", -0.5)
+            self._sqrt = self._polynomial("bsqrt", -0.5, self._lu is None)
+            if self._sqrt is None:
+                self._sqrt = factor_probe(self.B, self._lu)
+            if self._sqrt is None:
+                self._sqrt = self._polynomial("bsqrt", -0.5)
+            check_probe(self.stats.get("bsqrt_err", 0.))
         return self._sqrt
 
     def bsolve(self, x):
@@ -94,12 +123,17 @@ class HermitianPencil(Pencil):
     def dot(self, X, Y):
         return X.conj().T @ Y
 
+    def _mass_norm(self):
+        if self._size is None:
+            self._size = norm_estimate(self.B, self.random(np.random.default_rng([self.seed, 9])))
+        return self._size
+
     def sqrt_bnorm(self, xBx, x, Bx):
-        return complex_norm(xBx, x, Bx)
+        return complex_norm(xBx, x, Bx, self.n, self._mass_norm)
 
     def bnorm(self, x):
         Bx = self.bmul(x)
-        return complex_norm(self.dot(x, Bx), x, Bx)
+        return self.sqrt_bnorm(self.dot(x, Bx), x, Bx)
 
     def eigh(self, G, H=None):
         return sla.eigh(G, H)

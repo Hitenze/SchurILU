@@ -127,3 +127,20 @@ def test_short_restart_and_defective_spectrum_status():
     assert not r.converged and r.nconv < 5
     assert r.info["reason"] == "ill_conditioned_eigenvectors"
     rows.require_same(r.info, "defective spectrum")
+
+
+def test_selection_is_confirmed():
+    n = 60
+    rows = RowLayout.from_global_size(n)
+    for seed in range(3):
+        A = np.random.default_rng(seed).standard_normal((n, n))
+        w = np.linalg.eigvals(A)
+        op = RowOperator.from_local_matrix(rows, rows.local(A))
+        for which, merit in (("LM", abs(w)), ("SR", -w.real), ("LI", abs(w.imag))):
+            r = eigen.mpi.eigs(op, 3, which=which)
+            assert r.converged
+            got = {"LM": abs, "SR": lambda z: -z.real, "LI": lambda z: abs(z.imag)}[which](
+                r.eigenvalues)
+            np.testing.assert_allclose(np.sort(got), np.sort(merit)[n-len(got):], atol=1e-6)
+    with pytest.raises(ValueError, match="interior eigenvalues"):
+        eigen.mpi.eigs(op, 3, which="SI")

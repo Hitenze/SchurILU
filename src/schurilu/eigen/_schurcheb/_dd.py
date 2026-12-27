@@ -70,6 +70,8 @@ def decompose(A: sp.csr_matrix, M: Optional[sp.csr_matrix], ndom: int,
     cut = labels[coo.row] != labels[coo.col]
     interface = np.zeros(n, dtype=bool)
     interface[coo.row[cut]] = True
+    if not interface.any():
+        interface[anchor(labels)] = True
     order = []
     dom_ptr = [0]
     for d in np.unique(labels):
@@ -79,14 +81,21 @@ def decompose(A: sp.csr_matrix, M: Optional[sp.csr_matrix], ndom: int,
         order.append(idx)
         dom_ptr.append(dom_ptr[-1] + idx.size)
     n_int = dom_ptr[-1]
-    if n_int == n:
-        raise ValueError("the domain decomposition has no interface unknowns; "
-                         "use ndom >= 2 on a connected problem")
     if n_int == 0:
         raise ValueError("the domain decomposition has no interior unknowns; use a smaller ndom")
     order.append(np.flatnonzero(interface))
     perm = np.concatenate(order).astype(np.int64)
     return DomainDecomposition(perm, np.asarray(dom_ptr, dtype=np.int64), n_int)
+
+
+def anchor(labels: np.ndarray) -> int:
+    """An unknown to use as the interface when no edge is cut.
+
+    The parts are unions of connected components, or there is one part. The
+    interior modes supply everything that this unknown does not reach.
+    """
+    _, part, size = np.unique(labels, return_inverse=True, return_counts=True)
+    return int(np.flatnonzero(part.ravel() == np.argmax(size))[-1])
 
 
 def _user_partition(A, M, partition) -> DomainDecomposition:
