@@ -3,10 +3,10 @@
 import numpy as np
 import pytest
 from scipy.integrate import quad
-from scipy.special import expit, softmax
+from scipy.special import expit, ndtr, softmax
 
 from schurilu import kernels
-from schurilu.gp.classification import ClassPrediction, GPClassifier, fit_classifier
+from schurilu.gp.classification import ClassPrediction, GPClassifier, _binary, fit_classifier
 
 
 def reference(X, y, Z, length, amplitude, noise, alpha):
@@ -39,7 +39,7 @@ def test_binary_dirichlet_moments_and_probability(rank):
     assert isinstance(model, GPClassifier) and not model.coefficients.flags.writeable
     np.testing.assert_array_equal(model.classes, [-3, 20])
     out = model.predict(Z, batch_size=3)
-    assert isinstance(out, ClassPrediction) and out.info["integration"] == "gauss_hermite"
+    assert isinstance(out, ClassPrediction) and out.info["integration"] == "gauss_legendre"
     mean, var, weights = reference(X, y, Z, .42, 1.2, .05, .03)
     np.testing.assert_allclose(model.coefficients, weights, atol=1.e-9)
     np.testing.assert_allclose(out.mean, mean, atol=1.e-9)
@@ -130,7 +130,10 @@ def test_bounded_prediction_batches(monkeypatch):
 
 @pytest.mark.parametrize("labels", [np.ones(6), np.arange(4), np.arange(6)[:, None],
                                     np.full(6, np.nan), np.arange(6)+.1, np.arange(6)+1.j,
-                                    np.full(6, 2**63, dtype=np.uint64)])
+                                    np.full(6, 2**63, dtype=np.uint64),
+                                    np.array(["a", "b", None]*2, dtype=object),
+                                    np.array(["a", 1]*3, dtype=object),
+                                    np.array([1, 2**70]*3, dtype=object)])
 def test_bad_labels(labels):
     K = kernels.matrix(np.arange(6.)[:, None])
     with pytest.raises(ValueError):
@@ -191,3 +194,38 @@ def test_shared_physical_kernel_training(method):
     _, _, weights = reference(X, y, X, .28, final, .1, .01)
     np.testing.assert_allclose(model.coefficients, weights, atol=1.e-8)
     np.testing.assert_array_equal(model.predict(X).labels, y)
+
+
+@pytest.mark.parametrize("values", [["cat", "dog"], [3, -2], [True, False]])
+def test_object_labels(values):
+    X = np.arange(6.)[:, None]
+    K = kernels.matrix(X, noise=.1)
+    labels = np.array(values*3, dtype=object)
+    model = fit_classifier(K, labels)
+    expected = fit_classifier(K, values*3)
+    np.testing.assert_array_equal(model.classes, expected.classes)
+    assert model.classes.dtype == expected.classes.dtype
+    np.testing.assert_array_equal(model.predict(X).labels, expected.predict(X).labels)
+
+
+def test_binary_probability_with_any_latent_scale():
+    mu = np.array([0., -.3, 2., -40., -300.])
+    sd = np.array([0., 1.e-9, .2, 1., 4., 12., 60., 1.e3, 1.e7])
+    M, S = (a.ravel() for a in np.meshgrid(mu, sd))
+    mean = np.column_stack((np.zeros_like(M), M))
+    prob, error = _binary(mean, np.column_stack((S*S, 0*S)), 16, 7)
+    exact = np.empty(len(M))
+    for i, (m, s) in enumerate(zip(-abs(M), S)):
+        if s < 100.:
+            # The trapezoidal rule converges geometrically at this spacing.
+            z = np.linspace(-10., 70., 400001)
+            exact[i] = np.exp(-np.logaddexp(0., -(m + s*z)) - .5*z*z).sum()*(z[1] - z[0])
+            exact[i] /= np.sqrt(2.*np.pi)
+        else:
+            # Two terms of the expansion around a step function.
+            density = np.exp(-.5*(m/s)**2)/np.sqrt(2.*np.pi)
+            exact[i] = ndtr(m/s) - np.pi**2/6.*m*density/s**3
+    smaller = np.where(M > 0., prob[:, 0], prob[:, 1])
+    np.testing.assert_allclose(smaller, exact, rtol=1.e-11)
+    assert np.all(error <= 1.e-10)
+    np.testing.assert_allclose(prob.sum(axis=1), 1.)

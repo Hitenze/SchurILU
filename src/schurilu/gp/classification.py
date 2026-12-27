@@ -12,7 +12,7 @@ from typing import Any, Callable, Dict, Mapping, Optional, Tuple, Union
 
 import numpy as np
 from scipy.sparse.linalg import LinearOperator
-from scipy.special import expit, roots_hermitenorm, softmax
+from scipy.special import expit, roots_legendre, softmax
 
 from schurilu._params import check_int, check_real
 from schurilu.distributed import RowOperator
@@ -21,6 +21,10 @@ from ._common import SolveOptions, checked, options, predict_moments, same, solv
 from ._training import GPObjective, GPTraining, objective, train
 
 __all__ = ["GPClassifier", "ClassPrediction", "fit_classifier", "classification_loss"]
+
+# Panel ends of the binary integral, around the peak and around a zero logit.
+_NORMAL = np.arange(-9., 10., 2.)
+_LOGISTIC = np.array([-62., -30., -14., -6., -2., 0., 2., 6., 14., 30., 62.])
 
 
 def _concentration(alpha):
@@ -34,6 +38,12 @@ def _labels(labels, n):
     x = np.asarray(labels)
     if x.shape != (n,):
         raise ValueError(f"labels must be a vector of {n} local labels")
+    if x.dtype.kind in "OT":
+        # Text columns of a table arrive as objects.
+        kinds = (str,), (int, float, np.number, np.bool_)
+        if not any(all(isinstance(v, k) for v in x) for k in kinds):
+            raise ValueError("labels must be finite integers or strings of one type")
+        x = np.array(x.tolist(), dtype=str if x.size and isinstance(x[0], str) else None)
     if x.dtype.kind == "U":
         return x
     if x.dtype.kind not in "biuf" or not np.isfinite(x).all():
@@ -113,6 +123,32 @@ def _integration_options(samples, quadrature, seed):
             check_int(seed, "seed"))
 
 
+def _logistic_normal(mu, sd, order):
+    """E[expit(mu + sd Z)] for mu <= 0, with relative accuracy in the tail.
+
+    The integrand is log-concave with its peak in [mu, mu + sd^2] and falls
+    at least as fast as exp(-z^2/2) away from it. Panels resolve both that
+    width and the unit width of the logistic function near zero.
+    """
+    # The peak solves z = sd expit(-(mu + sd z)).
+    lo, hi = np.zeros_like(sd), sd.copy()
+    for _ in range(60):
+        mid = .5*(lo + hi)
+        right = mid < sd*expit(-(mu + sd*mid))
+        lo, hi = np.where(right, mid, lo), np.where(right, hi, mid)
+    peak = .5*(lo + hi)[:, None]
+    with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
+        kinks = np.nan_to_num((_LOGISTIC - mu[:, None])/sd[:, None], nan=np.inf)
+    ends = np.concatenate((peak + _NORMAL, np.clip(kinks, peak - 9., peak + 9.)), axis=1)
+    ends.sort(axis=1)
+    nodes, weights = roots_legendre(order)
+    half = .5*np.diff(ends, axis=1)[:, :, None]
+    z = .5*(ends[:, 1:] + ends[:, :-1])[:, :, None] + half*nodes
+    t = mu[:, None, None] + sd[:, None, None]*z
+    values = np.exp(-np.logaddexp(0., -t) - .5*z*z)
+    return np.einsum("ijk,ijk->i", values, half*weights)/np.sqrt(2*np.pi)
+
+
 def _binary(mean, variance, order, width):
     """The difference of the two independent logits is univariate normal."""
     mu = mean[:, 1] - mean[:, 0]
@@ -122,12 +158,10 @@ def _binary(mean, variance, order, width):
     smaller = -np.abs(mu)
 
     def integrate(q):
-        nodes, weights = roots_hermitenorm(q)
-        weights /= weights.sum()
         p = np.empty(len(mu))
         for i in range(0, len(mu), width):
             rows = slice(i, i+width)
-            p[rows] = expit(smaller[rows, None] + sd[rows, None]*nodes) @ weights
+            p[rows] = _logistic_normal(smaller[rows], sd[rows], q)
         p[mu == 0.] = .5
         return np.clip(p, 0., .5)
 
@@ -194,10 +228,10 @@ class GPClassifier:
     training: Optional[GPTraining] = None
 
     def predict(self, Xnew: Any, *, batch_size: int = 32, samples: int = 512,
-                quadrature: int = 48, seed: Optional[int] = None) -> ClassPrediction:
+                quadrature: int = 16, seed: Optional[int] = None) -> ClassPrediction:
         """Predict local test rows, returning latent moments, labels and probabilities.
 
-        A binary model uses Gauss-Hermite integration of order `quadrature`.
+        A binary model uses Gauss-Legendre panels with `quadrature` nodes each.
         For more classes `samples` counts independent antithetic normal
         pairs. `probability_error` is the difference from half-order
         quadrature or the Monte Carlo standard error, respectively.
@@ -214,7 +248,7 @@ class GPClassifier:
         if len(self.classes) == 2:
             prob, error = checked(rows, "binary integration", _binary,
                                   mean, var, quadrature, batch_size)
-            info.update(integration="gauss_hermite", quadrature=quadrature)
+            info.update(integration="gauss_legendre", quadrature=quadrature)
         else:
             prob, error = checked(rows, "multiclass integration", _multiclass,
                                   mean, var, samples, seed, batch_size)
