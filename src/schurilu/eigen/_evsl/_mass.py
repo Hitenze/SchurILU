@@ -3,10 +3,17 @@
 
 from __future__ import annotations
 
+import warnings
 from typing import Any
 
 import numpy as np
+import scipy.sparse as sp
 from scipy.fft import dct
+
+from schurilu.eigen._evsl._ops import symmetric_lu
+
+PROBE_TOL = 1e-3  # far below the sampling error of a density estimate
+PROBE_DEG = 500
 
 
 def _mass_options(bsolve, bsqrt, matrix_free):
@@ -23,7 +30,60 @@ def _mass_options(bsolve, bsqrt, matrix_free):
     return solve, sqrt
 
 
-def _interpolate(lo, hi, exponent, tol, cap):
+def factor_probe(M, lu):
+    """``g -> M^{-1} C g`` with ``C C^H = M`` from a symmetric LU of ``M``, or ``None``.
+
+    The result ``W`` satisfies ``W W^H = M^{-1}`` for any condition number of ``M``.
+    """
+    if not np.array_equal(lu.perm_r, lu.perm_c):
+        # The accuracy test for solves chose pivoting. An unpivoted
+        # factorization is backward stable for a definite M.
+        try:
+            lu = symmetric_lu(M)
+        except RuntimeError:
+            return None
+    pivots = lu.U.diagonal().real
+    if not np.array_equal(lu.perm_r, lu.perm_c) or not np.all(pivots > 0):
+        return None
+    C = (lu.L @ sp.diags(np.sqrt(pivots))).tocsr()[lu.perm_r]
+    return lambda g: lu.solve(C @ g)
+
+
+def positive_bounds(bounds, exponent):
+    lo, hi = bounds
+    if exponent == -.5 and hi > 0 and -1e-3 * hi < lo <= 1e-8 * hi:
+        # The lower bound of an ill-conditioned M is lost in its own error margin.
+        lo = 1e-8 * hi
+    if not (np.isfinite(lo) and np.isfinite(hi) and min(lo, hi) > 0):
+        raise ValueError(f"M must be positive definite, estimated bounds [{lo:g}, {hi:g}]")
+    return lo, hi
+
+
+def mass_series(lo, hi, exponent, tol, cap, fallback=True):
+    """Coefficients for ``M^{-1}``, or for density probes ``M^{-1/2} g``.
+
+    Probes only set the weights of a stochastic estimate. If ``tol`` is out
+    of reach they take the best polynomial of a larger degree, or ``None``
+    when a factorization can replace it (``fallback=False``).
+    """
+    try:
+        return _interpolate(lo, hi, exponent, tol, cap)
+    except ValueError:
+        if exponent != -.5:
+            raise
+    if not fallback:
+        return None
+    return _interpolate(lo, hi, exponent, max(tol, PROBE_TOL), max(cap, PROBE_DEG), strict=False)
+
+
+def check_probe(err):
+    if err > .05:
+        warnings.warn(f"the density of states is approximate, its polynomial for M^(-1/2) has "
+                      f"relative error {err:.2g}, pass bsqrt or an explicit M",
+                      RuntimeWarning, stacklevel=2)
+
+
+def _interpolate(lo, hi, exponent, tol, cap, strict=True):
     """Relative error on a Chebyshev grid, with an explicit degree limit."""
     cc, dd = (hi + lo) / 2, (hi - lo) / 2
     if dd <= 32 * np.finfo(float).eps * cc:
@@ -42,6 +102,8 @@ def _interpolate(lo, hi, exponent, tol, cap):
         truth = (cc + dd * grid) ** exponent
         err = np.max(np.abs(np.polynomial.chebyshev.chebval(grid, c) / truth - 1))
         if err <= tol:
+            return c, cc, dd, float(err)
+        if deg == cap and not strict:
             return c, cc, dd, float(err)
         if deg == cap:
             raise ValueError(f"mass polynomial error {err:.3g} exceeds bsolve_tol={tol:g} "

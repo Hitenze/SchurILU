@@ -156,9 +156,12 @@ Both drivers also offer `rational="ls"`. Use `dos="kpm"` or
 Polynomial methods accept a SciPy `LinearOperator` or a function `x -> A @ x`
 with `n`. For an operator mass matrix pass `bsolve="poly"` or a function
 implementing `M⁻¹`. An optional `bsqrt` applies a factor `W` satisfying
-`W Wᵀ = M⁻¹`. A kernel matrix implemented by a blocked product can use this
-path without assembling the full matrix. Choose `bounds` yourself only when
-they enclose the spectrum.
+`W Wᵀ = M⁻¹`. It draws the probes of the Lanczos density estimate. By
+default a polynomial applies `M^(-1/2)`. If `M` is too ill-conditioned for
+it, an explicit `M` uses its factors, and an operator `M` uses the best
+available polynomial, with a warning if its error exceeds 5%. A kernel matrix
+implemented by a blocked product can use this path without assembling the
+full matrix. Choose `bounds` yourself only when they enclose the spectrum.
 
 ```python
 op = lambda x: A @ x
@@ -246,7 +249,8 @@ or `bsqrt(x)` callback takes local vectors with row operators and full vectors
 on rank zero with explicit matrices. Check `info["bsolve_err"]` for the
 relative error sampled across the estimated mass spectrum when using a
 polynomial. An insufficient `bsolve_deg` for the requested `bsolve_tol`
-raises an error.
+raises an error for the mass solve. The polynomial for density probes has
+its error in `info["bsqrt_err"]`.
 
 Pass `hermitian=True` to `spectrum_bounds` or `spectral_density` for
 complex Hermitian pencils in serial or MPI. Both use complex128 vectors,
