@@ -90,6 +90,32 @@ def _min_eig_interior(split: SplitLike) -> float:
     return lam
 
 
+def row_sum_norm(X: sp.spmatrix) -> float:
+    """Infinity norm, equal to the 1-norm for a symmetric matrix."""
+    return float(np.max(np.asarray(abs(X).sum(axis=1)), initial=0.))
+
+
+def residual_scale(a: float, b: float, size: float, length: np.ndarray,
+                   mass: np.ndarray) -> np.ndarray:
+    """``max(|a|, |b|) ||M v||``, at most ``||A|| ||v||`` for a very wide interval."""
+    return np.minimum(max(abs(a), abs(b)) * mass, size * length)
+
+
+def warn_residuals(errors: np.ndarray, tol: float, stacklevel: int) -> None:
+    bad = int(np.count_nonzero(~(errors <= tol)))
+    if bad:
+        warnings.warn(f"{bad} of {len(errors)} eigenpairs have a relative residual above "
+                      f"residual_tol={tol:g} (largest {np.max(errors):.1e}), eigenvalues may be "
+                      "missing. Try more nodes, node_vectors or subdomains",
+                      RuntimeWarning, stacklevel=stacklevel + 1)
+
+
+def warn_truncated(neig: int, stacklevel: int) -> None:
+    warnings.warn(f"[a, b] reaches past the neig={neig} smallest eigenvalues, the result does "
+                  "not hold all of the interval. Raise neig", RuntimeWarning,
+                  stacklevel=stacklevel + 1)
+
+
 def projection_bytes(rank: int, limit: Optional[int]) -> int:
     """Storage for the two projected float64 matrices, before workspace."""
     if rank < 1:
@@ -148,7 +174,8 @@ class SchurCheb:
               interior_solver: str = "lu", interior_tol: Optional[float] = 1e-12,
               interior_maxiter: int = 500, interior_restart: int = 50,
               ilu_droptol: float = 1e-2, ilu_fill: int = 100,
-              max_projected_bytes: Optional[int] = None) -> EigResult:
+              max_projected_bytes: Optional[int] = None,
+              residual_tol: float = 1e-5) -> EigResult:
         """Return the eigenpairs in ``[a, b]`` among the ``neig`` smallest Ritz pairs.
 
         ``interior_solver``: ``"lu"`` (exact sparse LU, default, as the C++ code)
@@ -160,6 +187,9 @@ class SchurCheb:
         These limits are separate from the node eigensolver's ``maxiter``.
         ``max_projected_bytes`` limits the two projected matrices together.
         Basis storage and dense eigensolver workspace are additional.
+        ``residual_tol`` bounds ``‖A v - λ M v‖ / (max(|a|, |b|) ‖M v‖)`` for a
+        returned pair to count as converged. It does not change the computation. Larger errors give a warning, as does an interval that
+        holds more than ``neig`` eigenvalues.
         """
         from schurilu.eigen._schurcheb._inexact import interior_options
 
@@ -179,6 +209,7 @@ class SchurCheb:
         maxiter = check_int(maxiter, "maxiter", 1)
         tol = check_positive(tol, "tol")
         orth_block = check_int(orth_block, "orth_block", 1)
+        residual_tol = check_positive(residual_tol, "residual_tol")
 
         times: Dict[str, float] = {}
         t0 = time.perf_counter()
@@ -250,7 +281,9 @@ class SchurCheb:
             warnings.warn(f"the search space has rank {r} < neig = {neig}", RuntimeWarning,
                           stacklevel=3)
         times["project"] = time.perf_counter() - t0
-        w, Y = sla.eigh(G, H, subset_by_index=[0, kk - 1])
+        # One Ritz pair more than returned shows whether neig cuts the interval short.
+        w, Y = sla.eigh(G, H, subset_by_index=[0, min(kk, r - 1)])
+        beyond, w, Y = w[kk:], w[:kk], Y[:, :kk]
         times["rayleigh_ritz"] = time.perf_counter() - t0
         times["projected_solve"] = times["rayleigh_ritz"] - times["project"]
 
@@ -258,9 +291,18 @@ class SchurCheb:
         res_all = np.linalg.norm(AQ @ Y - (MQ @ Y) * w, axis=0)
         slack = 100 * np.finfo(float).eps * max(abs(a), abs(b))
         inside = (w >= a - slack) & (w <= b + slack)
+        QY = Q @ Y
+        length = np.linalg.norm(QY, axis=0)
+        size_a = row_sum_norm(self.A)
+        errors = res_all / residual_scale(a, b, size_a, length, np.linalg.norm(MQ @ Y, axis=0))
+        nconv = int(np.count_nonzero(errors[inside] <= residual_tol))
+        warn_residuals(errors[inside], residual_tol, 3)
+        truncated = bool(np.any(beyond <= b + slack))
+        if truncated:
+            warn_truncated(neig, 3)
         V = Vall = None
         if eigvecs:
-            Vall = Q @ Y
+            Vall = QY
             V = Vall[:, inside]
         info: Dict[str, Any] = {
             "ritz_values": w,
@@ -281,6 +323,12 @@ class SchurCheb:
             "matvecs": matvecs,
             "unconverged_shifts": unconverged,
             "interior": (istats if interior_solver != "lu" else None),
+            "relative_residuals": errors[inside],
+            "residual_tol": residual_tol,
+            "nconv": nconv,
+            "truncated": truncated,
+            "converged": (nconv == np.count_nonzero(inside) and not unconverged and kk == neig
+                          and not truncated and not istats["failures"]),
             "times": times,
         }
         return EigResult(w[inside].copy(), V,
@@ -366,7 +414,8 @@ def schurcheb(A: Any, M: Optional[Any] = None, a: float = 0.0, b: float = 2.0,
               backend: Optional[str] = None, interior_solver: str = "lu",
               interior_tol: Optional[float] = 1e-12, interior_maxiter: int = 500,
               interior_restart: int = 50, ilu_droptol: float = 1e-2,
-              ilu_fill: int = 100, max_projected_bytes: Optional[int] = None) -> EigResult:
+              ilu_fill: int = 100, max_projected_bytes: Optional[int] = None,
+              residual_tol: float = 1e-5) -> EigResult:
     """Eigenvalues of the pencil ``(A, M)`` in ``[a, b]`` by SchurCheb.
 
     Like the C++ Schurcheb, the solver computes the ``neig`` smallest Ritz pairs
@@ -394,4 +443,4 @@ def schurcheb(A: Any, M: Optional[Any] = None, a: float = 0.0, b: float = 2.0,
                         verbose=verbose, interior_solver=interior_solver,
                         interior_maxiter=interior_maxiter, interior_restart=interior_restart,
                         interior_tol=interior_tol, ilu_droptol=ilu_droptol, ilu_fill=ilu_fill,
-                        max_projected_bytes=max_projected_bytes)
+                        max_projected_bytes=max_projected_bytes, residual_tol=residual_tol)

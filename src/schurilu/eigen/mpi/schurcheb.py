@@ -56,7 +56,8 @@ from schurilu.eigen._schurcheb._inexact import interior_options, make_shifted
 from schurilu.eigen._schurcheb._interior import clear_of_poles, coupled_rows, interior_modes
 from schurilu.eigen._schurcheb._structure import ShiftStructure
 from schurilu.eigen._schurcheb.solver import (
-    MODE_MARGIN, _min_eig_interior, chebyshev_nodes, projection_bytes)
+    MODE_MARGIN, _min_eig_interior, chebyshev_nodes, projection_bytes, residual_scale, row_sum_norm,
+    warn_residuals, warn_truncated)
 from schurilu.eigen.mpi._schurcheb_comm import (
     Grid, agree, allgather_rows, alltoall_blocks, collect_error, get_comm, local_operators, mpi,
     root_eigh, split_range, sum_all)
@@ -456,7 +457,8 @@ class SchurCheb:
               interior_solver: str = "lu", interior_tol: Optional[float] = 1e-12,
               interior_maxiter: int = 500, interior_restart: int = 50,
               ilu_droptol: float = 1e-2, ilu_fill: int = 100,
-              max_projected_bytes: Optional[int] = None) -> Union[EigResult, RowEigResult]:
+              max_projected_bytes: Optional[int] = None,
+              residual_tol: float = 1e-5) -> Union[EigResult, RowEigResult]:
         """Return the eigenpairs in ``[a, b]`` among the ``neig`` smallest Ritz pairs.
 
         Collective over ``comm``. With a layout the result is a RowEigResult.
@@ -484,11 +486,12 @@ class SchurCheb:
                 node_vectors = check_int(node_vectors, "node_vectors", 1)
             if max_projected_bytes is not None:
                 max_projected_bytes = check_int(max_projected_bytes, "max_projected_bytes")
+            residual_tol = check_positive(residual_tol, "residual_tol")
         except Exception as exc:
             error = exc
         agree(world, error)
         options = (a, b, neig, nnode, m, check_dd, krylov, maxiter, tol, orth, orth_block,
-                   node_vectors, eigvecs, residuals, interior, max_projected_bytes)
+                   node_vectors, eigvecs, residuals, interior, max_projected_bytes, residual_tol)
         if any(v != options for v in world.allgather(options)):
             raise ValueError("SchurCheb solve options must agree on all ranks")
         ncol = _resolve_ncol(world.size, self.ncol, nnode)
@@ -501,11 +504,11 @@ class SchurCheb:
         grid = self._grids[ncol]
         return self._solve(grid, a, b, neig, nnode, m, check_dd, krylov, maxiter, tol,
                            orth, orth_block, node_vectors, eigvecs, residuals, verbose,
-                           interior, max_projected_bytes)
+                           interior, max_projected_bytes, residual_tol)
 
     def _solve(self, grid: Grid, a, b, neig, nnode, m, check_dd, krylov, maxiter, tol,
                orth, orth_block, node_vectors, eigvecs, residuals, verbose,
-               interior=None, max_projected_bytes=None) -> Union[EigResult, RowEigResult]:
+               interior=None, max_projected_bytes=None, residual_tol=1e-5) -> Union[EigResult, RowEigResult]:
         world = self.comm
         talk = verbose and world.rank == 0
         times: Dict[str, float] = {}
@@ -626,10 +629,15 @@ class SchurCheb:
                           stacklevel=3)
         w, Y = root_eigh(grid.all, lambda: sla.eigh(
             symmetric_inplace(G, width).T, symmetric_inplace(H, width).T,
-            subset_by_index=[0, kk - 1], overwrite_a=True, overwrite_b=True))
+            subset_by_index=[0, min(kk, r - 1)], overwrite_a=True, overwrite_b=True))
+        beyond, w, Y = w[kk:], w[:kk], Y[:, :kk]
         times["projected_solve"] = time.perf_counter() - t0 - times["project"]
         R = AQ @ Y - (MQ @ Y) * w
         res_all = np.sqrt(sum_all(grid.all, np.einsum("ij,ij->j", R, R)))
+        QY = Q @ Y
+        MY = MQ @ Y
+        length, mass = np.sqrt(sum_all(grid.all, np.stack([np.einsum("ij,ij->j", X, X)
+                                                           for X in (QY, MY)])))
         times["rayleigh_ritz"] = time.perf_counter() - t0
 
         slack = 100 * np.finfo(float).eps * max(abs(a), abs(b))
@@ -639,14 +647,22 @@ class SchurCheb:
             # all neig Ritz vectors, as the serial info["ritz_vectors"]
             t0 = time.perf_counter()
             if st.output is not None:
-                Vall = st.output.apply(Q @ Y)
+                Vall = st.output.apply(QY)
             else:
-                Vp = allgather_rows(grid.all, st.rows, Q @ Y, n)
+                Vp = allgather_rows(grid.all, st.rows, QY, n)
                 Vall = np.empty_like(Vp)
                 Vall[lay.perm] = Vp
             V = Vall[:, inside]
             times["gather"] = time.perf_counter() - t0
         MPI = mpi()
+        # Row sums of a symmetric matrix give its 1-norm.
+        size_a = float(world.allreduce(row_sum_norm(st.A), op=MPI.MAX))
+        errors = res_all / residual_scale(a, b, size_a, length, mass)
+        nconv = int(np.count_nonzero(errors[inside] <= residual_tol))
+        warn_residuals(errors[inside], residual_tol, 3)
+        truncated = bool(np.any(beyond <= b + slack))
+        if truncated:
+            warn_truncated(neig, 3)
         shifts_info = world.allgather(loc.structure.report())
         counts = world.allgather((local_values, st.halo.n_need * r,
                                   st.output.halo.n_need * kk if eigvecs and st.output else 0))
@@ -675,6 +691,12 @@ class SchurCheb:
             "shift_structure": {k: sum(row[k] for row in shifts_info) for k in shifts_info[0]},
             "matvecs": matvecs,
             "unconverged_shifts": unconverged,
+            "relative_residuals": errors[inside],
+            "residual_tol": residual_tol,
+            "nconv": nconv,
+            "truncated": truncated,
+            "converged": (nconv == np.count_nonzero(inside) and not unconverged and kk == neig
+                          and not truncated and not (istat_info and istat_info["failures"])),
             "times": times,
             "nprocs": world.size,
             "ncol": grid.ncol,
@@ -688,9 +710,7 @@ class SchurCheb:
         }
         res = res_all[inside].copy() if residuals else None
         if self.layout is not None:
-            info.update(row_distributed=True, ritz_vectors=None, local_ritz_vectors=Vall,
-                        nconv=int(inside.sum()), converged=not unconverged and kk == neig
-                        and not (istat_info and istat_info["failures"]))
+            info.update(row_distributed=True, ritz_vectors=None, local_ritz_vectors=Vall)
             return RowEigResult(w[inside].copy(), V, res, info, self.layout)
         return EigResult(w[inside].copy(), V, res, info)
 
@@ -778,7 +798,8 @@ def schurcheb(A: Any, M: Optional[Any] = None, a: float = 0.0, b: float = 2.0,
               backend: Optional[str] = None, interior_solver: str = "lu",
               interior_tol: Optional[float] = 1e-12, interior_maxiter: int = 500,
               interior_restart: int = 50, ilu_droptol: float = 1e-2,
-              ilu_fill: int = 100, max_projected_bytes: Optional[int] = None) -> Union[EigResult, RowEigResult]:
+              ilu_fill: int = 100, max_projected_bytes: Optional[int] = None,
+              residual_tol: float = 1e-5) -> Union[EigResult, RowEigResult]:
     """Eigenvalues of the pencil ``(A, M)`` in ``[a, b]`` by SchurCheb on MPI processes.
 
     Same arguments, defaults and result as :func:`schurilu.eigen.schurcheb`, plus
@@ -800,6 +821,7 @@ def schurcheb(A: Any, M: Optional[Any] = None, a: float = 0.0, b: float = 2.0,
                             verbose=verbose, interior_solver=interior_solver,
                             interior_maxiter=interior_maxiter, interior_restart=interior_restart,
                             interior_tol=interior_tol, ilu_droptol=ilu_droptol,
-                            ilu_fill=ilu_fill, max_projected_bytes=max_projected_bytes)
+                            ilu_fill=ilu_fill, max_projected_bytes=max_projected_bytes,
+                            residual_tol=residual_tol)
     finally:
         solver.free()

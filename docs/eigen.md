@@ -32,7 +32,7 @@ linear solvers applies an approximate **inverse**. Keep the two roles separate.
 | Smallest or largest Hermitian eigenpairs | `si.eigen.extreme(A, k, which="SA", M=M)` | [TRLan or LOBPCG](distributed-extreme.md). Add `preconditioner=P` for an inverse action. Use `constraints=Y` to exclude a subspace. |
 | General real or complex matrix | `si.eigen.eigs(A, k, left=True)` | [Krylov–Schur](distributed-eigs.md), preserving real Schur pairs. For a target use `sigma=`. An adjoint action is required for left vectors. |
 | Search an interval, including repeated eigenvalues | `si.eigen.solve(A, (a, b), M=M)` | EVSL-style spectrum slicing. Check warnings and the individual slice records. |
-| Find the low end of a spectrum with a domain decomposition | `si.eigen.solve(A, (a, b), M=M, solver="schurcheb", neig=k)` | Keep the pairs inside the interval among the `k` smallest projected values. A small `k` can omit pairs. |
+| Find the low end of a spectrum with a domain decomposition | `si.eigen.solve(A, (a, b), M=M, solver="schurcheb", neig=k)` | Keep the pairs inside the interval among the `k` smallest projected values. A small `k` can omit pairs, which gives a warning. |
 | Extreme eigenpairs of a real symmetric operator | `si.eigen.trlan(matvec, n, nev=k, which="SA")` | Thick-restart Lanczos. `"LA"` selects the largest algebraic values. Inspect the returned `TRLanResult.converged`. |
 | Eigenvalues closest to a real target | `si.eigen.near(A, k, sigma, M=M)` | Shift-invert iteration with sparse LU or a supplied shifted solve. |
 | Estimate the number in an interval | `si.eigen.eigenvalue_count(A, M, a, b)` | Stochastic spectral density estimate, subject to sampling and smoothing error. |
@@ -307,6 +307,14 @@ eigenvectors that vanish on the interface, such as those on a part of the graph
 that no interface unknown reaches, and values close to a pole of the Schur
 complement. With `interior_solver="ilu"` connected parts with more than 600
 rows and an interface neighbor are left out to avoid their fill.
+
+`info["converged"]` requires that every returned pair satisfies
+`‖A v - λ M v‖ <= residual_tol max(|a|, |b|) ‖M v‖`, by default with
+`residual_tol=1e-5`, that the interval holds no more than `neig` eigenvalues
+and that the inner solves succeeded. The driver warns otherwise.
+`info["relative_residuals"]` gives the left side divided by the scale on the right
+and `info["nconv"]` the number of pairs within the limit. For smaller
+errors raise `nnode` or `node_vectors`.
 
 The default partitioner uses the compiled k-way
 partitioner when installed and the spectral partitioner otherwise. The choice
