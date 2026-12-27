@@ -123,6 +123,12 @@ SCHURILU_BACKEND=python python -m pytest -q
 For the optional SuiteSparse tests, set `SCHURILU_MATRIX_DIR` to the directory
 containing the [Matrix Market files](https://github.com/Hitenze/SchurILU/blob/main/tests/test_one_step.py).
 
+## Using SchurILU as a baseline
+
+The [preconditioned-krylov-solver](https://github.com/Hitenze/SchurILU/tree/main/skills/preconditioned-krylov-solver)
+skill recommends solver and experiment settings, for people and for coding
+agents. To install it in your project, run `npx skills add Hitenze/SchurILU`.
+
 ## Related papers
 
 - Y. Saad. [*Iterative Methods for Sparse Linear Systems*](https://doi.org/10.1137/1.9780898718003), 2nd ed. SIAM, 2003.

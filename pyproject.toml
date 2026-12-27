@@ -72,7 +72,7 @@ wheel.packages = ["src/schurilu"]
 # One abi3 wheel per platform covers Python 3.12 and newer.
 wheel.py-api = "cp312"
 sdist.include = ["/src/cpp/", "/CMakeLists.txt", "/tools/schurilu_licenses.py"]
-sdist.exclude = ["/build/", "/.github/", "/examples/"]
+sdist.exclude = ["/build/", "/.github/", "/examples/", "/skills/"]
 
 # Build a pure Python wheel on Python < 3.10 or when explicitly requested.
 [[tool.scikit-build.overrides]]
