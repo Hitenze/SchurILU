@@ -1,5 +1,10 @@
 # Using SchurILU
 
+For eigenpairs, kernel matrices, Gaussian processes and MPI row layouts
+see [spectral and kernel computing](numerics.md). The `backend` option
+below selects an implementation of a sparse algorithm. Covariance
+operators use `engine` for evaluation and `storage` for representation.
+
 ## Choosing the kernels
 
 Use `backend="python"` or `backend="cpp"` on individual calls. Factors

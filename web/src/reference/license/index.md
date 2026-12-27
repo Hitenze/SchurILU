@@ -6,6 +6,7 @@ SchurILU is distributed under two licenses.
 | --- | --- |
 | [ARMS](/methods/arms/) and [ILUTP](/methods/ilutp/) | [LGPL-2.1-only](https://github.com/Hitenze/SchurILU/blob/main/LICENSE.LGPL-2.1-only) |
 | Threaded k-way partitioner (`src/cpp/parallel_partition.hpp`) | LGPL-2.1-only, as in [ParGeMSLR](https://github.com/Hitenze/pargemslr) |
+| [EVSL, pEVSL and SchurCheb](/solvers/spectrum/), their numerical kernels and the associated tests | LGPL-2.1-only |
 | Everything else, including shared utilities | [MIT](https://github.com/Hitenze/SchurILU/blob/main/LICENSE) |
 | This documentation (`web/`) | MIT, like every file not listed below |
 
@@ -30,12 +31,32 @@ src/cpp/bind_ilutp.hpp
 src/cpp/ilutp.hpp
 ```
 
-The compiled extension `schurilu._core` contains ARMS, ILUTP and the
-threaded k-way partitioner. Its C++ sources and CMake build file ship with
+## Eigensolvers
+
+SchurILU's EVSL, pEVSL and SchurCheb implementations use LGPL-2.1-only.
+This covers both native source files below and the Python files marked
+`SPDX-License-Identifier: LGPL-2.1-only` in the listed directories.
+
+```text
+src/schurilu/eigen/
+src/cpp/bind_eigen.cpp
+src/cpp/eigen_kernels.hpp
+tests/eigen/
+tests_mpi/
+```
+
+## Compiled extension
+
+The compiled extension `schurilu._core` contains ARMS, ILUTP, the
+threaded k-way partitioner and eigenvalue kernels. Its C++ sources and CMake build file ship with
 the package in `schurilu/_native_src`, and the source distribution contains
 the Python modules, C++ sources and build configuration of the same release.
 
 ## Third-party components
+
+The HiGP and H2Pack libraries are distributed separately under their own
+terms. For academic attribution see the
+[kernel references](/reference/bibliography/#kernel-matrices).
 
 The extension also includes [nanobind](https://github.com/wjakob/nanobind)
 (BSD-3-Clause) and [robin-map](https://github.com/Tessil/robin-map) (MIT).

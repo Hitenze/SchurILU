@@ -1,0 +1,417 @@
+"""Collective PCG with shared block spaces or independent recurrences."""
+
+from __future__ import annotations
+
+from typing import Any, Callable, Optional, Tuple
+
+import numpy as np
+
+from schurilu import backend as _backend
+from schurilu._operators import checked, scale_power2, takes_blocks
+from schurilu.krylov._common import (
+    add_scaled, block_guess, block_rhs, iteration_limit, tolerances, use_block, working_dtype,
+)
+
+from ._block_pcg import BlockCG
+from ._layout import _mpi
+from ._operator import as_row_operator
+
+
+def pcg(A: Any, b: Any, x0: Any = None, M: Any = None, tol: Any = 1e-6,
+        maxiter: int = 1000, atol: Any = None, callback: Optional[Callable] = None, *,
+        method: str = "auto", block_size: Optional[int] = None, backend: Optional[str] = None,
+        comm: Any = None) -> Tuple[np.ndarray, Any]:
+    """Solve a Hermitian positive definite row-distributed system collectively.
+
+    Supply local rows of b and x0. The result is a local solution and a global
+    status per column. Zero means verified convergence, a positive number is
+    the iteration count at the limit (at least one), and -i signals breakdown
+    at iteration i. A vector or single column returns a vector and an integer.
+
+    `M.solve` applies an approximate inverse. Set `M.accepts_blocks=True` to
+    let it consume several active columns. Auto selects block CG for two or
+    more columns, grouping up to block_size (default 8) at a time. The pseudo
+    method shares products while keeping independent search directions.
+    Callbacks receive global residual norms after each iteration on every rank.
+    """
+    return _pcg(A, b, x0, M, tol, maxiter, atol, callback, method=method,
+                block_size=block_size, backend=backend, comm=comm)
+
+
+def _require_hermitian(A, dtype, message):
+    markers = ("is_hermitian",) if dtype.kind == "c" else ("is_symmetric", "is_hermitian")
+    for marker in markers:
+        declared = getattr(A, marker, None)
+        if declared is not None and not declared:
+            raise ValueError(message)
+
+
+def _preconditioner_signature(rows, M):
+    """Validate ownership and distinguish local actions from collective solves."""
+    if M is None:
+        return None
+    if (not rows.compatible(getattr(M, "layout", rows))
+            or not rows.compatible(getattr(M, "column_layout", rows))):
+        raise ValueError("preconditioner layout must match A")
+    distributed = hasattr(M, "layout")
+    dim = rows.n if distributed else rows.nloc
+    if tuple(getattr(M, "shape", (dim, dim))) != (dim, dim):
+        raise ValueError(f"preconditioner must have shape {(dim, dim)}")
+    # Local solvers may differ by rank. A distributed action can enter
+    # nested collectives before the outer error check, so agree up front.
+    if not distributed:
+        return "local"
+    return type(M).__module__, type(M).__qualname__, hasattr(M, "solve")
+
+
+def _prepare(A, op, b, x0, M, tol, maxiter, atol, callback, method, block_size, backend, observe):
+    rows = op.layout
+    _require_hermitian(A, op.dtype, "PCG requires a Hermitian positive definite operator")
+    for fn in (callback, observe):
+        if fn is not None and not callable(fn):
+            raise TypeError("callback must be callable")
+    maxiter = iteration_limit(maxiter, "maxiter", 0)
+    b = block_rhs(b)
+    if len(b) != rows.nloc:
+        raise ValueError(f"b must have {rows.nloc} local rows")
+    preconditioner = _preconditioner_signature(rows, M)
+    if M is not None:
+        _require_hermitian(M, np.dtype(getattr(M, "dtype", op.dtype)),
+                           "PCG requires a Hermitian positive definite preconditioner")
+    dtype = working_dtype(op, b, M)
+    if x0 is not None:
+        x0 = block_guess(x0, b)
+        dtype = np.result_type(dtype, x0.dtype)
+    if dtype.char not in "fdFD":
+        raise TypeError(f"unsupported distributed PCG dtype {dtype}")
+    grouped = use_block(b, x0, dtype, method, block_size)
+    width = int(block_size or 8) if grouped else 0
+    resolved = _backend._resolve(backend, dtype)
+    scalar = b.ndim == 1
+    B = np.asarray(b[:, None] if scalar else b, dtype=dtype)
+    k = B.shape[1]
+    X = np.zeros_like(B) if x0 is None else np.array(x0, dtype=dtype).reshape(B.shape)
+    if np.iscomplexobj(tol) or np.iscomplexobj(atol):
+        raise ValueError("tol and atol must be real")
+    rt = tolerances(tol, k, "tol")
+    at = tolerances(0. if atol is None else atol, k, "atol")
+    solve = None
+    blocks = False
+    if M is not None:
+        # Some row operators (e.g. HSS) provide both products and a solve.
+        # Use the same inverse-first dispatch as the local Krylov solvers.
+        solve = checked(M, rows.nloc, dtype)
+        blocks = takes_blocks(M)
+    signature = (scalar, k, dtype.str, maxiter, rt.tolist(), at.tolist(), x0 is None,
+                 preconditioner, blocks, callback is None, observe is None, method, width, resolved)
+    return B, X, rt, at, scalar, maxiter, solve, blocks, width, resolved, signature
+
+
+def _pcg(A, b, x0=None, M=None, tol=1e-6, maxiter=1000, atol=None, callback=None, *,
+         method="auto", block_size=None, backend=None, comm=None, _observe=None):
+    op = as_row_operator(A, comm=comm)
+    rows = op.layout
+    data = rows.checked("PCG inputs", _prepare, A, op, b, x0, M, tol, maxiter, atol, callback,
+                        method, block_size, backend, _observe)
+    B, X, rt, at, scalar, limit, solve, blocks, width, resolved, signature = data
+    rows.require_same(signature, "PCG options")
+    with _backend.use_backend(resolved):
+        info = _solve(op, B, X, rt, at, scalar, limit, solve, blocks, callback, _observe,
+                      x0 is None, width)
+    return (X[:, 0], int(info[0])) if scalar else (X, info)
+
+
+def _reduce(rows, values, maximum=False):
+    # The driver agrees on block width before iteration and updates active
+    # column indices from global reductions only. These buffers always match.
+    buf = np.ascontiguousarray(values, dtype=np.float64)
+    if rows.size > 1:
+        mpi = _mpi()
+        rows.comm.Allreduce(mpi.IN_PLACE, buf, op=mpi.MAX if maximum else mpi.SUM)
+    return buf
+
+
+def _powers(rows, B):
+    largest = np.max(np.abs(B.real), axis=0, initial=0.)
+    if np.iscomplexobj(B):
+        largest = np.maximum(largest, np.max(np.abs(B.imag), axis=0, initial=0.))
+    return np.frexp(_reduce(rows, largest, maximum=True))[1]
+
+
+def _normalized(B, powers):
+    # All ranks use the global column maximum. A small local component may
+    # round to zero in this scale, even with fully representable inputs.
+    with np.errstate(under="ignore"):
+        return scale_power2(B, -powers)
+
+
+def _square_norms(rows, B, candidate=None):
+    b = B.astype(np.result_type(B, np.float64), copy=False)
+    with np.errstate(over="ignore", invalid="ignore", under="ignore"):
+        squares = np.einsum("ij,ij->j", b.conj(), b).real
+    if candidate is not None:
+        # Share the validity decision with the residual reduction. No
+        # process commits a trial solution that overflowed on another rank.
+        invalid = ~np.isfinite(squares) | ~np.isfinite(candidate).all(axis=0)
+        squares[invalid] = np.inf
+    return _reduce(rows, squares)
+
+
+def _energy(rows, U, V):
+    """Return the positive Hermitian column products and a validity mask."""
+    u = U.astype(np.result_type(U, np.float64), copy=False)
+    v = V.astype(np.result_type(V, np.float64), copy=False)
+    with np.errstate(under="ignore"):
+        dot = np.einsum("ij,ij->j", u.conj(), v)
+        if np.iscomplexobj(dot):
+            packed = np.stack([dot.real, dot.imag, np.sum(np.abs(u) * np.abs(v), axis=0)])
+            real, imag, scale = _reduce(rows, packed)
+            valid = np.abs(imag) <= 256 * np.finfo(U.dtype).eps * scale
+        else:
+            real = _reduce(rows, dot)
+            valid = np.ones(real.shape, dtype=bool)
+    return real, valid & np.isfinite(real) & (real > 0.)
+
+
+def _apply(A, B):
+    # A row callback may use its input as scratch.
+    return A.matvec(B[:, 0].copy())[:, None] if B.shape[1] == 1 else A.matmat(B.copy())
+
+
+def _precondition(rows, solve, blocks, R, grouped):
+    if solve is None:
+        return R.copy()
+    if blocks and (grouped or R.shape[1] > 1):
+        return rows.checked("PCG preconditioner", solve, R.copy()).copy()
+    Z = np.empty_like(R)
+    for j in range(R.shape[1]):
+        Z[:, j] = rows.checked("PCG preconditioner", solve, R[:, j].copy())
+    return Z
+
+
+def _true_residual(op, B, X, zero_guess=False, width=0):
+    """Return scaled residual columns and binary exponents in original units."""
+    wide = np.result_type(B.dtype, np.float64)
+    R = B.astype(wide, copy=False)
+    shift = np.zeros(B.shape[1], dtype=np.int32)
+    if not zero_guess:
+        if width and X.shape[1] > width:
+            AX = np.column_stack([_apply(op, X[:, i:i+width])
+                                  for i in range(0, X.shape[1], width)]).astype(wide, copy=False)
+        else:
+            AX = _apply(op, X).astype(wide, copy=False)
+        with np.errstate(over="ignore", under="ignore"):
+            R = R - AX
+            overflow = _reduce(op.layout, np.any(~np.isfinite(R), axis=0), maximum=True) > 0.
+            if np.any(overflow):
+                R[:, overflow] = 0.5*B[:, overflow].astype(wide) - 0.5*AX[:, overflow]
+                shift[overflow] = 1
+    power = _powers(op.layout, R)
+    return _normalized(R, power), power + shift
+
+
+def _verify_block(op, B, X, selected, width):
+    """Use the original product width even when only one column is pending.
+
+    A matrix-vector product and a matrix-block product can have different
+    rounding errors. A borderline single-precision result can pass an
+    isolated vector check yet fail when applied as a block.
+    """
+    # Pseudo-CG has no block_size cap. Verify against the full input block.
+    if width == 1:
+        return _true_residual(op, B[:, selected], X[:, selected])
+    if not width or width >= X.shape[1]:
+        R, exp = _true_residual(op, B, X)
+        return R[:, selected], exp[selected]
+    pieces, powers = [], []
+    # Column ids stay sorted as converged columns are removed. Only visit
+    # the original contiguous blocks containing a candidate for verification.
+    for block in np.unique(selected // width):
+        start = int(block)*width
+        cols = slice(start, start+width)
+        ids = selected[(selected >= start) & (selected < start+width)] - start
+        R, exp = _true_residual(op, B[:, cols], X[:, cols])
+        pieces.append(R[:, ids])
+        powers.append(exp[ids])
+    return np.column_stack(pieces), np.concatenate(powers)
+
+
+def _observe_step(rows, observe, step, X, ids):
+    if observe is not None:
+        view = X.view()
+        view.setflags(write=False)
+        rows.checked("PCG observation", observe, step, view, ids.copy())
+
+
+def _solve(op, B, X, rt, at, scalar, limit, solve, blocks, callback, observe, zero_guess, width):
+    rows = op.layout
+    k = B.shape[1]
+    info = np.full(k, max(1, limit), dtype=np.int64)
+    ids = np.arange(k)
+    _observe_step(rows, observe, 0, X, ids)
+    if not k:
+        return info
+
+    # Compare norms in the current residual scale. This avoids under/overflow
+    # for columns differing by hundreds of orders of magnitude.
+    b_power = _powers(rows, B)
+    b_norm = np.sqrt(_square_norms(rows, _normalized(B, b_power)))
+    fraction, rt_power = np.frexp(rt)
+    exponent = b_power + rt_power
+    relative = b_norm * fraction
+
+    def converged(idx, norms, powers):
+        with np.errstate(over="ignore", under="ignore"):
+            threshold = np.maximum(np.ldexp(at[idx], -powers),
+                                   np.ldexp(relative[idx], exponent[idx] - powers))
+        return norms <= threshold
+
+    R, powers = _true_residual(op, B, X, zero_guess, width)
+    norms = np.sqrt(_square_norms(rows, R))
+    done = converged(ids, norms, powers)
+    info[done] = 0
+    if done.all() or not limit:
+        return info
+    with np.errstate(over="ignore"):
+        report = np.ldexp(norms, powers)
+    ids = ids[~done]
+
+    def precondition(V):
+        return _precondition(rows, solve, blocks, V, bool(width))
+
+    def working_residual(indices):
+        with np.errstate(under="ignore"):
+            return R[:, indices].astype(B.dtype, copy=False)
+
+    def finish(step, ids, R, powers, positive, norms):
+        # Confirm each apparent convergence, every breakdown and the final
+        # iteration in original coordinates. Mark failed checks for a restart.
+        check = ~positive | converged(ids, norms, powers) | (step == limit)
+        done = np.zeros_like(check)
+        if check.any():
+            selected = ids[check]
+            exact, shift = _verify_block(op, B, X, selected, width)
+            with np.errstate(under="ignore"):
+                R[:, check] = exact
+            powers[check] = shift
+            norms[check] = np.sqrt(_square_norms(rows, exact))
+            done[check] = converged(selected, norms[check], shift)
+        info[ids[~positive]] = -step
+        info[ids[done]] = 0
+        _observe_step(rows, observe, step, X, ids)
+        if callback is not None:
+            with np.errstate(over="ignore"):
+                report[ids] = np.ldexp(norms, powers)
+            rows.checked("PCG callback", callback, float(report[0]) if scalar else report.copy())
+        keep = positive & ~done
+        return keep, check
+
+    if width:
+        for group in np.array_split(ids, -(-len(ids) // width)):
+            _group(op, X, group, working_residual(group), powers[group], limit,
+                   precondition, finish)
+    else:
+        _pseudo(op, X, ids, working_residual(ids), powers[ids], 1, limit,
+                precondition, finish)
+    return info
+
+
+def _pseudo(op, X, ids, R, powers, start, limit, precondition, finish, first_z=None):
+    rows = op.layout
+    P = np.zeros_like(R)
+    first = np.ones(len(ids), dtype=bool)
+    previous = np.ones(len(ids))
+    z_shift = np.zeros(len(ids), dtype=np.int32)
+    for step in range(start, limit + 1):
+        Z = first_z if first_z is not None and step == start else precondition(R)
+        # Keep a fixed scale for M until the next true-residual restart.
+        if first.any():
+            z_shift[first] = _powers(rows, Z[:, first])
+        Z = _normalized(Z, z_shift)
+        rho, positive = _energy(rows, R, Z)
+        with np.errstate(under="ignore"):
+            beta = np.divide(rho, previous, where=~first, out=np.zeros_like(rho))
+            P = Z + P * beta.astype(R.dtype)
+        candidate = X[:, ids]
+        good = np.flatnonzero(positive)
+        if good.size:
+            AP = _apply(op, P[:, good])
+            a_shift = _powers(rows, AP)
+            AP = _normalized(AP, a_shift)
+            energy, valid = _energy(rows, P[:, good], AP)
+            positive[good] = valid
+            update = good[valid]
+            if update.size:
+                # The unscaled update can overflow while x + update is still
+                # representable. The scalar-exponent fallback works per RHS.
+                shifts = powers[update] - a_shift[valid]
+                with np.errstate(over="ignore", invalid="ignore", under="ignore"):
+                    alpha = (rho[update] / energy[valid]).astype(R.dtype)
+                    for j, col in enumerate(update):
+                        direction = P[:, col] * alpha[j]
+                        candidate[:, col] = add_scaled(candidate[:, col], direction, shifts[j])
+                    R[:, update] -= AP[:, valid] * alpha
+        norms = np.sqrt(_square_norms(rows, R, candidate))
+        positive &= np.isfinite(norms)
+        X[:, ids[positive]] = candidate[:, positive]
+        keep, check = finish(step, ids, R, powers, positive, norms)
+        if not keep.any() or step == limit:
+            break
+        ids, powers, first = ids[keep], powers[keep], check[keep]
+        previous, z_shift = rho[keep], z_shift[keep]
+        R, P = R[:, keep], P[:, keep]
+        P[:, first] = 0.
+
+
+def _group(op, X, ids, R, powers, limit, precondition, finish):
+    """Run one true block, locking independently verified solution columns."""
+    if len(ids) == 1:
+        return _pseudo(op, X, ids, R, powers, 1, limit, precondition, finish)
+    rows = op.layout
+    state = BlockCG(rows, R.dtype)
+    wide = np.result_type(R.dtype, np.float64)
+    for step in range(1, limit + 1):
+        raw = precondition(R)
+        Z = _normalized(raw, _powers(rows, raw))
+        _, positive = _energy(rows, R, Z)
+        projection = None
+        if positive.all():
+            # Local Gram contributions may be negligible on only some
+            # ranks. Keep the caller's floating-point settings for A.
+            with np.errstate(under="ignore"):
+                P = state.conjugate(Z)
+                P = _normalized(P, _powers(rows, P)).astype(R.dtype)
+            AP = _apply(op, P)
+            # A common exponent preserves Hermitian symmetry of Pᴴ A P.
+            a_shift = int(_powers(rows, AP).max())
+            W = _normalized(AP.astype(wide, copy=False), a_shift)
+            with np.errstate(under="ignore"):
+                projection = state.projection(P, W, R)
+        if projection is not None:
+            delta, change = projection
+            candidate = np.empty_like(R)
+            with np.errstate(over="ignore", invalid="ignore", under="ignore"):
+                for j, col in enumerate(ids):
+                    candidate[:, j] = add_scaled(X[:, col], delta[:, j], powers[j] - a_shift)
+                residual = (R - change).astype(R.dtype)
+            norms = np.sqrt(_square_norms(rows, residual, candidate))
+            if np.isfinite(norms).all():
+                X[:, ids] = candidate
+                R = residual
+            else:
+                projection = None
+        if projection is None:
+            # Isolate negative curvature or an unusable block without redoing
+            # a successful step, the preconditioner call or a callback.
+            return _pseudo(op, X, ids, R, powers, step, limit, precondition, finish, raw)
+        keep, check = finish(step, ids, R, powers, positive, norms)
+        if not keep.any() or step == limit:
+            break
+        if check[keep].any():
+            # A failed residual check replaces a column by a fresh residual.
+            # Its old conjugacy relation no longer holds for the shared space.
+            state = BlockCG(rows, R.dtype)
+        ids, R, powers = ids[keep], R[:, keep], powers[keep]
+        shift = _powers(rows, R)
+        R = _normalized(R, shift)
+        powers += shift

@@ -1,0 +1,39 @@
+import numpy as np
+import pytest
+pytest.importorskip("mpi4py")
+
+from schurilu import distributed as dist, kernels
+
+
+@pytest.mark.parametrize("n,d", [(2, 2), (257, 1), (129, 3)])
+def test_distributed_sibling_actions(n, d):
+    r = dist.RowLayout.from_global_size(n)
+    rng = np.random.default_rng(88)
+    X = rng.normal(size=(n, d))
+    X[-1] = X[0]
+    B = rng.normal(size=(n, 3))
+    opts = dict(leaf_size=15, compression_tol=1.e-8, sample_size=150)
+    A = kernels.hss(kernels.matrix(X, noise=.11), **opts)
+    H = kernels.hss(kernels.matrix(X[r.rows], layout=r, noise=.11), **opts)
+    assert H.storage_stats()["total_coupling_blocks"] == A.storage_stats()["total_coupling_blocks"]
+    for U, V in [(H, A), (H.derivative("x", axis=0), A.derivative("x", axis=0))]:
+        np.testing.assert_allclose(U @ B[r.rows], (V @ B)[r.rows], atol=3e-10)
+        np.testing.assert_allclose(U.T @ B[r.rows], (V.T @ B)[r.rows], atol=3e-10)
+        assert U.check_error() < 1.e-6
+    if r.size > 1 and n > 100:
+        assert H.storage_stats()["local_bytes"] < A.storage_stats()["total_bytes"]
+
+
+def test_adaptive_sampling_with_different_local_retry_counts():
+    r = dist.RowLayout.from_global_size(181)
+    rng = np.random.default_rng(870)
+    X = rng.random((181, 3))
+    B = rng.normal(size=(181, 2))
+    opts = dict(leaf_size=12, compression_tol=1.e-6, sample_size=5)
+    S = kernels.hss(kernels.matrix(X, noise=.2), **opts)
+    D = kernels.hss(kernels.matrix(X[r.rows], layout=r, noise=.2), **opts)
+    stats = D.storage_stats()
+    assert stats["resampled_nodes"] == S.storage_stats()["resampled_nodes"] > 0
+    assert D.check_error() < 5.e-6
+    np.testing.assert_allclose(D @ B[r.rows], (S @ B)[r.rows], atol=3.e-10)
+    np.testing.assert_allclose(D.solve(B[r.rows]), S.solve(B)[r.rows], atol=3.e-9)

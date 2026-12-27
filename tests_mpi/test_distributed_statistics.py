@@ -1,0 +1,160 @@
+"""Collective quadrature and sampled increments, including empty partitions."""
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+pytest.importorskip("mpi4py")
+import schurilu as si
+from schurilu import distributed as dist
+
+
+def problem(n=17, dtype=np.float64):
+    r = dist.RowLayout.from_global_size(n)
+    gen = np.random.default_rng(42)
+    C = gen.normal(size=(n, 3))
+    b = gen.normal(size=n)
+    if np.dtype(dtype).kind == "c":
+        C = C + 1j * gen.normal(size=C.shape)
+        b = b - 1j*b[::-1]
+    A = (C @ C.conj().T / n + np.diag(np.linspace(1., 4., n))).astype(dtype)
+    op = dist.RowOperator.from_local_matrix(r, r.local(A))
+    return r, A, op, b.astype(dtype)
+
+
+@pytest.mark.parametrize("reorth", [0, 2, None])
+@pytest.mark.parametrize("dtype", [np.float64, np.float32, np.complex128, np.complex64])
+def test_every_prefix(dtype, reorth):
+    rows, a, op, b = problem(dtype=dtype)
+    p = np.linspace(2., .5, rows.n).astype(dtype)
+    inv = p[rows.rows]
+    actual = dist.lanczos_tridiagonal(op, b[rows.rows], lambda v: v / inv, 7, reorth=reorth)
+    expected = si.lanczos_tridiagonal(a, b, lambda v: v / p, 7, reorth=reorth)
+    assert actual.reason == "steps" and actual.steps == 7 and actual.backend == "mpi"
+    eps = 2000*np.finfo(dtype).eps
+    np.testing.assert_allclose(actual.d, expected.d, rtol=eps)
+    np.testing.assert_allclose(actual.e, expected.e, rtol=eps)
+    np.testing.assert_allclose(actual.weight, np.vdot(b, b/p).real, rtol=eps)
+    for k in range(1, 8):
+        np.testing.assert_allclose(actual.quadrature(np.log, k), expected.quadrature(np.log, k),
+                                   rtol=eps, atol=eps)
+
+
+@pytest.mark.parametrize("n", [1, 3, 19])
+@pytest.mark.parametrize("shape", ["vector", "column", "block"])
+def test_increments(n, shape):
+    rows, a, op, b = problem(n)
+    if shape == "block":
+        b = np.column_stack([b, b*0., b[::-1], b])
+    elif shape == "column":
+        b = b[:, None]
+    params = dict(base=1, maxiter=7, depths=[7, 3, 7, 6], tol=1.e-10,
+                  probabilities=[1, 1, 2, 4, 8, 9])
+    ref = si.pcg_snapshots(a, b, **params)
+    got = dist.pcg_snapshots(op, b[rows.rows], **params)
+    np.testing.assert_array_equal(got.samples, ref.samples)
+    np.testing.assert_array_equal(got.steps, ref.steps)
+    np.testing.assert_array_equal(got.info, ref.info)
+    np.testing.assert_array_equal(got.prob, ref.prob)
+    np.testing.assert_allclose(got.x_base, ref.x_base[rows.rows], atol=5.e-13)
+    np.testing.assert_allclose(got.x_diff, ref.x_diff[:, rows.rows], atol=5.e-13)
+    np.testing.assert_allclose(got.x_prev, ref.x_prev[:, rows.rows], atol=5.e-13)
+    np.testing.assert_allclose(got.estimate(), ref.estimate()[rows.rows], atol=5.e-12)
+
+
+def test_one_step_with_preconditioner():
+    r = dist.RowLayout.from_global_size(2)
+    p = np.array([1., 4.])[r.rows]
+    op = dist.RowOperator(r, lambda x: p*x)
+    b = np.array([2., -1.])[r.rows]
+    result = dist.lanczos_tridiagonal(op, b, lambda x: x/p, 5)
+    assert result.steps == 1 and result.reason == "invariant_subspace"
+    np.testing.assert_allclose(result.quadrature(np.sqrt), 4.25)
+    data = dist.pcg_snapshots(op, b, lambda x: x/p, base=1, maxiter=10, nsamples=7, tol=1.e-9)
+    np.testing.assert_allclose(data.estimate(), b/p)
+    np.testing.assert_array_equal(data.x_diff, 0.)
+
+
+@pytest.mark.parametrize("dtype,large,small", [(np.float32, 1.e30, 1.e-30),
+                                               (np.float64, 1., 1.e-200),
+                                               (np.float64, 1.e100, 1.e-300)])
+def test_normalization_with_underflow_traps(dtype, large, small):
+    rows = dist.RowLayout.from_global_size(2)
+    b = rows.local(np.array([large, small], dtype=dtype))
+    A = dist.RowOperator(rows, np.copy, dtype=dtype)
+    with np.errstate(under="raise"):
+        _, status = dist.pcg(A, b, maxiter=0)
+        assert status == 1
+        # A strict residual check must recover the tiny component after
+        # normalization of the initial direction rounded it to zero.
+        x, status = dist.pcg(A, b, tol=0., maxiter=3)
+        assert status == 0
+        np.testing.assert_array_equal(x, b)
+        result = dist.lanczos_tridiagonal(A, b, m=1)
+        np.testing.assert_allclose(result.d, [1.], rtol=5*np.finfo(dtype).eps)
+
+
+def test_bad_inputs_collective():
+    r, a, op, b = problem(6)
+    v = r.local(b)
+    with pytest.raises(ValueError, match="nonzero"):
+        dist.lanczos_tridiagonal(op, 0*v)
+    with pytest.raises(ValueError, match="positive"):
+        dist.lanczos_tridiagonal(op, v, lambda x: -x)
+    with pytest.raises(ValueError, match="m"):
+        dist.lanczos_tridiagonal(op, v, m=0 if not r.rank else 3)
+    with pytest.raises(ValueError, match="depths"):
+        dist.pcg_snapshots(op, v, base=1, maxiter=3, depths=[1 if not r.rank else 2])
+    if r.size > 1:
+        with pytest.raises(ValueError, match="sampled depths"):
+            dist.pcg_snapshots(op, v, base=0, maxiter=8, depths=[r.rank+1])
+
+
+@pytest.mark.parametrize("dtype,marker", [(float, False), (np.dtype(float), np.bool_(False))])
+def test_statistics_preserve_operator_declarations(dtype, marker):
+    rows = dist.RowLayout.from_global_size(3)
+    op = SimpleNamespace(layout=rows, shape=(3, 3), dtype=dtype, matvec=np.copy,
+                         is_symmetric=True if rows.rank else marker)
+    with pytest.raises(ValueError, match="Hermitian"):
+        dist.pcg_snapshots(op, rows.random(3), base=0, maxiter=1)
+    with pytest.raises(ValueError, match="Hermitian"):
+        dist.lanczos_tridiagonal(op, rows.random(3), m=1)
+    A = dist.RowOperator(rows, np.copy)
+    with pytest.raises(ValueError, match="Hermitian"):
+        dist.lanczos_tridiagonal(A, rows.random(3), M=op, m=1)
+    assert rows.sum(1) == rows.size
+
+
+@pytest.mark.parametrize("run", [dist.pcg, dist.lanczos_tridiagonal])
+def test_preconditioner_collective_contract(run):
+    rows = dist.RowLayout.from_global_size(3)
+    A = dist.RowOperator.from_local_matrix(rows, rows.local(np.eye(3)))
+    b = rows.random(61)
+    other = dist.RowLayout.from_global_size(4)
+    for key, value in [("shape", (3, 4)), ("column_layout", other)]:
+        bad = SimpleNamespace(layout=rows, solve=np.copy, **{key: value})
+        with pytest.raises(ValueError, match="preconditioner"):
+            run(A, b, M=bad if not rows.rank else A)
+    if rows.size > 1:
+        # Equal block capabilities do not imply equal communication. The
+        # matrix adapter gathers rows while these identity actions do not.
+        for kw in ({}, {"layout": rows}):
+            local = SimpleNamespace(accepts_blocks=True, solve=np.copy, **kw)
+            with pytest.raises(ValueError, match="same on all ranks"):
+                run(A, b, M=local if rows.rank else A)
+    assert rows.sum(1) == rows.size
+
+
+@pytest.mark.parametrize("dtype", [np.complex64, np.complex128])
+def test_reject_nonhermitian_energy(dtype):
+    r = dist.RowLayout.from_global_size(2)
+    x = np.ones(r.nloc, dtype=dtype)
+    op = dist.RowOperator(r, lambda b: (1.+.2j)*b, dtype=dtype)
+    with pytest.raises(ValueError, match="Hermitian"):
+        dist.lanczos_tridiagonal(op, x, m=1)
+    with pytest.raises(ValueError, match="Hermitian"):
+        dist.lanczos_tridiagonal(op, x, M=lambda b: (1.+.1j)*b, m=1)
+    if not r.rank:
+        op.is_hermitian = False
+    with pytest.raises(ValueError, match="Hermitian"):
+        dist.lanczos_tridiagonal(op, x, m=1)

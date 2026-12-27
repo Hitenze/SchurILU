@@ -1,0 +1,87 @@
+# SPDX-License-Identifier: LGPL-2.1-only
+"""Row-only spectral tools and probe reproducibility across ownerships."""
+
+import numpy as np
+import pytest
+import scipy.sparse as sp
+
+from schurilu import eigen
+from schurilu.distributed import RowLayout, RowOperator
+
+pytest.importorskip("mpi4py")
+from mpi4py import MPI
+
+
+def _diag(layout, d):
+    local = layout.local(d)
+    return RowOperator(layout, lambda x: local * x)
+
+
+@pytest.mark.parametrize("method", ["kpm", "lanczos"])
+def test_dos_independent_of_layout(method, monkeypatch):
+    comm = MPI.COMM_WORLD
+    # An empty owner at rank zero, except on a single process.
+    rows = (17 if comm.size == 1 else 0) if comm.rank == 0 else (3 + comm.rank)
+    layout = RowLayout.from_local_size(rows)
+    n = layout.n
+    w = np.linspace(-1, 2, n)
+    d = np.linspace(.7, 1.6, n)
+    options = dict(method=method, bounds=(-1.1, 2.1), seed=12, nvec=6, deg=20, msteps=8)
+    full = eigen.mpi.spectral_density(sp.diags(d * w) if not comm.rank else None,
+                                      sp.diags(d) if not comm.rank else None, **options)
+
+    def forbidden(*args):
+        pytest.fail("the solver collected global rows")
+
+    monkeypatch.setattr(RowLayout, "gather", forbidden)
+    monkeypatch.setattr(RowLayout, "allgather", forbidden)
+    local = layout.local(d)
+    work = np.empty(layout.nloc)
+    A, M = _diag(layout, w * d), _diag(layout, d)
+    result = eigen.mpi.spectral_density(A, M, bsolve=lambda x: np.divide(x, local, out=work),
+                                        bsqrt=lambda x: np.divide(x, np.sqrt(local), out=work),
+                                        **options)
+    assert full.info["bsolve"] == "lu"
+    assert result.info["seed"] == 12 and result.info["bsolve"] == "user"
+    assert result.info["nprocs"] == comm.size and result.info["row_distributed"]
+    np.testing.assert_allclose(result.y, full.y, atol=2e-10)
+    assert result.count_stderr(.2, 1.6) == pytest.approx(full.count_stderr(.2, 1.6), abs=1e-10)
+    assert result.count_stderr(.2, 1.6) > 0
+    cuts = eigen.mpi.slice_spectrum(result, -1., 2., 3)
+    assert cuts[0] == -1 and cuts[-1] == 2 and np.all(np.diff(cuts) > 0)
+    standard = eigen.mpi.eigenvalue_count(_diag(layout, w), a=.2, b=1.6, **options)
+    assert result.count(.2, 1.6) == pytest.approx(standard)
+
+
+def test_mass_polynomials_and_point():
+    layout = RowLayout.from_global_size(11)
+    d = np.linspace(.7, 1.5, layout.n)
+    M = _diag(layout, d)
+    A = _diag(layout, d * np.arange(layout.n))
+    lo, hi = eigen.mpi.spectrum_bounds(A, M, bsolve="poly", seed=7)
+    np.testing.assert_allclose([lo, hi], [0, 10], atol=1e-9)
+    result = eigen.mpi.spectral_density(A, M, nvec=3, msteps=6, bounds=(-1., 11.))
+    assert 1 <= result.info["bsqrt_deg"] <= 200
+    assert result.info["bsolve_err"] < 1e-12
+    assert result.info["mass_bound_matvecs"] > 0
+    point = eigen.mpi.spectral_density(RowOperator(layout, lambda x: 2*x))
+    assert point.count(1., 3.) == layout.n
+    assert point.count_stderr(1., 3.) == 0.
+
+
+def test_collective_mass_errors():
+    layout = RowLayout.from_global_size(12)
+    d = np.arange(1., 13.)
+    A, M = _diag(layout, d), _diag(layout, d[::-1])
+    with pytest.raises(ValueError, match="lu"):
+        eigen.mpi.spectrum_bounds(A, M, bsolve="lu")
+    with pytest.raises((ValueError, RuntimeError), match="bsolve_deg"):
+        eigen.mpi.spectrum_bounds(A, M, bsolve_deg=1)
+    with pytest.raises(ValueError, match="positive definite"):
+        eigen.mpi.spectrum_bounds(A, _diag(layout, d - 2))
+    with pytest.raises(ValueError, match="finite"):
+        eigen.mpi.spectrum_bounds(A, M, bsolve=lambda x: x if layout.rank else x * np.nan)
+    with pytest.raises(ValueError, match="bsqrt"):
+        eigen.mpi.spectral_density(A, M, bounds=(0, 20), bsqrt=lambda x: x * 0)
+    with pytest.raises(ValueError, match="msteps"):
+        eigen.mpi.spectral_density(A, msteps=1 if layout.rank else 0)

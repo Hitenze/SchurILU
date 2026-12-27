@@ -175,7 +175,8 @@ def error(v):
 
 V, H, m, matvecs = si.arnoldi(error, n, neig=5)
 print(V.shape, H.shape, m, matvecs)
-print(np.round(np.linalg.eigvals(H), 4))
+ritz = np.real_if_close(np.linalg.eigvals(H))
+print(" ".join(f"{value:.4f}" for value in ritz))
 KV = np.column_stack([error(v) for v in V.T])
 print(np.linalg.norm(KV - V @ H) < 1e-10)
 ```
@@ -183,7 +184,7 @@ print(np.linalg.norm(KV - V @ H) < 1e-10)
 <!-- output -->
 ```text
 (8000, 5) (5, 5) 5 75
-[0.8553+0.j 0.7434+0.j 0.7353+0.j 0.7337+0.j 0.646 +0.j]
+0.8553 0.7434 0.7353 0.7337 0.6460
 True
 ```
 

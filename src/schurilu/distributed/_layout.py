@@ -1,0 +1,314 @@
+"""Contiguous row ownership, collective checks and MPI buffer operations."""
+
+from __future__ import annotations
+
+import pickle
+from dataclasses import dataclass
+from itertools import accumulate
+from typing import Any, Callable, Optional, Sequence, Tuple, TypeVar, cast
+
+import numpy as np
+
+from schurilu._params import check_int
+
+_T = TypeVar("_T")
+
+
+def _mpi():
+    try:
+        from mpi4py import MPI
+    except ImportError as exc:
+        raise ImportError("Row layouts require MPI and 'pip install schurilu[mpi]'") from exc
+    return MPI
+
+
+def _comm(comm):
+    MPI = _mpi()
+    if comm is None:
+        return MPI.COMM_WORLD
+    if not isinstance(comm, MPI.Comm):
+        raise TypeError("comm must be an mpi4py communicator")
+    if comm == MPI.COMM_NULL or comm.Is_inter():
+        raise ValueError("comm must be a valid MPI intracommunicator")
+    return comm
+
+
+def _agree(comm, error, stage):
+    # Exchange strings, never arbitrary exception objects. A rank can fail
+    # during validation while its peers are about to enter a buffer collective.
+    failure = None if error is None else (type(error).__name__, str(error))
+    statuses = comm.allgather((stage, failure)) if comm.size > 1 else [(stage, failure)]
+    for rank, (where, reason) in enumerate(statuses):
+        if reason is not None:
+            name, text = reason
+            kind = {"ValueError": ValueError, "TypeError": TypeError,
+                    "OverflowError": OverflowError, "IndexError": IndexError,
+                    "FloatingPointError": FloatingPointError, "MemoryError": MemoryError,
+                    "LinAlgError": np.linalg.LinAlgError, "ImportError": ImportError,
+                    "NotImplementedError": NotImplementedError}.get(name, RuntimeError)
+            raise kind(f"{where} failed on rank {rank} ({name}): {text}") from error
+    if any(s != stage for s, _ in statuses):
+        raise ValueError("different collective stages across ranks")
+
+
+def _checked(comm, stage: str, func: Callable[..., _T], *args, **kwargs) -> _T:
+    result = None
+    error = None
+    try:
+        result = func(*args, **kwargs)
+    except Exception as exc:
+        error = exc
+    _agree(comm, error, stage)
+    return cast(_T, result)
+
+
+def _same(comm, value: Any, name: str):
+    if comm.size > 1:
+        # Compare small metadata even when it contains arrays. Serializing it
+        # before the collective makes a local serialization failure recoverable.
+        packed = _checked(comm, name, pickle.dumps, value, 4)
+        vals = comm.allgather(packed)
+        if any(v != vals[0] for v in vals):
+            raise ValueError(f"{name} must be the same on all ranks")
+
+
+def _buffer(x: Any, n: Optional[int] = None) -> np.ndarray:
+    a = np.asarray(x)
+    if n is not None and (a.ndim not in (1, 2) or a.shape[0] != n):
+        raise ValueError(f"expected a ({n},) vector or ({n}, k) block, got {a.shape}")
+    if not a.dtype.isnative or a.dtype.char not in "?bBhHiIlLqQfdFD":
+        raise TypeError(f"unsupported MPI array dtype {a.dtype}")
+    return a if a.flags.c_contiguous else np.ascontiguousarray(a)
+
+
+@dataclass(frozen=True, eq=False, init=False)
+class RowLayout:
+    """Contiguous, possibly empty row blocks on a borrowed MPI communicator.
+
+    Construct collectively with `from_global_size`, `from_local_size` or
+    an explicit sequence of `counts` identical across ranks. `size` counts
+    processes, `n` counts global rows and `nloc` counts the local rows.
+    The communicator defaults to MPI.COMM_WORLD and remains caller-owned.
+    """
+
+    comm: Any
+    counts: Tuple[int, ...]
+    offsets: Tuple[int, ...]
+
+    def __init__(self, counts: Sequence[int], comm: Any = None):
+        comm = _comm(comm)
+
+        def checked_counts():
+            values = tuple(check_int(n, "row count") for n in counts)
+            if len(values) != comm.size:
+                raise ValueError("expected one row count per process")
+            if sum(values) > np.iinfo(np.intp).max:
+                raise OverflowError("global row count exceeds the platform index range")
+            return values
+
+        values = _checked(comm, "row counts", checked_counts)
+        _same(comm, values, "row counts")
+        object.__setattr__(self, "comm", comm)
+        object.__setattr__(self, "counts", values)
+        object.__setattr__(self, "offsets", (0, *accumulate(values)))
+
+    @classmethod
+    def from_local_size(cls, n_local: int, comm: Any = None) -> RowLayout:
+        """Each rank supplies its own nonnegative length."""
+        comm = _comm(comm)
+        n = _checked(comm, "local size", check_int, n_local, "n_local")
+        return cls(comm.allgather(n), comm)
+
+    @classmethod
+    def from_global_size(cls, n: int, comm: Any = None) -> RowLayout:
+        """Split at floor(n * rank / size), as in the MPI EVSL row layout."""
+        comm = _comm(comm)
+        n = _checked(comm, "global size", check_int, n, "n")
+        p = comm.size
+        return cls([(r + 1) * n // p - r * n // p for r in range(p)], comm)
+
+    @property
+    def rank(self) -> int:
+        return self.comm.rank
+
+    @property
+    def size(self) -> int:
+        return self.comm.size
+
+    @property
+    def n(self) -> int:
+        return self.offsets[-1]
+
+    @property
+    def nloc(self) -> int:
+        return self.counts[self.rank]
+
+    @property
+    def start(self) -> int:
+        return self.offsets[self.rank]
+
+    @property
+    def stop(self) -> int:
+        return self.offsets[self.rank + 1]
+
+    @property
+    def rows(self) -> slice:
+        return slice(self.start, self.stop)
+
+    def compatible(self, other: Any) -> bool:
+        """Whether ownership and the MPI communication context coincide."""
+        return (isinstance(other, RowLayout) and self.comm == other.comm
+                and self.counts == other.counts)
+
+    def agree(self, error: Optional[BaseException], stage: str = "local work") -> None:
+        """Raise on all ranks if any supplied a local exception."""
+        _agree(self.comm, error, stage)
+
+    def checked(self, stage: str, func: Callable[..., _T], *args, **kwargs) -> _T:
+        """Do local work and propagate failures before the next collective.
+
+        A callback performing its own communication must itself arrange for
+        every rank to enter that communication in the same order.
+        """
+        return _checked(self.comm, stage, func, *args, **kwargs)
+
+    def require_same(self, value: Any, name: str = "options") -> None:
+        """Collectively check exact agreement of small serializable metadata."""
+        _same(self.comm, value, name)
+
+    def local(self, x: Any) -> np.ndarray:
+        """Copy this process's rows of a complete vector or block, locally."""
+        return _buffer(x, self.n)[self.rows].copy()
+
+    def random(self, seed: int = 0, columns: Optional[int] = None) -> np.ndarray:
+        """Local rows of a global PCG64 uniform vector or block, without communication."""
+        seed = check_int(seed, "seed")
+        k = 1 if columns is None else check_int(columns, "columns")
+        rng = np.random.Generator(np.random.PCG64(seed).advance(self.start * k))
+        return rng.random(self.nloc if columns is None else (self.nloc, k))
+
+    def _root(self, root):
+        r = self.checked("root", check_int, root, "root")
+        self.require_same(r, "root")
+        if r >= self.size:
+            raise ValueError("root must be a rank in the communicator")
+        return r
+
+    def _partition(self, tail):
+        width = tail[0] if tail else 1
+        counts = tuple(n * width for n in self.counts)
+        offsets = tuple(n * width for n in self.offsets[:-1])
+        if max(max(counts), max(offsets)) > np.iinfo(np.int32).max and _mpi().Get_version()[0] < 4:
+            raise OverflowError("MPI-3 count or displacement too large, use smaller blocks")
+        return counts, offsets
+
+    def _gather(self, x, root):
+        a = self.checked("gather rows", _buffer, x, self.nloc)
+        tail = a.shape[1:]
+        # Different layouts can share a communicator and a global size.
+        # Exchange one count per rank to keep metadata linear in group size.
+        metadata = (root, tail, a.dtype.str)
+        reports = self.comm.allgather((self.nloc, metadata))
+
+        def prepare():
+            if any(report != (n, metadata) for n, report in zip(self.counts, reports)):
+                raise ValueError("gather metadata must be the same on all ranks")
+            parts = self._partition(tail)
+            out = np.empty((self.n,) + tail, a.dtype) if root is None or self.rank == root else None
+            return parts, out
+
+        parts, out = self.checked("gather allocation", prepare)
+        if root is None:
+            self.comm.Allgatherv(a, [out, parts])
+        else:
+            self.comm.Gatherv(a, [out, parts] if out is not None else None, root=root)
+        return out
+
+    def gather(self, x: Any, root: int = 0) -> Optional[np.ndarray]:
+        """Collect local rows on one rank. Other ranks return None."""
+        return self._gather(x, self._root(root))
+
+    def allgather(self, x: Any) -> np.ndarray:
+        """Collect local rows on every rank."""
+        return self._gather(x, None)
+
+    def scatter(self, x: Any, root: int = 0) -> np.ndarray:
+        """Distribute a vector or block held on root. Other ranks may pass None."""
+        root = self._root(root)
+        a = self.checked("scatter rows", lambda: _buffer(x, self.n) if self.rank == root else None)
+        metadata = None if a is None else (self.counts, a.shape[1:], a.dtype.str)
+        counts, tail, dtype = self.comm.bcast(metadata, root=root)
+
+        def prepare():
+            if counts != self.counts:
+                raise ValueError("scatter row counts must be the same on all ranks")
+            return self._partition(tail), np.empty((self.nloc,) + tail, dtype)
+
+        parts, out = self.checked("scatter allocation", prepare)
+        self.comm.Scatterv(None if a is None else [a, parts], out, root=root)
+        return out
+
+    def _reduce(self, x, op, name, operand_shapes=None):
+        a = self.checked(name, _buffer, x)
+        # Norms and Gram products can hide incompatible column dimensions
+        # behind identical result shapes. Check both in the same exchange.
+        self.require_same((a.shape, a.dtype.str, operand_shapes), name)
+        if a.dtype.kind == "b":
+            a = a.astype(np.int64)
+        if name == "max" and a.dtype.kind == "c":
+            raise TypeError("max requires real inputs")
+        out = self.checked("reduction allocation", np.empty_like, a)
+        self.comm.Allreduce(a, out, op=op)
+        return out[()] if out.ndim == 0 else out
+
+    def sum(self, x: Any) -> Any:
+        """Sum a scalar or identically shaped array across ranks."""
+        return self._reduce(x, _mpi().SUM, "sum")
+
+    def max(self, x: Any) -> Any:
+        """Elementwise maximum of a real scalar or array across ranks."""
+        return self._reduce(x, _mpi().MAX, "max")
+
+    def dot(self, x: Any, y: Any) -> Any:
+        """Hermitian inner product or Gram matrix of distributed columns."""
+        def local_product():
+            a, b = _buffer(x, self.nloc), _buffer(y, self.nloc)
+            dtype = np.result_type(a, b, np.float64)
+            value = a.astype(dtype, copy=False).conj().T @ b.astype(dtype, copy=False)
+            return value, (a.shape[1:], b.shape[1:])
+        value, shapes = self.checked("local dot", local_product)
+        return self._reduce(value, _mpi().SUM, "dot", shapes)
+
+    def _norms(self, x, columns):
+        def components():
+            a = _buffer(x, self.nloc)
+            if columns and a.ndim != 2:
+                raise ValueError("expected a matrix for column_norms")
+            real = a.real.astype(np.float64, copy=False)
+            imag = a.imag.astype(np.float64, copy=False) if a.dtype.kind == "c" else None
+            if not np.isfinite(a).all():
+                raise ValueError("norm argument must be finite")
+            return real, imag
+
+        real, imag = self.checked("norm argument", components)
+        axis = 0 if columns else None
+        top = np.max(np.abs(real), axis=axis, initial=0.)
+        if imag is not None:
+            top = np.maximum(top, np.max(np.abs(imag), axis=axis, initial=0.))
+        scale = self._reduce(top, _mpi().MAX, "max", real.shape[1:])
+        safe = np.where(scale > 0, scale, 1.)
+        # Tiny components can round to zero on just one rank. Each nonzero
+        # norm already has a scaled component of magnitude one globally.
+        with np.errstate(under="ignore"):
+            q = np.sum(np.square(real / safe), axis=axis)
+            if imag is not None:
+                q += np.sum(np.square(imag / safe), axis=axis)
+        return scale * np.sqrt(self.sum(q))
+
+    def norm(self, x: Any) -> float:
+        """Scaled Euclidean vector norm, or Frobenius norm for a block."""
+        return float(self._norms(x, False))
+
+    def column_norms(self, x: Any) -> np.ndarray:
+        """Scaled Euclidean norm of each column of a block."""
+        return self._norms(x, True)

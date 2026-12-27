@@ -1,0 +1,198 @@
+"""Geometry-based factored sparse approximate inverses for kernel operators."""
+from __future__ import annotations
+
+from typing import Any, Optional
+
+import numpy as np
+
+from schurilu._params import check_int, check_real
+from ._neighbors import NeighborPattern
+from ._nystrom import _checked, _rhs, _same, _sum, _symmetric
+from ._triangular import _Lower
+
+
+def _build_pattern(K, neighbors, pattern, metric, workers, landmarks=None):
+    rows = getattr(K, "layout", None)
+
+    def options():
+        if (not getattr(K, "is_self", False) or not getattr(K, "is_symmetric", False)
+                or K.derivative_name is not None or not callable(getattr(K, "local_blocks", None))):
+            raise ValueError("a symmetric kernel supporting local_blocks is required")
+        if pattern is not None:
+            if not isinstance(pattern, NeighborPattern):
+                raise TypeError("expected a NeighborPattern")
+            if neighbors is not None or metric is not None or workers != 1:
+                raise ValueError("a stored pattern replaces neighbors, metric and workers")
+            if rows is not pattern.layout and (rows is None or not rows.compatible(pattern.layout)):
+                raise ValueError("kernel layout does not match the pattern")
+            if not np.array_equal(pattern.landmarks, [] if landmarks is None else landmarks):
+                raise ValueError("pattern landmarks do not match")
+            return pattern.neighbors, pattern.metric, pattern.workers
+        return None
+    message = _checked(rows, "pattern options", options)
+    _same(rows, message, "pattern options")
+    if pattern is not None:
+        pattern.check(K)
+        return pattern
+    return NeighborPattern(K, 16 if neighbors is None else neighbors, landmarks=landmarks,
+                           metric="euclidean" if metric is None else metric, workers=workers)
+
+
+def _batches(pattern, batch_size):
+    rows = pattern.layout
+    last = len(pattern.X) if rows is None else max(rows.counts)
+    for start in range(0, last, batch_size):
+        end = min(len(pattern.X), start+batch_size)
+        active = np.flatnonzero(pattern.counts[start:end]) + start
+        indices = pattern.indices[active]
+        valid = indices >= 0
+        padded = np.where(valid, indices, indices[:, -1:])
+        yield active, padded, valid
+
+
+def _block_shift(K, jitter):
+    # Adding noise in FP32 can erase it entirely at coincident samples.
+    # Keep the existing cached and derivative paths when no promotion is needed.
+    if K.dtype == np.float32 and K.derivative_name is None:
+        return False, K.noise + jitter
+    return True, jitter
+
+
+def _blocks(K, ids, jitter):
+    include_noise, shift = _block_shift(K, jitter)
+    blocks = K.local_blocks(ids, include_noise=include_noise).astype(np.float64, copy=True)
+    m = blocks.shape[-1]
+    blocks[:, np.arange(m), np.arange(m)] += shift
+    return blocks
+
+
+def _complete(blocks, mask, *, derivative=False):
+    # Unused padding is an independent identity block. The center is last.
+    blocks[~(mask[:, :, None] & mask[:, None, :])] = 0.
+    if not derivative:
+        i, j = np.nonzero(~mask)
+        blocks[i, j, j] = 1.
+    if not np.isfinite(blocks).all():
+        raise FloatingPointError("nonfinite neighborhood covariance")
+    return _symmetric(blocks)
+
+
+def _normalize(blocks):
+    # g = L^-T e_last. Use a final singleton axis for NumPy 1.x and 2.x.
+    rhs = np.zeros(blocks.shape[:2] + (1,))
+    rhs[:, -1] = 1.
+    try:
+        L = np.linalg.cholesky(blocks)
+        G = np.linalg.solve(L.swapaxes(1, 2), rhs)[:, :, 0]
+    except np.linalg.LinAlgError as exc:
+        raise np.linalg.LinAlgError(
+            "neighborhood is not positive definite, consider noise or jitter") from exc
+    if not np.isfinite(G).all() or (G[:, -1] <= 0).any():
+        raise np.linalg.LinAlgError("unusable inverse factor diagonal")
+    return G
+
+
+class KernelFSAI:
+    """A triangular inverse factor G defining P^-1 = G.T G on all ranks."""
+
+    accepts_blocks = True
+
+    def __init__(self, K: Any, neighbors: Optional[int] = None, *, pattern=None,
+                 metric=None, workers=1, batch_size=64, jitter=0.):
+        pat = _build_pattern(K, neighbors, pattern, metric, workers)
+        self._setup(K, pat, batch_size, jitter)
+        self._assemble()
+
+    def _setup(self, K, pattern, batch_size, jitter):
+        self.kernel = K
+        self.layout = getattr(K, "layout", None)
+        self.shape, self.dtype = K.shape, np.dtype(K.dtype)
+        self.pattern = pattern
+        self.batch_size, self.jitter = _checked(
+            self.layout, "FSAI options", lambda: (
+                check_int(batch_size, "batch_size", 1), check_real(jitter, "jitter")))
+        _same(self.layout, (self.batch_size, self.jitter), "FSAI options")
+
+    def _neighborhoods(self, ids, valid, active):
+        return _blocks(self.kernel, ids, self.jitter)
+
+    def _assemble(self):
+        rows = self.layout
+        values = _checked(rows, "FSAI allocation", np.zeros, self.pattern.indices.shape)
+        for active, ids, valid in _batches(self.pattern, self.batch_size):
+            blocks = self._neighborhoods(ids, valid, active)
+
+            def compute():
+                if len(active):
+                    values[active] = _normalize(_complete(blocks, valid))
+            _checked(rows, "FSAI rows", compute)
+        self._G = _Lower(self.pattern, values)
+
+    @property
+    def G_local(self):
+        """An independent CSR copy, local rows and global columns."""
+        return self._G.local_csr()
+
+    @property
+    def factor_bytes(self):
+        """Local numerical and sparse storage, excluding geometry and the kernel."""
+        return self._G.factor_bytes
+
+    @property
+    def remote_columns(self):
+        """Number of distinct off-rank dependencies for the local factor."""
+        return self._G.previous
+
+    def _run(self, X, mode):
+        G = self._G
+        if mode == "solve":
+            return G.multiply(G.multiply(X), transpose=True)
+        if mode == "product":
+            return G.substitute(G.substitute(X, transpose=True))
+        if mode == "factor":
+            return G.substitute(X)
+        return G.multiply(X, transpose=True)
+
+    def _action(self, B, mode):
+        b, dtype = _rhs(self.layout, self._G.nloc, B, self.dtype)
+        _same(self.layout, mode, "inverse factor action")
+        X = (b if b.ndim == 2 else b[:, None]).astype(np.result_type(dtype, float))
+        result = self._run(X, mode)
+
+        def cast():
+            values = np.asarray(result, dtype=dtype)
+            if not np.isfinite(values).all():
+                raise FloatingPointError("inverse factor action overflowed")
+            return values if b.ndim == 2 else values[:, 0]
+        return _checked(self.layout, "inverse factor result", cast)
+
+    def solve(self, B):
+        """Apply the sparse approximate inverse G.T G."""
+        return self._action(B, "solve")
+
+    def __matmul__(self, B):
+        return self._action(B, "product")
+
+    def factor(self, B, *, inverse_transpose=False):
+        """Apply F = G^-1 or F^-T = G.T."""
+        return self._action(B, "inverse" if inverse_transpose else "factor")
+
+    def logdet(self) -> float:
+        """Compute log det P from the positive diagonal of the inverse factor."""
+        return -2.*float(_sum(self.layout, np.log(self._G.diagonal).sum()))
+
+    def derivative(self, name: str, *, axis=None):
+        """Differentiate P with geometry, landmark order and jitter fixed."""
+        from ._fsai_grad import SparseFactorDerivative
+        return SparseFactorDerivative(self, name, axis)
+
+    def gradient_trace(self, name: str, *, axis=None) -> float:
+        """Compute tr(P^-1 dP) for the chosen parameter."""
+        return self.derivative(name, axis=axis).logdet_derivative()
+
+
+def fsai(K: Any, neighbors: Optional[int] = None, *, pattern=None,
+         metric=None, workers: int = 1, batch_size: int = 64, jitter=0.) -> KernelFSAI:
+    """Build a geometric FSAI, optionally reusing an existing neighbor pattern."""
+    return KernelFSAI(K, neighbors, pattern=pattern, metric=metric, workers=workers,
+                      batch_size=batch_size, jitter=jitter)

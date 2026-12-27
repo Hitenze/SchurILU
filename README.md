@@ -9,6 +9,10 @@
 SchurILU provides classical and multilevel incomplete LU (ILU) preconditioners
 for sparse linear systems in Python. With partial ILU, you can change the
 Schur complement solver while reusing the interior factors and coupling blocks.
+[`schurilu.eigen`](docs/eigen.md) computes extreme, interior and interval
+eigenpairs and handles [general matrices](docs/distributed-eigs.md).
+The [kernel and statistics modules](docs/numerics.md) use the same
+matrix-free solvers to fit Gaussian processes on one CPU or across MPI ranks.
 
 [Usage guide](https://github.com/Hitenze/SchurILU/blob/main/docs/usage.md) · [Examples](https://github.com/Hitenze/SchurILU/tree/main/examples) · [Methods](#methods) · [Related papers](#related-papers)
 
@@ -43,6 +47,13 @@ second line alone would pull the CUDA build from PyPI, about 5 GB. Then use
 `import schurilu.parallel as sip`. The [parallel interface](https://github.com/Hitenze/SchurILU/blob/main/docs/usage.md#parallel-cpu-preconditioners) uses
 PyTorch's CPU threads for sparse products, Krylov solvers, ILU, FSAI,
 ARMS and GeMSLR. The base install keeps its NumPy and SciPy dependencies.
+
+For the development APIs below, install this checkout. Serial spectral,
+kernel and Gaussian process routines use NumPy and SciPy. For row-distributed
+solves, install an MPI runtime and run `python -m pip install ".[mpi]"`.
+Add `parallel` for Torch CPU evaluation. H² products and HSS/ULV solves
+work without an external library. [Compare evaluator and solve
+times](docs/kernels-evaluation.md) before choosing a backend for repeated products.
 
 ## Usage
 
@@ -98,6 +109,42 @@ for name, M in [("Diagonal", diagonal), ("Sparse LU", direct)]:
 On this grid, FGMRES(30) takes **36 iterations** with diagonal scaling.
 With sparse LU it converges in **27 iterations**, before the first restart.
 
+### Eigenpairs in an interval
+
+```python
+import schurilu as si
+from schurilu.utils import fd3d
+
+A = fd3d(20, 20)
+r = si.eigen.solve(A, (0.4, 0.8), method="PLanR", nslices=2)
+print(r.eigenvalues, r.residuals)
+```
+
+For a generalized problem, pass the SPD mass matrix as `M` to
+`si.eigen.solve`. See [symmetric eigenproblems](docs/eigen.md) for
+SchurCheb, operator callbacks, convergence diagnostics and MPI.
+
+### One covariance for a solve and an eigenproblem
+
+```python
+import numpy as np
+import schurilu as si
+
+X = np.random.default_rng(5).random((256, 2))
+K = si.kernels.matrix(X, length_scale=.23, noise=.2)
+P = si.kernels.nystrom(K, rank=32)
+y = np.sin(5 * X[:, 0])
+x, status = si.pcg(K, y, M=P, tol=1e-9, maxiter=250)
+top = si.eigen.extreme(K, 3, which="LA", m=24, tol=1e-9)
+assert status == 0 and top.converged
+print(np.linalg.norm(y - K @ x) / np.linalg.norm(y))
+print(top.eigenvalues, top.residuals)
+```
+
+Here `noise` is the variance added to the training diagonal. The
+[execution guide](docs/numerics.md) covers block products, compression,
+preconditioners, stochastic estimates and MPI layouts.
+
 ## Methods
 
 | Method | API |
@@ -108,9 +155,18 @@ With sparse LU it converges in **27 iterations**, before the first restart.
 | [Multilevel preconditioners](https://github.com/Hitenze/SchurILU/blob/main/docs/usage.md#arms) | `arms`, [`GeMSLR`](https://github.com/Hitenze/SchurILU/blob/main/docs/usage.md#gemslr-and-graph-partitioning) |
 | [Sparse approximate inverse and SuperLU](https://github.com/Hitenze/SchurILU/blob/main/docs/usage.md#fsai0-and-superlu) | `fsai0`, `superlu` |
 | [Krylov methods](https://github.com/Hitenze/SchurILU/blob/main/docs/usage.md#solvers-and-right-hand-sides), one or [several right-hand sides](https://github.com/Hitenze/SchurILU/blob/main/docs/usage.md#several-right-hand-sides) | `fgmres`, `fgmrez`, `pcg`, `solve`, `planczos`, `arnoldi` |
+| [Symmetric and Hermitian eigenproblems](docs/eigen.md) | `eigen.extreme`, `eigen.near`, `eigen.solve`, `eigen.evsl`, `eigen.schurcheb`, `eigen.trlan` |
+| [General eigenproblems](docs/distributed-eigs.md) | `eigen.eigs`, `eigen.mpi.eigs` |
+| [Covariances](docs/kernels.md) and [hierarchies](docs/hierarchies.md) | `kernels.matrix`, `kernels.h2`, `kernels.hss` |
+| [Kernel preconditioners](docs/kernel-afn.md) | `kernels.nystrom`, `kernels.fsai`, `kernels.afn` |
+| [MPI rows](docs/distributed.md) | `distributed.RowLayout`, `distributed.RowOperator`, `distributed.pcg`, `eigen.mpi` |
+| [Traces and GP scores](docs/estimators.md) | `lanczos_tridiagonal`, `pcg_snapshots`, `estimators.logdet`, `estimators.logdet_gradient`, `estimators.ptss_loss` |
+| [Regression](docs/gp-regression.md) and [classification](docs/gp-classification.md) | `gp.fit_regressor`, `gp.fit_classifier` |
 | [Reordering](https://github.com/Hitenze/SchurILU/blob/main/docs/usage.md#reordering-utilities) | `ddpq`, `rcm`, `amd`, `nested_dissection`, `permute` |
 
 ## Examples and tests
+
+[Kernel eigenpairs and PCG](examples/05_kernel_solvers.py) · [GP regression](examples/gp_regression.py) · [GP classification](examples/gp_classification.py)
 
 [ILU sparsity](https://github.com/Hitenze/SchurILU/blob/main/examples/01_ilu_basics.py) · [FGMRES convergence](https://github.com/Hitenze/SchurILU/blob/main/examples/02_preconditioned_gmres.py) · [GeMSLR rank](https://github.com/Hitenze/SchurILU/blob/main/examples/03_gemslr_preconditioner.py) · [Schur solvers](https://github.com/Hitenze/SchurILU/blob/main/examples/04_schur_solver.py)
 
@@ -137,6 +193,16 @@ agents. To install it in your project, run `npx skills add Hitenze/SchurILU`.
 - T. Xu, R. Li, and D. Osei-Kuffuor. [A two-level GPU-accelerated incomplete LU preconditioner for general sparse linear systems](https://doi.org/10.1177/10943420251319334). *The International Journal of High Performance Computing Applications* 39(3), 424–442, 2025.
 - T. Xu, V. Kalantzis, R. Li, Y. Xi, G. Dillon, and Y. Saad. [parGeMSLR: A parallel multilevel Schur complement low-rank preconditioning and solution package for general sparse matrices](https://doi.org/10.1016/j.parco.2022.102956). *Parallel Computing* 113, 102956, 2022.
 
+### Kernel matrix computations
+
+SchurILU has no dedicated paper. If you use SchurILU for kernel matrix
+computations in your research, please consider citing the relevant papers below.
+
+- [H2Pack](https://doi.org/10.1145/3412850) for parallel H² matrix operations and [Xing and Chow](https://doi.org/10.1137/19M1258700) for the proxy point method.
+- [HiGP](https://doi.org/10.21105/joss.08621) for the HiGP kernel backend and Gaussian process routines.
+- [AFN](https://doi.org/10.1137/23M1565139) for the adaptive factorized Nyström preconditioner.
+- [PTSS](https://arxiv.org/abs/2510.24587) for preconditioned truncated single-sample estimators.
+
 ## Licensing
 
 We independently implemented ARMS and ILUTP in Python and C++ based on
@@ -145,7 +211,9 @@ of the same algorithm share a license, we chose [LGPL-2.1-only](https://github.c
 for both methods, matching [ITSOL 2.0](https://www-users.cse.umn.edu/~saad/software/ITSOL/COPYRIGHT.html).
 
 The threaded k-way partitioner keeps ParGeMSLR's LGPL-2.1.
+SchurILU's EVSL, pEVSL and SchurCheb implementations, their shared
+numerical routines and the corresponding tests use LGPL-2.1-only.
+See [LICENSE](LICENSE) for the covered files and [NOTICE](NOTICE) for
+the original software and papers.
 
-The rest of SchurILU, including shared utilities, remains under the MIT
-license. [LICENSE](https://github.com/Hitenze/SchurILU/blob/main/LICENSE) lists the files covered by LGPL-2.1-only.
-See [NOTICE](https://github.com/Hitenze/SchurILU/blob/main/NOTICE) for references and native dependencies.
+The rest of SchurILU remains under the MIT license.

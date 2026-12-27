@@ -20,6 +20,7 @@ const guide: Page[] = [
     ["Getting started", "/guide/getting-started/"],
     ["Kernels, data types and inputs", "/guide/backends/"],
     ["Using several CPU threads", "/guide/parallel/"],
+    ["Kernel matrices", "/guide/kernel-matrices/"],
     ["Choosing a preconditioner", "/guide/choosing-a-preconditioner/"],
 ];
 
@@ -52,6 +53,7 @@ const solvers: Page[] = [
     ["Conjugate gradients", "/solvers/pcg/"],
     ["Several right-hand sides", "/solvers/block/"],
     ["Eigenvalue estimates", "/solvers/eigenvalues/"],
+    ["Eigenpairs and spectral intervals", "/solvers/spectrum/"],
 ];
 
 const orderings: Page[] = [
@@ -75,7 +77,7 @@ export default defineConfig({
     cleanUrls: true,
     title: "SchurILU",
     description:
-        "Incomplete LU, multilevel and Schur complement preconditioners with Krylov solvers for sparse linear systems.",
+        "Sparse preconditioners, Krylov methods, eigenvalue solvers and kernel matrices in Python and C++.",
     lang: "en-US",
     lastUpdated: true,
     head: [["link", { rel: "icon", href: `${base}logo.svg`, type: "image/svg+xml" }]],
@@ -118,7 +120,7 @@ export default defineConfig({
         },
         footer: {
             message:
-                'MIT license; ARMS, ILUTP and the threaded k-way partitioner under LGPL-2.1-only. See <a href="' +
+                'MIT and LGPL-2.1-only. See <a href="' +
                 `${base}reference/license/">License</a>.`,
         },
     },

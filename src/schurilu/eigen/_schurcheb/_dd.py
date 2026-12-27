@@ -1,0 +1,111 @@
+# SPDX-License-Identifier: LGPL-2.1-only
+"""Domain decomposition into interior (block diagonal) and interface unknowns.
+
+The graph of ``|A| + |M|`` is split into ``ndom`` parts.  A vertex is an
+interface vertex when it has a neighbour in another part; all the others are
+interior vertices of their part.  Unknowns are ordered part by part (interior
+vertices only) and the interface vertices come last, so that
+
+    P A P^T = [[B, F], [F^T, C]]
+
+with ``B`` block diagonal.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any, Optional, Tuple, Union
+
+import numpy as np
+import scipy.sparse as sp
+
+
+@dataclass
+class DomainDecomposition:
+    perm: np.ndarray        # new index -> old index
+    dom_ptr: np.ndarray     # interior block j is rows dom_ptr[j]:dom_ptr[j+1]
+    n_interior: int
+
+    @property
+    def ndom(self) -> int:
+        return len(self.dom_ptr) - 1
+
+    @property
+    def n_interface(self) -> int:
+        return len(self.perm) - self.n_interior
+
+
+def _pattern(A: sp.csr_matrix, M: Optional[sp.csr_matrix]) -> sp.csr_matrix:
+    G = abs(A)
+    if M is not None:
+        G = G + abs(M)
+    G = (G + G.T).tocsr()
+    G.setdiag(0)
+    G.eliminate_zeros()
+    return G
+
+
+def _labels(G: sp.csr_matrix, ndom: int, method: str, seed: int) -> np.ndarray:
+    from schurilu.reordering import kway_partition, spectral_kway
+    from schurilu.reordering.kway import kway_available
+
+    if method == "auto":
+        method = "kway" if kway_available() else "spectral"
+    if method == "kway":
+        return np.asarray(kway_partition(G, ndom, method="kway", seed=seed), dtype=np.int64)
+    return np.asarray(spectral_kway(G, ndom), dtype=np.int64)
+
+
+def decompose(A: sp.csr_matrix, M: Optional[sp.csr_matrix], ndom: int,
+              partition: Union[str, Tuple[Any, Any]] = "auto", seed: int = 0) -> DomainDecomposition:
+    n = A.shape[0]
+    if not isinstance(partition, str):
+        return _user_partition(A, M, partition)
+    G = _pattern(A, M)
+    if ndom == 1:
+        labels = np.zeros(n, dtype=np.int64)
+    else:
+        labels = _labels(G, ndom, partition, seed)
+    coo = G.tocoo()
+    cut = labels[coo.row] != labels[coo.col]
+    interface = np.zeros(n, dtype=bool)
+    interface[coo.row[cut]] = True
+    order = []
+    dom_ptr = [0]
+    for d in np.unique(labels):
+        idx = np.flatnonzero((labels == d) & ~interface)
+        if idx.size == 0:
+            continue
+        order.append(idx)
+        dom_ptr.append(dom_ptr[-1] + idx.size)
+    n_int = dom_ptr[-1]
+    if n_int == n:
+        raise ValueError("the domain decomposition has no interface unknowns; "
+                         "use ndom >= 2 on a connected problem")
+    if n_int == 0:
+        raise ValueError("the domain decomposition has no interior unknowns; use a smaller ndom")
+    order.append(np.flatnonzero(interface))
+    perm = np.concatenate(order).astype(np.int64)
+    return DomainDecomposition(perm, np.asarray(dom_ptr, dtype=np.int64), n_int)
+
+
+def _user_partition(A, M, partition) -> DomainDecomposition:
+    try:
+        perm, dom_ptr = partition
+    except (TypeError, ValueError):
+        raise ValueError("partition must be a string or a pair (perm, dom_ptr)") from None
+    n = A.shape[0]
+    perm = np.asarray(perm, dtype=np.int64)
+    dom_ptr = np.asarray(dom_ptr, dtype=np.int64)
+    if perm.shape != (n,) or not np.array_equal(np.sort(perm), np.arange(n)):
+        raise ValueError("perm must be a permutation of range(n)")
+    if dom_ptr.ndim != 1 or dom_ptr.size < 2 or dom_ptr[0] != 0 or np.any(np.diff(dom_ptr) <= 0):
+        raise ValueError("dom_ptr must start at 0 and be strictly increasing")
+    n_int = int(dom_ptr[-1])
+    if not 0 < n_int < n:
+        raise ValueError("dom_ptr[-1] must be the number of interior unknowns, 0 < n_int < n")
+    G = _pattern(A, M)[perm][:, perm][:n_int, :n_int].tocoo()
+    dom = np.repeat(np.arange(dom_ptr.size - 1), np.diff(dom_ptr))
+    if np.any(dom[G.row] != dom[G.col]):
+        raise ValueError("the interior block of the given partition is not block diagonal")
+    return DomainDecomposition(perm, dom_ptr, n_int)

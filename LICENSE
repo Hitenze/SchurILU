@@ -14,6 +14,17 @@ LICENSE.LGPL-2.1-only.
     src/cpp/bind_ilutp.hpp
     src/cpp/ilutp.hpp
     src/cpp/parallel_partition.hpp
+    src/cpp/bind_eigen.cpp
+    src/cpp/eigen_kernels.hpp
+
+The EVSL, pEVSL and SchurCheb implementations, their shared numerical
+routines and corresponding tests are also licensed under LGPL-2.1-only.
+In the following directories this license applies to files marked
+with "SPDX-License-Identifier: LGPL-2.1-only".
+
+    src/schurilu/eigen/
+    tests/eigen/
+    tests_mpi/
 
 The MIT license below applies to all other SchurILU source files.
 Third-party components retain their own licenses. See NOTICE.

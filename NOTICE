@@ -45,3 +45,47 @@ schurilu/_native_src. The source distribution includes the Python
 modules, C++ sources and build configuration for the same release.
 The extension also includes nanobind (BSD-3-Clause, LICENSE.nanobind)
 and robin-map (MIT, LICENSE.robin-map).
+
+Kernel operators
+----------------
+No HiGP or H2Pack library is bundled. The SciPy and Torch evaluators and
+the hierarchies use SchurILU implementations.
+See the kernel references in README.md for the underlying methods.
+
+EVSL, pEVSL and SchurCheb
+-------------------------
+Copyright (c) 2026 Tianshi Xu and contributors
+SchurILU's implementations of these methods are licensed under the GNU
+Lesser General Public License, version 2.1 only (LGPL-2.1-only).
+See LICENSE for the covered files and LICENSE.LGPL-2.1-only for the terms.
+
+The solvers implement the published algorithms independently. The original
+packages listed below provide references for methods and default parameters.
+
+Methods and papers
+------------------
+SchurCheb (Schur complement Chebyshev eigensolver)
+  T. Xu, A. P. Austin, V. Kalantzis, Y. Saad. A Parallel Algorithm for Computing
+  Partial Spectral Factorizations of Matrix Pencils via Chebyshev Approximation.
+  SIAM J. Sci. Comput. (2024). doi:10.1137/22M1501155
+
+EVSL-style spectrum slicing, polynomial filtering and filtered Lanczos
+  R. Li, Y. Xi, L. Erlandson, Y. Saad. The Eigenvalues Slicing Library (EVSL):
+  Algorithms, Implementation, and Software. SIAM J. Sci. Comput. 41(4),
+  C393-C415 (2019). doi:10.1137/18M1170935
+  H. Fang, Y. Saad. A filtered Lanczos procedure for extreme and interior
+  eigenvalue problems. SIAM J. Sci. Comput. 34(4), A2220-A2246 (2012).
+  L. Lin, Y. Saad, C. Yang. Approximating spectral densities of large matrices.
+  SIAM Review 58(1), 34-65 (2016).
+
+Thick-restart Lanczos
+  K. Wu, H. Simon. Thick-restart Lanczos method for large symmetric eigenvalue
+  problems. SIAM J. Matrix Anal. Appl. 22(2), 602-616 (2000).
+
+Original packages
+-----------------
+EVSL       R. Li, Y. Xi, L. Erlandson, Y. Saad and contributors. LGPL-2.1.
+pEVSL      The MPI parallel version of EVSL, by the EVSL developers. LGPL-2.1.
+SchurCheb  T. Xu, A. P. Austin, V. Kalantzis, Y. Saad. LGPL-2.1.
+ParGeMSLR  T. Xu, V. Kalantzis, R. Li, Y. Xi, G. Dillon, Y. Saad. LGPL-2.1
+           (includes HYPRE code under Apache-2.0/MIT).

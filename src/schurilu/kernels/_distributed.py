@@ -1,0 +1,400 @@
+"""Distributed kernel products using local point sets and bounded ring buffers."""
+from __future__ import annotations
+
+from typing import Any, Optional, Tuple
+
+import numpy as np
+
+from schurilu._params import check_int
+from schurilu.distributed import RowLayout, RowOperator
+from ._custom import CustomKernel
+from ._matrix import KernelOperator, _indices, _ParameterSnapshot
+
+
+def _fetch(layout, points, idx):
+    """Fetch just the requested global points. Lists can differ on each rank."""
+    def requests():
+        owner = np.searchsorted(layout.offsets, idx, side="right") - 1
+        where = [np.flatnonzero(owner == i) for i in range(layout.size)]
+        # Keep locally owned coordinates out of both serialized exchanges.
+        return where, [None if i == layout.rank or not w.size else idx[w] - layout.offsets[i]
+                       for i, w in enumerate(where)]
+    where, ids = layout.checked("point requests", requests)
+    incoming = layout.comm.alltoall(ids)
+    outgoing = layout.checked("point replies", lambda: [
+        None if v is None else points[v] for v in incoming])
+    replies = layout.comm.alltoall(outgoing)
+
+    def unpack():
+        out = np.empty((idx.size, points.shape[1]), dtype=points.dtype)
+        for i, (w, v) in enumerate(zip(where, replies)):
+            if w.size:
+                out[w] = points[idx[w] - layout.start] if i == layout.rank else v
+        return out
+    return layout.checked("unpack points", unpack)
+
+
+def _ring(source, packet, visit):
+    """Forward even after a local computation failure so no peer is stranded."""
+    shape = (max(source.counts), packet.shape[1])
+    a, b = source.checked("ring buffers", lambda: (np.empty(shape, packet.dtype),
+                                                    np.empty(shape, packet.dtype)))
+    a[:len(packet)] = packet
+    rank, p = source.rank, source.size
+    error = None
+    for step in range(p):
+        owner = (rank - step) % p
+        n = source.counts[owner]
+        if n and error is None:
+            try:
+                visit(owner, a[:n])
+            except Exception as exc:
+                error = exc
+        if step + 1 < p:
+            m = source.counts[(owner - 1) % p]
+            source.comm.Sendrecv(a[:n], dest=(rank + 1) % p, recvbuf=b[:m],
+                                 source=(rank - 1) % p)
+            a, b = b, a
+    source.agree(error, "kernel ring")
+
+
+class DistributedKernel(_ParameterSnapshot, RowOperator):
+    """A CPU kernel with global shape and local right-hand sides.
+
+    Each process stores just its target and source points. The default ring
+    moves one source block and the matching RHS rows at a time. A local
+    matrix cache, or replication in the allgather mode, is opt-in.
+    """
+
+    def __init__(self, X, Y=None, *, layout, exchange="ring", storage="blocked",
+                 max_bytes=None, _derivative=None, _axis=None, **options):
+        rows = layout[0] if isinstance(layout, tuple) and layout else layout
+        if not isinstance(rows, RowLayout):
+            raise TypeError("layout must be a RowLayout or a pair of RowLayouts")
+
+        def setup():
+            if isinstance(layout, tuple):
+                if len(layout) != 2 or Y is None:
+                    raise ValueError("a layout pair requires X and Y")
+                cols = layout[1]
+            else:
+                cols = rows
+            if not isinstance(cols, RowLayout) or cols.comm != rows.comm:
+                raise ValueError("layout pair must use the same communicator")
+            if exchange not in ("ring", "allgather"):
+                raise ValueError("exchange must be 'ring' or 'allgather'")
+            if storage not in ("blocked", "cached") or (storage == "cached") != (max_bytes is not None):
+                raise ValueError("use 'blocked' or 'cached' with max_bytes")
+            local = KernelOperator(X, Y, **options)
+            if local.shape != (rows.nloc, cols.nloc):
+                raise ValueError("point counts must match the local layout")
+            if _derivative is not None:
+                local = local.derivative(_derivative, **({} if _axis is None else {"axis": _axis}))
+            if max_bytes is not None:
+                needed = rows.nloc * cols.n * local.dtype.itemsize
+                if needed > check_int(max_bytes, "max_bytes"):
+                    raise MemoryError(f"local kernel cache requires {needed} bytes")
+            return local, cols
+
+        local, cols = rows.checked("kernel setup", setup)
+        self.X, self.Y = local.X, local.Y
+        self.is_self, self.is_symmetric = local.is_self, local.is_symmetric
+        self.kind, self.engine, self.block_size = local.kind, local.engine, local.block_size
+        self.amplitude, self.noise = local.amplitude, local.noise
+        self.length_scale, self.nu = local.length_scale, local.nu
+        self.compile = local.compile
+        self.derivative_name, self.derivative_axis = local.derivative_name, local.derivative_axis
+        self.derivative_names = local.derivative_names
+        self.storage, self.exchange = storage, exchange
+        self._opts = local._options()
+        self._local = local
+        self._cache: Optional[np.ndarray] = None
+        # Compare declared capabilities. Never serialize closures or tensor state.
+        spec = self._opts.copy()
+        if isinstance(self.kind, CustomKernel):
+            k = self.kind
+            spec["kind"] = (k.name, k.engine, k.symmetric, k.smoothness,
+                            k.dtypes, tuple(sorted(k.derivatives)))
+        rows.require_same((spec, self.X.shape[1], self.is_self, cols.counts, storage,
+                           exchange, self.derivative_name, self.derivative_axis),
+                          "distributed kernel parameters")
+        super().__init__(rows, self._forward, matmat=self._forward, rmatvec=self._reverse,
+                         rmatmat=self._reverse, column_layout=cols, dtype=local.dtype)
+        if storage == "cached":
+            self._cache = self._build_cache()
+
+    @property
+    def cache_bytes(self) -> int:
+        return 0 if self._cache is None else self._cache.nbytes
+
+    @property
+    def capabilities(self):
+        return self._local.capabilities | {"distributed"}
+
+    def _new(self, X, Y, rows, cols, *, changes=None, derivative=None):
+        def parameters():
+            params = dict(self._opts, exchange=self.exchange)
+            if changes:
+                # Reject conflicts with constructor arguments before any
+                # process enters collective setup of the new operator.
+                for key in changes:
+                    if key not in params and key not in ("storage", "max_bytes"):
+                        raise TypeError(f"unexpected kernel parameter {key!r}")
+                if changes.get("engine") == "scipy":
+                    params.update(compile=False, direct=None)
+                if changes.get("kind", self.kind) != "matern":
+                    params.update(nu=None)
+                params.update(changes)
+            name, axis = self.derivative_name, self.derivative_axis
+            if derivative is not None:
+                if name is not None:
+                    raise ValueError("higher parameter derivatives are unavailable")
+                name, axis = derivative
+                if not isinstance(name, str):
+                    raise ValueError(f"unsupported derivative {name!r}")
+            return dict(params, _derivative=name, _axis=axis)
+
+        params = rows.checked("kernel parameters", parameters)
+        return type(self)(X, Y, layout=rows if self.is_self else (rows, cols), **params)
+
+    def derivative(self, name: str, *, axis=None):
+        """Collectively build a derivative operator without retaining a matrix cache."""
+        return self._new(self.X, None if self.is_self else self.Y, self.layout, self.column_layout,
+                         derivative=(name, axis))
+
+    def with_params(self, **changes):
+        return self._new(self.X, None if self.is_self else self.Y, self.layout, self.column_layout,
+                         changes=changes)
+
+    def cached(self, *, max_bytes: int):
+        return self.with_params(storage="cached", max_bytes=max_bytes)
+
+    def redistribute(self, layout: RowLayout):
+        """Collectively redistribute self-covariances to a full layout per slice group."""
+        def validate():
+            if not self.is_self or not isinstance(layout, RowLayout) or layout.n != self.shape[0]:
+                raise ValueError("redistribute requires a full layout for a self-covariance")
+            return np.arange(layout.start, layout.stop, dtype=np.intp)
+        ids = self.layout.checked("kernel redistribution", validate)
+        X = _fetch(self.layout, self.X, ids)
+        error = result = None
+        try:
+            result = self._new(X, None, layout, layout)
+        except Exception as exc:
+            error = exc
+        self.layout.agree(error, "subgroup kernel")
+        return result
+
+    def _pair(self, x, y):
+        params: dict[str, Any] = dict(self._opts, noise=0.)
+        op = KernelOperator(x, y, **params)
+        if self.derivative_name is not None:
+            kw = {} if self.derivative_axis is None else {"axis": self.derivative_axis}
+            op = op.derivative(self.derivative_name, **kw)
+        return op
+
+    @property
+    def _shift(self):
+        return self._local._diagonal_shift
+
+    def _noise_block(self, i, j, include_noise):
+        """Index the identity (self) or zero (cross) without gathering points."""
+        if self.is_self and include_noise:
+            return (i[..., :, None] == j[..., None, :]).astype(self.dtype)
+        return np.zeros((*i.shape, j.shape[-1]), dtype=self.dtype)
+
+    def diag(self):
+        """Return the locally owned part of the global main diagonal."""
+        if self.is_self:
+            return self.layout.checked("kernel diagonal", self._local.diag)
+        end = min(self.layout.stop, self.column_layout.n)
+        idx = np.arange(self.layout.start, end, dtype=np.intp)
+        if self.derivative_name == "noise":
+            return self.layout.checked("cross noise diagonal", np.zeros, idx.size, self.dtype)
+        y = _fetch(self.column_layout, self.Y, idx)
+        return self.layout.checked("cross diagonal", lambda: self._pair(self.X[:idx.size], y).diag())
+
+    def block(self, rows, cols, *, include_noise=True):
+        """Collective Cartesian block by global indices, which may differ across ranks."""
+        def indices():
+            return _indices(rows, self.shape[0]), _indices(cols, self.shape[1])
+        i, j = self.layout.checked("kernel indices", indices)
+        if self.derivative_name == "noise":
+            return self.layout.checked("noise block", self._noise_block, i, j, include_noise)
+        x = _fetch(self.layout, self.X, i)
+        y = _fetch(self.column_layout, self.Y, j)
+
+        def compute():
+            v = self._pair(x, y).block(slice(None), slice(None))
+            if include_noise and self._shift:
+                v[i[:, None] == j[None, :]] += self._shift
+            return v
+        return self.layout.checked("kernel block", compute)
+
+    def block_with_derivative(self, rows, cols, name: str = "length_scale", *, axis=None,
+                              include_noise: bool = True) -> Tuple[np.ndarray, np.ndarray]:
+        """Collectively fetch one set of points for a block and its partial.
+
+        Indices are global and may differ by rank. All ranks must agree on
+        the derivative, axis and inclusion of observation noise.
+        """
+        def prepare():
+            if not isinstance(name, str):
+                raise ValueError(f"unsupported derivative {name!r}")
+            options = name, self._local._validate_derivative(name, axis), bool(include_noise)
+            i, j = _indices(rows, self.shape[0]), _indices(cols, self.shape[1])
+            if self.is_self:
+                ids, pos = np.unique(np.concatenate((i, j)), return_inverse=True)
+                return options, (i, ids, pos[:len(i)]), (j, None, pos[len(i):])
+            left, ri = np.unique(i, return_inverse=True)
+            right, cj = np.unique(j, return_inverse=True)
+            return options, (i, left, ri), (j, right, cj)
+
+        options, (i, left, ri), (j, right, cj) = self.layout.checked(
+            "kernel block derivative request", prepare)
+        self.layout.require_same(options, "kernel block derivative options")
+        x = _fetch(self.layout, self.X, left)
+        y = x if right is None else _fetch(self.column_layout, self.Y, right)
+
+        def compute():
+            _, ax, noise = options
+            pair = self._pair(x[ri], y[cj])
+            value, partial = pair.block_with_derivative(slice(None), slice(None), name,
+                                                        axis=ax, include_noise=False)
+            # The temporary pair is rectangular. Only global indices can
+            # distinguish repeated observations from coincident coordinates.
+            if noise and self.is_self and (self._shift or name == "noise"):
+                match = i[:, None] == j[None, :]
+                if self._shift:
+                    value[match] += self._shift
+                if name == "noise":
+                    partial[match] = 1.
+            return value, partial
+        return self.layout.checked("kernel block with derivative", compute)
+
+    def local_blocks(self, indices, *, include_noise=False):
+        """Collect neighborhood blocks in global numbering, with one exchange.
+
+        Each rank may request a different (batch, width), including an empty
+        batch. Repeated neighbor IDs are fetched only once per requester.
+        """
+        def prepare():
+            if not self.is_self:
+                raise ValueError("local_blocks requires a self-covariance")
+            ids = np.asarray(indices)
+            if ids.ndim != 2 or ids.dtype.kind not in "iu":
+                raise IndexError("indices must be a two-dimensional integer array")
+            ids = _indices(ids.ravel(), self.shape[0]).reshape(ids.shape)
+            local = not ids.size or (ids.min() >= self.layout.start and ids.max() < self.layout.stop)
+            return ids, bool(local)
+        ids, local = self.layout.checked("neighborhood requests", prepare)
+        if self.derivative_name == "noise":
+            return self.layout.checked("noise blocks", self._noise_block, ids, ids, include_noise)
+        # Every rank must enter the exchange if even one rank needs remote data.
+        if all(self.layout.comm.allgather(local)):
+            return self.layout.checked(
+                "local neighborhood blocks",
+                lambda: self._local.local_blocks(ids - self.layout.start, include_noise=include_noise))
+
+        points, where = self.layout.checked("unique neighbors", np.unique, ids.ravel(),
+                                            return_inverse=True)
+        X = _fetch(self.layout, self.X, points)
+
+        def evaluate():
+            op = KernelOperator(X, **self._opts)
+            if self.derivative_name is not None:
+                op = op.derivative(self.derivative_name, axis=self.derivative_axis)
+            return op.local_blocks(where.reshape(ids.shape), include_noise=include_noise)
+        return self.layout.checked("neighborhood blocks", evaluate)
+
+    def _build_cache(self):
+        cols = self.column_layout
+        out = self.layout.checked("kernel cache", np.empty, (self.layout.nloc, cols.n), self.dtype)
+
+        def fill(owner, points):
+            a, b = cols.offsets[owner:owner+2]
+            # Limit working storage even if a process owns a large portion of X.
+            pair = self._local if owner == cols.rank else self._pair(self.X, points)
+            block = out[:, a:b]
+            for i, j, tile in pair._tiles():
+                block[i, j] = tile
+                if pair.is_symmetric and i != j:
+                    block[j, i] = tile.T
+        if self.derivative_name == "noise":
+            out.fill(0.)
+            if self.is_self:
+                np.fill_diagonal(out[:, cols.rows], 1.)
+        else:
+            _ring(cols, self.Y, fill)
+        out.setflags(write=False)
+        return out
+
+    def _forward(self, rhs):
+        return self._product(rhs, False)
+
+    def _reverse(self, rhs):
+        return self._product(rhs, not self.is_symmetric)
+
+    def _cached_transpose(self, rhs):
+        """Reduce to each column owner without keeping a complete result on any rank."""
+        cols = self.column_layout
+        out = cols.checked("transpose result", np.empty, (cols.nloc, rhs.shape[1]), rhs.dtype)
+        assert self._cache is not None
+        data = self._cache
+        for owner, n in enumerate(cols.counts):
+            if n:
+                a, b = cols.offsets[owner:owner+2]
+                local = cols.checked("transpose cache product",
+                                     lambda: np.ascontiguousarray(data[:, a:b].T @ rhs))
+                cols.comm.Reduce(local, out if cols.rank == owner else None, root=owner)
+        return out
+
+    def _product(self, rhs, reverse):
+        source, target = self.column_layout, self.layout
+        points = self.Y
+        if reverse:
+            source, target = target, source
+            points = self.X
+        # RowOperator already agrees on shape and dtype and copies the output.
+        if self.derivative_name == "noise":
+            return rhs if self.is_self else np.zeros((target.nloc,) + rhs.shape[1:], rhs.dtype)
+        B = rhs[:, None] if rhs.ndim == 1 else rhs
+        if self._cache is not None and reverse:
+            out = self._cached_transpose(B)
+            return out[:, 0] if rhs.ndim == 1 else out
+
+        def prepare():
+            packet = B if self._cache is not None else np.column_stack((points, B))
+            out = np.zeros((target.nloc, B.shape[1]), dtype=B.dtype)
+            return packet, out
+        packet, out = source.checked("kernel product", prepare)
+
+        def visit(owner, values):
+            if target.nloc == 0:
+                return
+            if self._cache is not None:
+                a, b = source.offsets[owner:owner+2]
+                out[:] += self._cache[:, a:b] @ values
+                return
+            if owner == source.rank:
+                # The local snapshot includes the diagonal shift and can
+                # exploit symmetric tiles. Remote packets are always cross terms.
+                out[:] += self._local.rmatmat(B) if reverse else self._local.matmat(B)
+                return
+            d = points.shape[1]
+            x = values[:, :d].real
+            block = values[:, d:]
+            if reverse:
+                out[:] += self._pair(x, self.Y).rmatmat(block)
+            else:
+                out[:] += self._pair(self.X, x).matmat(block)
+
+        if self.exchange == "ring":
+            _ring(source, packet, visit)
+        else:
+            whole = source.allgather(packet)
+            for owner, count in enumerate(source.counts):
+                if count:
+                    a, b = source.offsets[owner:owner+2]
+                    visit(owner, whole[a:b])
+        return out[:, 0] if rhs.ndim == 1 else out

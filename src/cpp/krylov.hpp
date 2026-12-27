@@ -498,6 +498,20 @@ template <class T> int normalize_exponent(T *x, idx_t n) {
 }
 
 template <class T>
+real_t<T> real_energy(const T *x, const T *y, idx_t n, const char *message) {
+    using R = real_t<T>;
+    const T value = dot(x, y, n);
+    if (!std::isfinite(std::real(value))) throw std::invalid_argument(message);
+    if constexpr (is_complex<T>::value) {
+        const R imag = std::abs(std::imag(value));
+        if (!std::isfinite(imag) ||
+            (imag && imag > 256. * std::numeric_limits<R>::epsilon() * length(x, n) * length(y, n)))
+            throw std::invalid_argument(message);
+    }
+    return std::real(value);
+}
+
+template <class T>
 real_t<T> weighted_direction(T *q, T *z, const Action<T> &M, idx_t n) {
     using R = real_t<T>;
     const int qe = normalize_exponent(q, n);
@@ -506,7 +520,7 @@ real_t<T> weighted_direction(T *q, T *z, const Action<T> &M, idx_t n) {
     for (idx_t i = 0; i < n; ++i) q[i] /= magnitude;
     precondition(M, q, z, n);
     const int ze = normalize_exponent(z, n);
-    const R metric = std::real(dot(q, z, n));
+    const R metric = real_energy(q, z, n, "M must be Hermitian with finite products");
     if (!(metric > 0)) throw std::invalid_argument("M must apply a positive definite inverse");
     const int half = ze >= 0 ? ze / 2 : (ze - 1) / 2;
     const R norm = std::sqrt(std::ldexp(metric, ze - 2 * half));
@@ -518,27 +532,38 @@ real_t<T> weighted_direction(T *q, T *z, const Action<T> &M, idx_t n) {
 }
 
 template <class T>
-auto planczos(const Action<T> &A, const Action<T> &M, const T *v, idx_t n, idx_t m) {
+auto planczos(const Action<T> &A, const Action<T> &M, const T *v, idx_t n, idx_t m,
+              idx_t window = -1, real_t<T> *initial = nullptr) {
     using R = real_t<T>;
-    std::vector<T> Q(n * m), Z(n * m), scratch(n);
+    if (window < 0 || window > m) window = m;
+    // Keep the two last vectors for the recurrence even without reorthogonalization.
+    // One spare column is the next candidate while all window columns are in use.
+    const idx_t width = window >= m - 1 ? m : std::min(m, std::max<idx_t>(3, window + 1));
+    if (n > std::numeric_limits<idx_t>::max() / width)
+        throw std::length_error("Lanczos basis too large");
+    std::vector<T> Q(n * width), Z(n * width), scratch(n);
     std::vector<R> d, off;
     std::copy_n(v, n, Q.data());
-    if (weighted_direction(Q.data(), Z.data(), M, n) == 0)
-        throw std::invalid_argument("v0 must be nonzero");
+    const R beta0 = weighted_direction(Q.data(), Z.data(), M, n);
+    if (beta0 == 0) throw std::invalid_argument("v0 must be nonzero");
+    if (initial) *initial = beta0;
     const R eps = std::numeric_limits<R>::epsilon();
     for (idx_t j = 0; j < m; ++j) {
-        T *q = Q.data() + j * n, *z = Z.data() + j * n;
-        T *w = j + 1 < m ? q + n : scratch.data();
+        T *q = Q.data() + (j % width) * n, *z = Z.data() + (j % width) * n;
+        const idx_t next_col = (j + 1) % width;
+        T *w = j + 1 < m ? Q.data() + next_col * n : scratch.data();
         A(z, w);
         check_finite(w, n, "operator returned NaN or Inf");
-        if (j) axpy(w, T(-off.back()), q - n, n);
-        R alpha = std::real(dot(z, w, n));
+        if (j) axpy(w, T(-off.back()), Q.data() + ((j - 1) % width) * n, n);
+        R alpha = real_energy(z, w, n, "A must be Hermitian with finite products");
         d.push_back(alpha);
         if (j + 1 == m) break;
         axpy(w, T(-alpha), q, n);
-        for (idx_t i = 0; i <= j; ++i)
-            axpy(w, -dot(Z.data() + i * n, w, n), Q.data() + i * n, n);
-        R next = weighted_direction(w, z + n, M, n);
+        for (idx_t i = std::max<idx_t>(0, j + 1 - window); i <= j; ++i) {
+            const idx_t offset = (i % width) * n;
+            axpy(w, -dot(Z.data() + offset, w, n), Q.data() + offset, n);
+        }
+        R next = weighted_direction(w, Z.data() + next_col * n, M, n);
         if (next <= eps * std::abs(alpha) + (j ? eps * off.back() : 0)) break;
         off.push_back(next);
     }

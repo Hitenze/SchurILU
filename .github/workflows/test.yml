@@ -14,6 +14,8 @@ env:
   OPENBLAS_NUM_THREADS: '1'
   OMP_NUM_THREADS: '1'
   VECLIB_MAXIMUM_THREADS: '1'
+  MKL_NUM_THREADS: '1'
+  MPI_MODULES: '*/schurilu/eigen/mpi/*,*/schurilu/distributed/*,*/schurilu/kernels/_distributed.py'
 
 jobs:
   test:
@@ -40,7 +42,10 @@ jobs:
         if: matrix.python-version == '3.12'
         run: |
           python -m pip install mypy
-          python -m mypy --ignore-missing-imports --check-untyped-defs src/schurilu examples tests/wheel_smoke.py tests_parallel benchmarks/parallel.py
+          python -m mypy --ignore-missing-imports --check-untyped-defs \
+            src/schurilu examples tests/wheel_smoke.py tests_parallel \
+            benchmarks/parallel.py benchmarks/kernels*.py benchmarks/hierarchies.py \
+            benchmarks/ptss_sampling.py
 
       - name: Run tests with coverage
         run: pytest --cov=schurilu --cov-report=term-missing
@@ -49,9 +54,9 @@ jobs:
         if: matrix.python-version != '3.8'
         run: SCHURILU_BACKEND=python pytest -q --cov=schurilu --cov-append
 
-      - name: Check coverage threshold
+      - name: Check coverage outside the separately tested MPI modules
         run: |
-          coverage report --fail-under=80
+          coverage report --omit="$MPI_MODULES" --fail-under=80
 
   compiled:
     runs-on: ${{ matrix.os }}
@@ -83,6 +88,33 @@ jobs:
         run: python -c "import schurilu; assert schurilu.get_backend() == 'cpp', schurilu.get_backend()"
       - name: Test
         run: pytest -q -p no:cacheprovider
+
+  mpi:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      # Ranks waiting for a peer should yield on oversubscribed runners.
+      OMPI_MCA_mpi_yield_when_idle: '1'
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - name: Install MPI and the numerical package
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y openmpi-bin libopenmpi-dev
+          python -m pip install ".[dev,mpi]"
+      - name: Check distributed solvers, row-local results and collective failures
+        run: |
+          for ranks in 1 2 4; do
+            timeout -k 10s 2400s mpiexec --oversubscribe --bind-to none -n "$ranks" \
+              python -m coverage run --parallel-mode --source=schurilu \
+              -m pytest -q -o addopts='' -p no:cacheprovider --tb=short \
+              -o faulthandler_timeout=240 --durations=10 tests_mpi
+          done
+          python -m coverage combine
+          python -m coverage report --include="$MPI_MODULES" --fail-under=80
 
   parallel:
     timeout-minutes: 30
@@ -144,12 +176,33 @@ jobs:
         run: |
           python -I "$GITHUB_WORKSPACE/tests/wheel_smoke.py" --require-cpp
           python -I -m pytest -o addopts='' -q -p no:cacheprovider "$GITHUB_WORKSPACE/tests_parallel"
+      - name: Compile and check CPU tiles with the minimum Torch version
+        if: matrix.os == 'ubuntu-24.04' && matrix.python == '3.10'
+        env:
+          TORCHINDUCTOR_COMPILE_THREADS: '1'
+        run: |
+          python -I benchmarks/kernels.py --engine torch --compile --threads 2 \
+            --n 129 --dim 2 --block-size 64 --rhs 3 --width 8 --batch-size 4 \
+            --kind matern32 --repeats 1 --cross
       - name: Repeat parallel solves in a fresh process
         if: matrix.noopt
         working-directory: ${{ runner.temp }}
         run: |
           python -I -X faulthandler -m pytest -o addopts='' -q -p no:cacheprovider \
             "$GITHUB_WORKSPACE/tests_parallel/test_spmv.py" "$GITHUB_WORKSPACE/tests_parallel/test_schedules.py"
+      - name: Exercise optional Torch kernels and hybrid MPI products
+        if: matrix.noopt
+        run: |
+          python -I -m pytest -q -p no:cacheprovider tests/test_eigen_kernels.py \
+            tests/test_kernel_{custom,derivatives,providers,fsai,afn,hss}.py \
+            tests/test_gp_hierarchies.py
+          sudo apt-get update
+          sudo apt-get install -y openmpi-bin libopenmpi-dev
+          python -m pip install "mpi4py>=3.1"
+          timeout -k 10s 300s mpiexec --oversubscribe --bind-to none -n 2 \
+            python -I -m pytest -q -p no:cacheprovider tests_mpi/test_kernel_extensions.py
+          timeout -k 10s 300s mpiexec --oversubscribe --bind-to none -n 2 \
+            python -I examples/05_kernel_solvers.py --verify --mpi --threads 2 --engine torch
 
   wheel-smoke:
     runs-on: ubuntu-24.04

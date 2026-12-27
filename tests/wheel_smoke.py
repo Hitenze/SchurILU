@@ -29,10 +29,43 @@ def check_licenses(compiled: bool) -> None:
         assert dist.read_text(f"licenses/{name}") == (root / name).read_text(encoding="utf-8"), name
 
 
+def check_numerics():
+    """Exercise packaged Python submodules and both new native dispatch points."""
+    from schurilu import distributed, eigen, estimators, gp, kernels
+
+    assert callable(distributed.RowLayout.from_local_size)
+    assert callable(eigen.mpi.near)
+    X = np.linspace(-1., 1., 18)[:, None]
+    K = kernels.matrix(X, noise=.25, length_scale=.21)
+    dense = np.exp(-.5*((X-X.T)/.21)**2) + .25*np.eye(len(X))
+    y = np.sin(3*X[:, 0])
+    S = kernels.hss(K, leaf_size=5, compression_tol=1.e-10)
+    P = S.factorize()
+    np.testing.assert_allclose(dense @ P.solve(y), y, atol=1.e-8)
+    np.testing.assert_allclose(estimators.logdet(S, P=P, probes=2, m=4).value,
+                               np.linalg.slogdet(dense)[1], atol=1.e-7)
+    fit = gp.fit_regressor(K, y, rank=4)
+    np.testing.assert_allclose(dense @ fit.coefficients, y, atol=1.e-7)
+    top = eigen.extreme(K, 1, which="LA", m=12)
+    assert top.converged
+    np.testing.assert_allclose(top.eigenvalues, np.linalg.eigvalsh(dense)[-1:], atol=1.e-8)
+    A = np.diag([1., 2., 4.])
+    b = np.ones(3)
+    ev = eigen.eigs(A, 1, allow_dense=True)
+    assert ev.converged
+    np.testing.assert_allclose(ev.eigenvalues, [4.], atol=1.e-10)
+    T = schurilu.lanczos_tridiagonal(A, b, m=3)
+    np.testing.assert_allclose(T.quadrature(np.reciprocal), 1.75, atol=1.e-10)
+    z = schurilu.pcg_snapshots(A, b, base=2, maxiter=3)
+    np.testing.assert_allclose(A @ z.estimate(), b, atol=1.e-10)
+    assert not {"mpi4py", "torch"} & sys.modules.keys()
+
+
 def main():
     assert "torch" not in sys.modules
     metadata = distribution("schurilu").metadata
     assert "parallel" in (metadata.get_all("Provides-Extra") or ())
+    assert "mpi" in (metadata.get_all("Provides-Extra") or ())
     assert metadata["Version"] == schurilu.__version__
     location = Path(schurilu.__file__).resolve()
     assert Path(sys.prefix).resolve() in location.parents, location
@@ -41,7 +74,16 @@ def main():
     expected = "cpp" if schurilu.backend.compiled_available() else "python"
     if "--require-cpp" in sys.argv:
         assert expected == "cpp"
+    if "--require-python" in sys.argv:
+        assert expected == "python"
     check_licenses(expected == "cpp")
+    for name in ("eigen", "kernels", "gp", "estimators", "distributed"):
+        assert "schurilu." + name not in sys.modules
+    eig = schurilu.eigen.solve(A, (1., 2.))
+    assert eig.info["backend"] == expected
+    np.testing.assert_allclose(eig.eigenvalues, [(5. - np.sqrt(5.)) / 2.])
+    check_numerics()
+    assert "mpi4py" not in sys.modules and "torch" not in sys.modules
     if expected == "python" or find_spec("torch") is None:
         try:
             import_module("schurilu.parallel")

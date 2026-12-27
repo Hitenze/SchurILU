@@ -8,6 +8,10 @@ interface uses NumPy arrays and SciPy sparse matrices; the work is done
 by C++ kernels, or by an equivalent Python implementation when the
 extension is not installed.
 
+You can also compute [eigenpairs](/solvers/spectrum/) and work with
+[kernel matrices](/guide/kernel-matrices/) too large to store in full.
+Use local arrays on one machine or distribute rows across MPI processes.
+
 ## Who it is for
 
 - **Users of iterative solvers** who need more control than SciPy's

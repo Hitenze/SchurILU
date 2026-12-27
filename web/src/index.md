@@ -4,7 +4,7 @@ title: Incomplete LU and Schur complement preconditioners
 hero:
   name: SchurILU
   text: Incomplete LU and Schur complement preconditioners
-  tagline: Classical, threshold and multilevel ILU, sparse approximate inverses, Krylov solvers and graph orderings for large sparse linear systems, with C++ kernels behind a NumPy and SciPy interface.
+  tagline: Solve sparse systems, compute eigenpairs and apply kernel matrices from NumPy and SciPy, on one core, several threads or MPI processes.
   image:
     src: /logo.svg
     alt: Lower and upper triangular factors with a trailing Schur complement block
@@ -31,6 +31,12 @@ features:
   - title: Orderings and partitioning
     details: RCM, approximate minimum degree, nested dissection, ddPQ for diagonal dominance, and multilevel k-way graph partitioning.
     link: /orderings/
+  - title: Eigenpairs and spectral intervals
+    details: Compute extreme eigenpairs, search around a shift, slice a spectrum and extract left and right vectors of general matrices.
+    link: /solvers/spectrum/
+  - title: Kernel matrices
+    details: Apply a covariance in tiles, compress it with H² or HSS, build preconditioners and fit Gaussian processes.
+    link: /guide/kernel-matrices/
 ---
 
 ## A small example

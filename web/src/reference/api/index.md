@@ -1,13 +1,40 @@
 # Python API
 
-This page lists every public name in `schurilu` (the names in
-`schurilu.__all__`), the helpers in `schurilu.utils`, and the k-way
-partitioning helpers in `schurilu.reordering`. Signatures are copied from
-the source. Each entry links to the page that explains the method. The
-solver options for several right-hand sides and [`solve`](#solve) are
-new in version 0.3.0.
+This page covers the top-level sparse methods, utilities, partitioning
+helpers and entry points for spectral and kernel calculations.
 
-Conventions that apply throughout:
+## Spectral and kernel interfaces
+
+These submodules load on first access. The local NumPy and SciPy
+implementations work without MPI or Torch.
+
+| Namespace | Entry points |
+| --- | --- |
+| [`schurilu.eigen`](/solvers/spectrum/) | `extreme`, `near`, `solve`, `eigs` and the corresponding `eigen.mpi` drivers |
+| [`schurilu.kernels`](/guide/kernel-matrices/) | `matrix`, `nystrom`, `fsai`, `afn`, `h2`, `hss` |
+| [`schurilu.distributed`](/guide/kernel-matrices/#distribute-rows) | `RowLayout`, `RowOperator`, `pcg`, `lanczos_tridiagonal`, `pcg_snapshots` |
+| [`schurilu.estimators`](/guide/kernel-matrices/#estimate-a-log-determinant-and-predict) | `trace`, `slq`, `logdet`, `logdet_gradient`, `ptss_logdet`, `ptss_loss` |
+| [`schurilu.gp`](/guide/kernel-matrices/#estimate-a-log-determinant-and-predict) | `fit_regressor`, `fit_classifier` |
+
+### lanczos_tridiagonal {#lanczos_tridiagonal}
+
+`schurilu.lanczos_tridiagonal(A, b, m=...)` returns a `LanczosResult`
+with diagonal `d`, subdiagonal `e`, starting weight and stopping reason.
+Use `result.nodes_weights(k=...)` or `result.quadrature(f)` to evaluate a
+projection. A positive definite preconditioner changes the projected
+operator and the initial weight.
+
+### pcg_snapshots {#pcg_snapshots}
+
+`schurilu.pcg_snapshots(A, B, base=..., maxiter=..., depths=...)` returns
+`PCGSnapshots` with the base iterate, preceding iterates and increments.
+Each column follows an independent PCG recurrence. Alternatively, use
+`nsamples` and `seed` to sample depths. The mean of the randomized
+estimate targets the finite terminal iterate.
+
+## Sparse methods
+
+The sparse factorization routines use the following conventions.
 
 - **Matrices.** A matrix argument `A` accepts any SciPy sparse matrix or
   array, or a dense array-like. It is converted to canonical CSR without

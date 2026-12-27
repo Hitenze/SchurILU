@@ -1,9 +1,9 @@
 # Krylov solvers
 
-SchurILU ships three Krylov solvers for linear systems and two Krylov
-eigenvalue tools. They take the preconditioner objects of this package
-directly, share one set of conventions for tolerances, return codes and
-callbacks, and run their iterations in C++ or in Python.
+The linear solvers accept preconditioners directly and share conventions
+for tolerances, return codes and callbacks. For spectral calculations,
+choose between a short projection and a solver that checks eigenpairs
+against the original problem.
 
 | Function | Use it for | Returns |
 | --- | --- | --- |
@@ -12,6 +12,8 @@ callbacks, and run their iterations in C++ or in Python.
 | [`pcg`](/solvers/pcg/) | Hermitian positive definite systems with a Hermitian positive definite preconditioner | `(x, info)` |
 | [`planczos`](/solvers/eigenvalues/#planczos) | Ritz values of a preconditioned Hermitian operator, e.g. to estimate its condition number | array |
 | [`arnoldi`](/solvers/eigenvalues/#arnoldi) | Dominant eigenvalues and Schur vectors of any operator | `(V, H, m, iters)` |
+| [`eigen.extreme`, `near` and `solve`](/solvers/spectrum/) | Hermitian extremes, shifts and intervals | Eigenpairs with diagnostics |
+| [`eigen.eigs`](/solvers/spectrum/#general-matrices) | General square operator | Eigenpairs, Schur vectors and optional left vectors |
 
 ## Calling a solver
 

@@ -1,0 +1,63 @@
+import numpy as np
+import pytest
+
+from schurilu import kernels
+
+
+@pytest.mark.parametrize("engine", ["scipy", "torch"])
+@pytest.mark.parametrize("kind", ["gaussian", "matern32", "matern52"])
+def test_sibling_interactions_and_actions(engine, kind):
+    if engine == "torch":
+        pytest.importorskip("torch")
+    x = np.random.default_rng(45).random((512, 1))
+    K = kernels.matrix(x, kind=kind, length_scale=.076, noise=.2, engine=engine)
+    H = kernels.hss(K, leaf_size=32, sample_size=128, compression_tol=1.e-8)
+    assert H.storage == "hss" and H.is_symmetric
+    stats = H.storage_stats()
+    assert stats["total_near_blocks"] == stats["total_leaves"]
+    assert stats["total_coupling_blocks"] == 2*(stats["total_leaves"]-1)
+    assert stats["total_bytes"] < stats["dense_bytes"]*.4
+    assert H.check_error(3, seed=32) < 5.e-7
+    B = np.column_stack([x, np.exp(x)])
+    for b in [B, B[:, 0], B[:, :1], B*(1.-2.j), B[:, :0]]:
+        np.testing.assert_allclose(H @ b, K @ b, atol=3.e-6, rtol=3.e-7)
+        np.testing.assert_allclose(H.T @ b, H @ b, atol=2.e-11)
+    assert H.with_params(max_rank=1).storage_stats()["capped_nodes"] > 0
+
+
+@pytest.mark.parametrize("kind", ["gaussian", "matern52"])
+def test_compressed_derivatives(kind):
+    rng = np.random.default_rng(768)
+    X = rng.normal(size=(107, 3))
+    H = kernels.hss(kernels.matrix(X, kind=kind, length_scale=1.1, noise=.03),
+                    leaf_size=12, compression_tol=1.e-8, sample_size=110)
+    for name, axis in [("length_scale", None), ("noise", None), ("x", 2), ("xy", (2, 0))]:
+        D = H.derivative(name, axis=axis)
+        assert D.check_error() < 1.e-6
+        np.testing.assert_allclose(D.T @ X, D.source.T @ X, atol=1.e-6, rtol=2.e-6)
+        np.testing.assert_allclose(D.block([0, -1, 0], [1, 2]),
+                                   D.source.block([0, -1, 0], [1, 2]), atol=2e-7)
+
+
+def test_constant_signal_and_identity():
+    X = np.zeros((16, 2))
+    H = kernels.hss(kernels.matrix(X, amplitude=0., noise=2.), leaf_size=2)
+    np.testing.assert_allclose(H @ np.eye(16), 2.*np.eye(16))
+    assert H.storage_stats()["max_rank"] == 0
+    assert H.with_params(amplitude=1.).storage_stats()["max_rank"] == 1
+
+
+def test_proxy_validation_recovers_missing_directions():
+    # With just 96 training points per partner, an unvalidated saturated
+    # basis missed off-grid directions and made the root Schur block indefinite.
+    rng = np.random.default_rng(10)
+    X = rng.random((1536, 3))
+    K = kernels.matrix(X, length_scale=.19, noise=.1)
+    H = kernels.hss(K, leaf_size=48, compression_tol=1.e-5, sample_size=96)
+    stats = H.storage_stats()
+    assert stats["resampled_nodes"] > 0 and stats["largest_proxy_set"] > 96
+    assert H.check_error(probes=3) < 2.e-5
+    B = rng.normal(size=(len(X), 2))
+    sol = H.factorize().solve(B)
+    assert np.linalg.norm(H @ sol - B)/np.linalg.norm(B) < 2.e-10
+    assert np.linalg.norm(K @ sol - B)/np.linalg.norm(B) < 2.e-3

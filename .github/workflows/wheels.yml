@@ -48,8 +48,25 @@ jobs:
       - name: Build
         run: |
           python -m pip install build
-          SCHURILU_PURE_PYTHON=1 python -m build --wheel
           python -m build --sdist
+          SCHURILU_PURE_PYTHON=1 python -m pip wheel --no-deps -w dist dist/*.tar.gz
+      - name: Check package sources and runnable examples in the archive
+        run: |
+          python -I - <<'PY'
+          from pathlib import Path
+          import subprocess
+          import tarfile
+
+          archive, = Path("dist").glob("schurilu-*.tar.gz")
+          prefix = archive.name.removesuffix(".tar.gz")
+          files = subprocess.check_output(
+              ["git", "ls-files", "src", "examples/*.py", "CMakeLists.txt"], text=True
+          )
+          with tarfile.open(archive) as data:
+              for name in files.splitlines():
+                  with data.extractfile(f"{prefix}/{name}") as obj:
+                      assert obj.read() == Path(name).read_bytes(), name
+          PY
       - name: Check the pure wheel has no compiled code
         run: |
           ls dist
@@ -59,7 +76,7 @@ jobs:
         run: |
           python -m pip install twine pytest dist/*.whl
           python -m twine check --strict dist/*
-          python -I tests/wheel_smoke.py
+          python -I tests/wheel_smoke.py --require-python
           python -I -m pytest tests -q -p no:cacheprovider
       - uses: actions/upload-artifact@v7
         with:
