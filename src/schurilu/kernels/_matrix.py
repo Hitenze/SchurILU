@@ -503,7 +503,8 @@ def matrix(X, Y=None, *, layout=None, **options: Any) -> Any:
     For a distributed cross-covariance use layout=(target_rows, source_rows).
     The point sets contain only the rows held by the calling process.
     For nested compression use storage='h2' or 'hss'. Both layouts support
-    SciPy and Torch.
+    SciPy and Torch. The optional engine='ptss' requires local data and
+    uses uncompressed direct products with storage='blocked'.
     """
     storage = options.get("storage", "blocked")
     engine = options.get("engine", "scipy")
@@ -514,6 +515,16 @@ def matrix(X, Y=None, *, layout=None, **options: Any) -> Any:
         if not isinstance(rows, RowLayout):
             raise TypeError("expected a RowLayout or pair of layouts")
         rows.require_same((storage, engine, Y is None), "kernel factory options")
+    if engine == "ptss":
+        if layout is not None:
+            raise ValueError("engine='ptss' uses a single process, omit layout")
+        if storage == "blocked":
+            from .ptss import direct
+            return direct(X, Y, **options)
+        if storage not in ("h2", "hss"):
+            raise ValueError("engine='ptss' supports 'blocked', 'h2' or 'hss' storage")
+        from ._ptss import hierarchical_matrix
+        return hierarchical_matrix(X, Y, **options)
     compression = {}
     if storage in ("h2", "hss"):
         if Y is not None:

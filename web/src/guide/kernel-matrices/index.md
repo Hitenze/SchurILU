@@ -50,9 +50,12 @@ operator. Rebuild the numerical factor when its parameters change.
 
 For Gaussian and Matérn 3/2 or 5/2 kernels try `engine="torch"` on CPU
 with the `parallel` extra. Measure the first product separately if using
-`compile=True`. General Matérn evaluation uses SciPy. Compare warm
-time and setup separately with
-`python benchmarks/kernels.py --solve --rank 32 --output costs.json`.
+`compile=True`. General Matérn evaluation uses SciPy. An independently
+installed PTSS extension provides additional local H² and HSS routines.
+Use `engine="ptss"` for uncompressed PTSS products with a scalar length
+scale and `nthreads` to request a native thread count. In this mode
+indexed blocks still use SciPy. Compare warm time and setup separately
+with `python benchmarks/kernels.py --ptss --solve --rank 32 --output costs.json`.
 See [method references](/reference/bibliography/#kernel-matrices).
 
 An approximate matrix can be useful even when solving the original

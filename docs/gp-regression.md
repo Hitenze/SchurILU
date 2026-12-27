@@ -94,7 +94,9 @@ citations](../README.md#kernel-matrix-computations).
 
 Regression and [classification](gp-classification.md) accept symmetric
 [H² and HSS training operators](hierarchies.md) on local or distributed
-rows.
+rows. The optional native PTSS H² provider also works locally. The two
+halves of native PTSS HSS are compressed independently, so that provider
+does not promise the symmetry required by PCG.
 
 Choose which covariance defines the model.
 
@@ -118,7 +120,8 @@ Choose which covariance defines the model.
 
 In either case the built-in `rank=` option samples Nyström landmarks from
 the original physical kernel, with any class noise floor added. Prediction
-uses blocked, unshifted cross-covariances. The prediction report records
+uses blocked, unshifted cross-covariances. Native H² uses the corresponding
+SciPy evaluator for these blocks. The prediction report records
 `training_storage` and `cross_storage`. For a compressed training system
 or a custom kernel, `variance_error_bound` is unavailable because the
 signal may lack a certified nonnegative lower bound. An inconsistent

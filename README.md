@@ -52,8 +52,11 @@ For the development APIs below, install this checkout. Serial spectral,
 kernel and Gaussian process routines use NumPy and SciPy. For row-distributed
 solves, install an MPI runtime and run `python -m pip install ".[mpi]"`.
 Add `parallel` for Torch CPU evaluation. H² products and HSS/ULV solves
-work without an external library. [Compare evaluator and solve
-times](docs/kernels-evaluation.md) before choosing a backend for repeated products.
+work without an external library. To use the separate PTSS implementation,
+follow the [adapter instructions](docs/kernels-ptss.md). With PTSS installed,
+`engine="ptss"` selects [direct CPU products](docs/kernels-ptss-direct.md)
+for local data. [Compare evaluator and solve times](docs/kernels-evaluation.md)
+before choosing a backend for repeated products.
 
 ## Usage
 
@@ -214,6 +217,7 @@ The threaded k-way partitioner keeps ParGeMSLR's LGPL-2.1.
 SchurILU's EVSL, pEVSL and SchurCheb implementations, their shared
 numerical routines and the corresponding tests use LGPL-2.1-only.
 See [LICENSE](LICENSE) for the covered files and [NOTICE](NOTICE) for
-the original software and papers.
+the original software and papers. The optional PTSS package is installed
+separately and retains its own license and third-party notices.
 
 The rest of SchurILU remains under the MIT license.

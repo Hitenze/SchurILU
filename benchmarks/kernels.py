@@ -58,8 +58,14 @@ def benchmark(args):
              if args.engine in ("both", engine)]
     if args.compile and args.engine != "scipy":
         modes.append(("torch", True))
+    if args.ptss:
+        # The native extension can change the calling thread's OpenMP
+        # settings. Keep it last and measure a direct product, without H².
+        modes.append(("ptss", False))
     for engine, compiled in modes:
-        op, setup = timed(lambda: kernels.matrix(X, engine=engine, compile=compiled, **options))
+        direct = engine == "ptss"
+        extra = dict(nthreads=args.threads) if direct else dict(compile=compiled)
+        op, setup = timed(lambda: kernels.matrix(X, engine=engine, **extra, **options))
         output, first = timed(lambda: op @ B)
         error = float(np.linalg.norm(output - expected) / np.linalg.norm(expected))
         if not error <= tol:
@@ -67,18 +73,19 @@ def benchmark(args):
         name = engine + ("_compiled" if compiled else "")
         row = dict(engine=name, setup_ms=setup, first_ms=first, product_rel=error,
                    product_ms=samples(lambda: op @ B, args.repeats))
-        blocks, local_first = timed(lambda: op.local_blocks(C))
-        np.testing.assert_allclose(blocks, local, rtol=tol, atol=tol)
-        row.update(local_first_ms=local_first,
-                   local_ms=samples(lambda: op.local_blocks(C), args.repeats))
+        if not direct:
+            blocks, local_first = timed(lambda: op.local_blocks(C))
+            np.testing.assert_allclose(blocks, local, rtol=tol, atol=tol)
+            row.update(local_first_ms=local_first,
+                       local_ms=samples(lambda: op.local_blocks(C), args.repeats))
         if args.cross:
             count = (args.n + 1) // 2
-            cross = kernels.matrix(X[:count], X, engine=engine, compile=compiled,
+            cross = kernels.matrix(X[:count], X, engine=engine, **extra,
                                    **dict(options, noise=0.))
             target = expected[:count] - options["noise"] * B[:count]
             np.testing.assert_allclose(cross @ B, target, rtol=tol, atol=tol)
             row.update(cross_ms=samples(lambda: cross @ B, args.repeats))
-        if args.fsai:
+        if args.fsai and not direct:
             def factor():
                 return kernels.fsai(op, pattern=pattern, batch_size=args.batch_size)
 
@@ -88,7 +95,7 @@ def benchmark(args):
             row.update(solve(op, B, reference, tol, args.solve_repeats or args.repeats, P))
             row["preconditioner_ms"] = prec_ms
         yield row
-        if args.cache_bytes:
+        if args.cache_bytes and not direct:
             cache, build = timed(lambda: op.cached(max_bytes=args.cache_bytes))
             np.testing.assert_allclose(cache @ B, expected, atol=tol, rtol=tol)
             cached = dict(engine=name + "_cached", build_ms=build, cache_bytes=cache.cache_bytes,
@@ -133,6 +140,8 @@ if __name__ == "__main__":
     parser.add_argument("--block-size", type=int, default=512)
     parser.add_argument("--threads", type=int, default=1)
     parser.add_argument("--engine", choices=("scipy", "torch", "both"), default="both")
+    parser.add_argument("--ptss", action="store_true",
+                        help="append direct, uncached products using a separate PTSS installation")
     parser.add_argument("--batch-size", type=int, default=64)
     parser.add_argument("--width", type=int, default=64,
                         help="Neighborhood size including the central point")
@@ -157,6 +166,8 @@ if __name__ == "__main__":
         parser.error("use --rank in [1, n] together with --solve")
     if args.solve_repeats is not None and (not args.solve or args.solve_repeats < 1):
         parser.error("use a positive --solve-repeats with --solve")
+    if args.ptss and args.ard:
+        parser.error("--ptss requires a scalar length scale, omit --ard")
     threads = {name: os.environ.get(name) for name in
                ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS")}
     report = dict(options=vars(args), schurilu=si.__version__, numpy=np.__version__,

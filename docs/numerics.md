@@ -46,9 +46,13 @@ hold the same points. Use zero noise for cross-covariances.
 | [Blocked](kernels.md) or cached `storage` | SciPy or [Torch CPU](kernels-torch.md). Caching requires an explicit byte limit. | [Ring exchange](kernels-mpi.md) or explicit allgather. The cache budget applies to each rank's rows. |
 | [H² and HSS](hierarchies.md) | Nested skeleton bases using SciPy or Torch for evaluation. Symmetric HSS supports SPD ULV. | Repartitioned Morton leaves, distributed interactions and ULV fronts. High ranks can leave a dense root problem. |
 | [Nyström](kernels-nystrom.md), [FSAI](kernel-fsai.md), [AFN](kernel-afn.md) | Low-rank, sparse or combined inverse and factor actions | Globally selected landmarks, [predecessor neighborhoods](kernel-neighbors.md) and sparse exchanges across ranks. |
+| [PTSS providers](kernels-ptss.md) | Separately installed extension with [direct products](kernels-ptss-direct.md), native hierarchy, [preconditioner](kernels-ptss-preconditioners.md), [GP](kernels-ptss-gp.md) and [MAGI](kernels-ptss-magi.md) interfaces | [Independent MAGI chains](kernels-ptss-magi-chains.md) distribute complete chains. Each native operator lives in one process. |
 
 Gaussian, Matérn 3/2 and Matérn 5/2 support SciPy and Torch CPU evaluation.
-SciPy also supports general Matérn. See [length scales and coordinate derivatives](kernels-derivatives.md)
+SciPy also supports general Matérn. The optional `engine="ptss"` direct
+path requires a scalar length scale and nonempty real point sets. It
+supports these kernels with a restricted range of general Matérn smoothness.
+See [length scales and coordinate derivatives](kernels-derivatives.md)
 and the [custom callback contract](kernels-custom.md). Use a positive
 noise variance or another explicit regularization when required for a
 well-conditioned solve. No implicit observation noise is added.
@@ -106,5 +110,6 @@ A small point set may run faster in one process.
 
 When reporting results, distinguish exact blocked evaluation, compressed
 products and a compressed preconditioner applied to the exact operator.
+Compare GP implementations in [the same parameter units](gp-ptss-validation.md).
 For a research paper, please consider the
 [kernel method references](../README.md#kernel-matrix-computations).

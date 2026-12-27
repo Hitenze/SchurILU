@@ -50,7 +50,7 @@ neighborhood batch. Applying P⁻¹ uses a landmark projection and sparse
 halo traffic. All operations are collective, even on zero-row partitions.
 
 Consider citing the adaptive factorized Nyström (AFN) paper and the
-relevant HiGP work when using this method in research.
+relevant HiGP and PTSS work when using this method in research.
 
 ## Differentiable factors
 

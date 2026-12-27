@@ -21,7 +21,7 @@ for name in sorted(public):
     module = getattr(si, name)
     assert module is sys.modules['schurilu.' + name]
     assert all(hasattr(module, attr) for attr in module.__all__)
-assert not {'torch', 'mpi4py', 'higp'} & sys.modules.keys()
+assert not {'torch', 'mpi4py', 'ptss', 'higp'} & sys.modules.keys()
 """ % sys.path
     subprocess.run([sys.executable, "-I", "-c", script], check=True, timeout=60)
     with pytest.raises(AttributeError):

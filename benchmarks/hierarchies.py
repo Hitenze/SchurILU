@@ -28,6 +28,8 @@ def benchmark(args: Any):
     if args.engine == "torch":
         import torch
         torch.set_num_threads(args.threads)
+    if args.engine == "ptss" and rows is not None:
+        raise ValueError("the PTSS baseline runs in one process")
 
     def sample(d, seed):
         stream = np.random.PCG64(seed).advance(start*d)
@@ -60,9 +62,12 @@ def benchmark(args: Any):
     kwargs: dict[str, Any] = dict(options, layout=rows, storage=args.storage,
                                   compression_tol=args.tol, leaf_size=args.leaf,
                                   engine=args.engine)
-    kwargs.update(max_rank=args.max_rank, sample_size=args.samples, max_bytes=args.max_bytes)
-    if args.storage == "h2":
-        kwargs["eta"] = args.eta
+    if args.engine == "ptss":
+        kwargs["nthreads"] = args.threads
+    else:
+        kwargs.update(max_rank=args.max_rank, sample_size=args.samples, max_bytes=args.max_bytes)
+        if args.storage == "h2":
+            kwargs["eta"] = args.eta
     stats: dict[str, Any] = dict(options=vars(args), processes=1 if rows is None else rows.size,
                                  peak_before_bytes=peak())
     H, stats["setup_seconds"] = timed(lambda: kernels.matrix(X, **kwargs))
@@ -75,8 +80,13 @@ def benchmark(args: Any):
     stats["reference_seconds"] = median(lambda: oracle @ B)
     stats["product_relative_error"] = relative(product, exact)
     if args.storage == "hss" and args.solve:
-        P, stats["factor_seconds"] = timed(lambda: H.factorize(max_front_bytes=args.front_bytes))
-        stats["logdet"] = P.logdet()
+        if args.engine == "ptss":
+            P = H
+            if args.noise:
+                raise ValueError("optional PTSS HSS solve requires --noise 0")
+        else:
+            P, stats["factor_seconds"] = timed(lambda: H.factorize(max_front_bytes=args.front_bytes))
+            stats["logdet"] = P.logdet()
         U, stats["first_solve_seconds"] = timed(lambda: P.solve(B))
         stats["peak_after_solve_bytes"] = peak()
         stats["solve_seconds"] = median(lambda: P.solve(B))
@@ -84,14 +94,15 @@ def benchmark(args: Any):
         stats["original_residual"] = relative(oracle @ U, B)
         f = P.storage_stats()
         stats["local_factors"] = [f] if rows is None else rows.comm.allgather(f)
-        history: list[Any] = []
-        solve = si.pcg if rows is None else distributed.pcg
-        (V, info), stats["refine_seconds"] = timed(
-            lambda: solve(oracle, B, M=P, x0=U, tol=1.e-9, method="pseudo",
-                          maxiter=100, callback=history.append))
-        stats["corrected_residual"] = relative(oracle @ V, B)
-        stats["pcg_iterations"] = len(history)
-        stats["pcg_status"] = np.atleast_1d(info).tolist()
+        if args.engine != "ptss":
+            history: list[Any] = []
+            solve = si.pcg if rows is None else distributed.pcg
+            (V, info), stats["refine_seconds"] = timed(
+                lambda: solve(oracle, B, M=P, x0=U, tol=1.e-9, method="pseudo",
+                              maxiter=100, callback=history.append))
+            stats["corrected_residual"] = relative(oracle @ V, B)
+            stats["pcg_iterations"] = len(history)
+            stats["pcg_status"] = np.atleast_1d(info).tolist()
     if args.dense_check:
         # Compute diagnostics last. They must not affect the reported peak
         # RSS, compression/solve times or memory of the benchmarked path.
@@ -106,7 +117,8 @@ def benchmark(args: Any):
             stats["dense_logdet"] = float(np.log(spectrum).sum())
             stats["dense_solve_residual"] = relative(A @ ref, B)
             stats["solution_relative_error"] = relative(U, ref)
-            stats["corrected_solution_relative_error"] = relative(V, ref)
+            if args.engine != "ptss":
+                stats["corrected_solution_relative_error"] = relative(V, ref)
     return stats, (rows is None or rows.rank == 0)
 
 
@@ -117,7 +129,7 @@ def main():
     p.add_argument("--design", choices=["random", "grid"], default="random")
     p.add_argument("--dense-check", action="store_true",
                    help="build a dense reference at the end of a local run")
-    p.add_argument("--engine", choices=["scipy", "torch"], default="scipy")
+    p.add_argument("--engine", choices=["scipy", "torch", "ptss"], default="scipy")
     p.add_argument("--storage", choices=["h2", "hss"], default="h2")
     p.add_argument("--kind", choices=["gaussian", "matern32", "matern52"], default="gaussian")
     p.add_argument("--output")

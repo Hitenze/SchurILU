@@ -1,3 +1,4 @@
+import sys
 import numpy as np
 import pytest
 from schurilu import estimators as est, kernels
@@ -5,9 +6,10 @@ from schurilu import estimators as est, kernels
 
 @pytest.mark.parametrize("engine", ["scipy", "torch"])
 @pytest.mark.parametrize("storage", ["h2", "hss"])
-def test_hierarchy_factory(storage, engine):
+def test_no_ptss_dependency(storage, engine, monkeypatch):
     if engine == "torch":
         pytest.importorskip("torch")
+    monkeypatch.setitem(sys.modules, "ptss", None)
     X = np.random.default_rng(15).normal(size=(101, 2))
     opts = dict(storage=storage, engine=engine, noise=.2, leaf_size=13, compression_tol=1.e-8)
     K = kernels.matrix(X, **opts)

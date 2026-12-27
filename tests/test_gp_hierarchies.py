@@ -6,10 +6,12 @@ import schurilu as si
 
 
 @pytest.mark.parametrize("storage,engine", [("hss", "scipy"), ("h2", "scipy"),
-                                            ("hss", "torch")])
+                                            ("hss", "torch"), ("h2", "ptss")])
 def test_prediction_and_scores(storage, engine):
     if engine == "torch":
         pytest.importorskip("torch")
+    if engine == "ptss":
+        pytest.importorskip("ptss")
     x = np.linspace(.01, 1., 36)[:, None]
     z = np.linspace(.11, .87, 7)[:, None]
     y = np.sin(7*x[:, 0])

@@ -30,6 +30,11 @@ def _norms(rows, values):
 
 def _signal_source(K):
     """Underlying physical kernel for exact cross blocks and landmark sampling."""
+    if K.engine == "ptss":
+        # The native H² provider supports training on a self-covariance.
+        # Rectangular blocks use the same physical parameters in SciPy.
+        return kernels.matrix(K.X, kind=K.kind, length_scale=K.length_scale,
+                              amplitude=K.amplitude, noise=K.noise, nu=K.nu, dtype=K.dtype)
     return getattr(K, "source", K)
 
 

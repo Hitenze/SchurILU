@@ -2,7 +2,7 @@
 
 See Milios et al., Dirichlet-based Gaussian Processes for Large-scale
 Calibrated Classification, NeurIPS 2018. The default concentration and
-uncentered targets follow the HiGP classification convention.
+uncentered targets follow the PTSS/HiGP classification convention.
 """
 
 from __future__ import annotations

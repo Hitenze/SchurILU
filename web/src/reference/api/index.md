@@ -6,7 +6,7 @@ helpers and entry points for spectral and kernel calculations.
 ## Spectral and kernel interfaces
 
 These submodules load on first access. The local NumPy and SciPy
-implementations work without MPI or Torch.
+implementations work without MPI, Torch or a native PTSS installation.
 
 | Namespace | Entry points |
 | --- | --- |

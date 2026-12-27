@@ -35,6 +35,7 @@ def check_numerics():
 
     assert callable(distributed.RowLayout.from_local_size)
     assert callable(eigen.mpi.near)
+    assert callable(kernels.ptss.h2)
     X = np.linspace(-1., 1., 18)[:, None]
     K = kernels.matrix(X, noise=.25, length_scale=.21)
     dense = np.exp(-.5*((X-X.T)/.21)**2) + .25*np.eye(len(X))
@@ -58,7 +59,7 @@ def check_numerics():
     np.testing.assert_allclose(T.quadrature(np.reciprocal), 1.75, atol=1.e-10)
     z = schurilu.pcg_snapshots(A, b, base=2, maxiter=3)
     np.testing.assert_allclose(A @ z.estimate(), b, atol=1.e-10)
-    assert not {"mpi4py", "torch"} & sys.modules.keys()
+    assert not {"mpi4py", "torch", "ptss", "ptss_cext"} & sys.modules.keys()
 
 
 def main():
@@ -66,6 +67,7 @@ def main():
     metadata = distribution("schurilu").metadata
     assert "parallel" in (metadata.get_all("Provides-Extra") or ())
     assert "mpi" in (metadata.get_all("Provides-Extra") or ())
+    assert "chains" in (metadata.get_all("Provides-Extra") or ())
     assert metadata["Version"] == schurilu.__version__
     location = Path(schurilu.__file__).resolve()
     assert Path(sys.prefix).resolve() in location.parents, location

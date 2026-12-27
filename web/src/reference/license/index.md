@@ -54,7 +54,8 @@ the Python modules, C++ sources and build configuration of the same release.
 
 ## Third-party components
 
-The HiGP and H2Pack libraries are distributed separately under their own
+The optional PTSS adapters use a separately installed package. PTSS,
+HiGP and H2Pack libraries are distributed separately under their own
 terms. For academic attribution see the
 [kernel references](/reference/bibliography/#kernel-matrices).
 

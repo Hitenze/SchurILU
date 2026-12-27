@@ -52,3 +52,27 @@ and maximum relative residual against the original SciPy operator.
 Omit `--rank` for unpreconditioned solves. Compare the full cost of
 building and using the cache with the expected number of solves before
 any parameter changes.
+
+## Include native direct products
+
+Install [PTSS](kernels-ptss-direct.md) separately and add `--ptss` to
+append the uncompressed `use_h2=0` engine. For a comparison of SciPy
+and PTSS alone use `--engine scipy --ptss`. The PTSS package itself
+imports Torch. Run each thread count in a new process. Use `--output`
+to keep the report separate from native diagnostics on standard output.
+
+```sh
+OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 OMP_NUM_THREADS=1 \
+  python benchmarks/kernels.py --threads 1 --compile --ptss --cross \
+  --n 1024 --dim 2 --rhs 3 --solve --rank 32 --repeats 11 --solve-repeats 3 \
+  --output direct.json
+```
+
+`--threads` configures Torch and the PTSS OpenMP request. The report
+records environment variables for BLAS and OpenMP. PTSS controls its tile
+size internally and takes a scalar length scale. The adapter evaluates
+indexed neighborhoods with SciPy and has no dense cache, so the native
+row omits neighborhood, FSAI and cache timings. PTSS runs last because it
+can change OpenMP settings. The SciPy reference and shared preconditioner
+are built before the engine timings. A fixed block size for Torch and
+SciPy does not imply the same workspace or strategy in PTSS.

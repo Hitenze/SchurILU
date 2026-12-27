@@ -48,8 +48,9 @@ and robin-map (MIT, LICENSE.robin-map).
 
 Kernel operators
 ----------------
-No HiGP or H2Pack library is bundled. The SciPy and Torch evaluators and
-the hierarchies use SchurILU implementations.
+The optional PTSS adapters call an independently installed PTSS package.
+No PTSS, HiGP or H2Pack library is bundled. The reference and Torch
+evaluators and the distributed hierarchies use SchurILU implementations.
 See the kernel references in README.md for the underlying methods.
 
 EVSL, pEVSL and SchurCheb

@@ -45,7 +45,7 @@ jobs:
           python -m mypy --ignore-missing-imports --check-untyped-defs \
             src/schurilu examples tests/wheel_smoke.py tests_parallel \
             benchmarks/parallel.py benchmarks/kernels*.py benchmarks/hierarchies.py \
-            benchmarks/ptss_sampling.py
+            benchmarks/gp_ptss.py benchmarks/ptss*.py
 
       - name: Run tests with coverage
         run: pytest --cov=schurilu --cov-report=term-missing

@@ -14,7 +14,8 @@ Y = H @ X
 
 Equivalently, construct `kernels.matrix(X, storage="h2", ...)` or
 `kernels.matrix(X, storage="hss", ...)`. The default engine is SciPy.
-Select `engine="torch"` for Torch CPU evaluation.
+Select `engine="torch"` for Torch CPU evaluation, or `engine="ptss"`
+for the optional [single-process PTSS adapter](kernels-ptss.md).
 
 Use `kernels.nystrom(H.source, rank=...)` or `kernels.afn(H.source, ...)`
 to build preconditioners from the original signal. A compressed covariance
@@ -175,7 +176,7 @@ ranks. `--solve` also records the direct-solve residuals and PCG correction.
 python benchmarks/hierarchies.py --storage h2 --n 1536 --dim 2
 python benchmarks/hierarchies.py --storage hss --solve --n 1536 --dim 1
 mpiexec -n 4 python benchmarks/hierarchies.py --mpi --storage hss --solve
-python benchmarks/hierarchies.py --kind matern52 --storage hss --dim 1 --n 256 --design grid --scale .02 --noise 0 --solve --tol 1e-9 --dense-check
+python benchmarks/hierarchies.py --engine ptss --kind matern52 --storage hss --dim 1 --n 256 --design grid --scale .02 --noise 0 --solve --tol 1e-9 --dense-check
 ```
 
 Use `--output results.json` for machine-readable data. Add
@@ -184,7 +185,7 @@ and OpenMP threads externally for reproducible comparisons. Process peak
 RSS includes imported libraries and earlier allocations. A difference in
 high-water marks does not measure the exact working set of one operation.
 
-The last command is a small local comparison.
+For a small local comparison, repeat the last command with `--engine scipy`.
 `--dense-check` explicitly materializes the uncompressed covariance **after**
 timing. It reports the dense spectral endpoints, and a reference solve when
 the minimum eigenvalue exceeds `n * eps * lambda_max`. This threshold flags

@@ -29,7 +29,7 @@ probability matrix. Latent variances exclude observation and label noise.
 
 For training label `yᵢ` and class `c` let `a = alpha + 1[yᵢ = c]`,
 `d = log(1 + 1/a)` and `t = log(a) − d/2`. The default `alpha=.01`
-and uncentered targets follow the HiGP convention. For each class
+and uncentered targets follow the PTSS and HiGP convention. For each class
 the training system is `(K + diag(d)) w = t`. The covariance `K` already
 includes the supplied observation noise. Duplicate training coordinates
 are allowed because the additional diagonal is positive.
