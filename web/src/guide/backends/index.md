@@ -69,7 +69,7 @@ import schurilu as si
 from schurilu.utils import fd3d
 
 A = fd3d(12, 12)
-b = np.ones(A.shape[0])
+b = np.random.default_rng(0).standard_normal(A.shape[0])
 P = si.ilut(A, droptol=1e-3, backend="python")
 C = si.ilut(A, droptol=1e-3, backend="cpp")
 print(P.backend, C.backend)
@@ -219,7 +219,7 @@ import schurilu as si
 from schurilu.utils import fd3d
 
 A = fd3d(16, 16, 16)
-b = np.ones(A.shape[0])
+b = np.random.default_rng(0).standard_normal(A.shape[0])
 M = si.ilut(A, droptol=1e-3, lfil=20)
 
 calls = []
@@ -380,10 +380,11 @@ import schurilu as si
 from schurilu.utils import fd3d
 
 A = fd3d(12, 12, dtype=np.float32)
+b = np.random.default_rng(0).standard_normal(A.shape[0])
 M = si.ilut(A)
-x, info = si.fgmres(A, np.ones(A.shape[0], dtype=np.float32), M=M, tol=1e-5)
+x, info = si.fgmres(A, b.astype(np.float32), M=M, tol=1e-5)
 print(x.dtype, info)
-x, info = si.fgmres(A, np.ones(A.shape[0]), M=M, tol=1e-10)
+x, info = si.fgmres(A, b, M=M, tol=1e-10)
 print(x.dtype, info)
 ```
 
@@ -407,7 +408,7 @@ import schurilu as si
 from schurilu.utils import fd3d
 
 A = fd3d(12, 12, shift=0.1 + 0.5j)
-b = np.ones(A.shape[0])
+b = np.random.default_rng(0).standard_normal(A.shape[0])
 x, info = si.fgmres(A, b, M=si.ilut(A, droptol=1e-3), tol=1e-10)
 print(A.dtype, x.dtype, info)
 

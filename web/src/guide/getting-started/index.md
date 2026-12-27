@@ -165,7 +165,7 @@ M = si.ilut(A, droptol=1e-3, lfil=20)
 L, U = M.to_complete()
 print(f"||A - LU|| / ||A|| = {norm(A - L @ U) / norm(A):.1e}")
 
-b = np.ones(A.shape[0])
+b = np.random.default_rng(0).standard_normal(A.shape[0])
 z = M.solve(b)
 print(np.array_equal(z, M(b)), np.array_equal(z, M.to_linear_operator() @ b))
 ```
@@ -192,7 +192,7 @@ import schurilu as si
 from schurilu.utils import fd3d
 
 A = fd3d(16, 16, 16)
-b = np.ones(A.shape[0])
+b = np.random.default_rng(0).standard_normal(A.shape[0])
 M = si.ilut(A, droptol=1e-3, lfil=20)
 
 history = []
@@ -207,8 +207,8 @@ print(f"without a preconditioner: iterations={len(history)}")
 
 <!-- output -->
 ```text
-info=0  iterations=10  relative residual=9.3e-09
-without a preconditioner: iterations=40
+info=0  iterations=10  relative residual=4.1e-09
+without a preconditioner: iterations=87
 ```
 
 The solver returns the solution and an integer `info`:
@@ -235,7 +235,7 @@ import schurilu as si
 from schurilu.utils import fd3d
 
 A = fd3d(16, 16, 16)
-b = np.ones(A.shape[0])
+b = np.random.default_rng(0).standard_normal(A.shape[0])
 M = si.ilut(A, droptol=1e-3, lfil=20)
 history = []
 x, info = si.fgmres(A, b, M=M, tol=1e-8, restart=30, callback=history.append)
@@ -247,11 +247,11 @@ print("maxiter=5: info =", info)
 
 <!-- output -->
 ```text
-4e-01 8e-02 9e-03 9e-04 9e-05 2e-05 3e-06 4e-07 5e-08 9e-09
+3e-02 9e-03 3e-03 5e-04 7e-05 1e-05 2e-06 3e-07 4e-08 4e-09
 maxiter=5: info = 5
 ```
 
-Each iteration reduces the residual by roughly a factor of ten here.
+On average, each iteration reduces the residual by a factor of seven here.
 With `maxiter=5` the solver stops early and reports `info = 5`.
 
 ### 6. Use SciPy's solvers
@@ -266,7 +266,7 @@ from scipy.sparse.linalg import gmres
 from schurilu.utils import fd3d
 
 A = fd3d(16, 16, 16)
-b = np.ones(A.shape[0])
+b = np.random.default_rng(0).standard_normal(A.shape[0])
 M = si.ilut(A, droptol=1e-3, lfil=20)
 
 steps = []
@@ -278,7 +278,7 @@ print(f"info={info}  iterations={len(steps)}  relative residual={residual:.1e}")
 
 <!-- output -->
 ```text
-info=0  iterations=11  relative residual=1.4e-09
+info=0  iterations=11  relative residual=6.8e-10
 ```
 
 The counts are close but not directly comparable: SciPy's `gmres`

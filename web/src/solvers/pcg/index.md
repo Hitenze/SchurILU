@@ -134,7 +134,7 @@ import schurilu as si
 from schurilu.utils import fd3d
 
 A = fd3d(20, 20, 20)
-b = np.ones(A.shape[0])
+b = np.random.default_rng(0).standard_normal(A.shape[0])
 for name, M in (("none", None), ("ilu0", si.ilu0(A)), ("iluk", si.iluk(A, lfil=1)),
                 ("fsai0", si.fsai0(A))):
     history = []
@@ -144,10 +144,10 @@ for name, M in (("none", None), ("ilu0", si.ilu0(A)), ("iluk", si.iluk(A, lfil=1
 
 <!-- output -->
 ```text
-none   info=0  iterations=49
-ilu0   info=0  iterations=24
-iluk   info=0  iterations=18
-fsai0  info=0  iterations=35
+none   info=0  iterations=78
+ilu0   info=0  iterations=28
+iluk   info=0  iterations=19
+fsai0  info=0  iterations=44
 ```
 
 FSAI(0) applies only sparse matrix-vector products, which suits parallel
@@ -161,7 +161,7 @@ import numpy as np
 import schurilu as si
 from schurilu.utils import fd3d
 
-b = np.ones(8000)
+b = np.random.default_rng(0).standard_normal(8000)
 x, info = si.pcg(fd3d(20, 20, 20, shift=1.0), b, tol=1e-8)
 print("indefinite:", info)
 x, info = si.pcg(fd3d(20, 20, 20), b, tol=1e-8, maxiter=20)
@@ -170,13 +170,13 @@ print("maxiter=20:", info)
 
 <!-- output -->
 ```text
-indefinite: -1
+indefinite: -5
 maxiter=20: 20
 ```
 
-The Laplacian shifted by 1.0 has many negative eigenvalues. Here already
-the first search direction, $p = b$, gives $(p, Ap) = -5600$, so PCG
-stops at iteration 1. A negative `info` means: do not use PCG for
+The Laplacian shifted by 1.0 has many negative eigenvalues. Here the
+fifth search direction gives $(p, Ap) < 0$, so PCG stops at iteration 5.
+A negative `info` means: do not use PCG for
 this system or this preconditioner. A positive `info` only means that
 `maxiter` was too small or the preconditioner too weak.
 

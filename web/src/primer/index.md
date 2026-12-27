@@ -313,7 +313,7 @@ from schurilu.utils import fd3d
 
 for N in [16, 32, 64, 128]:
     A = fd3d(N, N)
-    b = np.ones(A.shape[0])
+    b = np.random.default_rng(0).standard_normal(A.shape[0])
     c = np.cos(np.pi / (N + 1))
     kappa = (1 + c) / (1 - c)  # lambda_max / lambda_min of the 2-D Laplacian
     cg, gm = [], []
@@ -325,10 +325,10 @@ for N in [16, 32, 64, 128]:
 
 <!-- output -->
 ```text
-N= 16  n=  256  kappa=    116  sqrt(kappa)= 10.8  CG=  28  GMRES(50)=  28
-N= 32  n= 1024  kappa=    441  sqrt(kappa)= 21.0  CG=  59  GMRES(50)=  60
-N= 64  n= 4096  kappa=   1712  sqrt(kappa)= 41.4  CG= 119  GMRES(50)= 269
-N=128  n=16384  kappa=   6744  sqrt(kappa)= 82.1  CG= 239  GMRES(50)=1424
+N= 16  n=  256  kappa=    116  sqrt(kappa)= 10.8  CG=  52  GMRES(50)=  52
+N= 32  n= 1024  kappa=    441  sqrt(kappa)= 21.0  CG= 102  GMRES(50)= 158
+N= 64  n= 4096  kappa=   1712  sqrt(kappa)= 41.4  CG= 199  GMRES(50)= 321
+N=128  n=16384  kappa=   6744  sqrt(kappa)= 82.1  CG= 384  GMRES(50)=1068
 ```
 
 The callback runs once per iteration, so the list lengths are iteration

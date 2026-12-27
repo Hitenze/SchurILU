@@ -21,7 +21,7 @@ import schurilu as si
 from schurilu.utils import fd3d
 
 A = fd3d(20, 20, 20)
-b = np.ones(A.shape[0])
+b = np.random.default_rng(0).standard_normal(A.shape[0])
 M = si.ilut(A)
 x, info = si.fgmres(A, b, M=M, tol=1e-8)
 print(info, f"{np.linalg.norm(b - A @ x) / np.linalg.norm(b):.1e}")
@@ -29,7 +29,7 @@ print(info, f"{np.linalg.norm(b - A @ x) / np.linalg.norm(b):.1e}")
 
 <!-- output -->
 ```text
-0 2.5e-09
+0 3.0e-09
 ```
 
 The signatures are
@@ -60,7 +60,7 @@ import schurilu as si
 from schurilu.utils import fd3d
 
 A = fd3d(20, 20, 20)
-b = np.ones(A.shape[0])
+b = np.random.default_rng(0).standard_normal(A.shape[0])
 M = si.ilu0(A)
 x, info = si.solve(A, b, M=M, solver="pcg", tol=1e-8)
 y, _ = si.pcg(A, b, M=M, tol=1e-8)
@@ -107,7 +107,7 @@ import schurilu as si
 from schurilu.utils import fd3d
 
 A = fd3d(20, 20, 20)
-b = np.ones(A.shape[0])
+b = np.random.default_rng(0).standard_normal(A.shape[0])
 M = si.ilut(A, droptol=1e-2, lfil=10)
 G = si.fsai0(A).L
 preconditioners = {
@@ -125,11 +125,11 @@ for name, P in preconditioners.items():
 
 <!-- output -->
 ```text
-None            info=0  iterations=72
-ILUResult       info=0  iterations=19
-callable        info=0  iterations=19
-LinearOperator  info=0  iterations=19
-sparse matrix   info=0  iterations=36
+None            info=0  iterations=103
+ILUResult       info=0  iterations=18
+callable        info=0  iterations=18
+LinearOperator  info=0  iterations=18
+sparse matrix   info=0  iterations=46
 ```
 
 The sparse matrix here is the explicit approximate inverse $G^T G$ of
@@ -192,7 +192,7 @@ import schurilu as si
 from schurilu.utils import fd3d
 
 A = fd3d(20, 20, 20)
-b = np.ones(A.shape[0])
+b = np.random.default_rng(0).standard_normal(A.shape[0])
 history = []
 x, info = si.fgmres(A, b, tol=1e-8, restart=10, maxiter=50, callback=history.append)
 print(info, len(history))
@@ -204,8 +204,8 @@ print(f"{np.linalg.norm(b - A @ x) / np.linalg.norm(b):.1e}")
 <!-- output -->
 ```text
 50 50
-2.8e-01 9.4e-02 3.4e-02 1.2e-02 4.5e-03
-4.5e-03
+2.5e-02 4.9e-03 1.5e-03 5.9e-04 2.4e-04
+2.4e-04
 ```
 
 Without a preconditioner and with a short restart, 50 iterations are not
@@ -230,7 +230,7 @@ import schurilu as si
 from schurilu.utils import fd3d
 
 A = fd3d(20, 20, 20)
-b = np.ones(A.shape[0], dtype=np.float32)
+b = np.random.default_rng(0).standard_normal(A.shape[0], dtype=np.float32)
 x, info = si.fgmres(A, b, tol=1e-5, restart=30)
 y, flag = si.pcg(A, b, tol=1e-5)
 z, code = si.fgmrez(A, b, tol=1e-5, restart=30)

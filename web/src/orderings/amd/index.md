@@ -30,7 +30,7 @@ the fill of complete LU from 50 to 5.4 times `A.nnz`).
 For low-fill ILU, AMD does not reliably help and can slow convergence;
 [Saad (2003)](/reference/bibliography/#saad-2003), §10.6.1, reports the
 same for minimum degree orderings. In the comparison above, ILUT with
-`droptol=1e-2` needed 22 iterations after AMD and 15 after
+`droptol=1e-2` needed 21 iterations after AMD and 15 after
 [RCM](/orderings/rcm/). Try both.
 
 AMD also handles a few dense rows well, such as a global constraint or
@@ -194,24 +194,24 @@ import schurilu as si
 from schurilu.utils import fd3d
 
 A = fd3d(12, 12, 12)
-b = np.ones(A.shape[0])
+b = np.random.default_rng(0).standard_normal(A.shape[0])
 p = si.amd(A)                   # same as si.reorder(A) or si.reorder(A, "amd")
 B = si.permute(A, p)
-for name, C in [("natural", A), ("amd", B)]:
+for name, C, c in [("natural", A, b), ("amd", B, b[p])]:
     M = si.ilut(C, droptol=1e-3, lfil=50)
     history = []
-    si.fgmres(C, b, M=M, tol=1e-8, restart=30, callback=history.append)
+    si.fgmres(C, c, M=M, tol=1e-8, restart=30, callback=history.append)
     print(f"{name:8s} fill={si.factor_nnz(M) / A.nnz:.2f}  iterations={len(history)}")
 ```
 
 <!-- output -->
 ```text
-natural  fill=7.11  iterations=8
+natural  fill=7.11  iterations=7
 amd      fill=4.84  iterations=7
 ```
 
-Here AMD saves about a third of the storage of the accurate ILUT and one
-iteration.
+Here AMD saves about a third of the storage of the accurate ILUT at the
+same number of iterations.
 
 ### Parameters
 

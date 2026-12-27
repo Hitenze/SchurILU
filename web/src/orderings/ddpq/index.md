@@ -177,7 +177,7 @@ from schurilu.utils import rlap2d
 
 A = rlap2d(40, 40, 0.01, np.pi / 6)     # rotated anisotropic diffusion
 n = A.shape[0]
-b = np.ones(n)
+b = np.random.default_rng(0).standard_normal(n)
 p, q, nB = si.ddpq(A, tol=0.5)
 B = abs(si.permute(A, p, q)[:nB, :nB])
 dominant = bool(np.all(2 * B.diagonal() >= B.sum(axis=1).A1))
@@ -236,7 +236,7 @@ import schurilu as si
 from schurilu.utils import rlap2d
 
 A = rlap2d(40, 40, 0.01, np.pi / 6)
-b = np.ones(A.shape[0])
+b = np.random.default_rng(0).standard_normal(A.shape[0])
 for M in [si.arms(A, 3, tol_dd=0.7), si.arms(A, 3, variant="armsc", tol_ind=0.2)]:
     history = []
     x, info = si.fgmres(A, b, M=M, tol=1e-8, callback=history.append)
@@ -246,8 +246,8 @@ for M in [si.arms(A, 3, tol_dd=0.7), si.arms(A, 3, variant="armsc", tol_ind=0.2)
 
 <!-- output -->
 ```text
-itsol  levels (n, nB): [(1600, 123), (1477, 81), (1396, 62)]  iterations=5
-armsc  levels (n, nB): [(1600, 814), (786, 329), (457, 217)]  iterations=13
+itsol  levels (n, nB): [(1600, 123), (1477, 81), (1396, 62)]  iterations=4
+armsc  levels (n, nB): [(1600, 814), (786, 329), (457, 217)]  iterations=12
 ```
 
 The ITSOL variant scales rows and columns first and uses `tol_dd=0.7`,

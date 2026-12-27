@@ -54,7 +54,7 @@ import schurilu as si
 from schurilu.utils import fd3d
 
 A = fd3d(10, 10, 10)
-b = np.ones(A.shape[0])
+b = np.random.default_rng(0).standard_normal(A.shape[0])
 M = si.ilut(A, droptol=1e-3, lfil=20)
 x, info = si.fgmres(A, b, M=M, tol=1e-10)
 
@@ -81,7 +81,7 @@ from scipy.sparse.linalg import splu
 from schurilu.utils import fd3d
 
 A = fd3d(32, 32)
-b = np.ones(A.shape[0])
+b = np.random.default_rng(0).standard_normal(A.shape[0])
 interface = np.arange(A.shape[0]) % 32 == 16
 p = np.argsort(interface, kind="stable")
 f = si.ilu0(si.permute(A, p), nB=np.count_nonzero(~interface))
@@ -95,8 +95,8 @@ for name, M in [("Diagonal", diagonal), ("Sparse LU", direct)]:
     print(f"{name}  iterations={len(history)}  info={info}")
 ```
 
-On this grid, FGMRES(30) takes **36 iterations** with diagonal scaling.
-With sparse LU it converges in **27 iterations**, before the first restart.
+On this grid, FGMRES(30) takes **37 iterations** with diagonal scaling.
+With sparse LU it converges in **29 iterations**, before the first restart.
 
 ## Methods
 

@@ -125,7 +125,7 @@ import schurilu as si
 from schurilu.utils import fd3d
 
 A = fd3d(20, 20, 20)
-b = np.ones(A.shape[0])
+b = np.random.default_rng(0).standard_normal(A.shape[0])
 for k in range(5):
     M = si.iluk(A, lfil=k)
     history = []
@@ -136,8 +136,8 @@ for k in range(5):
 
 <!-- output -->
 ```text
-lfil=0  fill=1.00  iterations=24
-lfil=1  fill=1.81  iterations=18
+lfil=0  fill=1.00  iterations=27
+lfil=1  fill=1.81  iterations=19
 lfil=2  fill=3.09  iterations=15
 lfil=3  fill=5.56  iterations=12
 lfil=4  fill=8.84  iterations=10
@@ -158,7 +158,7 @@ from scipy.sparse.linalg import splu
 from schurilu.utils import fd3d
 
 A = fd3d(32, 32)
-b = np.ones(A.shape[0])
+b = np.random.default_rng(0).standard_normal(A.shape[0])
 interface = np.arange(A.shape[0]) % 32 == 16
 p = np.argsort(interface, kind="stable")
 nB = np.count_nonzero(~interface)
@@ -173,10 +173,10 @@ for lfil in [0, (1, 0), 1, 2, (3, 3, 0), 3]:
 
 <!-- output -->
 ```text
-lfil=0          nnz(E)= 64  nnz(S)= 94  iterations=27
-lfil=(1, 0)     nnz(E)= 64  nnz(S)= 94  iterations=21
+lfil=0          nnz(E)= 64  nnz(S)= 94  iterations=29
+lfil=(1, 0)     nnz(E)= 64  nnz(S)= 94  iterations=20
 lfil=1          nnz(E)=158  nnz(S)= 94  iterations=19
-lfil=2          nnz(E)=312  nnz(S)= 94  iterations=16
+lfil=2          nnz(E)=312  nnz(S)= 94  iterations=15
 lfil=(3, 3, 0)  nnz(E)=524  nnz(S)= 94  iterations=12
 lfil=3          nnz(E)=524  nnz(S)=154  iterations=12
 ```
