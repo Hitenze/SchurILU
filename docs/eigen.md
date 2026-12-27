@@ -300,8 +300,15 @@ r = solver.solve(a=0.0, b=0.2, neig=10, nnode=8, check_dd=True)
 print(r.info["ritz_values"], r.info["unconverged_shifts"])
 ```
 
-This class reuses the partition across intervals. It needs explicit matrices
-with a nonempty interface. The default partitioner uses the compiled k-way
+This class reuses the partition across intervals and needs explicit matrices.
+The search space also holds the eigenvectors of the interior blocks up to half an
+interval length above `b`, at most `node_vectors` of them. They supply
+eigenvectors that vanish on the interface, such as those on a part of the graph
+that no interface unknown reaches, and values close to a pole of the Schur
+complement. With `interior_solver="ilu"` connected parts with more than 600
+rows and an interface neighbor are left out to avoid their fill.
+
+The default partitioner uses the compiled k-way
 partitioner when installed and the spectral partitioner otherwise. The choice
 is independent of the numerical backend. Set `partition="spectral"` to use
 the same partitioning algorithm on both types of installation.

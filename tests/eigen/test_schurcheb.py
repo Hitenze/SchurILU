@@ -168,3 +168,13 @@ def test_node_vectors_improve_accuracy():
     assert errs[None] < 1e-6
     with pytest.raises(ValueError):
         ae.schurcheb(A, a=0.0, b=0.6, neig=20, node_vectors=0)
+
+
+def test_check_dd_keeps_the_last_usable_partition():
+    # Eight subdomains leave no interior unknowns on this small grid.
+    A = laplacian(4, 4)
+    w = np.linalg.eigvalsh(A.toarray())
+    with pytest.warns(ae.DDQualityWarning):
+        r = ae.schurcheb(A, a=0., b=w[-1] + 1., neig=16, ndom=2, check_dd=True)
+    assert r.info["ndom"] == 4
+    np.testing.assert_allclose(r.eigenvalues, w, atol=1e-11)

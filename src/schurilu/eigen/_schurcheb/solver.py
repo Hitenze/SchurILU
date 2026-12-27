@@ -30,12 +30,16 @@ from schurilu import backend as _backend
 from schurilu.eigen._params import check_int, check_interval, check_pencil, check_positive
 from schurilu.eigen._result import DDQualityWarning, EigResult
 from schurilu.eigen._schurcheb._dd import decompose
+from schurilu.eigen._schurcheb._interior import (
+    clear_of_poles, coupled_rows, interior_modes, negative_eigenvalues)
 from schurilu.eigen._schurcheb._schur import SplitLike, SplitPencil
 from schurilu.eigen.linalg import orthonormalize, trlan
 
 _PARTITIONS = ("auto", "kway", "spectral")
 _KRYLOV = ("trlan", "arpack")
 _ORTH = ("mgs", "cholqr")
+# A pole of S(sigma) just above b slows the interpolation as well.
+MODE_MARGIN = 0.5
 
 
 def chebyshev_nodes(a: float, b: float, nnode: int) -> np.ndarray:
@@ -48,32 +52,6 @@ def chebyshev_nodes(a: float, b: float, nnode: int) -> np.ndarray:
         return np.array([0.5 * (a + b)])
     i = np.arange(nnode)
     return 0.5 * (a + b) + 0.5 * (b - a) * np.cos(i * np.pi / (nnode - 1))
-
-
-def _is_spd(B: sp.spmatrix) -> Optional[bool]:
-    """Whether the symmetric ``B`` is positive definite, from an unpivoted LDL^T.
-
-    ``True``/``False`` from the signs of the pivots of a symmetric-mode sparse
-    LU with no pivoting; ``None`` when that factorization fails or is not
-    accurate (then the caller must decide another way).
-    """
-    from scipy.sparse.linalg import splu
-
-    try:
-        lu = splu(B.tocsc(), permc_spec="MMD_AT_PLUS_A", diag_pivot_thresh=0.0,
-                  options=dict(SymmetricMode=True))
-    except RuntimeError:          # exactly singular pivot: not positive definite
-        return False
-    if not np.array_equal(lu.perm_r, lu.perm_c):
-        return None
-    if np.any(lu.U.diagonal() <= 0):
-        return False
-    x = np.random.default_rng(0).standard_normal(B.shape[0])
-    y = lu.solve(x)
-    r = np.linalg.norm(B @ y - x)
-    if not np.isfinite(r) or r > 1e-8 * (abs(B).sum(axis=0).max() * np.linalg.norm(y)):
-        return None
-    return True
 
 
 def _min_eig_block(Bj: sp.spmatrix, Mj: sp.spmatrix) -> float:
@@ -94,7 +72,7 @@ def _min_eig_block(Bj: sp.spmatrix, Mj: sp.spmatrix) -> float:
                                   return_eigenvectors=False)))
     except RuntimeError:
         lam0 = np.inf
-    if np.isfinite(lam0) and lam0 > 0 and _is_spd(Bj):
+    if np.isfinite(lam0) and lam0 > 0 and negative_eigenvalues(Bj) == 0:
         return lam0
     v0 = np.random.default_rng(0).standard_normal(Bj.shape[0])
     w = eigsh(Bj.tocsc(), k=1, M=Mj.tocsc(), which="SA", v0=v0, ncv=min(Bj.shape[0], 40),
@@ -220,8 +198,13 @@ class SchurCheb:
         nvec = max(nvec, neig)
 
         rng = np.random.default_rng(self.seed)
-        shifts = chebyshev_nodes(a, b, nnode)
         blocks: List[np.ndarray] = []
+        t0 = time.perf_counter()
+        poles, modes = self._interior_modes(split, a, b, nvec, interior_solver)
+        if len(poles):
+            blocks.append(np.vstack([modes.toarray(), np.zeros((nc, len(poles)))]))
+        times["interior_modes"] = time.perf_counter() - t0
+        shifts = clear_of_poles(chebyshev_nodes(a, b, nnode), poles, b - a)
         matvecs = 0
         unconverged: List[float] = []
         t0 = time.perf_counter()
@@ -303,6 +286,13 @@ class SchurCheb:
         return EigResult(w[inside].copy(), V,
                          res_all[inside].copy() if residuals else None, info)
 
+    @staticmethod
+    def _interior_modes(split: SplitLike, a: float, b: float, limit: int, solver: str):
+        """Interior eigenvectors up to and slightly above ``b``."""
+        width = b - a
+        return interior_modes(split.B, split.MB, coupled_rows(split.F, split.MF),
+                              b + MODE_MARGIN * width, width, limit, solver == "lu")
+
     def _solve_node(self, split: SplitPencil, sigma: float, neig: int, m: Optional[int],
                     krylov: str, maxiter: int, tol: float, rng: np.random.Generator,
                     nvec: Optional[int] = None, interior: Optional[Dict[str, Any]] = None,
@@ -355,7 +345,10 @@ class SchurCheb:
             ndom *= 2
             if ndom >= self.A.shape[0]:
                 break
-            split = self._setup(ndom)
+            try:
+                split = self._setup(ndom)
+            except ValueError:    # no interior unknowns are left
+                break
         lam = _min_eig_interior(split)
         if lam <= b:
             warnings.warn(f"the interior blocks have an eigenvalue {lam:g} <= b = {b:g}; "

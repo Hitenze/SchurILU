@@ -50,10 +50,13 @@ from schurilu.distributed import RowLayout
 from schurilu.eigen._kernels import csr_matvec
 from schurilu.eigen._params import check_int, check_interval, check_pencil, check_positive
 from schurilu.eigen._result import DDQualityWarning, EigResult
-from schurilu.eigen._schurcheb._dd import DomainDecomposition, _labels, _pattern, _user_partition
+from schurilu.eigen._schurcheb._dd import (
+    DomainDecomposition, _labels, _pattern, _user_partition, anchor)
 from schurilu.eigen._schurcheb._inexact import interior_options, make_shifted
+from schurilu.eigen._schurcheb._interior import clear_of_poles, coupled_rows, interior_modes
 from schurilu.eigen._schurcheb._structure import ShiftStructure
-from schurilu.eigen._schurcheb.solver import _min_eig_interior, chebyshev_nodes, projection_bytes
+from schurilu.eigen._schurcheb.solver import (
+    MODE_MARGIN, _min_eig_interior, chebyshev_nodes, projection_bytes)
 from schurilu.eigen.mpi._schurcheb_comm import (
     Grid, agree, allgather_rows, alltoall_blocks, collect_error, get_comm, local_operators, mpi,
     root_eigh, split_range, sum_all)
@@ -121,6 +124,8 @@ def _build_layout(A: sp.csr_matrix, M: Optional[sp.csr_matrix], ndom: int, nrow:
         cut = labels[coo.row] != labels[coo.col]
         interface = np.zeros(n, dtype=bool)
         interface[coo.row[cut]] = True
+        if not interface.any():
+            interface[anchor(labels)] = True
         ulab, counts = np.unique(labels, return_counts=True)
         sizes = counts.astype(np.float64)
     grp_of_lab = dict(zip(ulab.tolist(), _group_of_labels(sizes, nrow).tolist()))
@@ -160,9 +165,6 @@ def _build_layout(A: sp.csr_matrix, M: Optional[sp.csr_matrix], ndom: int, nrow:
         grp_dom.append(len(dom_ptr) - 1)
         grp_int.append(dom_ptr[-1])
     n_int = dom_ptr[-1]
-    if n_int == n:
-        raise ValueError("the domain decomposition has no interface unknowns; "
-                         "use ndom >= 2 on a connected problem")
     if n_int == 0:
         raise ValueError("the domain decomposition has no interior unknowns; use a smaller ndom")
     grp_if = [0]
@@ -434,7 +436,10 @@ class SchurCheb:
             ndom *= 2
             if ndom >= self.n:
                 break
-            st = self._setup(grid, ndom)
+            try:
+                st = self._setup(grid, ndom)
+            except ValueError:    # no interior unknowns are left
+                break
         lam = lam_min(st)
         if lam <= b:
             warnings.warn(f"the interior blocks have an eigenvalue {lam:g} <= b = {b:g}; "
@@ -515,17 +520,31 @@ class SchurCheb:
         neig = min(neig, n)
         nvec = 2 * neig if node_vectors is None else check_int(node_vectors, "node_vectors", 1)
         nvec = max(nvec, neig)
-        shifts = chebyshev_nodes(a, b, nnode)
+        isolver = "lu" if not interior else interior["solver"]
         nodes_ptr = split_range(nnode, grid.ncol)
         my_nodes = range(int(nodes_ptr[grid.column]), int(nodes_ptr[grid.column + 1]))
 
+        # -- interior modes out of reach of the interface vectors -----------
+        t0 = time.perf_counter()
+        exc = None
+        try:
+            low = _group_modes(grid, loc, a, b, nvec, isolver)
+        except Exception as e:  # noqa: BLE001 - shared with every process below
+            exc = e
+        err = collect_error(world, exc)
+        if err is not None:
+            raise err
+        poles, modes = _mode_columns(grid, loc, low, nvec)
+        blocks: List[np.ndarray] = [modes]
+        shifts = clear_of_poles(chebyshev_nodes(a, b, nnode), poles, b - a)
+        times["interior_modes"] = time.perf_counter() - t0
+
         # -- each column: its Chebyshev nodes -------------------------------
         t0 = time.perf_counter()
-        blocks: List[np.ndarray] = []
         matvecs = 0
         unconverged: List[float] = []
         istats = np.zeros(4, dtype=np.int64)    # interior solves, iterations, failures, ILU nnz
-        err: Optional[BaseException] = None
+        err = None
         for inode in my_nodes:
             sigma = float(shifts[inode])
             exc = None
@@ -564,7 +583,6 @@ class SchurCheb:
         times["nodes"] = time.perf_counter() - t0
         local_values = matvecs * loc.halo.n_need
         matvecs = int(grid.row.allreduce(matvecs))
-        isolver = "lu" if not interior else interior["solver"]
         istat_info = None
         if isolver != "lu":
             MPI = mpi()
@@ -585,7 +603,7 @@ class SchurCheb:
 
         # -- redistribute: rows of every group over the columns -------------
         t0 = time.perf_counter()
-        Xcol = (np.hstack(blocks) if blocks else np.zeros((loc.nb + loc.nc_loc, 0)))
+        Xcol = np.hstack(blocks)
         X = np.hstack(alltoall_blocks(grid.row, [Xcol[idx] for idx in st.pieces]))
         times["redistribute"] = time.perf_counter() - t0
 
@@ -704,6 +722,35 @@ class SchurCheb:
                          maxiter=maxiter, tol=tol, v0=v0, rand=rand, nreturn=nvec)
             Z, ok = res.eigenvectors, res.converged
         return np.vstack([S.extend(Z), Z]), ok
+
+
+def _group_modes(grid: Grid, loc: _LocalSplit, a: float, b: float, limit: int, solver: str):
+    """Interior modes of this process's share of its group's subdomains."""
+    ptr = loc.dd.dom_ptr
+    mine = [np.arange(ptr[j], ptr[j + 1]) for j in range(grid.column, len(ptr) - 1, grid.ncol)]
+    idx = np.concatenate(mine) if mine else np.zeros(0, dtype=np.int64)
+    F, MF = loc.F[idx], sp.csr_matrix(loc.MF)[idx]
+    width = b - a
+    w, X = interior_modes(loc.B.tocsr()[idx][:, idx], loc.MB.tocsr()[idx][:, idx],
+                          coupled_rows(F, MF), b + MODE_MARGIN * width, width, limit,
+                          solver == "lu")
+    return idx, w, X
+
+
+def _mode_columns(grid: Grid, loc: _LocalSplit, low, limit: int):
+    """All mode values, and the lowest modes with one column on all groups of a process column."""
+    idx, w, X = low
+    everyone = grid.all.allgather(w)
+    rank = np.repeat(np.arange(len(everyone)), [len(v) for v in everyone])
+    place = np.concatenate([np.arange(len(v)) for v in everyone])
+    values = np.concatenate(everyone)
+    pick = np.argsort(values, kind="stable")[:limit]
+    keep = np.sort(place[pick[rank[pick] == grid.all.rank]])
+    counts = grid.col.allgather(len(keep))
+    first = sum(counts[:grid.col.rank])
+    out = np.zeros((loc.nb + loc.nc_loc, sum(counts)))
+    out[idx, first:first + len(keep)] = X[:, keep].toarray()
+    return values, out
 
 
 def _row_owner(lay: _Layout, grid: Grid) -> np.ndarray:

@@ -132,8 +132,6 @@ def test_invalid_local_matrices_and_partition():
         ([2., 2.], ([0, n-1], [n-1, 0])), shape=A.shape)
     with pytest.raises(ValueError, match="positive definite"):
         eigen.mpi.SchurCheb(X, indefinite[owner.rows], layout=owner)
-    with pytest.raises(ValueError, match="interface"):
-        eigen.mpi.schurcheb(sp.eye(n, format="csr")[owner.rows], layout=owner)
     with pytest.raises(ValueError, match="permutation"):
         eigen.mpi.schurcheb(X, partition=(np.arange(n-1), [0, 1]), layout=owner)
     with pytest.raises(ValueError, match="nnode"):
