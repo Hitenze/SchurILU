@@ -198,8 +198,19 @@ def test_errors_are_raised_on_every_process():
 def test_identity():
     r = schurcheb(sp.identity(30, format="csr"), None, 0.0, 2.0, neig=30, ndom=4, nnode=2)
     np.testing.assert_allclose(r.eigenvalues, np.ones(30), rtol=1e-14)
-    with pytest.raises(ValueError, match="interior"):
-        schurcheb(sp.csr_matrix([[2.]]), None, 0.0, 2.0, comm=MPI.COMM_SELF)
+
+
+@pytest.mark.parametrize("ncol", [1, COMM.size])
+@pytest.mark.parametrize("n", [1, 2, 3, 5, 9])
+def test_default_partition_of_small_matrices(n, ncol):
+    G = np.random.default_rng(n).standard_normal((n, n))
+    path = sp.diags([-1, 2, -1], [-1, 0, 1], shape=(n, n)).tocsr()
+    for A in (path, sp.csr_matrix(G + G.T)):
+        w = np.linalg.eigvalsh(A.toarray())
+        r = schurcheb(A, None, w[0] - 1., w[-1] + 1., ncol=ncol)
+        np.testing.assert_allclose(r.eigenvalues, w, atol=1e-10)
+        assert r.info["converged"]
+        assert len(schurcheb(A, None, w[0] - 2., w[0] - 1., ncol=ncol).eigenvalues) == 0
 
 
 def test_comm_self_runs_alone():

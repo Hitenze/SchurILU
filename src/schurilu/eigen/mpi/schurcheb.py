@@ -51,7 +51,7 @@ from schurilu.eigen._kernels import csr_matvec
 from schurilu.eigen._params import check_int, check_interval, check_pencil, check_positive
 from schurilu.eigen._result import DDQualityWarning, EigResult
 from schurilu.eigen._schurcheb._dd import (
-    DomainDecomposition, _labels, _pattern, _user_partition, anchor)
+    DomainDecomposition, _pattern, _user_partition, split_graph)
 from schurilu.eigen._schurcheb._inexact import interior_options, make_shifted
 from schurilu.eigen._schurcheb._interior import clear_of_poles, coupled_rows, interior_modes
 from schurilu.eigen._schurcheb._structure import ShiftStructure
@@ -107,7 +107,7 @@ def _group_of_labels(sizes: np.ndarray, nrow: int) -> np.ndarray:
 
 
 def _build_layout(A: sp.csr_matrix, M: Optional[sp.csr_matrix], ndom: int, nrow: int,
-                  partition, seed: int) -> _Layout:
+                  partition, seed: int, strict: bool = False) -> _Layout:
     n = A.shape[0]
     G = _pattern(A, M)
     coo = G.tocoo()
@@ -121,13 +121,7 @@ def _build_layout(A: sp.csr_matrix, M: Optional[sp.csr_matrix], ndom: int, nrow:
         ulab: np.ndarray = np.arange(dd.ndom)
         sizes: np.ndarray = np.diff(dd.dom_ptr).astype(np.float64)
     else:
-        labels = (np.zeros(n, dtype=np.int64) if ndom == 1
-                  else _labels(G, ndom, partition, seed))
-        cut = labels[coo.row] != labels[coo.col]
-        interface = np.zeros(n, dtype=bool)
-        interface[coo.row[cut]] = True
-        if not interface.any():
-            interface[anchor(labels)] = True
+        labels, interface, ndom = split_graph(G, ndom, partition, seed, strict)
         ulab, counts = np.unique(labels, return_counts=True)
         sizes = counts.astype(np.float64)
     grp_of_lab = dict(zip(ulab.tolist(), _group_of_labels(sizes, nrow).tolist()))
@@ -167,8 +161,6 @@ def _build_layout(A: sp.csr_matrix, M: Optional[sp.csr_matrix], ndom: int, nrow:
         grp_dom.append(len(dom_ptr) - 1)
         grp_int.append(dom_ptr[-1])
     n_int = dom_ptr[-1]
-    if n_int == 0:
-        raise ValueError("the domain decomposition has no interior unknowns; use a smaller ndom")
     grp_if = [0]
     for g in range(nrow):
         idx = np.flatnonzero(interface & (owner == g))
@@ -183,12 +175,12 @@ def _build_layout(A: sp.csr_matrix, M: Optional[sp.csr_matrix], ndom: int, nrow:
                    np.asarray(grp_if, dtype=np.int64), canon, int(ndom))
 
 
-def _bcast_layout(world, A, M, ndom, nrow, partition, seed) -> _Layout:
+def _bcast_layout(world, A, M, ndom, nrow, partition, seed, strict) -> _Layout:
     lay: Optional[_Layout] = None
     err: Optional[BaseException] = None
     if world.rank == 0:
         try:
-            lay = _build_layout(A, M, ndom, nrow, partition, seed)
+            lay = _build_layout(A, M, ndom, nrow, partition, seed, strict)
         except Exception as exc:  # noqa: BLE001 - re-raised on all ranks
             err = exc
     if world.size > 1:
@@ -390,12 +382,13 @@ class SchurCheb:
         self._setups.clear()
 
     # -- set up ---------------------------------------------------------------
-    def _setup(self, grid: Grid, ndom: int) -> _Setup:
+    def _setup(self, grid: Grid, ndom: int, strict: bool = False) -> _Setup:
         key = (grid.nrow, ndom)
         if key not in self._setups:
             world = self.comm
             A, M = (self.A, self.M) if self.layout is None else (self._graph, None)
-            lay = _bcast_layout(world, A, M, ndom, grid.nrow, self.partition, self.seed)
+            lay = _bcast_layout(world, A, M, ndom, grid.nrow, self.partition, self.seed,
+                                strict)
             panel, mass = group_panels(self.A, self.M, self.layout, lay, grid)
             loc = _LocalSplit(panel, mass, lay, grid.group, grid.col)
             # The node basis is distributed across the columns once per
@@ -439,7 +432,7 @@ class SchurCheb:
             if ndom >= self.n:
                 break
             try:
-                st = self._setup(grid, ndom)
+                st = self._setup(grid, ndom, strict=True)
             except ValueError:    # no interior unknowns are left
                 break
         lam = lam_min(st)
@@ -719,6 +712,8 @@ class SchurCheb:
                     m: Optional[int], krylov: str, maxiter: int, tol: float, nvec: int):
         """Extended Schur eigenvectors of one node (local rows: interior, then interface)."""
         loc = S.loc
+        if nc == 0:    # 1x1 matrix
+            return np.ones((loc.nb, 1)), True
         k = min(neig, nc)
         mm = 2 * neig if m is None else m
         mm = min(max(mm, k + 1), nc)
