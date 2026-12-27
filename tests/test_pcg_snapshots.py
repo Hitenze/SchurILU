@@ -75,3 +75,24 @@ def test_cap_sampling_and_no_repeated_solves(backend):
 def test_bad_samples(opts):
     with pytest.raises(ValueError):
         si.pcg_snapshots(np.eye(4), np.ones(4), **dict({"base": 2, "maxiter": 5}, **opts))
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64, np.complex128])
+def test_depths_past_convergence(dtype, backend):
+    eps = np.finfo(dtype).eps
+    for n in (1, 3, 10, 30):
+        for condition in (10., 1.e3):
+            rng = np.random.default_rng(n)
+            Z = rng.normal(size=(n, n))
+            if dtype is np.complex128:
+                Z = Z + 1j*rng.normal(size=(n, n))
+            Q = np.linalg.qr(Z)[0]
+            A = (Q*np.geomspace(1., condition, n)) @ Q.conj().T
+            A = ((A + A.conj().T)/2).astype(dtype)
+            b = rng.normal(size=(n, 2)).astype(dtype)
+            s = si.pcg_snapshots(A, b, base=2, maxiter=5000, depths=[1000, 5000], backend=backend)
+            assert condition > 10. or np.all(s.info == 0)
+            limit = 1.e2*condition*eps*np.linalg.norm(b, axis=0)
+            # Rounding can keep the residual above tol. The iterate stays accurate.
+            for x in (*s.x_prev, *(s.x_prev + s.x_diff)):
+                assert np.all(np.linalg.norm(A @ x - b, axis=0) < limit)

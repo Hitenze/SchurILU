@@ -73,6 +73,10 @@ def test_one_step_with_preconditioner():
     data = dist.pcg_snapshots(op, b, lambda x: x/p, base=1, maxiter=10, nsamples=7, tol=1.e-9)
     np.testing.assert_allclose(data.estimate(), b/p)
     np.testing.assert_array_equal(data.x_diff, 0.)
+    late = dist.pcg_snapshots(op, b, base=1, maxiter=500, depths=[400, 500])
+    assert np.all(late.steps <= 3) and np.all(late.info == 0)
+    np.testing.assert_allclose(late.x_prev[1], b/p, rtol=1.e-14)
+    np.testing.assert_array_equal(late.x_diff, 0.)
 
 
 @pytest.mark.parametrize("dtype,large,small", [(np.float32, 1.e30, 1.e-30),
