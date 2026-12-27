@@ -87,10 +87,9 @@ neighborhoods avoid jumps between nearby parameter values.
 
 PCG uses independent recurrences in batches. An unconverged solve raises
 an error. A successful result includes a true relative residual per probe
-and one score per probe and parameter. For `tol` below single-precision
-machine epsilon, `logdet_gradient` promotes single-precision probes and
-iterates to double precision and checks the residual on the supplied
-operator. Kernel entries and compression stay unchanged. Providers with
+and one score per probe and parameter. `logdet_gradient` promotes
+single-precision probes and iterates to double precision and checks the
+residual on the supplied operator. Kernel entries and compression stay unchanged. Providers with
 fixed-precision products can still fail a tight residual check. Build the
 provider in float64 for tighter solves.
 

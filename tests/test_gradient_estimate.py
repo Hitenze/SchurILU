@@ -75,9 +75,8 @@ def test_single_precision_residual_and_tight_score(dtype, sparse):
         A = csr_matrix(A)
     options = dict(derivatives={"scale": A}, probes="basis", maxiter=3)
     loose = estimators.logdet_gradient(A, tol=1.e-6, **options)
-    # Rounding a single-precision 3*x before subtracting 1 hides this error.
-    expected = abs(3.*float(np.float32(1./3.)) - 1.)
-    np.testing.assert_allclose(loose.relative_residuals, [expected], atol=0.)
+    # Iterates use double precision for any tolerance.
+    assert loose.relative_residuals[0] <= 1.e-15
     tight = estimators.logdet_gradient(A, tol=1.e-10, **options)
     assert tight.relative_residuals[0] <= 1.e-10
     np.testing.assert_allclose(tight.value, [1.], rtol=1.e-10)
@@ -102,3 +101,19 @@ def test_errors():
         estimators.logdet_gradient(A, maxiter=1)
     with pytest.raises(ValueError):
         estimators.logdet_gradient(A, derivatives={"a": np.full(A.shape, np.nan)})
+
+
+@pytest.mark.parametrize("tol", [1.e-3, 1.e-5, 1.e-6, 1.e-7, 1.e-9])
+@pytest.mark.parametrize("preconditioned", [False, True])
+def test_single_precision_kernel_at_any_tolerance(tol, preconditioned):
+    from schurilu import kernels
+
+    X = np.random.default_rng(0).random((150, 2))
+    options = dict(length_scale=.3, noise=.05)
+    K = kernels.matrix(X, dtype=np.float32, **options)
+    P = kernels.nystrom(K, rank=30) if preconditioned else None
+    g = estimators.logdet_gradient(K, P=P, probes="basis", tol=tol)
+    D = kernels.matrix(X, **options)
+    dense = np.linalg.inv(D @ np.eye(150))
+    exact = [np.trace(dense @ (D.derivative(k) @ np.eye(150))) for k in g.parameters]
+    np.testing.assert_allclose(g.value, exact, rtol=max(1.e-4, 100*tol))
