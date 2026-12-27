@@ -598,7 +598,8 @@ finished column repeats its last norm.
 **Operators that take several vectors at once.** `A` and `M` can receive an
 `(n, w)` array in one call. A `LinearOperator` does so if it defines `matmat`.
 For a function, or an `M` with a `solve` method, which comes before `matmat`,
-set `accepts_blocks`:
+set `accepts_blocks`. An object with `matvec` and `matmat` then receives these
+arrays through `matmat`:
 
 ```python
 def matvec(X):  # (n,) or (n, w)

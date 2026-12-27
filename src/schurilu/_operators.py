@@ -110,12 +110,7 @@ def takes_blocks(op, inverse=True) -> bool:
         # LinearOperator(..., matmat=None) and the default _matmat loop over matvec.
         own = type(op)._matmat is not LinearOperator._matmat
         return own and getattr(op, "_CustomLinearOperator__matmat_impl", op) is not None
-    return bool(getattr(op, "accepts_blocks", _has_matmat(op, inverse)))
-
-
-def _has_matmat(op, inverse):
-    return (callable(getattr(op, "matvec", None)) and callable(getattr(op, "matmat", None))
-            and not (inverse and hasattr(op, "solve")))
+    return bool(getattr(op, "accepts_blocks", False))
 
 
 def _uses_matvec(op, inverse):
@@ -130,7 +125,10 @@ def checked(op, n, dtype, inverse=True, *, owned=False):
     that it does not use again (owned).
     """
     apply = action(op, inverse)
-    apply_block = op.matmat if _has_matmat(op, inverse) else apply
+    apply_block = apply
+    if _uses_matvec(op, inverse) or (apply == getattr(op, "matvec", None) and
+                                     getattr(op, "accepts_blocks", False)):
+        apply_block = getattr(op, "matmat", apply)
     what = "preconditioner" if inverse else "operator"
     copy = not (owned or issparse(op) or isinstance(op, np.ndarray))
 
