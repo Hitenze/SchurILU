@@ -14,7 +14,7 @@ from tests.eigen.test_scaling import check, problem  # noqa: E402
 COMM = MPI.COMM_WORLD
 
 
-@pytest.mark.parametrize("scale", [(1e-9, 1.), (1e9, 1.), (1., 1e6)])
+@pytest.mark.parametrize("scale", [(1e-250, 1.), (1e-9, 1.), (1e9, 1.), (1e250, 1.), (1., 1e6)])
 @pytest.mark.parametrize("kind", ["standard", "generalized", "complex"])
 def test_answers_do_not_depend_on_units(kind, scale):
     A, M, w = problem(kind)

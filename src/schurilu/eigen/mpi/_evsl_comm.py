@@ -25,7 +25,10 @@ from typing import Any, Callable, List, Optional, Tuple
 import numpy as np
 import scipy.sparse as sp
 
+from schurilu._operators import scale_power2
+from schurilu.eigen._evsl._ops import SQUARES
 from schurilu.eigen._kernels import csr_matvec
+from schurilu.eigen._params import component_maximum
 
 
 def _mpi():
@@ -136,12 +139,20 @@ class RowDist:
 # -- collectives on distributed blocks -----------------------------------------------
 def allsum(comm: Any, x: Any) -> np.ndarray:
     """Sum of a scalar or array over ``comm`` (same result on every process)."""
+    return _allreduce(comm, x, "SUM")
+
+
+def allmax(comm: Any, x: Any) -> np.ndarray:
+    return _allreduce(comm, x, "MAX")
+
+
+def _allreduce(comm: Any, x: Any, op: str) -> np.ndarray:
     buf = np.array(x, dtype=np.float64, copy=True)
     if comm.Get_size() == 1:
         return buf
     shape = buf.shape
     buf = np.ascontiguousarray(buf.reshape(-1))
-    comm.Allreduce(_mpi().IN_PLACE, buf, op=_mpi().SUM)
+    comm.Allreduce(_mpi().IN_PLACE, buf, op=getattr(_mpi(), op))
     return buf.reshape(shape)
 
 
@@ -175,7 +186,14 @@ def gdot(comm: Any, X: np.ndarray, Y: np.ndarray) -> Any:
 
 def gcolnorms(comm: Any, X: np.ndarray) -> np.ndarray:
     """2-norms of the columns of a row-distributed block."""
-    return np.sqrt(np.maximum(allsum(comm, np.einsum("ij,ij->j", X, X)), 0.0))
+    with np.errstate(over="ignore", invalid="ignore"):
+        squares = allsum(comm, np.einsum("ij,ij->j", X, X))
+    if np.all((SQUARES[0] < squares) & (squares < SQUARES[1])):
+        return np.sqrt(squares)
+    peaks = allmax(comm, component_maximum(X, axis=0))
+    e = np.frexp(np.where(np.isfinite(peaks), peaks, 0.))[1]
+    Y = scale_power2(X, -e)
+    return np.ldexp(np.sqrt(allsum(comm, np.einsum("ij,ij->j", Y, Y))), e)
 
 
 def bcast_array(comm: Any, x: Optional[np.ndarray], root: int = 0) -> np.ndarray:

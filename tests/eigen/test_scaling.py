@@ -11,7 +11,8 @@ from schurilu.eigen._params import residual_limits
 
 from ._problems import laplacian
 
-SCALES = [(1e-150, 1.), (1e-9, 1.), (1e9, 1.), (1e150, 1.), (1., 1e-6), (1., 1e6)]
+SCALES = [(1e-300, 1.), (1e-150, 1.), (1e-9, 1.), (1e9, 1.), (1e150, 1.), (1e280, 1.),
+          (1., 1e-200), (1., 1e-6), (1., 1e6), (1., 1e200)]
 
 
 def problem(kind):

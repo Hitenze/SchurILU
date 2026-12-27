@@ -27,6 +27,7 @@ import scipy.linalg as sla
 import scipy.sparse as sp
 
 from schurilu import backend as _backend
+from schurilu.eigen._evsl._ops import column_norms
 from schurilu.eigen._params import check_int, check_interval, check_pencil, check_positive
 from schurilu.eigen._result import DDQualityWarning, EigResult
 from schurilu.eigen._schurcheb._dd import decompose
@@ -303,12 +304,12 @@ class SchurCheb:
         times["projected_solve"] = times["rayleigh_ritz"] - times["project"]
 
         # residuals of all Ritz pairs (info["ritz_residuals"], always computed)
-        res_all = np.linalg.norm(AQ @ Y - (MQ @ Y) * w, axis=0)
+        res_all = column_norms(AQ @ Y - (MQ @ Y) * w)
         QY = Q @ Y
-        length = np.linalg.norm(QY, axis=0)
+        length = column_norms(QY)
         slack = edge_slack(a, b, size_a, length)
         inside = (w >= a - slack) & (w <= b + slack)
-        errors = res_all / residual_scale(a, b, size_a, length, np.linalg.norm(MQ @ Y, axis=0))
+        errors = res_all / residual_scale(a, b, size_a, length, column_norms(MQ @ Y))
         nconv = int(np.count_nonzero(errors[inside] <= residual_tol))
         warn_residuals(errors[inside], residual_tol, 3)
         truncated = bool(np.any(beyond <= b + slack[-1]))

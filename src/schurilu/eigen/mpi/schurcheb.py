@@ -58,9 +58,10 @@ from schurilu.eigen._schurcheb._structure import ShiftStructure
 from schurilu.eigen._schurcheb.solver import (
     MODE_MARGIN, _min_eig_interior, chebyshev_nodes, edge_slack, projection_bytes, residual_scale, row_sum_norm,
     warn_residuals, warn_truncated)
+from schurilu.eigen.mpi._evsl_comm import gcolnorms
 from schurilu.eigen.mpi._schurcheb_comm import (
     Grid, agree, allgather_rows, alltoall_blocks, collect_error, get_comm, local_operators, mpi,
-    root_eigh, split_range, sum_all)
+    root_eigh, split_range)
 from schurilu.eigen.mpi._row_result import RowEigResult
 from schurilu.eigen.mpi._schur_rows import ReturnRows, checked_rows, group_panels
 from schurilu.eigen.mpi._schurcheb_linalg import (
@@ -637,11 +638,10 @@ class SchurCheb:
         beyond, w, Y = w[kk:], w[:kk], Y[:, :kk]
         times["projected_solve"] = time.perf_counter() - t0 - times["project"]
         R = AQ @ Y - (MQ @ Y) * w
-        res_all = np.sqrt(sum_all(grid.all, np.einsum("ij,ij->j", R, R)))
+        res_all = gcolnorms(grid.all, R)
         QY = Q @ Y
         MY = MQ @ Y
-        length, mass = np.sqrt(sum_all(grid.all, np.stack([np.einsum("ij,ij->j", X, X)
-                                                           for X in (QY, MY)])))
+        length, mass = gcolnorms(grid.all, QY), gcolnorms(grid.all, MY)
         times["rayleigh_ritz"] = time.perf_counter() - t0
 
         slack = edge_slack(a, b, size_a, length)

@@ -29,7 +29,8 @@ from schurilu.eigen._evsl._filter import ChebFilter, RatFilter
 from schurilu.eigen._evsl._lsrat import LSRatFilter
 from schurilu.eigen._evsl._mass import apply_series as cheb_apply_dist
 from schurilu.eigen._evsl._ops import NEG_TOL, NotPositiveDefiniteError, Pencil, _factor_spd
-from schurilu.eigen.mpi._evsl_comm import (DistCSR, RowDist, allsum, gcolnorms, gdot,
+from schurilu.eigen._params import component_maximum
+from schurilu.eigen.mpi._evsl_comm import (DistCSR, RowDist, allmax, allsum, gcolnorms, gdot,
                                              quiet_wait, root_call, root_eigh)
 
 EPS = np.finfo(np.float64).eps
@@ -276,6 +277,9 @@ class DPencil:
         if self.residual_scale is not None:
             R = R * self.residual_scale[:, None]
         return gcolnorms(self.comm, R)
+
+    def peak(self, x: np.ndarray) -> float:
+        return float(allmax(self.comm, component_maximum(x)))
 
     def eigh(self, G: np.ndarray, H: Optional[np.ndarray] = None) -> Any:
         """Small dense eigenproblem, solved on the first process and broadcast."""
