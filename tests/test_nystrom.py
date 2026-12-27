@@ -99,3 +99,20 @@ def test_full_basis_tiny_noise_and_permuted_landmarks():
     Q = kernels.nystrom(kernels.matrix(np.zeros_like(X), noise=.1), rank=n, jitter=.2)
     assert Q.effective_rank == n
     np.testing.assert_allclose(Q.solve(Q @ B), B, atol=1.e-11)
+
+
+@pytest.mark.parametrize("noise", [1.e-4, 1.e-8, 1.e-12])
+def test_small_noise(noise):
+    X = np.linspace(0., 1., 300)[:, None]
+    P = kernels.nystrom(kernels.matrix(X, length_scale=.3, noise=noise), rank=40)
+    rng = np.random.default_rng(3)
+    x = np.column_stack((np.sin(3*X[:, 0]), rng.normal(size=300)))
+    b = P @ x
+    z = P.solve(b)
+    np.testing.assert_array_less(np.linalg.norm(P @ z - b, axis=0),
+                                 1.e-13*np.linalg.norm(b, axis=0))
+    condition = 300./noise
+    assert np.linalg.norm(z - x) < 1.e-14*condition*np.linalg.norm(x)
+    np.testing.assert_allclose(P.factor(P.factor(x)), b, atol=1.e-12*np.abs(b).max())
+    y = P.factor(P.factor(x), inverse_transpose=True)
+    assert np.linalg.norm(y - x) < 1.e-14*np.sqrt(condition)*np.linalg.norm(x)

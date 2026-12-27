@@ -83,3 +83,16 @@ def test_preconditioned_systems_with_independent_stopping():
     A = np.exp(-.5*cdist(x, x, "sqeuclidean")/.21**2) + .08*np.eye(len(x))
     ref = la.solve(A, rows.allgather(B), assume_a="pos")
     np.testing.assert_allclose(U, ref[rows.rows], atol=1e-8, rtol=1e-8)
+
+
+def test_distributed_nystrom_with_small_noise():
+    rows = RowLayout.from_global_size(200, comm=MPI.COMM_WORLD)
+    X = np.linspace(0., 1., 200)[:, None]
+    K = kernels.matrix(X[rows.rows], length_scale=.3, noise=1e-10, layout=rows)
+    P = kernels.nystrom(K, rank=40)
+    x = np.sin(3*X[rows.rows])
+    b = P @ x
+    assert rows.norm(P @ P.solve(b) - b) < 1e-13*rows.norm(b)
+    assert rows.norm(P.solve(b) - x) < .1*rows.norm(x)
+    S = kernels.nystrom(kernels.matrix(X, length_scale=.3, noise=1e-10), rank=40)
+    np.testing.assert_allclose(P.logdet(), S.logdet(), rtol=1e-7)

@@ -4,7 +4,7 @@ from __future__ import annotations
 from typing import Any, Optional
 
 import numpy as np
-from scipy.linalg import eigh
+from scipy.linalg import eigh, qr, svd
 
 from schurilu._params import check_int, check_real
 
@@ -77,6 +77,27 @@ def _eigh(layout, matrix):
     return pair if layout is None else layout.comm.bcast(pair, root=0)
 
 
+def _thin_svd(layout, U):
+    """Orthonormal local rows, squared singular values and right vectors of a tall matrix."""
+    q, r = _checked(layout, "Nyström orthogonalization", lambda: qr(U, mode="economic"))
+    parts = [r] if layout is None else layout.comm.gather(r, root=0)
+
+    def reduce():
+        if layout is not None and layout.rank != 0:
+            return None
+        left, sigma, right = svd(np.vstack(parts), full_matrices=False)
+        cuts = np.cumsum([len(x) for x in parts])[:-1]
+        return np.split(left, cuts), sigma, right.T
+
+    result = _checked(layout, "Nyström orthogonalization", reduce)
+    if layout is None:
+        pieces, sigma, right = result
+        return q @ pieces[0], sigma*sigma, right
+    sigma, right = layout.comm.bcast(None if result is None else result[1:], root=0)
+    piece = layout.comm.scatter(None if result is None else result[0], root=0)
+    return q @ piece, sigma*sigma, right
+
+
 def _rhs(layout, nloc, b, dtype):
     def convert():
         x = np.asarray(b)
@@ -133,25 +154,12 @@ class Nystrom:
         if 0 < self.effective_rank < self.rank:
             self._truncation = (V, _checked(layout, "discarded columns", lambda: C @ V[:, ~keep]))
         U = _checked(layout, "Nyström columns", lambda: C @ whitening)
-        gram = _sum(layout, _checked(layout, "Nyström Gram matrix", lambda: U.T @ U))
-        if self.effective_rank:
-            spectrum, rotation = _eigh(layout, gram)
-            self._spectrum = np.maximum(spectrum, 0.)
-            self._weights = whitening @ rotation
-            self._u = _checked(layout, "Nyström rotation", lambda: U @ rotation)
-        else:
-            self._spectrum, self._weights, self._u = np.empty(0), whitening, U
-        # When U spans the entire space and every signal eigenvalue exceeds
-        # the noise, Woodbury can subtract nearly equal vectors even for a
-        # well-conditioned P. Store orthonormal columns instead, preserving
-        # U @ weights.T for the derivative. Jitter can make W invertible
-        # without giving C full rank, so check the Gram spectrum as well.
-        self._full_basis = (self.effective_rank == self.shape[0]
-                            and self._spectrum[0] > self.noise)
-        if self._full_basis:
-            scale = np.sqrt(self._spectrum)
-            self._u /= scale
-            self._weights *= scale
+        # Orthonormal columns keep both parts of P^-1 accurate when the noise
+        # is far below the signal, where Woodbury subtracts equal numbers.
+        self._u, self._spectrum, right = _thin_svd(layout, U)
+        self._weights = (whitening @ right) * np.sqrt(self._spectrum)
+        # One projection leaves eps ||b|| in the span, which the noise divides.
+        self._project_twice = bool(self.noise < 1.e-4 * self._spectrum.max(initial=0.))
 
     @property
     def factor_bytes(self) -> int:
@@ -174,20 +182,20 @@ class Nystrom:
         small = _sum(self.layout, local)
         s, d = self.noise, self._spectrum[:, None]
         with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
-            if self._full_basis:
-                scale = d + s if mode in ("product", "solve") else np.sqrt(d + s)
-                out = self._u @ (small * scale if mode in ("product", "factor") else small / scale)
-            elif mode == "product":
-                out = s * x2 + self._u @ small
-            elif mode == "solve":
-                out = (x2 - self._u @ (small / (d + s))) / s
+            t = np.sqrt(d + s)
+            if mode == "product":
+                out = s * x2 + self._u @ (small * d)
+            elif mode == "factor":
+                # The increment sqrt(s + d) - sqrt(s), rationalized to avoid cancellation.
+                out = np.sqrt(s) * x2 + self._u @ (small * (d / (np.sqrt(s) + t)))
             else:
-                # Divided differences at zero, rationalized to avoid cancellation.
-                a, t = np.sqrt(s), np.sqrt(s + d)
-                if mode == "factor":
-                    out = a * x2 + self._u @ (small / (a + t))
-                else:
-                    out = (x2 - self._u @ ((small / t) / (a + t))) / a
+                scale, rest = (d + s, s) if mode == "solve" else (t, np.sqrt(s))
+                out = self._u @ (small / scale)
+                if self.effective_rank < self.shape[0]:
+                    w = x2 - self._u @ small
+                    if self._project_twice:
+                        w -= self._u @ _sum(self.layout, self._u.T @ w)
+                    out += w / rest
             y = np.asarray(out, dtype=dtype)
         def finish():
             if not np.isfinite(y).all():
