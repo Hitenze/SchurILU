@@ -6,7 +6,7 @@ from typing import Any, Callable, Optional
 
 import numpy as np
 
-from ._layout import RowLayout, _checked, _comm
+from ._layout import RowLayout, _checked, _checked_same, _comm
 
 
 def _numeric(x, n, ndim):
@@ -70,6 +70,8 @@ class RowOperator:
         self.shape = (layout.n, source.n)
         self._mv, self._mm = matvec, matmat
         self._rmv, self._rmm = rmatvec, rmatmat
+        # Sparse or dense local rows, when they are the whole product.
+        self._local_rows: Any = None
 
     def _apply(self, x, ndim, reverse=False):
         src, dst = self.column_layout, self.layout
@@ -78,12 +80,16 @@ class RowOperator:
         if reverse:
             src, dst = dst, src
             mv, mm = self._rmv, self._rmm
-        a = src.checked("operator input", _numeric, x, src.nloc, ndim)
-        dtype = np.result_type(a.dtype, self.dtype)
-        src.require_same((reverse, a.shape[1:], dtype.str), "operator input metadata")
+
+        def prepare():
+            a = _numeric(x, src.nloc, ndim)
+            dtype = np.result_type(a.dtype, self.dtype)
+            return np.asarray(a, dtype), (reverse, a.shape[1:], dtype.str)
+
+        a = _checked_same(src.comm, "operator input", prepare)
+        dtype = a.dtype
         if mv is None:
             raise NotImplementedError("this operator has no adjoint callback")
-        a = src.checked("operator conversion", np.asarray, a, dtype)
         if a.ndim == 1:
             return dst.checked("matvec", _invoke, mv, a, dst.nloc, dtype)
         if mm is not None and a.shape[1]:
@@ -169,8 +175,11 @@ class RowOperator:
             return src.local(layout.sum(y))
 
         dtype = a.dtype if a.dtype.kind in "fc" else np.float64
-        return cls(layout, forward, matmat=forward, rmatvec=adjoint, rmatmat=adjoint,
-                   column_layout=src, dtype=dtype)
+        op = cls(layout, forward, matmat=forward, rmatvec=adjoint, rmatmat=adjoint,
+                 column_layout=src, dtype=dtype)
+        if cls is RowOperator:    # a subclass may override the products
+            op._local_rows = a
+        return op
 
 
 def as_row_operator(A: Any, *, comm: Any = None) -> RowOperator:

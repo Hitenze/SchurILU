@@ -33,12 +33,14 @@ def _comm(comm):
     return comm
 
 
-def _agree(comm, error, stage):
+def _agree(comm, error, stage, value=None):
+    """Raise a failure of any rank everywhere, or return the values of all ranks."""
     # Exchange strings, never arbitrary exception objects. A rank can fail
     # during validation while its peers are about to enter a buffer collective.
     failure = None if error is None else (type(error).__name__, str(error))
-    statuses = comm.allgather((stage, failure)) if comm.size > 1 else [(stage, failure)]
-    for rank, (where, reason) in enumerate(statuses):
+    status = stage, failure, value if error is None else None
+    statuses = comm.allgather(status) if comm.size > 1 else [status]
+    for rank, (where, reason, _) in enumerate(statuses):
         if reason is not None:
             name, text = reason
             kind = {"ValueError": ValueError, "TypeError": TypeError,
@@ -47,8 +49,9 @@ def _agree(comm, error, stage):
                     "LinAlgError": np.linalg.LinAlgError, "ImportError": ImportError,
                     "NotImplementedError": NotImplementedError}.get(name, RuntimeError)
             raise kind(f"{where} failed on rank {rank} ({name}): {text}") from error
-    if any(s != stage for s, _ in statuses):
+    if any(s[0] != stage for s in statuses):
         raise ValueError("different collective stages across ranks")
+    return [s[2] for s in statuses]
 
 
 def _checked(comm, stage: str, func: Callable[..., _T], *args, **kwargs) -> _T:
@@ -60,6 +63,19 @@ def _checked(comm, stage: str, func: Callable[..., _T], *args, **kwargs) -> _T:
         error = exc
     _agree(comm, error, stage)
     return cast(_T, result)
+
+
+def _checked_same(comm, stage, func, *args):
+    """Like `_checked` for a function that also returns plain metadata, which
+    must agree across ranks. One exchange serves both checks."""
+    result = metadata = error = None
+    try:
+        result, metadata = func(*args)
+    except Exception as exc:
+        error = exc
+    if any(v != metadata for v in _agree(comm, error, stage, metadata)):
+        raise ValueError(f"{stage} metadata must be the same on all ranks")
+    return result
 
 
 def _same(comm, value: Any, name: str):
@@ -203,21 +219,22 @@ class RowLayout:
         return counts, offsets
 
     def _gather(self, x, root):
-        a = self.checked("gather rows", _buffer, x, self.nloc)
-        tail = a.shape[1:]
+        def prepare():
+            a = _buffer(x, self.nloc)
+            tail = a.shape[1:]
+            out = np.empty((self.n,) + tail, a.dtype) if root is None or self.rank == root else None
+            return a, self._partition(tail), out, (root, tail, a.dtype.str)
+
+        a = parts = out = metadata = error = None
+        try:
+            a, parts, out, metadata = prepare()
+        except Exception as exc:
+            error = exc
         # Different layouts can share a communicator and a global size.
         # Exchange one count per rank to keep metadata linear in group size.
-        metadata = (root, tail, a.dtype.str)
-        reports = self.comm.allgather((self.nloc, metadata))
-
-        def prepare():
-            if any(report != (n, metadata) for n, report in zip(self.counts, reports)):
-                raise ValueError("gather metadata must be the same on all ranks")
-            parts = self._partition(tail)
-            out = np.empty((self.n,) + tail, a.dtype) if root is None or self.rank == root else None
-            return parts, out
-
-        parts, out = self.checked("gather allocation", prepare)
+        reports = _agree(self.comm, error, "gather rows", (self.nloc, metadata))
+        if any(report != (n, metadata) for n, report in zip(self.counts, reports)):
+            raise ValueError("gather metadata must be the same on all ranks")
         if root is None:
             self.comm.Allgatherv(a, [out, parts])
         else:
