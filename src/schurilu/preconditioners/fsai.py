@@ -7,8 +7,8 @@ import numpy as np
 import numpy.typing as npt
 from scipy.linalg import LinAlgError, cholesky, cholesky_banded, eigvalsh, solve_triangular
 from scipy.sparse import csr_matrix, spmatrix
-from scipy.sparse.csgraph import connected_components
-from scipy.sparse.linalg import ArpackError, LinearOperator, eigsh
+from scipy.sparse.csgraph import connected_components, reverse_cuthill_mckee
+from scipy.sparse.linalg import LinearOperator, splu
 
 from schurilu import backend as _backend
 from schurilu._operators import apply_native, csr, solve_columns, vectors
@@ -72,6 +72,55 @@ def _principal_submatrix(
     return out
 
 
+# Largest envelope (entries) for which the matrix may be factored to settle the check.
+_MAX_ENVELOPE = 10**8
+
+
+def _curvature_test(B, maxiter):
+    """Run CG on B from a random residual: True, False, or None if undecided.
+
+    While all curvatures are positive, the residual component along an eigenvector with
+    eigenvalue <= 0 never shrinks. A residual far below its random start rules them out.
+    """
+    n = B.shape[0]
+    rng = np.random.default_rng(0)
+    r = rng.standard_normal(n)
+    if np.iscomplexobj(B):
+        r = r + 1j * rng.standard_normal(n)
+    p = r.copy()
+    rho = np.vdot(r, r).real
+    for _ in range(maxiter):
+        q = B @ p
+        curvature = np.vdot(p, q).real
+        if not curvature > 0:
+            return False
+        r -= (rho / curvature) * q
+        previous, rho = rho, np.vdot(r, r).real
+        if rho <= 1e-12:
+            return True
+        p *= rho / previous
+        p += r
+    return None
+
+
+def _envelope(rows, cols, n):
+    pattern = csr_matrix((np.ones(rows.size, dtype=np.int8), (rows, cols)), shape=(n, n))
+    position = np.empty(n, dtype=np.int64)
+    position[reverse_cuthill_mckee(pattern, symmetric_mode=True)] = np.arange(n)
+    first = np.arange(n)
+    np.minimum.at(first, position[rows], position[cols])
+    return int((np.arange(n) - first + 1).sum())
+
+
+def _has_positive_pivots(B):
+    try:
+        lu = splu(B.tocsc(), permc_spec="MMD_AT_PLUS_A", diag_pivot_thresh=0.0,
+                  options={"SymmetricMode": True})
+    except RuntimeError:  # exactly singular
+        return False
+    return np.array_equal(lu.perm_r, lu.perm_c) and bool(np.all(lu.U.diagonal().real > 0))
+
+
 def _is_positive_definite(A, diag, off, radii):
     if np.any(diag <= 0):
         return False
@@ -89,29 +138,27 @@ def _is_positive_definite(A, diag, off, radii):
     if not np.isfinite(B.data).all():
         return False
     cutoff = 64 * np.finfo(np.float64).eps
-    if n > 64:
-        rows, cols = B.nonzero()
-        width = int(np.max(rows - cols, initial=0))
-        if width <= 16:
-            band = np.zeros((width + 1, n), dtype=B.dtype)
-            for k in range(width + 1):
-                band[k, :n-k] = B.diagonal(-k)
-            band[0] -= cutoff
-            try:
-                cholesky_banded(band, lower=True, overwrite_ab=True, check_finite=False)
-            except LinAlgError:
-                return False
-            return True
-    try:
-        if n <= 64:
-            smallest = eigvalsh(B.toarray(), check_finite=False)[0]
-        else:
-            start = np.random.default_rng(0).standard_normal(n)
-            smallest = eigsh(B, k=1, which="SA", v0=start, tol=1e-6,
-                             maxiter=256, return_eigenvectors=False)[0]
-    except (ArpackError, LinAlgError) as exc:
-        raise LinAlgError("fsai0 could not verify positive definiteness") from exc
-    return smallest > cutoff
+    if n <= 64:
+        return eigvalsh(B.toarray(), check_finite=False)[0] > cutoff
+    B.setdiag(B.diagonal() - cutoff)
+    rows, cols = B.nonzero()
+    width = int(np.max(rows - cols, initial=0))
+    if width <= 16:
+        band = np.zeros((width + 1, n), dtype=B.dtype)
+        for k in range(width + 1):
+            band[k, :n-k] = B.diagonal(-k)
+        try:
+            cholesky_banded(band, lower=True, overwrite_ab=True, check_finite=False)
+        except LinAlgError:
+            return False
+        return True
+    small = _envelope(rows, cols, n) <= _MAX_ENVELOPE
+    definite = _curvature_test(B, 500 if small else 20000)
+    if definite is None and small:
+        definite = _has_positive_pivots(B)
+    if definite is None:
+        raise LinAlgError("fsai0 could not verify positive definiteness")
+    return definite
 
 
 def _factor(A, backend=None):

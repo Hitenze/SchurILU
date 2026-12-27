@@ -100,8 +100,11 @@ before it starts:
    unit diagonal and its smallest eigenvalue must exceed
    $64\,\varepsilon$ (double precision). For $n \le 64$ it is computed
    densely; larger matrices with bandwidth at most 16 are tested with a
-   banded Cholesky factorization, and the rest with ARPACK. If ARPACK
-   fails, the check fails.
+   banded Cholesky factorization. The rest are tested with CG from a random
+   vector, where a direction of nonpositive curvature proves that the matrix
+   is not positive definite and convergence shows that it is. If CG does not
+   settle it, the signs of the pivots of a sparse factorization do, unless
+   the matrix is too large to factor; then the check fails.
 
 A failed check, or a failed local factorization, raises
 `scipy.linalg.LinAlgError`. With `repair=True`, `fsai0` instead:

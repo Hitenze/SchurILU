@@ -278,3 +278,69 @@ def test_banded_biharmonic_operator():
     np.testing.assert_allclose((G @ A @ G.T).diagonal(), np.ones(n), rtol=2e-14)
     with pytest.raises(np.linalg.LinAlgError, match="positive definite"):
         fsai0(A - 1.e-5 * sparse.eye(n))
+
+
+def _shifted_power(power, factor):
+    """L^power - factor * lambda_min I for the 2-D Laplacian L; indefinite only if factor > 1."""
+    m = 40
+    L = fd3d(m, m, 1)
+    smallest = (8 * np.sin(np.pi / 2 / (m + 1))**2)**power
+    A = L
+    for _ in range(power - 1):
+        A = A @ L
+    return (A - factor * smallest * sparse.eye(m * m)).tocsr()
+
+
+# Condition numbers grow from 5e5 to 2e13.
+@pytest.mark.parametrize("name", ["python", "cpp"])
+@pytest.mark.parametrize("power, factor", [(2, 0), (2, .99), (3, 0), (4, 0), (4, .99)])
+def test_fsai_accepts_ill_conditioned_spd(name, power, factor):
+    if name == "cpp" and not backend.compiled_available():
+        pytest.skip("requires C++")
+    A = _shifted_power(power, factor)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        G = fsai0(A, backend=name).L
+    np.testing.assert_allclose((G @ A @ G.T).diagonal(), 1, rtol=1e-9)
+
+
+@pytest.mark.parametrize("power", [2, 3, 4])
+def test_fsai_rejects_barely_indefinite(power):
+    with pytest.raises(np.linalg.LinAlgError, match="needs a symmetric positive definite"):
+        fsai0(_shifted_power(power, 1.01))
+
+
+@pytest.mark.parametrize("factor", [.99, 1.01])
+def test_fsai_check_on_hermitian_matrix(factor):
+    A = _shifted_power(3, factor)
+    D = sparse.diags(np.exp(1j * np.arange(A.shape[0])))
+    A = (D @ A @ D.conj().T).tocsr()
+    if factor < 1:
+        assert fsai0(A).L.dtype == np.complex128
+    else:
+        with pytest.raises(np.linalg.LinAlgError, match="needs a Hermitian positive definite"):
+            fsai0(A)
+
+
+def test_fsai_check_without_factorization(monkeypatch):
+    from schurilu.preconditioners import fsai
+
+    monkeypatch.setattr(fsai, "_MAX_ENVELOPE", 0)
+    for power in (2, 3):
+        fsai0(_shifted_power(power, 0))
+        with pytest.raises(np.linalg.LinAlgError, match="needs a symmetric positive definite"):
+            fsai0(_shifted_power(power, 1.01))
+    monkeypatch.setattr(fsai, "_curvature_test", lambda B, maxiter: None)
+    with pytest.raises(np.linalg.LinAlgError, match="could not verify"):
+        fsai0(_shifted_power(3, 0))
+    with pytest.warns(RuntimeWarning, match="unverified"):
+        fsai0(_shifted_power(3, 0), repair=True)
+
+
+def test_fsai_rejects_singular_neumann_laplacian():
+    A = -fd3d(30, 30, 1)
+    A.setdiag(0)
+    A = (sparse.diags(np.asarray(A.sum(axis=1)).ravel()) - A).tocsr()
+    D = sparse.diags(np.where(np.arange(900) % 2, 1., 3.))
+    with pytest.raises(np.linalg.LinAlgError, match="positive definite"):
+        fsai0(D @ A @ D)
