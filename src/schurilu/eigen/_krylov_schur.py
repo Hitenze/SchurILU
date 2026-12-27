@@ -13,7 +13,7 @@ import numpy as np
 import scipy.linalg as la
 
 from schurilu._operators import scale_power2
-from ._params import component_maximum
+from ._params import component_maximum, residual_limits
 
 _EPS = np.finfo(float).eps
 
@@ -186,9 +186,11 @@ class SearchResult:
     orthogonality: float
     start_recheck: bool
     reason: str
+    size: float
 
 
-def search(space, op, inverse, k, which, m, maxiter, seed, start, dtype, tol, targets=None):
+def search(space, op, inverse, k, which, m, maxiter, seed, start, dtype, tol, targets=None,
+           scale=0.):
     """Build a local-row Krylov decomposition and retain a leading Schur block."""
     Q = np.empty((space.nloc, m), dtype=dtype)
     FQ = np.empty_like(Q)
@@ -231,6 +233,9 @@ def search(space, op, inverse, k, which, m, maxiter, seed, start, dtype, tol, ta
         # Extract eigenpairs from the original operator restricted to the
         # selected subspace. This avoids reciprocal error magnification.
         H = space.dot(Q, FQ)
+        if inverse is None:
+            # Q is orthonormal, so this is a lower bound for the norm.
+            scale = max(scale, float(np.max(space.norms(FQ))))
         keep = max(k, min(m//2, m-width-1)) if m < space.n else k
         T, Z, s = space.root("Schur ordering", _ordered, H, k, keep, which, None, targets)
         S = Q @ Z[:, :s]
@@ -244,11 +249,12 @@ def search(space, op, inverse, k, which, m, maxiter, seed, start, dtype, tol, ta
         w, C = space.root("Schur eigenvectors", _eigenpairs, T)
         X = S @ C
         projected = space.norms(AS @ C - X*w)
+        limit = residual_limits(w, scale) if tol is None else np.full(len(w), tol)
         last = iteration + 1 == maxiter or m == space.n or s == m
-        if last or np.all(projected <= tol):
+        if last or np.all(projected <= limit):
             res = space.norms(op(X) - X*w)
             schur_res = space.norms(op(S) - S @ T)
-            verified = np.all(res <= tol) and np.all(schur_res <= tol)
+            verified = np.all(res <= limit) and np.all(schur_res <= np.max(limit))
             if verified or last:
                 rank, cond = space.root("eigenvector independence", _conditioning, C)
                 defect = float(np.max(np.abs(space.dot(S, S) - np.eye(s))))
@@ -272,7 +278,7 @@ def search(space, op, inverse, k, which, m, maxiter, seed, start, dtype, tol, ta
                     reason = "ill_conditioned_eigenvectors"
                 elif verified:
                     reason = "converged"
-                elif np.all(res <= tol):
+                elif np.all(res <= limit):
                     reason = "subspace_residual"
                 elif m == space.n:
                     reason = "residual_check"
@@ -281,7 +287,8 @@ def search(space, op, inverse, k, which, m, maxiter, seed, start, dtype, tol, ta
                 else:
                     reason = "iteration_limit"
                 return SearchResult(w, X, res, S, T, schur_res, iteration, width,
-                                    breakdowns, steps, rank, cond, defect, rechecked, reason)
+                                    breakdowns, steps, rank, cond, defect, rechecked, reason,
+                                    scale)
 
         # Save the residual directions of all chains before truncation.
         # Rotating Q and FQ retains the Arnoldi decomposition without

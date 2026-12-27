@@ -9,7 +9,7 @@ import numpy as np
 import scipy.linalg as la
 import scipy.sparse as sp
 
-from ._params import as_symmetric_csr, check_int, check_nonneg
+from ._params import as_symmetric_csr, check_int, check_nonneg, check_tol, residual_limits
 from ._lobpcg import choose_method, lobpcg
 from ._result import EigResult
 from .linalg import trlan
@@ -40,7 +40,7 @@ class ExtremeResult(EigResult):
 class _Options:
     k: int
     which: str
-    tol: float
+    tol: Optional[float]
     m: int
     maxiter: int
     seed: int
@@ -62,7 +62,7 @@ def _options(n, k, which, method, tol, m, maxiter, seed, tr_factor,
         if not isinstance(value, (bool, np.bool_)):
             raise TypeError(f"{name} must be a boolean")
     maxiter = check_int(maxiter, "maxiter", 1)
-    tol = check_nonneg(tol, "tol") or float(np.finfo(float).eps)
+    tol = check_tol(tol)
     seed = check_int(seed, "seed")
     tr_factor = check_nonneg(tr_factor, "tr_factor")
     if tr_factor > 1.:
@@ -120,7 +120,8 @@ def _run(apply: Callable, n: int, opts: _Options, v0, space=None):
             w = Av
         else:
             w = np.array([space.comm.allreduce(float(Av[0]) if Av.size else 0.)])
-        return w, V, np.zeros(1), dict(method="scalar", which=opts.which, tol=opts.tol,
+        tol = float(residual_limits(w, 0.)[0]) if opts.tol is None else opts.tol
+        return w, V, np.zeros(1), dict(method="scalar", which=opts.which, tol=tol,
                                        converged=True, nconv=1, restarts=0, matvecs=1,
                                        budget=budget, reason="converged", dense=False,
                                        multiplicity="full_basis")
@@ -148,7 +149,8 @@ def _run(apply: Callable, n: int, opts: _Options, v0, space=None):
             residuals[j] = norm(Av - value * V[:, j])
             products += 1
 
-    nconv = int(np.count_nonzero(residuals <= opts.tol)) if residuals is not None else 0
+    limit = opts.tol if opts.tol is not None else residual_limits(w, result.size)
+    nconv = int(np.count_nonzero(residuals <= limit)) if residuals is not None else 0
     converged = result.converged and nconv == k
     if converged:
         reason = "converged"
@@ -158,7 +160,7 @@ def _run(apply: Callable, n: int, opts: _Options, v0, space=None):
         reason = "iteration_limit"
     else:
         reason = "residual_check"
-    info = dict(method="trlan", which=opts.which, tol=opts.tol, dense=opts.m == n,
+    info = dict(method="trlan", which=opts.which, tol=result.tol, dense=opts.m == n,
                 m=opts.m, seed=opts.seed, matvecs=products, budget=budget,
                 restarts=result.restarts, converged=converged, nconv=nconv,
                 ritz_converged=result.nconv, multiplicity=multiplicity, reason=reason)
@@ -167,7 +169,7 @@ def _run(apply: Callable, n: int, opts: _Options, v0, space=None):
 
 def extreme(A: Any, k: int, *, which: str = "SA", method: str = "auto",
             M: Any = None, preconditioner: Any = None, constraints: Any = None,
-            tol: float = 1e-8, m: Optional[int] = None, maxiter: int = 100,
+            tol: Optional[float] = None, m: Optional[int] = None, maxiter: int = 100,
             v0: Any = None, seed: int = 0, tr_factor: float = 0.25,
             check_multiplicity: bool = True, allow_dense: bool = False) -> ExtremeResult:
     """Find the `k` smallest (`SA`) or largest (`LA`) Hermitian eigenpairs.
@@ -177,8 +179,11 @@ def extreme(A: Any, k: int, *, which: str = "SA", method: str = "auto",
     problems use LOBPCG. M is an SPD mass matrix, preconditioner applies
     an approximate inverse and constraints span a subspace to exclude.
     Use float64 or complex128 products for a matrix-free operator.
-    Positive tol is an absolute residual tolerance in the original units.
-    A zero tolerance selects float64 machine epsilon.
+    By default a pair converges when `‖A x - λ M x‖` is at most
+    `1e-8 |λ| ‖M x‖`, or `1e-12 ‖A‖ ‖x‖` close to zero, with ‖A‖ estimated from
+    the products of the search. Positive tol is an absolute residual
+    tolerance in the original units. A zero tolerance selects float64 machine
+    epsilon. `info["tol"]` holds the largest limit in use.
     TRLan uses up to `maxiter * m` products including direct residual checks.
     If no budget remains to check all candidates, `residuals` is None and
     `converged` is false. Always inspect the result before using the pairs.

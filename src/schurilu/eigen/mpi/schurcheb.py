@@ -540,8 +540,10 @@ class SchurCheb:
         poles, modes = _mode_columns(grid, loc, low, nvec)
         blocks: List[np.ndarray] = [modes]
         MPI = mpi()
-        # Row sums of a symmetric matrix give its 1-norm.
-        size_a = float(world.allreduce(row_sum_norm(st.A), op=MPI.MAX))
+        # Row sums of a symmetric matrix give its 1-norm. S(sigma) has its units.
+        size_a, size_m = (1. if X is None else float(world.allreduce(row_sum_norm(X), op=MPI.MAX))
+                          for X in (st.A, st.M))
+        node_tol = tol * min(max(abs(a), abs(b)) * size_m, size_a) if krylov == "trlan" else tol
         shifts = clear_of_poles(chebyshev_nodes(a, b, nnode), poles, b - a)
         times["interior_modes"] = time.perf_counter() - t0
 
@@ -563,7 +565,7 @@ class SchurCheb:
                 break
             exc = None
             try:
-                X, ok = self._solve_node(grid, S, inode, nc, neig, m, krylov, maxiter, tol, nvec)
+                X, ok = self._solve_node(grid, S, inode, nc, neig, m, krylov, maxiter, node_tol, nvec)
                 if not np.isfinite(X).all():
                     raise FloatingPointError(f"nonfinite node vectors at sigma={sigma:g}")
             except Exception as e:

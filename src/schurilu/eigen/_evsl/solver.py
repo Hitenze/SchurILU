@@ -161,6 +161,24 @@ def edge_slack(a: float, b: float, lmin: float, lmax: float) -> float:
     return 1e3 * float(np.finfo(np.float64).eps) * max(abs(a), abs(b), abs(lmin), abs(lmax))
 
 
+def mass_size(M: Any, x: np.ndarray, dot: Callable[[Any, Any], Any] = np.vdot) -> float:
+    """``||M x||`` of a typical vector of unit ``M`` norm."""
+    return 1. if M is None else float(np.sqrt(np.real(dot(x, M @ x)) / np.real(dot(x, x))))
+
+
+def residual_limit(tol: Optional[float], default: float, a: float, b: float, lmin: float,
+                   lmax: float, mass: float) -> float:
+    """An absolute ``tol``, or ``default`` relative to ``max(|a|, |b|) ||M x||``.
+
+    A residual far below the rounding level of the spectrum can never be reached.
+    """
+    size = max(abs(lmin), abs(lmax))
+    floor = 1e3 * float(np.finfo(np.float64).eps) * size
+    if tol is None:
+        return max(default * min(max(abs(a), abs(b)), size), floor) * mass
+    return max(tol, floor * min(mass, 1.))
+
+
 def cut_slices(density: Any, a: float, b: float, lmin: float, lmax: float, nslices: int,
                npts: int) -> np.ndarray:
     """Slices of ``[a, b]``, one if its part of the spectrum is too narrow to divide."""
@@ -400,6 +418,9 @@ def evsl(A: Any, M: Optional[Any] = None, a: float = 0.0, b: float = 1.0,
     step on all merged pairs, subject to the original interval and tolerance.
     See ``info["refinement"]``. The default ``"none"`` skips both operations.
 
+    The default residual limit is relative to ``max(|a|, |b|) ||M x||``, with a
+    factor from 1e-6 to 1e-10 set by the method. A given ``tol`` is absolute.
+
     Set ``hermitian=True`` for complex Hermitian A and Hermitian positive
     definite M. This uses complex128 arithmetic in original coordinates,
     with ``bsolve_tol=1e-12`` (1e-6 in real mode). Rational filters apply
@@ -453,7 +474,6 @@ def evsl(A: Any, M: Optional[Any] = None, a: float = 0.0, b: float = 1.0,
     verbose = check_int(verbose, "verbose", 0)
     backend = _backend._resolve(backend)
     opts = dict((_GENERALIZED if M is not None else _STANDARD)[method])
-    tol = opts["tol"] if tol is None else tol
     dos = opts["dos"] if dos is None else dos
     dos_deg = opts["dos_deg"] if dos_deg is None else check_int(dos_deg, "dos_deg", 1)
     dos_nvec = opts["dos_nvec"] if dos_nvec is None else check_int(dos_nvec, "dos_nvec", 1)
@@ -504,8 +524,8 @@ def evsl(A: Any, M: Optional[Any] = None, a: float = 0.0, b: float = 1.0,
         lmin, lmax = bounds
     lmin, lmax = spectral_range(lmin, lmax, a, b)
     times["bounds"] = time.perf_counter() - t0
-    # A residual far below rounding level of the spectrum can never be reached.
-    tol = max(tol, 1e3 * float(np.finfo(np.float64).eps) * max(abs(lmin), abs(lmax)))
+    tol = residual_limit(tol, opts["tol"], a, b, lmin, lmax,
+                         mass_size(M, np.random.default_rng([seed, 5]).standard_normal(n)))
     info: Dict[str, Any] = dict(method=method, backend=backend, lmin=lmin, lmax=lmax, tol=tol,
                                 generalized=M is not None, times=times, hermitian=hermitian,
                                 dtype=pencil.dtype.name, seed=seed, dos_deg=dos_deg,

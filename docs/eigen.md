@@ -63,8 +63,9 @@ By default, TRLan searches for missed directions from a fresh random start
 when requesting several pairs or supplying `v0`. It repeats the search if
 the leading eigenvalues change. This is a probabilistic check. It costs extra
 operator products, including a direct residual check after independent restarts.
-TRLan uses a positive `tol` as an absolute tolerance in the operator's
-units. Setting `tol=0` selects float64 machine epsilon.
+By default TRLan accepts a residual of `1e-8` times the eigenvalue, or `1e-12`
+times the largest Ritz value for an eigenvalue close to zero. A positive `tol`
+is absolute in the operator's units. Setting `tol=0` selects float64 machine epsilon.
 Use `check_multiplicity=False` for a residual-only stopping rule when that
 tradeoff is appropriate.
 
@@ -98,7 +99,8 @@ materializes a matrix-free operator to compute the full spectrum.
 
 Explicit matrices use a reusable sparse LU. Supply `solve_shift(z, rhs)`
 for a matrix-free operator. See the shifted-solve protocol below. The
-absolute residual tolerance `tol` applies to each original eigenpair.
+residual limit applies to each original eigenpair. It is relative to the
+eigenvalue by default and absolute for a given `tol`.
 The first solve estimates a power of two that brings the inverse products
 close to the scale of the input vectors. Lanczos uses this same multiplier
 throughout the search. `info["inverse_scale_exponent"]` gives its base-two
@@ -361,7 +363,7 @@ A single application with `interior_tol=None` skips FGMRES and its step
 limits. The Schur complement depends on
 each shift. A precomputed Schur complement at zero generally cannot be reused
 for all shifts. Check partition warnings and the final residuals. The Krylov
-tolerance controls the node solves, not the accuracy of the final interpolation.
+tolerance `tol`, relative to `max(|a|, |b|) ‖M‖₁`, controls the node solves, not the accuracy of the final interpolation.
 
 ### Explicit row input for MPI SchurCheb
 
@@ -412,12 +414,15 @@ eigenvectors occupy columns in the original order. `eigvecs=False` omits the
 vectors. The reported residuals use `‖A v − λ M v‖₂` in the original coordinates.
 Inspect `info` for timings, the selected backend, and driver diagnostics.
 
-EVSL uses an absolute residual tolerance with a roundoff floor reported as
-`info["tol"]`. If a slice cannot converge the driver warns and can return a
+The default residual limits follow the scale of the problem. `extreme`, `near`
+and `eigs` accept a pair with a residual of at most `1e-8 |λ| ‖M x‖`, or
+`1e-12 ‖A‖ ‖x‖` for eigenvalues close to zero. EVSL multiplies the default of
+its method (`1e-6` to `1e-10`) by `max(|a|, |b|) ‖M x‖` and keeps a roundoff floor.
+A given `tol` is absolute in all of them. `info["tol"]` reports the largest
+limit in use. If a slice cannot converge the driver warns and can return a
 partial or empty result. A small residual certifies an individual approximate
 pair. It cannot establish the total multiplicity. The default completeness
-check is a bounded additional search. For very large scales, review the
-choice of units and absolute tolerance.
+check is a bounded additional search.
 
 ### Orthogonality across slices
 

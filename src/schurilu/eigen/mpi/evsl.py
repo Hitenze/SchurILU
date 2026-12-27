@@ -33,7 +33,7 @@ from schurilu.eigen._evsl._dos import ProbeCounts
 from schurilu.eigen._evsl._refine import check_refinement, refine_pairs
 from schurilu.eigen._evsl.solver import (_GENERALIZED, _STANDARD, _check_options, _merge,
                                       _method_name, _original_pairs, _SliceSolver, cut_slices,
-                                      edge_slack, spectral_range)
+                                      edge_slack, mass_size, residual_limit, spectral_range)
 from schurilu.eigen._params import check_int, check_interval, check_pencil, check_positive
 from schurilu.eigen._result import EigResult
 from schurilu.eigen._shift import ShiftSolver, shift_options
@@ -233,7 +233,6 @@ def evsl(A: Any, M: Optional[Any] = None, a: float = 0.0, b: float = 1.0,
     if any(shape != A.shape for shape in comm.allgather(A.shape)):
         raise ValueError("matrix shapes must agree on all ranks")
     opts = dict((_GENERALIZED if M is not None else _STANDARD)[method])
-    tol = opts["tol"] if tol is None else tol
     dos = opts["dos"] if dos is None else dos
     dos_deg = opts["dos_deg"] if dos_deg is None else check_int(dos_deg, "dos_deg", 1)
     dos_nvec = opts["dos_nvec"] if dos_nvec is None else check_int(dos_nvec, "dos_nvec", 1)
@@ -311,7 +310,8 @@ def evsl(A: Any, M: Optional[Any] = None, a: float = 0.0, b: float = 1.0,
             lmin, lmax = bounds
         lmin, lmax = spectral_range(lmin, lmax, a, b)
         times["bounds"] = time.perf_counter() - t0
-        tol = max(tol, 1e3 * np.finfo(np.float64).eps * max(abs(lmin), abs(lmax)))
+        mass = mass_size(M, np.random.default_rng([seed, 5]).standard_normal(n))
+        tol = residual_limit(tol, opts["tol"], a, b, lmin, lmax, comm.bcast(mass, root=0))
         info: Dict[str, Any] = dict(method=method, backend=backend, lmin=lmin, lmax=lmax,
                                     tol=tol, generalized=M is not None, times=times,
                                     dtype="float64", hermitian=False, seed=seed,

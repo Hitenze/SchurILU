@@ -49,7 +49,7 @@ def test_coarse_result_is_reported():
     assert s.info["converged"] and s.info["nconv"] == 15
 
 
-@pytest.mark.parametrize("scale", [1e-9, 1.])
+@pytest.mark.parametrize("scale", [1e-9, 1., 1e9])
 def test_report_does_not_depend_on_the_scale(scale):
     A = laplacian(20, 20)
     r = ae.schurcheb(scale * A, a=0., b=.3 * scale, neig=20, ndom=4)

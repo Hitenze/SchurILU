@@ -13,8 +13,9 @@ import scipy.sparse as sp
 from schurilu._operators import scale_power2
 from schurilu.eigen._evsl._operators import as_operator
 from schurilu.eigen._hermitian import complex_output, hermitian_mode, hermitian_pencil
-from schurilu.eigen._params import (check_int, check_pencil, check_positive, check_real, check_spd,
-                                   component_maximum, is_operator, scaled_start)
+from schurilu.eigen._params import (
+    check_int, check_pencil, check_positive, check_real, check_spd, component_maximum,
+    is_operator, residual_limits, scaled_start)
 from schurilu.eigen._result import EigResult
 from schurilu.eigen._shift import ShiftSolver
 from schurilu.eigen.linalg import trlan
@@ -47,6 +48,11 @@ class _ShiftSpace:
         if not np.isfinite(q) or q < 0:
             raise ValueError("M must be positive definite with finite products")
         return np.sqrt(q)
+
+    def lengths(self, X):
+        """Euclidean column norms."""
+        return (np.hypot.reduce(np.abs(X), axis=0) if self.layout is None
+                else self.layout.column_norms(X))
 
     def orth(self, Q, x):
         Mx = self.solver.mass(x)
@@ -100,7 +106,8 @@ def _near_options(n, k, sigma, m, tol, shift_tol, maxiter, seed, check_multiplic
     for name, val in [("check_multiplicity", check_multiplicity), ("eigvecs", eigvecs)]:
         if not isinstance(val, (bool, np.bool_)):
             raise TypeError(f"{name} must be a boolean")
-    return (k, check_real(sigma, "sigma"), m, check_positive(tol, "tol"),
+    return (k, check_real(sigma, "sigma"), m,
+            None if tol is None else check_positive(tol, "tol"),
             check_positive(shift_tol, "shift_tol"), check_int(maxiter, "maxiter", 1),
             check_int(seed, "seed", 0), bool(check_multiplicity), bool(eigvecs))
 
@@ -122,9 +129,7 @@ def _extract(space, V):
     w, Z = space.project(.5 * H + .5 * H.conj().T, .5 * G + .5 * G.conj().T)
     U = V @ Z
     R = np.array(solver.A @ U, copy=True) - solver.mass(U) * w
-    res = (np.hypot.reduce(np.abs(R), axis=0) if space.layout is None
-           else space.layout.column_norms(R))
-    return w, U, res
+    return w, U, space.lengths(R)
 
 
 def _near(solver, options, v0):
@@ -164,10 +169,22 @@ def _near(solver, options, v0):
                 v0=v0, space=space, check_multiplicity=check)
     w, U, res = _extract(space, out.eigenvectors)
     products = out.matvecs
+    if tol is None:
+        # The solves only see values next to sigma. One product with a random
+        # vector supplies the size of A.
+        x = space.random()[:, None]
+        size = float((space.lengths(np.array(solver.A @ x)) / space.lengths(x))[0])
+
+    def limits(w, U):
+        if tol is not None:
+            return np.full(len(w), tol)
+        return residual_limits(w, size * space.lengths(U), space.lengths(solver.mass(U)))
+
+    limit = limits(w, U)
     # A small residual in the inverse equation may still be magnified
     # by A - sigma M. Refine the block without exceeding the solve budget.
     for _ in range(2):
-        if not out.converged or np.all(res <= tol) or products + k > maxiter * m:
+        if not out.converged or np.all(res <= limit) or products + k > maxiter * m:
             break
         Y = np.column_stack([apply(x) for x in U.T])
         products += k
@@ -178,13 +195,15 @@ def _near(solver, options, v0):
             mu, W, trial = _extract(space, Y / norms)
         except np.linalg.LinAlgError:
             break
-        if not (np.count_nonzero(trial <= tol) >= np.count_nonzero(res <= tol)
+        bound = limits(mu, W)
+        if not (np.count_nonzero(trial <= bound) >= np.count_nonzero(res <= limit)
                 and np.max(trial) < np.max(res)):
             break
-        w, U, res = mu, W, trial
-    ok = res <= tol
+        w, U, res, limit = mu, W, trial, bound
+    ok = res <= limit
     converged = bool(out.converged and len(w) == k and ok.all())
-    info = dict(method="shift-invert", sigma=sigma, k=k, seed=seed, tol=tol, m=m,
+    info = dict(method="shift-invert", sigma=sigma, k=k, seed=seed,
+                tol=float(np.max(limit, initial=0.)), m=m,
                 shift_solver=solver.report(), inverse_tol=inverse_tol,
                 inverse_scale_exponent=exponent, nconv=int(ok.sum()),
                 converged=converged, matvecs=products, restarts=out.restarts,
@@ -203,7 +222,7 @@ def _warn_near(info):
 
 
 def near(A: Any, k: int, sigma: float, *, M: Any = None, n: Optional[int] = None,
-         solve_shift: Any = None, shift_tol: float = 1e-8, tol: float = 1e-8,
+         solve_shift: Any = None, shift_tol: float = 1e-8, tol: Optional[float] = None,
          m: Optional[int] = None, maxiter: int = 100, seed: int = 0, v0: Any = None,
          check_multiplicity: bool = True, eigvecs: bool = True, hermitian: bool = False) -> EigResult:
     """Find the k closest eigenvalues to sigma and return them in ascending order.
@@ -220,8 +239,10 @@ def near(A: Any, k: int, sigma: float, *, M: Any = None, n: Optional[int] = None
     solve and reported as info["inverse_scale_exponent"]. Its subspace
     parameter satisfies k <= m < n. Each shifted solve has a relative
     residual check (shift_tol). Final pairs are checked independently in
-    the original pencil with the absolute tolerance tol. Inspect
-    info["converged"] even when all k residuals passed.
+    the original pencil. By default ‖A x - λ M x‖ may be at most
+    1e-8 |λ| ‖M x‖, or 1e-12 ‖A‖ ‖x‖ close to zero, with ‖A‖ estimated from
+    one product. A given tol is absolute. info["tol"] holds the largest limit
+    in use. Inspect info["converged"] even when all k residuals passed.
     """
     if getattr(A, "layout", None) is not None:
         raise TypeError("use eigen.mpi.near for a row-distributed operator")

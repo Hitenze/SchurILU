@@ -194,6 +194,8 @@ class SchurCheb:
         iterating). Each right-hand side gets at most ``interior_maxiter``
         FGMRES steps, restarting every ``interior_restart`` steps.
         These limits are separate from the node eigensolver's ``maxiter``.
+        ``tol`` applies to the node eigensolver. TRLan takes it relative to
+        ``max(|a|, |b|) ‖M‖₁``, at most ``‖A‖₁``, and ARPACK to its Ritz values.
         ``max_projected_bytes`` limits the two projected matrices together.
         Basis storage and dense eigensolver workspace are additional.
         ``residual_tol`` bounds ``‖A v - λ M v‖ / (max(|a|, |b|) ‖M v‖)`` for a
@@ -244,12 +246,16 @@ class SchurCheb:
         if len(poles):
             blocks.append(np.vstack([modes.toarray(), np.zeros((nc, len(poles)))]))
         times["interior_modes"] = time.perf_counter() - t0
+        # S(sigma) has the units of A.
+        size_a = row_sum_norm(self.A)
+        size_m = 1. if self.M is None else row_sum_norm(self.M)
+        node_tol = tol * min(max(abs(a), abs(b)) * size_m, size_a) if krylov == "trlan" else tol
         shifts = clear_of_poles(chebyshev_nodes(a, b, nnode), poles, b - a)
         matvecs = 0
         unconverged: List[float] = []
         t0 = time.perf_counter()
         for sigma in shifts:
-            X, nmv, ok = self._solve_node(split, sigma, neig, m, krylov, maxiter, tol, rng,
+            X, nmv, ok = self._solve_node(split, sigma, neig, m, krylov, maxiter, node_tol, rng,
                                           nvec, interior, istats)
             blocks.append(X)
             matvecs += nmv
@@ -300,7 +306,6 @@ class SchurCheb:
         res_all = np.linalg.norm(AQ @ Y - (MQ @ Y) * w, axis=0)
         QY = Q @ Y
         length = np.linalg.norm(QY, axis=0)
-        size_a = row_sum_norm(self.A)
         slack = edge_slack(a, b, size_a, length)
         inside = (w >= a - slack) & (w <= b + slack)
         errors = res_all / residual_scale(a, b, size_a, length, np.linalg.norm(MQ @ Y, axis=0))

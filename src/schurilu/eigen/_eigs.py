@@ -16,7 +16,7 @@ from scipy.sparse.linalg import splu
 from ._block_space import BlockMap, BlockSpace
 from ._extreme import ExtremeResult
 from ._krylov_schur import search
-from ._params import check_int, check_positive
+from ._params import check_int, check_positive, residual_limits
 
 
 @dataclass
@@ -75,7 +75,7 @@ def _options(n, k, which, sigma, left, shift, adjoint, shift_tol, tol, m, maxite
         if left and shift is not None and adjoint is None:
             raise ValueError("left=True with solve_shift requires solve_adjoint_shift")
     return (k, which, sigma, bool(left), check_positive(shift_tol, "shift_tol"),
-            check_positive(tol, "tol"), m, check_int(maxiter, "maxiter", 1),
+            None if tol is None else check_positive(tol, "tol"), m, check_int(maxiter, "maxiter", 1),
             check_int(seed, "seed", 0), bool(dense), shift is not None)
 
 
@@ -173,14 +173,23 @@ def _eigs(A, k, which, sigma, left, solve_shift, solve_adjoint_shift, shift_tol,
         if left:
             adj_inverse = _Inverse(adj, np.conj(sigma), solve_adjoint_shift, shift_tol, dtype)
 
-    R = search(space, op, inverse, k, which, m, maxiter, seed, start, dtype, tol)
+    scale = 0.
+    if tol is None and inverse is not None:
+        # The products of a shifted search only see values next to sigma.
+        x = space.unit_columns(space.random(1, seed+1, dtype))
+        scale = float(space.norms(op(x))[0])
+    R = search(space, op, inverse, k, which, m, maxiter, seed, start, dtype, tol, scale=scale)
     w, X, res = R.w, R.vectors, R.residuals
-    valid = res <= tol
+    if tol is None:
+        limit = residual_limits(w, R.size)
+    else:
+        limit = np.full(len(w), tol)
+    valid = res <= limit
     reason = R.reason
     rank = R.rank
     LV = Lres = cond = None
     restarts = R.restarts
-    info = dict(method="krylov_schur", which=which, sigma=sigma, tol=tol, seed=seed,
+    info = dict(method="krylov_schur", which=which, sigma=sigma, tol=float(np.max(limit)), seed=seed,
                 k=k, m=m, block_width=R.block_width, start_recheck=R.start_recheck,
                 real_schur=dtype.kind != "c", breakdowns=R.breakdowns,
                 schur_form=R.schur_form, schur_residuals=R.schur_residuals,
@@ -196,13 +205,13 @@ def _eigs(A, k, which, sigma, left, solve_shift, solve_adjoint_shift, shift_tol,
             with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
                 targets = 1./(targets - adj_inverse.sigma)
         L = search(space, adj, adj_inverse, len(w), which_h, m, maxiter, seed+1,
-                   start[:, :0], dtype, tol, targets)
+                   start[:, :0], dtype, tol, targets, scale=R.size)
         order = space.root("left eigenvector matching", _match, w, L.w)
         LV = L.vectors[:, order]
         Lres = space.norms(adj(LV) - LV*w.conj())
         overlap = np.abs(space.dot(LV, X).diagonal())
         cond = np.divide(1., overlap, out=np.full_like(overlap, np.inf), where=overlap > 0.)
-        valid &= Lres <= tol
+        valid &= Lres <= limit
         if reason == "converged":
             if L.reason != "converged":
                 reason = "left_" + L.reason
@@ -226,7 +235,7 @@ def _eigs(A, k, which, sigma, left, solve_shift, solve_adjoint_shift, shift_tol,
 
 def eigs(A: Any, k: int, *, which: str = "LM", sigma: Any = None,
          left: bool = False, solve_shift: Any = None, solve_adjoint_shift: Any = None,
-         shift_tol: float = 1e-8, tol: float = 1e-8, m: Optional[int] = None,
+         shift_tol: float = 1e-8, tol: Optional[float] = None, m: Optional[int] = None,
          maxiter: int = 100, v0: Any = None, seed: int = 0,
          allow_dense: bool = False) -> GeneralEigResult:
     """Find selected eigenpairs of a square matrix or general linear operator.
@@ -238,6 +247,9 @@ def eigs(A: Any, k: int, *, which: str = "LM", sigma: Any = None,
     use LU, otherwise provide `solve_shift(z, b)`. For `left=True` also
     provide an adjoint action and, when using callbacks, a solver for
     `(Aᴴ - zI) x = b`. The residual test uses the original equations.
+    Its default limit is `1e-8 |λ|`, or `1e-12 ‖A‖` close to zero, with ‖A‖
+    estimated from the products of the search. A given `tol` is absolute.
+    `info["tol"]` holds the largest limit in use.
     `m` bounds the Arnoldi subspace and `maxiter` bounds cycles per side.
     """
     return GeneralEigResult(*_eigs(A, k, which, sigma, left, solve_shift, solve_adjoint_shift,

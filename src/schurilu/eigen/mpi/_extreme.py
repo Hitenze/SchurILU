@@ -17,7 +17,7 @@ from ._schurcheb_linalg import DistSpace
 
 def extreme(A: Any, k: int, *, which: str = "SA", method: str = "auto",
             M: Any = None, preconditioner: Any = None, constraints: Any = None,
-            tol: float = 1e-8, m: Optional[int] = None, maxiter: int = 100,
+            tol: Optional[float] = None, m: Optional[int] = None, maxiter: int = 100,
             v0: Any = None, seed: int = 0, tr_factor: float = 0.25,
             check_multiplicity: bool = True, allow_dense: bool = False,
             comm: Any = None) -> RowEigResult:

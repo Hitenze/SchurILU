@@ -12,8 +12,8 @@ from schurilu.eigen._evsl._dos import lanczos_bounds
 from schurilu.eigen._evsl._operators import _real_output
 from schurilu.eigen._evsl._refine import refine_pairs
 from schurilu.eigen._evsl.solver import (
-    _GENERALIZED, _STANDARD, _merge, _original_pairs, cut_slices, edge_slack,
-    spectral_range)
+    _GENERALIZED, _STANDARD, _merge, _original_pairs, cut_slices, edge_slack, mass_size,
+    residual_limit, spectral_range)
 from schurilu.eigen._hermitian import complex_output
 from schurilu.eigen._params import scaled_start
 from schurilu.eigen._result import EigResult
@@ -96,9 +96,9 @@ def solve_rows(dp, root, algorithm, *, a, b, nslices, tol, bounds, dos, dos_deg,
         dp.setup_shift(root, solve_shift, shift_tol)
     if bounds is None:
         bounds = lanczos_bounds(dp, rng=np.random.default_rng([dp.seed, 0]))
-    lo, hi = spectral_range(*bounds, a, b)
-    tol = max(opts["tol"] if tol is None else tol,
-              1e3 * np.finfo(float).eps * max(abs(lo), abs(hi)))
+    lo, hi = spectral_range(bounds[0], bounds[1], a, b)
+    size = mass_size(dp.B, layout.random(dp.seed) - .5, layout.dot)
+    tol = residual_limit(tol, opts["tol"], a, b, lo, hi, size)
     times = dict(bounds=time.perf_counter() - start, dos=0., slices=0.)
     info = dict(method=method, backend=dp.backend, lmin=lo, lmax=hi, tol=tol,
                 hermitian=dp.dtype.kind == "c", dtype=dp.dtype.name,

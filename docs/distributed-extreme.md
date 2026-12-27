@@ -53,8 +53,10 @@ unpacks as `(eigenvalues, local_eigenvectors)`.
 
 ## Stopping and budgets for TRLan
 
-- A positive `tol` sets the absolute tolerance on `‖Av − λv‖₂` in the
-  original units. Both TRLan and LOBPCG use float64 machine epsilon when
+- By default a pair needs `‖Av − λMv‖₂ <= 1e-8 |λ| ‖Mv‖₂`, or
+  `1e-12 ‖A‖ ‖v‖₂` for an eigenvalue close to zero. The search estimates ‖A‖
+  from its products. A positive `tol` sets an absolute limit in the
+  original units and `info["tol"]` holds the largest limit in use. Both TRLan and LOBPCG use float64 machine epsilon when
   `tol=0`. `nconv` counts directly verified pairs. `converged` also
   requires that the requested search has completed. Always inspect
   `converged` and `info["reason"]`, particularly for a repeated eigenvalue.
