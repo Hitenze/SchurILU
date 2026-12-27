@@ -37,7 +37,7 @@ class RowGeneralEigResult(RowEigResult):
 def eigs(A: Any, k: int, *, which: str = "LM", sigma: Any = None,
          left: bool = False, solve_shift: Any = None, solve_adjoint_shift: Any = None,
          shift_tol: float = 1e-8, tol: Optional[float] = None, m: Optional[int] = None,
-         maxiter: int = 100, v0: Any = None, seed: int = 0,
+         maxiter: int = 300, v0: Any = None, seed: int = 0,
          allow_dense: bool = False, comm: Any = None) -> RowGeneralEigResult:
     """Run `eigen.eigs` collectively with vectors stored by row.
 

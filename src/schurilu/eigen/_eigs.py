@@ -159,6 +159,10 @@ def _eigs(A, k, which, sigma, left, solve_shift, solve_adjoint_shift, shift_tol,
     if v0 is not None and start.shape[1] != 1:
         raise ValueError("v0 must be one vector")
     dtype = np.result_type(op.dtype, start.dtype, complex if np.iscomplexobj(sigma) else float)
+    if which == "SI" and dtype.kind != "c" and m < space.n:
+        raise ValueError("which='SI' on a real problem selects interior eigenvalues, which a "
+                         "Krylov search cannot verify. Use sigma, or convert A to complex to "
+                         "select the most negative imaginary parts")
     adj = None
     if left:
         AH = space.checked("adjoint operator", _adjoint, A, op)
@@ -236,13 +240,15 @@ def _eigs(A, k, which, sigma, left, solve_shift, solve_adjoint_shift, shift_tol,
 def eigs(A: Any, k: int, *, which: str = "LM", sigma: Any = None,
          left: bool = False, solve_shift: Any = None, solve_adjoint_shift: Any = None,
          shift_tol: float = 1e-8, tol: Optional[float] = None, m: Optional[int] = None,
-         maxiter: int = 100, v0: Any = None, seed: int = 0,
+         maxiter: int = 300, v0: Any = None, seed: int = 0,
          allow_dense: bool = False) -> GeneralEigResult:
     """Find selected eigenpairs of a square matrix or general linear operator.
 
     `LM/SM` order by magnitude, `LR/SR` by real part and `LI/SI` by
     imaginary part (absolute imaginary part with real Schur blocks).
-    A real Schur pair crossing k returns k+1 vectors. Set `sigma` with
+    `SI` is not available for real problems with m < n.
+    A real Schur pair crossing k returns k+1 vectors. A second search
+    in the complement of the first selection confirms it. Set `sigma` with
     `which="LM"` to target the nearest values. An explicit matrix can
     use LU, otherwise provide `solve_shift(z, b)`. For `left=True` also
     provide an adjoint action and, when using callbacks, a solver for

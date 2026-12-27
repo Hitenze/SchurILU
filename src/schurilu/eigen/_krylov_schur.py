@@ -130,7 +130,9 @@ def _ordered(H, k, keep, which, sigma=None, targets=None):
             s = i
         if i < len(T):
             r = i
-    return T[:s, :s], Z[:, :max(s, r)], s
+    # A run with given targets matches an earlier selection.
+    guard = _guard(T, Z, s, which) if targets is None and sigma is None else None
+    return T[:s, :s], Z[:, :max(s, r)], s, guard
 
 
 def _eigenpairs(T):
@@ -169,6 +171,37 @@ def _orth(space, Q, x):
     return x / length
 
 
+def _same(w, previous, scale):
+    """Whether two searches selected the same values, up to their conditioning."""
+    if len(w) != len(previous):
+        return False
+    distance = np.abs(w[:, None] - previous[None, :])
+    slack = 1e-6 * max(scale, float(np.max(np.abs(w))))
+    return bool(np.all(distance.min(axis=0) <= slack) and np.all(distance.min(axis=1) <= slack))
+
+
+def _guard(T, Z, s, which):
+    """The best unselected Ritz value and its vector in the unordered basis.
+
+    With a converged selection the residual of this vector is the one in its
+    orthogonal complement.
+    """
+    if s == len(T):
+        return None
+    block = T[s:, s:]
+    starts, w = _blocks(block)
+    theta = w[np.searchsorted(starts, _first_block(block, which, None, None))]
+    values, Y = la.eig(block)
+    y = Y[:, np.argmin(np.abs(values - theta))]
+    return theta, Z[:, s:] @ (y / la.norm(y))
+
+
+def _merit(w, which, real):
+    """Larger is better for the requested end of the spectrum."""
+    part = {"M": np.abs(w), "R": np.real(w), "I": np.abs(np.imag(w)) if real else np.imag(w)}
+    return part[which[1]] if which[0] == "L" else -part[which[1]]
+
+
 @dataclass
 class SearchResult:
     w: np.ndarray
@@ -197,6 +230,7 @@ def search(space, op, inverse, k, which, m, maxiter, seed, start, dtype, tol, ta
     transform = op if inverse is None else inverse
     count = random_index = breakdowns = steps = 0
     rechecked = False
+    previous: Optional[np.ndarray] = None
     # A scalar Krylov space can contain at most one direction from an
     # exactly repeated eigenspace. Use independent chains and an extra
     # random guard for a supplied start. In a short restart, unconsumed
@@ -236,14 +270,17 @@ def search(space, op, inverse, k, which, m, maxiter, seed, start, dtype, tol, ta
         if inverse is None:
             # Q is orthonormal, so this is a lower bound for the norm.
             scale = max(scale, float(np.max(space.norms(FQ))))
-        keep = max(k, min(m//2, m-width-1)) if m < space.n else k
-        T, Z, s = space.root("Schur ordering", _ordered, H, k, keep, which, None, targets)
+        # The second search also has to retain the next Ritz value.
+        low = k if previous is None else min(k+1, m-1)
+        keep = max(low, min(m//2, m-len(pending)-1)) if m < space.n else k
+        T, Z, s, guard = space.root("Schur ordering", _ordered, H, k, keep, which, None, targets)
+        chosen = _blocks(T)[1]
         S = Q @ Z[:, :s]
         if inverse is None:
             AS = FQ @ Z[:, :s]
         else:
             AS = op(S)
-            T, U, _ = space.root("shifted Schur projection", _ordered,
+            T, U, _, _ = space.root("shifted Schur projection", _ordered,
                                  space.dot(S, AS), s, s, which, inverse.sigma)
             S, AS = S @ U, AS @ U
         w, C = space.root("Schur eigenvectors", _eigenpairs, T)
@@ -251,11 +288,39 @@ def search(space, op, inverse, k, which, m, maxiter, seed, start, dtype, tol, ta
         projected = space.norms(AS @ C - X*w)
         limit = residual_limits(w, scale) if tol is None else np.full(len(w), tol)
         last = iteration + 1 == maxiter or m == space.n or s == m
-        if last or np.all(projected <= limit):
+        # The second search below cannot reduce the residuals of the first
+        # any more. Leave room for rotations within the selection.
+        margin = 1. if previous is not None or last or targets is not None else .25
+        if last or np.all(projected <= margin * limit):
             res = space.norms(op(X) - X*w)
             schur_res = space.norms(op(S) - S @ T)
-            verified = np.all(res <= limit) and np.all(schur_res <= np.max(limit))
-            if verified or last:
+            verified = (np.all(res <= margin * limit)
+                        and np.all(schur_res <= margin * np.max(limit)))
+            # An eigenvalue better than the selected ones first shows up as the
+            # next Ritz value. Resolve that one up to its distance from them.
+            settled = True
+            if verified and guard is not None:
+                theta, y = guard
+                y = y[:, None]
+                error = space.norms(FQ @ y - Q @ (H @ y))[0]
+                lead = np.min(_merit(chosen, which, dtype.kind != "c")) - _merit(
+                    theta, which, dtype.kind != "c")
+                floor = residual_limits(theta, float(np.max(space.norms(FQ))))
+                settled = bool(error <= max(lead, floor))
+            if (verified and settled and not last and targets is None
+                    and (previous is None or not _same(w, previous, scale))):
+                # Short chains can overlook an eigenvector. Keep the selection
+                # and search its complement with one long random chain. The
+                # block above has already looked for repeated eigenvalues.
+                previous = w
+                Q[:, :s], FQ[:, :s] = Q @ Z[:, :s], FQ @ Z[:, :s]
+                count = s
+                pending = deque([space.random(1, seed+random_index, dtype)])
+                random_index += 1
+                continue
+            settled = settled and (m == space.n or targets is not None or previous is not None
+                                   and _same(w, previous, scale))
+            if (verified and settled) or last:
                 rank, cond = space.root("eigenvector independence", _conditioning, C)
                 defect = float(np.max(np.abs(space.dot(S, S) - np.eye(s))))
                 # An exact supplied invariant direction can satisfy every
@@ -276,8 +341,10 @@ def search(space, op, inverse, k, which, m, maxiter, seed, start, dtype, tol, ta
                     reason = "schur_orthogonality"
                 elif verified and rank < s:
                     reason = "ill_conditioned_eigenvectors"
-                elif verified:
+                elif verified and settled:
                     reason = "converged"
+                elif verified:
+                    reason = "selection_unverified"
                 elif np.all(res <= limit):
                     reason = "subspace_residual"
                 elif m == space.n:
