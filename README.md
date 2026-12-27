@@ -123,6 +123,13 @@ SCHURILU_BACKEND=python python -m pytest -q
 For the optional SuiteSparse tests, set `SCHURILU_MATRIX_DIR` to the directory
 containing the [Matrix Market files](https://github.com/Hitenze/SchurILU/blob/main/tests/test_one_step.py).
 
+## For coding agents
+
+The [schurilu-experiments](https://github.com/Hitenze/SchurILU/tree/main/skills/schurilu-experiments)
+skill tells Claude Code, Codex and other agents how to set up fair benchmarks,
+choose a solver and tune it. It includes a timing script. To install it in
+your project, run `npx skills add Hitenze/SchurILU`.
+
 ## Related papers
 
 - Y. Saad. [*Iterative Methods for Sparse Linear Systems*](https://doi.org/10.1137/1.9780898718003), 2nd ed. SIAM, 2003.
