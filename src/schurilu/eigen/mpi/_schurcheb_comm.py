@@ -17,7 +17,7 @@ from typing import Any, List, Optional, Sequence
 
 import numpy as np
 
-from schurilu.distributed._messages import bcast_buffer, row_type
+from schurilu.distributed._messages import bcast_buffer, error_text, row_type
 
 
 def mpi():
@@ -104,7 +104,7 @@ def collect_error(comm, exc: Optional[BaseException]) -> Optional[BaseException]
     """
     if comm.size == 1:
         return exc
-    msgs = comm.allgather(None if exc is None else (type(exc).__name__, str(exc)))
+    msgs = comm.allgather(None if exc is None else (type(exc).__name__, error_text(exc)))
     bad = [(r, m) for r, m in enumerate(msgs) if m is not None]
     if not bad:
         return None

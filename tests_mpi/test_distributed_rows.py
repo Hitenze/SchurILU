@@ -272,3 +272,87 @@ def test_local_eigenvector_result():
         assert all_vectors is None
     with pytest.raises(ValueError, match="omitted"):
         RowEigResult(vals, None, None, {}, rows).gather_vectors()
+
+
+@pytest.mark.skipif(SIZE < 3, reason="needs two ranks with other sizes")
+@pytest.mark.parametrize("root", [None, 1])
+def test_partitions_that_differ_only_on_other_ranks(root):
+    rows = RowLayout.from_local_size(2)
+    counts = list(rows.counts)
+    counts[1] -= 1
+    counts[2] += 1
+    other = RowLayout(counts)
+    mixed = other if RANK == 0 else rows
+    x = rows.local(np.arange(rows.n))
+    with pytest.raises(ValueError, match="same on all ranks"):
+        mixed.allgather(x) if root is None else mixed.gather(x, root)
+    np.testing.assert_array_equal(rows.allgather(x), np.arange(rows.n))
+
+
+def test_exception_without_a_readable_message():
+    class Unreadable(Exception):
+        def __str__(self):
+            raise ValueError("cannot format")
+
+    def fail(x):
+        if RANK == SIZE - 1:
+            raise Unreadable
+        return x
+
+    rows = RowLayout.from_local_size(1)
+    with pytest.raises(RuntimeError, match=rf"rank {SIZE - 1} \(Unreadable\)"):
+        RowOperator(rows, fail) @ rows.random()
+    assert rows.sum(1) == SIZE
+
+
+@pytest.mark.parametrize("dtype", [bool, np.int8, np.uint8, np.int32, np.uint32, np.int64,
+                                   np.float32, np.float64])
+def test_reductions_match_numpy(dtype):
+    rows = RowLayout.from_local_size(1)
+    top = 1 if dtype is bool else np.finfo(dtype).max/8 if dtype(0).dtype.kind == "f" \
+        else np.iinfo(dtype).max
+    full = np.array([[top, r % 2, 1] for r in range(SIZE)]).astype(dtype)
+    for mine, values in ((full[RANK], full), (full[RANK, 0], full[:, 0])):
+        for reduce, reference in ((rows.sum, np.sum), (rows.max, np.max)):
+            out = reduce(mine)
+            np.testing.assert_array_equal(out, reference(values, axis=0))
+            assert out.dtype == reference(values, axis=0).dtype
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_maximum_with_nan(dtype):
+    rows = RowLayout.from_local_size(1)
+    for r in range(SIZE):
+        x = np.full(3, -np.inf, dtype=dtype)
+        if RANK == r:
+            x[:] = [np.nan, -1., -np.inf]
+        out = rows.max(x)
+        np.testing.assert_array_equal(out, [np.nan, -1., -np.inf])
+        assert out.dtype == dtype and np.isnan(rows.max(x[0]))
+
+
+def test_equal_metadata_with_other_bytes():
+    rows = RowLayout.from_local_size(1)
+    word = "".join(["a", "b"])
+    pair = (word, word) if RANK else (word, "".join(["a", "b"]))
+    keys = ["x", "y"] if RANK else ["y", "x"]
+    rows.require_same({k: [pair, float("nan"), np.arange(3.)] for k in keys})
+    if SIZE > 1:
+        for value in (RANK, float(RANK), 1 if RANK else 1., 1 if RANK else True,
+                      np.arange(2.) + (RANK == 1), {"x": min(RANK, 1)}, [0]*(1 + min(RANK, 1))):
+            with pytest.raises(ValueError, match="same on all ranks"):
+                rows.require_same(value)
+    assert rows.sum(1) == SIZE
+
+
+@pytest.mark.skipif(SIZE < 2, reason="needs another rank")
+def test_schurcheb_agreement_without_a_readable_message():
+    from schurilu.eigen.mpi._schurcheb_comm import agree
+
+    class Unreadable(Exception):
+        def __str__(self):
+            raise ValueError("cannot format")
+
+    with pytest.raises(RuntimeError if RANK else Unreadable):
+        agree(COMM, None if RANK else Unreadable())
+    assert COMM.allreduce(1) == SIZE

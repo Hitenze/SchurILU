@@ -11,6 +11,7 @@ from scipy.optimize import minimize
 
 from schurilu import estimators
 from schurilu._params import check_int, check_real
+from schurilu.distributed._messages import error_text
 from schurilu.estimators._probes import _stderr
 
 from ._common import checked, same, solve, total
@@ -291,7 +292,7 @@ def train(K, targets, systems, opts, optimize):
         try:
             result = _minimize(initial, limits, steps, ftol, gtol, count, request)
         except Exception as exc:
-            rows.comm.bcast(("abort", str(exc)), root=0)
+            rows.comm.bcast(("abort", error_text(exc)), root=0)
             raise
         _, result = rows.comm.bcast(("done", result), root=0)
     else:

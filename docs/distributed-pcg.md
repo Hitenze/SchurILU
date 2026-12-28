@@ -23,7 +23,9 @@ assert np.max(rows.column_norms(A @ X - B)) < 1e-10
 For a vector or a one-column input the solver returns a vector and an
 integer status. For a block each column has its own status. A zero status
 requires that the recomputed norm of `b - A @ x` is at most
-`max(atol, tol * norm(b))`. `atol` defaults to zero. Both tolerances may be
+`max(atol, tol * norm(b))`. `atol` defaults to zero. For a zero right-hand
+side with a nonzero initial guess, set `atol` or start from zero, since
+`tol` alone asks for an exact solution. Both tolerances may be
 a real scalar or one real value per right-hand side. A positive status
 is the iteration count at the limit, or one for an unsolved initial guess
 with `maxiter=0`.
@@ -37,13 +39,22 @@ criteria. Callbacks run on every rank after each iteration and receive a
 scalar or an array of global residual norms, keeping the final values for
 finished columns. Recurrence norms are used between direct residual checks.
 
+In single precision, the direct check multiplies the local rows of
+`RowOperator.from_local_matrix` in double precision, as the serial solver
+does. The products of your own callback are rounded to the dtype of the
+operator. With a single-precision callback the residual is only known up to
+this rounding, so choose `tol` well above `eps * norm(A) * norm(x) / norm(b)`.
+
+Rows from `from_local_matrix` with entries near the smallest or largest
+floating point numbers are scaled by a power of two during the iteration.
+A callback has to return products within the range of its dtype.
+
 ## Choosing a block method
 
 - `method="auto"` uses a scalar recurrence for one right-hand side and
   true block CG for two or more columns. This follows the serial PCG API.
 - `method="block"` shares a search space among active right-hand sides.
-  A rank-revealing factorization of the global energy Gram matrix removes
-  dependent directions. All columns receive the Galerkin update, including
+  A rank-revealing factorization removes dependent directions. All columns receive the Galerkin update, including
   exact duplicates. The driver checks converged columns against the
   original system and removes verified solutions immediately.
 - `method="pseudo"` batches products with active columns and keeps the
@@ -72,15 +83,18 @@ assert np.all(info == 0)
 assert np.all(rows.column_norms(B - A @ X) <= 1e-9*rows.column_norms(B))
 ```
 
-The true block recurrence retains the latest A-conjugate search block
-and its image. It factors the small projected matrix on rank zero and
-broadcasts a common basis to all ranks. It scales residual columns
-independently and uses conjugate inner products with at least double
-precision accumulation. A failed convergence check restarts the
-remaining shared space. For independent PCG only the affected recurrence
-restarts. If the projection detects indefinite curvature or an unusable
-basis, the remaining columns switch to independent recurrences with the
-remaining budget. This isolates failing columns.
+The true block recurrence is the one of the serial solver, Dubrulle's
+DR-BCG. It replaces the residual block by an orthonormal basis in the inner
+product of the preconditioner, so it keeps its short iteration counts for
+ill-conditioned matrices and nearly dependent residuals. Small matrices are
+factored on rank zero and broadcast. Residual columns are scaled
+independently, and inner products accumulate in double precision. A
+column that fails its convergence check stays in the block until the other
+columns are done. The block then restarts from the true residuals. For
+independent PCG only the affected recurrence restarts. If the matrix or the
+preconditioner is not positive definite on the block, the remaining columns
+switch to independent recurrences with the remaining budget. This isolates
+failing columns.
 
 ## Preconditioners and execution
 

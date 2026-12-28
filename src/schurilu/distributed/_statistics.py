@@ -11,7 +11,7 @@ from scipy.sparse import issparse
 from schurilu._operators import checked, scale_power2
 from schurilu._params import check_int
 from schurilu.krylov import LanczosResult, PCGSnapshots
-from schurilu.krylov._common import block_rhs, rhs, working_dtype
+from schurilu.krylov._common import _scaled_matrix, block_rhs, rhs, working_dtype
 from schurilu.krylov.planczos import _check_entries
 from schurilu.krylov.snapshots import _Recorder, _sample, snapshot_tolerance
 from . import _messages
@@ -55,32 +55,40 @@ def _check_row_entries(A, name):
     if X is None or X.dtype.kind != "c":
         return
     rows = A.layout
+    cuts = list(zip(rows.offsets[:-1], rows.offsets[1:]))
+    values = X.data if issparse(X) else X
+    # Entries of size one at most keep the squares in range on every rank.
+    shift = int(_powers(rows, values.reshape(-1, 1))[0])
 
-    def pieces():
-        cuts = zip(rows.offsets[:-1], rows.offsets[1:])
-        return [X[:, i:j].conj().T for i, j in cuts]
+    def split():
+        S = _scaled_matrix(X, np.complex128, shift)
+        blocks = [S[:, i:j] for i, j in cuts]
+        return blocks, [Y.conj().T for Y in blocks]
 
-    def local(received):
+    def squares(received):
         parts = [Y.data if issparse(Y) else np.ravel(Y)
-                 for i, j, XT in zip(rows.offsets[:-1], rows.offsets[1:], received)
-                 for Y in (X[:, i:j] - XT, X[:, i:j])]
-        sizes = [float(norm(y)) if y.size else 0. for y in parts]
-        return norm(sizes[::2]), norm(sizes[1::2])
-    sizes = np.array(rows.checked("Hermitian check", local, _messages.alltoall(
-        rows.comm, rows.checked("Hermitian check", pieces))))
-    scale = rows.max(sizes[1])
-    if scale:
-        skew, size = np.sqrt(rows.sum((sizes/scale)**2))
-        if skew > .05 * size:
-            raise ValueError(f"{name} must be Hermitian")
+                 for block, adjoint in zip(blocks, received) for Y in (block - adjoint, block)]
+        sizes = [float(norm(y))**2 if y.size else 0. for y in parts]
+        return np.array([sum(sizes[::2]), sum(sizes[1::2])])
+
+    with np.errstate(all="ignore"):
+        blocks, adjoints = rows.checked("Hermitian check", split)
+        received = _messages.alltoall(rows.comm, adjoints)
+        skew, size = np.sqrt(rows.sum(rows.checked("Hermitian check", squares, received)))
+    if skew > .05 * size:
+        raise ValueError(f"{name} must be Hermitian")
 
 
 def _rounding_error(rows, apply, x):
     """Norm of apply(x) - apply(u) - apply(x - u) for a random u of the size of x."""
     bits = np.random.PCG64(0).advance(rows.start)
-    u = (np.random.Generator(bits).random(rows.nloc) - .5).astype(x.dtype)
-    u *= rows.norm(x) / rows.norm(u)
-    return float(rows.norm(apply(x) - apply(u) - apply(x - u)))
+    with np.errstate(all="ignore"):
+        u = (np.random.Generator(bits).random(rows.nloc) - .5).astype(x.dtype)
+        u *= rows.norm(x) / rows.norm(u)
+        v = x - u
+    y, yu, yv = apply(x), apply(u), apply(v)
+    with np.errstate(all="ignore"):
+        return float(rows.norm(y - yu - yv))
 
 
 def _is_real(rows, value, x, y, apply, exponent=0, definite=False):
@@ -107,7 +115,7 @@ def _direction(rows, x, solve):
     z = inverse(q)
     f = int(_powers(rows, z[:, None])[0])
     z = _normalized(z, f)
-    with np.errstate(under="ignore"):
+    with np.errstate(all="ignore"):
         energy = rows.dot(q, z)
     if not _is_real(rows, energy, q, z, inverse, f, True) or energy.real <= 0:
         raise ValueError("M must apply a positive definite Hermitian inverse")
@@ -115,7 +123,7 @@ def _direction(rows, x, solve):
     # Reductions accumulate in float64. Do not silently promote q and z,
     # which would apply a double-precision check to a single-precision M.
     length = float(np.sqrt(np.ldexp(energy.real, odd)))
-    with np.errstate(under="ignore"):
+    with np.errstate(all="ignore"):
         return (scale_power2(q / length, -half), scale_power2(z / length, f-half),
                 float(np.ldexp(length, e+half)))
 
@@ -164,15 +172,16 @@ def lanczos_tridiagonal(A, v0, M=None, m: int = 50, *, reorth: Optional[int] = N
     for j in range(limit):
         history.append((q, z))
         w = product(z)
-        with np.errstate(under="ignore"):
+        with np.errstate(all="ignore"):
             if previous is not None:
                 w -= e[-1] * previous
             alpha = rows.dot(z, w)
-            if not _is_real(rows, alpha, z, w, product):
-                raise ValueError("operator must be Hermitian with finite products")
-            d.append(alpha.real)
-            if j+1 == limit:
-                break
+        if not _is_real(rows, alpha, z, w, product):
+            raise ValueError("operator must be Hermitian with finite products")
+        d.append(alpha.real)
+        if j+1 == limit:
+            break
+        with np.errstate(all="ignore"):
             w -= alpha.real * q
             for qi, zi in history:
                 w -= rows.dot(zi, w) * qi

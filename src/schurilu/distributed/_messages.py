@@ -18,6 +18,14 @@ PIECE = 1 << 30    # bytes in one message, and in the objects of one collective
 TAG = 7301
 
 
+def error_text(error: BaseException) -> str:
+    """str(error), also if a user's exception cannot be formatted."""
+    try:
+        return str(error)
+    except Exception:
+        return "no readable message"
+
+
 @contextmanager
 def row_type(width: int, itemsize: int = 8):
     """Datatype of `width` consecutive items. Counts in rows stay small."""

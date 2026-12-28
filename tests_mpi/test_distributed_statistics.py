@@ -239,3 +239,44 @@ def test_forms_in_small_eigenspaces(dtype):
             estimators.trace(wrong, probes=Q[:len(probe), 1:3].astype(dtype) + 1.)
     with pytest.raises(ValueError, match="Hermitian"):
         dist.lanczos_tridiagonal(broken, b[rows.rows, 0] + 1., m=3)
+
+
+@pytest.mark.parametrize("wrap", [np.asarray, csr_matrix])
+@pytest.mark.parametrize("scale", [1., 5.e-324, 1.e308])
+def test_hermitian_check_with_extreme_rows(wrap, scale):
+    n = 4
+    rows = dist.RowLayout.from_global_size(n)
+    for skew in (0., 1.):
+        A = np.diag([1., 1., 1.e-200, 1.e-200]).astype(complex)
+        A[0, 1], A[1, 0] = 1.j*skew, 1.j*skew
+        op = dist.RowOperator.from_local_matrix(rows, wrap(rows.local(A*scale)))
+        v = np.full(rows.nloc, .5)
+        with np.errstate(under="raise"):
+            if skew:
+                with pytest.raises(ValueError, match="A must be Hermitian"):
+                    dist.lanczos_tridiagonal(op, v, m=1)
+            elif scale == 1.:
+                np.testing.assert_allclose(dist.lanczos_tridiagonal(op, v, m=1).d, .5)
+    assert rows.sum(1) == rows.size
+
+
+def test_arithmetic_traps_on_one_rank():
+    # Rows of very different size underflow in the global scale on some ranks only.
+    rows = dist.RowLayout.from_global_size(8)
+    d = np.linspace(1., 2., 8)[rows.rows]
+    b = np.geomspace(1., 1.e-300, 8)[rows.rows]
+    seen = []
+
+    def product(x):
+        seen.append(np.geterr()["under"])
+        return d.reshape((-1,) + (1,)*(x.ndim-1)) * x
+    A = dist.RowOperator(rows, product, matmat=product)
+    B = np.column_stack([b, b[::-1], np.sqrt(b)])
+    with np.errstate(all="raise"):
+        for method in ("pseudo", "block"):
+            X, info = dist.pcg(A, B, method=method, tol=1.e-12)
+            np.testing.assert_array_equal(info, 0)
+        dist.lanczos_tridiagonal(A, b, m=5)
+        dist.lanczos_tridiagonal(A, b + 0j, M=lambda v: v, m=5)
+        assert rows.norm(b) >= 0
+    assert set(seen) == {"raise"}
