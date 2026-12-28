@@ -8,8 +8,8 @@ import numpy as np
 from schurilu import distributed, krylov
 from schurilu._operators import on_columns
 from schurilu._params import check_int
-from schurilu.distributed._statistics import _operator_size as _row_operator_size
-from schurilu.krylov.planczos import _operator_size
+from schurilu.distributed import _statistics
+from schurilu.krylov.planczos import _check_entries, _rounding_error
 
 from ._probes import TraceEstimate, _Probes, _real
 
@@ -118,15 +118,16 @@ def trace(A, *, probes=16, seed: int = 0, batch_size: int = 8,
     plan = _Probes(A, probes, seed, probe_start, probe_comm)
     width = plan.all("probe batch size", check_int, batch_size, "batch_size", 1)
     plan.same(width, "probe batch size")
+    plan.all("trace operator", _check_entries, A, "A")
+    _statistics._check_row_entries(A, "A")
     apply = plan.all("trace operator", on_columns, A, plan.nloc, plan.dtype, False)
 
-    def product(x):
-        return plan.local("trace product", apply, x[:, None])[:, 0]
-
-    def operator_size():
+    def rounding_error(x):
+        def product(v):
+            return plan.local("trace product", apply, v[:, None])[:, 0]
         if plan.rows is None:
-            return np.ldexp(*_operator_size(product, plan.nloc, plan.dtype))
-        return np.ldexp(*_row_operator_size(plan.rows, product, plan.dtype))
+            return _rounding_error(product, x)
+        return _statistics._rounding_error(plan.rows, product, x)
 
     def evaluate(B, ids):
         Y = plan.local("trace product", apply, B)
@@ -135,14 +136,12 @@ def trace(A, *, probes=16, seed: int = 0, batch_size: int = 8,
         if plan.rows is not None:
             v = plan.rows.sum(v)
         # The local parts of a Hermitian quadratic form can be complex.
-        # Test the global form against the same roundoff scale as Lanczos.
+        # Test the global form with the same rule as Lanczos.
         if np.any(v.imag):
-            size = plan.column_norms(B)
-            limit = np.sqrt(np.finfo(plan.dtype).eps)*size
-            valid = np.abs(v.imag) <= limit*plan.column_norms(Y)
-            if np.isfinite(v).all() and not valid.all():
-                valid = np.abs(v.imag) <= limit*size*operator_size()
-            if not valid.all():
+            size, imag = plan.column_norms(B), np.abs(v.imag)
+            large = np.flatnonzero(~(imag <= .5*size*plan.column_norms(Y)))
+            if not (np.isfinite(v).all() and
+                    all(imag[j] <= 10.*size[j]*rounding_error(B[:, j]) for j in large)):
                 raise ValueError("trace requires a Hermitian operator")
         return v.real
 

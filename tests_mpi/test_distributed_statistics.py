@@ -3,6 +3,9 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+from scipy.linalg import eigh_tridiagonal
+from scipy.sparse import csc_matrix, csr_matrix
+from scipy.sparse.linalg import splu
 
 pytest.importorskip("mpi4py")
 import schurilu as si
@@ -154,15 +157,63 @@ def test_preconditioner_collective_contract(run):
 def test_reject_nonhermitian_energy(dtype):
     r = dist.RowLayout.from_global_size(2)
     x = np.ones(r.nloc, dtype=dtype)
-    op = dist.RowOperator(r, lambda b: (1.+.2j)*b, dtype=dtype)
+    op = dist.RowOperator(r, lambda b: (1.+1.j)*b, dtype=dtype)
     with pytest.raises(ValueError, match="Hermitian"):
         dist.lanczos_tridiagonal(op, x, m=1)
     with pytest.raises(ValueError, match="Hermitian"):
-        dist.lanczos_tridiagonal(op, x, M=lambda b: (1.+.1j)*b, m=1)
+        dist.lanczos_tridiagonal(op, x, M=lambda b: (1.+.6j)*b, m=1)
     if not r.rank:
         op.is_hermitian = False
     with pytest.raises(ValueError, match="Hermitian"):
         dist.lanczos_tridiagonal(op, x, m=1)
+
+
+@pytest.mark.parametrize("dtype", [np.complex64, np.complex128])
+@pytest.mark.parametrize("wrap", [np.asarray, csr_matrix])
+def test_explicit_rows_that_are_not_hermitian(dtype, wrap):
+    # The quadratic forms of a large random skew part average out.
+    n = 50
+    X, Y = np.random.default_rng(1).normal(size=(2, n, n))
+    H = X @ X.T/n + np.eye(n)
+    skew = 1j*(Y + Y.T)*np.linalg.norm(H)/np.linalg.norm(Y + Y.T)
+    rows = dist.RowLayout.from_global_size(n)
+    b = np.ones(rows.nloc, dtype=dtype)
+    eye = dist.RowOperator(rows, np.copy, dtype=dtype)
+    for size, fails in ((.03, True), (.02, False)):
+        local = wrap((H + size*skew).astype(dtype)[rows.rows])
+        op = dist.RowOperator.from_local_matrix(rows, local)
+        calls = (lambda: dist.lanczos_tridiagonal(op, b, m=3),
+                 lambda: dist.lanczos_tridiagonal(eye, b, M=op, m=3),
+                 lambda: estimators.trace(op, probes=2))
+        for call in calls:
+            if fails:
+                with pytest.raises(ValueError, match="must be Hermitian"):
+                    call()
+            else:
+                call()
+
+
+@pytest.mark.parametrize("dtype,condition", [(np.complex64, 1e7), (np.complex128, 1e15)])
+def test_solves_with_ill_conditioned_matrices(dtype, condition):
+    n = 60
+    rows = dist.RowLayout.from_global_size(n)
+    for seed in range(8):
+        rng = np.random.default_rng(seed)
+        Q = np.linalg.qr(rng.normal(size=(n, n)) + 1j*rng.normal(size=(n, n)))[0]
+        A = (Q*np.geomspace(1./condition, 1., n)) @ Q.conj().T
+        A = ((A + A.conj().T)/2).astype(dtype)
+        lu = splu(csc_matrix(A))
+        b = (rng.normal(size=n) + 1j*rng.normal(size=n)).astype(dtype)
+
+        def solve(x):
+            return lu.solve(np.concatenate(rows.comm.allgather(x)).astype(dtype))[rows.rows]
+        op = dist.RowOperator.from_local_matrix(rows, A[rows.rows])
+        t = dist.lanczos_tridiagonal(op, b[rows.rows], M=solve, m=20)
+        ritz = eigh_tridiagonal(t.d, t.e, eigvals_only=True)
+        np.testing.assert_allclose(ritz, 1., atol=20.*condition*np.finfo(dtype).eps)
+        inverse = dist.RowOperator(rows, solve, dtype=dtype)
+        dist.lanczos_tridiagonal(inverse, b[rows.rows], m=20)
+        assert np.isfinite(estimators.trace(inverse, probes=4).value)
 
 
 @pytest.mark.parametrize("dtype", [np.complex64, np.complex128])
@@ -181,8 +232,8 @@ def test_forms_in_small_eigenspaces(dtype):
     for M in (None, inverse):
         t = dist.lanczos_tridiagonal(op, b[rows.rows, 0], M=M, m=1)
         assert abs(t.d[0]) < 100*eps
-    broken = dist.RowOperator.from_local_matrix(rows, A[rows.rows]*dtype(1.+.3j))
-    for C, wrong, probe in ((op, broken, b[rows.rows]), (A, A*dtype(1.+.3j), b)):
+    broken = dist.RowOperator.from_local_matrix(rows, P[rows.rows]*dtype(1.+1.j))
+    for C, wrong, probe in ((op, broken, b[rows.rows]), (A, P*dtype(1.+.2j), b)):
         assert abs(estimators.trace(C, probes=probe).value) < 100*eps
         with pytest.raises(ValueError, match="Hermitian"):
             estimators.trace(wrong, probes=Q[:len(probe), 1:3].astype(dtype) + 1.)

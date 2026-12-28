@@ -50,6 +50,29 @@ def test_solver_interoperability():
     assert op.blocks > 0
 
 
+@pytest.mark.parametrize("matmat", [None, "raises"])
+@pytest.mark.parametrize("solver", [si.pcg, si.fgmres])
+def test_blocks_go_to_matvec_without_a_matmat(solver, matmat):
+    d = np.arange(1., 21.)
+
+    class Product:
+        shape, dtype, accepts_blocks = (20, 20), np.dtype(float), True
+
+        def matvec(self, x):
+            return (d*x.T).T
+
+    def raises(X):
+        raise NotImplementedError
+
+    op = Product()
+    op.matmat = raises if matmat else None
+    B = np.random.default_rng(0).normal(size=(20, 3))
+    for A, M in ((op, None), (np.diag(1./d), op)):
+        X, info = solver(A, B, M=M, tol=1e-10)
+        np.testing.assert_array_equal(info, 0)
+        np.testing.assert_allclose(op.matvec(X) if M is None else X/d[:, None], B, atol=1e-8)
+
+
 @pytest.mark.parametrize("kind", ["linear", "callable", "matmul"])
 def test_vector_only_callback_does_not_alias_columns(kind):
     d = Diagonal()

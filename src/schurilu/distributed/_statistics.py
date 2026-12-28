@@ -5,12 +5,16 @@ from collections import deque
 from typing import Any, Optional
 
 import numpy as np
+from scipy.linalg import norm
+from scipy.sparse import issparse
 
 from schurilu._operators import checked, scale_power2
 from schurilu._params import check_int
 from schurilu.krylov import LanczosResult, PCGSnapshots
 from schurilu.krylov._common import block_rhs, rhs, working_dtype
+from schurilu.krylov.planczos import _check_entries
 from schurilu.krylov.snapshots import _Recorder, _sample, snapshot_tolerance
+from . import _messages
 from ._operator import as_row_operator
 from ._pcg import _normalized, _pcg, _powers, _preconditioner_signature, _require_hermitian
 
@@ -45,29 +49,49 @@ def pcg_snapshots(A, b, M=None, *, base: int, maxiter: int, depths=None,
     return rows.checked("finish snapshots", rec.finish, x, status)
 
 
-def _operator_size(rows, apply, dtype):
-    """Estimate the norm of an operator by two power steps, as size * 2**exponent."""
+def _check_row_entries(A, name):
+    """Reject explicit complex rows with ||A - A*|| above 0.05 ||A||, as in serial Lanczos."""
+    X: Any = getattr(A, "_local_rows", None)
+    if X is None or X.dtype.kind != "c":
+        return
+    rows = A.layout
+
+    def pieces():
+        cuts = zip(rows.offsets[:-1], rows.offsets[1:])
+        return [X[:, i:j].conj().T for i, j in cuts]
+
+    def local(received):
+        parts = [Y.data if issparse(Y) else np.ravel(Y)
+                 for i, j, XT in zip(rows.offsets[:-1], rows.offsets[1:], received)
+                 for Y in (X[:, i:j] - XT, X[:, i:j])]
+        sizes = [float(norm(y)) if y.size else 0. for y in parts]
+        return norm(sizes[::2]), norm(sizes[1::2])
+    sizes = np.array(rows.checked("Hermitian check", local, _messages.alltoall(
+        rows.comm, rows.checked("Hermitian check", pieces))))
+    scale = rows.max(sizes[1])
+    if scale:
+        skew, size = np.sqrt(rows.sum((sizes/scale)**2))
+        if skew > .05 * size:
+            raise ValueError(f"{name} must be Hermitian")
+
+
+def _rounding_error(rows, apply, x):
+    """Norm of apply(x) - apply(u) - apply(x - u) for a random u of the size of x."""
     bits = np.random.PCG64(0).advance(rows.start)
-    x = (np.random.Generator(bits).random(rows.nloc) - .5).astype(dtype)
-    for _ in range(2):
-        x = apply((x / rows.norm(x)).astype(dtype, copy=False))
-        exponent = int(_powers(rows, x[:, None])[0])
-        x = _normalized(x, exponent)
-        size = rows.norm(x)
-        if not size:
-            break
-    return size, exponent
+    u = (np.random.Generator(bits).random(rows.nloc) - .5).astype(x.dtype)
+    u *= rows.norm(x) / rows.norm(u)
+    return float(rows.norm(apply(x) - apply(u) - apply(x - u)))
 
 
-def _is_real(rows, value, x, y, apply, exponent=0):
+def _is_real(rows, value, x, y, apply, exponent=0, definite=False):
     """Accept rounding in value = x* y for y = apply(x) / 2**exponent."""
-    imag, limit = abs(value.imag), float(np.sqrt(np.finfo(x.dtype).eps)) * rows.norm(x)
-    if not np.isfinite(value) or imag <= limit * rows.norm(y):
+    imag, size = abs(value.imag), rows.norm(x)
+    # The rounding of a solve has a complex part of about a tenth of eps * cond.
+    limit = .5 * (abs(value.real) if definite else size * rows.norm(y))
+    if not np.isfinite(value) or imag <= limit:
         return bool(np.isfinite(value))
-    # For x close to the null space y is mostly rounding error,
-    # which has the size of the operator.
-    size, shift = _operator_size(rows, apply, x.dtype)
-    return bool(imag <= limit * rows.norm(x) * np.ldexp(size, shift - exponent))
+    # For x close to the null space y is only rounding error.
+    return bool(imag <= 10. * size * np.ldexp(_rounding_error(rows, apply, x), -exponent))
 
 
 def _direction(rows, x, solve):
@@ -85,15 +109,15 @@ def _direction(rows, x, solve):
     z = _normalized(z, f)
     with np.errstate(under="ignore"):
         energy = rows.dot(q, z)
-    if not _is_real(rows, energy, q, z, inverse, f) or energy.real <= 0:
+    if not _is_real(rows, energy, q, z, inverse, f, True) or energy.real <= 0:
         raise ValueError("M must apply a positive definite Hermitian inverse")
     half, odd = divmod(f, 2)
     # Reductions accumulate in float64. Do not silently promote q and z,
     # which would apply a double-precision check to a single-precision M.
-    norm = float(np.sqrt(np.ldexp(energy.real, odd)))
+    length = float(np.sqrt(np.ldexp(energy.real, odd)))
     with np.errstate(under="ignore"):
-        return (scale_power2(q / norm, -half), scale_power2(z / norm, f-half),
-                float(np.ldexp(norm, e+half)))
+        return (scale_power2(q / length, -half), scale_power2(z / length, f-half),
+                float(np.ldexp(length, e+half)))
 
 
 def lanczos_tridiagonal(A, v0, M=None, m: int = 50, *, reorth: Optional[int] = None,
@@ -110,6 +134,7 @@ def lanczos_tridiagonal(A, v0, M=None, m: int = 50, *, reorth: Optional[int] = N
         if M is not None:
             _require_hermitian(M, np.dtype(getattr(M, "dtype", op.dtype)), "M must be Hermitian")
         preconditioner = _preconditioner_signature(rows, M)
+        _check_entries(M, "M")
         limit = min(check_int(m, "m", 1), rows.n)
         window = limit if reorth is None else min(check_int(reorth, "reorth"), limit)
         dtype = working_dtype(op, v, M)
@@ -119,6 +144,8 @@ def lanczos_tridiagonal(A, v0, M=None, m: int = 50, *, reorth: Optional[int] = N
         return v.astype(dtype, copy=False), limit, window, solve, preconditioner
     v, limit, window, solve, preconditioner = rows.checked("Lanczos options", prepare)
     rows.require_same((limit, window, v.dtype.str, preconditioner), "Lanczos controls")
+    _check_row_entries(op, "A")
+    _check_row_entries(M, "M")
     initial = _direction(rows, v, solve)
     if initial is None:
         raise ValueError("v0 must be nonzero")

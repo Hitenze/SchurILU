@@ -12,9 +12,9 @@ print(result.value, result.stderr, result.steps)
 ```
 
 `trace(A)` computes a Hutchinson estimate of tr(A) for a Hermitian
-operator. It rejects quadratic forms whose imaginary parts exceed
-roundoff after the sum over all rows. `batch_size` bounds the number
-of probes per product. `slq(A, f)` integrates a real function
+operator. It rejects clearly complex quadratic forms by the same rule
+as [Lanczos](lanczos.md). `batch_size` bounds the number of probes per
+product. `slq(A, f)` integrates a real function
 of a Hermitian operator by stochastic Lanczos quadrature. `m` bounds the
 projection dimension. The default is full reorthogonalization. A shorter
 `reorth` window reduces storage at the risk of losing orthogonality.
