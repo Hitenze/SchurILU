@@ -347,3 +347,17 @@ def test_residual_beyond_the_range_of_the_dtype():
     B = np.column_stack([np.full(rows.nloc, 1e308), np.ones(rows.nloc)])
     R, power = _true_residual(RowOperator(rows, np.copy), B, -B)
     np.testing.assert_array_equal(np.ldexp(R, power - 1), B)
+
+
+@pytest.mark.parametrize("wrap", [np.asarray, csr_matrix])
+def test_integer_rows_on_one_rank(wrap):
+    # The ranks must not decide on collective scaling from their own dtype.
+    n = 6
+    rows = RowLayout.from_global_size(n)
+    T = 2*np.eye(n, dtype=int) - np.eye(n, k=1, dtype=int) - np.eye(n, k=-1, dtype=int)
+    local = rows.local(T).astype(float if rows.rank else int)
+    op = RowOperator.from_local_matrix(rows, wrap(local))
+    B = rows.random(3, 3)
+    X, info = pcg(op, B, tol=1e-10)
+    np.testing.assert_array_equal(info, 0)
+    np.testing.assert_allclose(op @ X, B, atol=1e-9)

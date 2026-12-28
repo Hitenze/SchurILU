@@ -163,7 +163,7 @@ class RowOperator:
                 raise TypeError("matrix must be numeric")
             if not np.isfinite(a.data if sp.issparse(a) else a).all():
                 raise ValueError("matrix must be finite")
-            return a
+            return a if a.dtype.kind in "fc" else a.astype(np.float64)
 
         a = layout.checked("local matrix", prepare)
 
