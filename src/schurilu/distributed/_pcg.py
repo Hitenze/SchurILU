@@ -14,7 +14,7 @@ from schurilu.krylov._common import (
     working_dtype,
 )
 
-from ._block_pcg import BlockCG
+from ._block_pcg import BlockCG, _Breakdown
 from ._layout import _mpi
 from ._operator import RowOperator, as_row_operator
 
@@ -317,23 +317,31 @@ def _solve(op, B, X, rt, at, scalar, limit, solve, blocks, callback, observe, ze
 
     def product(P, dtype=None, common=False):
         """Return A P divided by powers of two, one per column or a common one."""
-        AP = _apply(work, P).astype(dtype or P.dtype, copy=False)
+        with np.errstate(**settings):
+            AP = _apply(work, P)
+        AP = AP.astype(dtype or P.dtype, copy=False)
         shift = _powers(rows, AP)
         if common:
             shift = np.full_like(shift, shift.max())
         return _normalized(AP, shift), shift + matrix_shift
 
+    settings = np.geterr()
+
     def precondition(V):
-        return _precondition(rows, solve, blocks, V, bool(width))
+        with np.errstate(**settings):
+            return _precondition(rows, solve, blocks, V, bool(width))
 
     def working_residual(indices):
         with np.errstate(all="ignore"):
             return R[:, indices].astype(B.dtype, copy=False)
 
-    def finish(step, ids, R, powers, positive, norms):
+    def finish(step, ids, R, powers, positive, norms, pending=None):
         # Confirm each apparent convergence, every breakdown and the final
         # iteration in original coordinates. Mark failed checks for a restart.
-        check = ~positive | converged(ids, norms, powers) | (step == limit)
+        check = ~positive | converged(ids, norms, powers)
+        if pending is not None and not check[~pending].all():
+            check &= ~pending
+        check |= step == limit
         done = np.zeros_like(check)
         if check.any():
             selected = ids[check]
@@ -353,23 +361,31 @@ def _solve(op, B, X, rt, at, scalar, limit, solve, blocks, callback, observe, ze
         keep = positive & ~done
         return keep, check
 
+    def fresh(columns):
+        """Return the unsolved columns with their true residuals."""
+        R, shift = _verify_block(op, B, X, columns, width)
+        done = converged(columns, np.sqrt(_square_norms(rows, R)), shift)
+        info[columns[done]] = 0
+        with np.errstate(all="ignore"):
+            return columns[~done], R[:, ~done].astype(B.dtype, copy=False), shift[~done]
+
     if width:
         for group in np.array_split(ids, -(-len(ids) // width)):
             _group(rows, product, X, group, working_residual(group), powers[group], limit,
-                   precondition, finish)
+                   precondition, finish, fresh)
     else:
         _pseudo(rows, product, X, ids, working_residual(ids), powers[ids], 1, limit,
                 precondition, finish)
     return info
 
 
-def _pseudo(rows, product, X, ids, R, powers, start, limit, precondition, finish, first_z=None):
+def _pseudo(rows, product, X, ids, R, powers, start, limit, precondition, finish):
     P = np.zeros_like(R)
     first = np.ones(len(ids), dtype=bool)
     previous = np.ones(len(ids))
     z_shift = np.zeros(len(ids), dtype=np.int32)
     for step in range(start, limit + 1):
-        Z = first_z if first_z is not None and step == start else precondition(R)
+        Z = precondition(R)
         # Keep a fixed scale for M until the next true-residual restart.
         if first.any():
             z_shift[first] = _powers(rows, Z[:, first])
@@ -407,50 +423,71 @@ def _pseudo(rows, product, X, ids, R, powers, start, limit, precondition, finish
         P[:, first] = 0.
 
 
-def _group(rows, product, X, ids, R, powers, limit, precondition, finish):
+def _group(rows, product, X, ids, R, powers, limit, precondition, finish, fresh):
     """Run one true block, locking independently verified solution columns."""
     if len(ids) == 1:
         return _pseudo(rows, product, X, ids, R, powers, 1, limit, precondition, finish)
-    state = BlockCG(rows, R.dtype)
     wide = np.result_type(R.dtype, np.float64)
-    for step in range(1, limit + 1):
-        raw = precondition(R)
-        Z = _normalized(raw, _powers(rows, raw))
-        _, positive = _energy(rows, R, Z)
-        projection = None
-        if positive.all():
+    scale = None
+    state = None
+
+    def psolve(V):
+        # M keeps one power of two until the end, so that the recurrence stays valid.
+        nonlocal scale
+        Z = precondition(V)
+        if scale is None:
+            scale = int(_powers(rows, Z).max())
+        return _normalized(Z, scale)
+
+    def direction_product(S):
+        # A common exponent preserves Hermitian symmetry of Sᴴ A S.
+        W, shift = product(S, wide, common=True)
+        return W, int(shift[0])
+
+    step = 1
+    try:
+        while True:
             with np.errstate(all="ignore"):
-                P = state.conjugate(Z)
-                P = _normalized(P, _powers(rows, P)).astype(R.dtype)
-            # A common exponent preserves Hermitian symmetry of Pᴴ A P.
-            W, a_shift = product(P, wide, common=True)
+                if state is None:
+                    shift = _powers(rows, R)
+                    R, powers = _normalized(R, shift), powers + shift
+                    state = BlockCG(rows, psolve, R)
+                    base = powers
+                    # Add up the updates first. After a restart they are small, and
+                    # so are their rounding errors.
+                    start, D, unit = X[:, ids], np.zeros_like(R), None
+                    # A column that fails the check of its true residual stays in the
+                    # block until the others are done. A restart would slow them down.
+                    pending = np.zeros(len(ids), dtype=bool)
+                delta, a_shift, residual = state.step(direction_product)
+                unit = a_shift if unit is None else unit
+                D = D + scale_power2(delta, unit - a_shift).astype(D.dtype)
+                candidate = np.empty_like(R)
+                for j in range(len(ids)):
+                    candidate[:, j] = add_scaled(start[:, j], D[:, j], base[j] - unit)
+                norms = np.sqrt(_square_norms(rows, residual, candidate))
+            if not np.isfinite(norms).all():
+                raise _Breakdown
+            X[:, ids], R, powers = candidate, residual, base.copy()
+            positive = np.ones(len(ids), dtype=bool)
+            keep, check = finish(step, ids, R, powers, positive, norms, pending)
+            if step == limit or not keep.any():
+                return
+            step += 1
+            ids, R, powers = ids[keep], R[:, keep], powers[keep]
+            base, pending = base[keep], (pending | check)[keep]
+            start, D = start[:, keep], D[:, keep]
+            if check[keep].all():
+                state = None    # R holds the true residuals
+                continue
             with np.errstate(all="ignore"):
-                projection = state.projection(P, W, R)
-        if projection is not None:
-            delta, change = projection
-            candidate = np.empty_like(R)
-            with np.errstate(all="ignore"):
-                for j, col in enumerate(ids):
-                    candidate[:, j] = add_scaled(X[:, col], delta[:, j], powers[j] - a_shift[j])
-                residual = (R - change).astype(R.dtype)
-            norms = np.sqrt(_square_norms(rows, residual, candidate))
-            if np.isfinite(norms).all():
-                X[:, ids] = candidate
-                R = residual
-            else:
-                projection = None
-        if projection is None:
-            # Isolate negative curvature or an unusable block without redoing
-            # a successful step, the preconditioner call or a callback.
-            return _pseudo(rows, product, X, ids, R, powers, step, limit, precondition, finish, raw)
-        keep, check = finish(step, ids, R, powers, positive, norms)
-        if not keep.any() or step == limit:
-            break
-        if check[keep].any():
-            # A failed residual check replaces a column by a fresh residual.
-            # Its old conjugacy relation no longer holds for the shared space.
-            state = BlockCG(rows, R.dtype)
-        ids, R, powers = ids[keep], R[:, keep], powers[keep]
-        shift = _powers(rows, R)
-        R = _normalized(R, shift)
-        powers += shift
+                left = state.follow(keep)
+            if not left:
+                state = None
+                ids, R, powers = fresh(ids)
+                if not len(ids):
+                    return
+    except _Breakdown:
+        # Isolate negative curvature or an unusable block without redoing a
+        # successful step or a callback.
+        _pseudo(rows, product, X, ids, R, powers, step, limit, precondition, finish)

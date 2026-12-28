@@ -386,24 +386,31 @@ def _cholesky(G, cut):
     return C, p, m
 
 
-def _basis(T, scale, psolve):
+def _factor(G, cut):
+    C, p, rank = _cholesky(G, cut)
+    return C, p, rank, solve_triangular(C[:, :rank], np.eye(rank), check_finite=False)
+
+
+def _basis(T, scale, psolve, *, norms=_norms, product=_product, once=lambda f, *args: f(*args)):
     """Factor T = Q C with Q^H Z = I and Z = M^-1 Q, without columns that are roundoff.
 
     Pivoted Cholesky QR in the M^-1 inner product. Columns left over by one pass are
-    orthogonalized again and enter the next pass with a new M^-1 product.
+    orthogonalized again and enter the next pass with a new M^-1 product. For distributed
+    rows, norms and product sum over all ranks and once factors on one of them.
     """
     dtype = T.dtype
     eps = np.finfo(dtype).eps
-    norms = _norms(T)
-    noise = 100 * eps * np.maximum(scale, norms)
-    rest = np.flatnonzero(norms > noise)
+    lengths = norms(T)
+    noise = 100 * eps * np.maximum(scale, lengths)
+    rest = np.flatnonzero(lengths > noise)
     Q = np.empty((len(T), 0), dtype=dtype)
     Z = Q
     C = np.empty((0, T.shape[1]), dtype=np.result_type(dtype, np.float64))
     V = T[:, rest]
     while rest.size:
         Y = psolve(V)
-        G = _gram(V, Y)
+        G = product(V, Y)
+        G = 0.5 * (G + G.conj().T)
         d = G.diagonal().real
         if not np.isfinite(d).all() or (d <= 0).any():
             if len(C) and np.isfinite(d).all():
@@ -414,9 +421,9 @@ def _basis(T, scale, psolve):
             else:
                 raise _Breakdown
         size = np.sqrt(d)
-        R, p, rank = _cholesky(G / size / size[:, None], np.sqrt(eps))
+        R, p, rank, inverse = once(_factor, G / size / size[:, None], np.sqrt(eps))
         lead, trail = p[:rank], p[rank:]
-        inverse = solve_triangular(R[:, :rank], np.eye(rank), check_finite=False) / size[lead, None]
+        inverse = inverse / size[lead, None]
         q = V[:, lead] @ inverse.astype(dtype)
         z = Y[:, lead] @ inverse.astype(dtype)
         row = np.zeros((rank, C.shape[1]), dtype=C.dtype)
@@ -427,10 +434,10 @@ def _basis(T, scale, psolve):
             break
         V = V[:, trail] - q @ row[:, rest].astype(dtype)
         for _ in range(2):
-            c = _product(Z, V)
+            c = product(Z, V)
             V = V - Q @ c.astype(dtype)
             C[:, rest] += c
-        keep = _norms(V) > noise[rest]
+        keep = norms(V) > noise[rest]
         rest, V = rest[keep], V[:, keep]
     return Q, Z, C
 
