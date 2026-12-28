@@ -156,14 +156,8 @@ class Pencil:
         return float(component_maximum(x))
 
     def eigh(self, G: np.ndarray, H: Optional[np.ndarray] = None) -> Any:
-        """Symmetric (``H=None``) or symmetric-definite small dense eigenproblem;
-        an ``H`` that is not numerically positive definite is ignored."""
-        if H is None:
-            return np.linalg.eigh(G)
-        try:
-            return sla.eigh(G, H)
-        except np.linalg.LinAlgError:
-            return np.linalg.eigh(G)
+        """Symmetric (``H=None``) or symmetric-definite small dense eigenproblem."""
+        return np.linalg.eigh(G) if H is None else sla.eigh(G, H)
 
     def eigh_tridiagonal(self, d: np.ndarray, e: np.ndarray, eigvals_only: bool = False) -> Any:
         return sla.eigh_tridiagonal(d, e, eigvals_only=eigvals_only)

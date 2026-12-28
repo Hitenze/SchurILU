@@ -32,7 +32,7 @@ from typing import Any, Optional
 
 import numpy as np
 
-from schurilu.eigen._evsl._ops import EPS, borth, random_bunit
+from schurilu.eigen._evsl._ops import EPS, NotPositiveDefiniteError, borth, random_bunit
 
 
 @dataclass
@@ -51,15 +51,23 @@ def _empty(pencil: Any, steps: int = 0, converged: bool = True) -> SliceSolve:
 
 
 def _rayleigh_ritz(pencil: Any, Y: np.ndarray, a: float, b: float, tol: float) -> SliceSolve:
-    """Eigenpairs of ``(A, B)`` in span(Y) (Y B-orthonormal) that pass the tests."""
+    """Eigenpairs of ``(A, B)`` in span(Y) (Y nearly B-orthonormal) that pass the tests."""
     if Y.shape[1] == 0:
         return _empty(pencil)
-    AY = pencil.A @ Y
-    G = pencil.dot(Y, AY)
-    G = 0.5 * (G + G.conj().T)
     BY = pencil.bmul(Y)
     H = pencil.dot(Y, BY)
     H = 0.5 * (H + H.conj().T)
+    if np.max(np.abs(H - np.eye(len(H)))) > 1e-6:
+        # Rounding made the basis dependent. Keep its independent part.
+        w, U = pencil.eigh(H)
+        if w[0] < -1e-5 * abs(w).max():
+            raise NotPositiveDefiniteError("B (the matrix M) is not positive definite")
+        good = w > max(1e-10 * w[-1], -w[0])
+        return _rayleigh_ritz(pencil, _borthonormalize(pencil, Y @ (U[:, good] / np.sqrt(w[good]))),
+                              a, b, tol)
+    AY = pencil.A @ Y
+    G = pencil.dot(Y, AY)
+    G = 0.5 * (G + G.conj().T)
     lam, Z = pencil.eigh(G, H)
     X = Y @ Z
     R = AY @ Z - (BY @ Z) * lam
@@ -68,16 +76,6 @@ def _rayleigh_ritz(pencil: Any, Y: np.ndarray, a: float, b: float, tol: float) -
     inside = (lam >= a - slack) & (lam <= b + slack)
     ok = inside & (res < tol)
     return SliceSolve(lam[ok], X[:, ok], res[ok], 0, True, int(inside.sum()))
-
-
-def _deflate(pencil: Any, lock: Any, w: np.ndarray) -> np.ndarray:
-    """Remove from ``w`` its B-components along the locked vectors (two passes)."""
-    if lock is None:
-        return w
-    X, BX = lock
-    for _ in range(2):
-        w = w - X @ np.atleast_1d(pencil.dot(BX, w))
-    return w
 
 
 def lanczos_nr(pencil: Any, f: Any, a: float, b: float, *, mlan: int, tol: float,
@@ -93,33 +91,33 @@ def lanczos_nr(pencil: Any, f: Any, a: float, b: float, *, mlan: int, tol: float
     mlan = min(mlan, n - nlock)
     if mlan < 1:
         return _empty(pencil)
-    V = np.zeros((pencil.nloc, mlan + 1), dtype=pencil.dtype)
-    BV = np.zeros((pencil.nloc, mlan + 1), dtype=pencil.dtype)
-    if lock is None:
-        V[:, 0], BV[:, 0] = random_bunit(pencil, rng)
-    else:
-        V[:, 0], BV[:, 0] = random_bunit(pencil, rng, *lock)
+    # The locked vectors come first. Removing them in the same pass as the
+    # Krylov basis keeps a direction at rounding level orthogonal to both.
+    V = np.zeros((pencil.nloc, nlock + mlan + 1), dtype=pencil.dtype)
+    BV = np.zeros_like(V)
+    if lock is not None:
+        V[:, :nlock], BV[:, :nlock] = lock
+    V[:, nlock], BV[:, nlock] = random_bunit(pencil, rng, V[:, :nlock], BV[:, :nlock])
     alpha = np.zeros(mlan)
     beta = np.zeros(mlan)
     tr0 = None
     k = 0
     converged = False
     for j in range(mlan):
-        w = _deflate(pencil, lock, pencil.apply_filter(f, V[:, j]))
-        w, Bw, h, nrm0, bt = borth(V[:, :j + 1], BV[:, :j + 1], w, pencil)
-        alpha[j] = h[j].real
+        i = nlock + j
+        w, Bw, h, nrm0, bt = borth(V[:, :i + 1], BV[:, :i + 1],
+                                   pencil.apply_filter(f, V[:, i]), pencil)
+        alpha[j] = h[i].real
         k = j + 1
         if k >= n - nlock:
             converged = True
             break
         if bt <= 1e-12 * max(nrm0, 1e-300):
             # Invariant subspace: continue with a fresh B-orthogonal direction.
-            Q = V[:, :j + 1] if lock is None else np.hstack([lock[0], V[:, :j + 1]])
-            BQ = BV[:, :j + 1] if lock is None else np.hstack([lock[1], BV[:, :j + 1]])
-            V[:, j + 1], BV[:, j + 1] = random_bunit(pencil, rng, Q, BQ)
+            V[:, i + 1], BV[:, i + 1] = random_bunit(pencil, rng, V[:, :i + 1], BV[:, :i + 1])
             beta[j] = 0.0
         else:
-            V[:, j + 1], BV[:, j + 1] = w / bt, Bw / bt
+            V[:, i + 1], BV[:, i + 1] = w / bt, Bw / bt
             beta[j] = bt
         # A full-band polynomial is the centred linear map, whose trace can
         # vanish at every step even while independent directions remain.
@@ -134,7 +132,7 @@ def lanczos_nr(pencil: Any, f: Any, a: float, b: float, *, mlan: int, tol: float
             tr0 = tr1
     theta, S = pencil.eigh_tridiagonal(alpha[:k], beta[:k - 1])
     want = theta >= f.bar
-    Y = V[:, :k] @ S[:, want]
+    Y = V[:, nlock:nlock + k] @ S[:, want]
     out = _rayleigh_ritz(pencil, Y, a, b, tol)
     out.steps, out.converged = k, converged and len(out.eigenvalues) == out.candidates
     return out

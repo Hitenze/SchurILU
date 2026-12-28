@@ -104,3 +104,19 @@ def test_bad_conjugate_half_and_hermitian_mode_fail_collectively():
     empty = eigen.mpi.solve(A, (14., 19.), **_options())
     assert empty.local_eigenvectors.dtype == np.complex128
     assert empty.local_eigenvectors.shape == (layout.nloc, 0)
+
+
+@pytest.mark.parametrize("method", ["PLanN", "PLanR", "PSI", "RLanN", "RLanR"])
+def test_large_null_space(method):
+    n = 40
+    rng = np.random.default_rng(0)
+    Q = np.linalg.qr(rng.standard_normal((n, n)) + 1j * rng.standard_normal((n, n)))[0]
+    w = np.r_[rng.uniform(.1, 2., n // 2) * rng.choice([-1, 1], n // 2), np.zeros(n - n // 2)]
+    A = (Q * w) @ Q.conj().T
+    A = .5 * (A + A.conj().T)
+    rows = RowLayout.from_global_size(n)
+    local = RowOperator.from_local_matrix(rows, A[rows.rows])
+    # Rational filters need solve_shift for local rows.
+    for op in (A,) if method.startswith("RLan") else (A, local):
+        r = eigen.mpi.solve(op, (.05, 10.), method=method, hermitian=True)
+        np.testing.assert_allclose(r.eigenvalues, np.sort(w[w > .05]), atol=1e-10)
