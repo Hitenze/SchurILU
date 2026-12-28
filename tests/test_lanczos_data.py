@@ -1,6 +1,8 @@
 import numpy as np
 import pytest
 from scipy.linalg import eigh
+from scipy.sparse import csc_matrix, lil_matrix
+from scipy.sparse.linalg import splu
 
 import schurilu as si
 
@@ -86,7 +88,9 @@ def test_quadratic_form_must_be_real(backend, dtype, method):
     with pytest.raises(ValueError, match="A must be Hermitian"):
         method((1.+.3j)*A, x, m=1, backend=backend)
     with pytest.raises(ValueError, match="M must be Hermitian"):
-        method(A, x, M=lambda b: b*(1.+.2j), m=1, backend=backend)
+        method(A, x, M=(1.+.2j)*A, m=1, backend=backend)
+    with pytest.raises(ValueError, match="M must be Hermitian"):
+        method(A, x, M=lambda b: b*(1.+.6j), m=1, backend=backend)
     # Do not reject an indefinite Hermitian form with cancelling real parts.
     B = np.diag([1., 2., -1., 0.]).astype(dtype)
     method(B, x, m=2, backend=backend)
@@ -107,6 +111,41 @@ def test_start_in_small_eigenspaces(backend, dtype, method):
             eigs = eigs if method is si.planczos else eigs.d
             assert abs(eigs[0]) < 100*np.finfo(dtype).eps*scale
             method(*args, P.astype(dtype), m=2, backend=backend)
+
+
+@pytest.mark.parametrize("dtype,condition", [(np.complex64, 1e7), (np.complex64, 2e7),
+                                             (np.complex128, 1e15)])
+def test_solves_with_ill_conditioned_matrices(backend, dtype, condition):
+    for seed in range(8):
+        rng = np.random.default_rng(seed)
+        Q = np.linalg.qr(rng.normal(size=(60, 60)) + 1j*rng.normal(size=(60, 60)))[0]
+        A = (Q * np.geomspace(1./condition, 1., 60)) @ Q.conj().T
+        A = ((A + A.conj().T)/2).astype(dtype)
+        b = (rng.normal(size=60) + 1j*rng.normal(size=60)).astype(dtype)
+        lu = splu(csc_matrix(A))
+        ritz = si.planczos(A, b, lu, m=20, backend=backend)
+        np.testing.assert_allclose(ritz, 1., atol=20.*condition*np.finfo(dtype).eps)
+        for op, M in ((np.eye(60, dtype=dtype), lu), (lu.solve, None)):
+            si.lanczos_tridiagonal(op, b, M, m=20, backend=backend)
+
+
+@pytest.mark.parametrize("dtype", [np.complex64, np.complex128])
+@pytest.mark.parametrize("wrap", [np.asarray, csc_matrix, lil_matrix])
+def test_explicit_matrix_that_is_not_hermitian(backend, dtype, wrap):
+    # The quadratic forms of a large random skew part average out.
+    rng = np.random.default_rng(1)
+    X, Y = rng.normal(size=(2, 200, 200))
+    H = X @ X.T/200 + np.eye(200)
+    b, eye = np.ones(200, dtype=dtype), np.eye(200, dtype=dtype)
+    skew = 1j*(Y + Y.T)*np.linalg.norm(H)/np.linalg.norm(Y + Y.T)
+    for size, fails in ((.1, True), (.01, False)):
+        op = wrap((H + size*skew).astype(dtype))
+        for name, args in (("A", (op, b)), ("M", (eye, b, op))):
+            if fails:
+                with pytest.raises(ValueError, match=f"{name} must be Hermitian"):
+                    si.planczos(*args, m=3, backend=backend)
+            else:
+                si.planczos(*args, m=3, backend=backend)
 
 
 def test_lanczos_checks_declared_symmetry(backend):

@@ -34,7 +34,9 @@ compiled backends compute these data in a single run.
 
 Both Lanczos interfaces require Hermitian products and a positive definite
 inverse action. They raise `ValueError` if an operator declares
-`is_hermitian = False` (or `is_symmetric = False` for real data), or if a
-quadratic form of a complex operator has an imaginary part above the square
-root of machine epsilon relative to the size of the operator. Smaller
-deviations and directions that the run does not visit go unnoticed.
+`is_hermitian = False` (or `is_symmetric = False` for real data), or if an
+explicit complex matrix has ‖A − A*‖ above 5 percent of ‖A‖ in the
+Frobenius norm. For other complex operators they look at the imaginary part
+of the quadratic forms. It may reach half of the real part for `M` and half
+of ‖x‖‖Ax‖ for `A`, because a solve with a nearly singular matrix has
+rounding errors of this kind. Smaller deviations go unnoticed.

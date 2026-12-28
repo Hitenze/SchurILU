@@ -7,6 +7,7 @@ from typing import Any, Callable, Optional, Tuple
 import numpy as np
 import numpy.typing as npt
 from scipy.linalg import eigh_tridiagonal, norm
+from scipy.sparse import csr_matrix, issparse
 
 from schurilu import backend as _backend
 from schurilu._operators import _ParallelPlan, native
@@ -31,27 +32,32 @@ def _check_hermitian(A, M, dtype):
                 raise ValueError(f"{label} must be Hermitian")
 
 
-def _operator_size(apply, n, dtype):
-    """Estimate the norm of an operator by two power steps, as size * 2**exponent."""
-    x = np.random.default_rng(0).normal(size=n).astype(dtype)
-    for _ in range(2):
-        x, exponent = scaled_vector(apply(x / norm(x)))
-        size = float(norm(x))
-        if not size:
-            break
-    return size, exponent
+def _check_entries(A, name):
+    """Reject an explicit matrix with ||A - A*|| above 0.05 ||A||."""
+    if (issparse(A) or isinstance(A, np.ndarray)) and np.iscomplexobj(A):
+        A = csr_matrix(A) if issparse(A) else A
+        parts = [X.data if issparse(X) else np.ravel(X) for X in (A - A.conj().T, A)]
+        skew, size = [norm(X, check_finite=False) if X.size else 0. for X in parts]
+        if skew > .05 * size:
+            raise ValueError(f"{name} must be Hermitian")
 
 
-def _real_energy(x, y, name, apply, exponent=0):
+def _rounding_error(apply, x):
+    """Norm of apply(x) - apply(u) - apply(x - u) for a random u of the size of x."""
+    u = np.random.default_rng(0).normal(size=len(x)).astype(x.dtype)
+    u *= norm(x) / norm(u)
+    return float(norm(apply(x) - apply(u) - apply(x - u)))
+
+
+def _real_energy(x, y, name, apply, exponent=0, definite=False):
     """Return x* y for y = apply(x) / 2**exponent. Reject a clearly complex value."""
     value = np.vdot(x, y)
-    imag, limit = abs(float(value.imag)), float(np.sqrt(np.finfo(x.dtype).eps) * norm(x))
+    imag, size = abs(float(value.imag)), float(norm(x))
     valid = np.isfinite(value)
-    if valid and imag > limit * float(norm(y)):
-        # For x close to the null space y is mostly rounding error,
-        # which has the size of the operator.
-        size, shift = _operator_size(apply, len(x), x.dtype)
-        valid = imag <= limit * float(norm(x)) * float(np.ldexp(size, shift - exponent))
+    # The rounding of a solve has a complex part of about a tenth of eps * cond.
+    if valid and imag > .5 * (abs(float(value.real)) if definite else size * float(norm(y))):
+        # For x close to the null space y is only rounding error.
+        valid = imag <= 10. * size * float(np.ldexp(_rounding_error(apply, x), -exponent))
     if not valid:
         raise ValueError(f"{name} must be Hermitian with finite products")
     return value.real
@@ -62,7 +68,7 @@ def _weighted_direction(v, psolve):
     magnitude = norm(q)
     q = q / magnitude
     z, z_exp = scaled_vector(psolve(q))
-    metric = _real_energy(q, z, "M", psolve, z_exp)
+    metric = _real_energy(q, z, "M", psolve, z_exp, definite=True)
     if not metric > 0:
         raise ValueError("M must apply a positive definite inverse")
     half, odd = divmod(z_exp, 2)
@@ -177,6 +183,7 @@ def _project(A, start, M, m, dtype, compiled, window):
         # Multiply by the plan's matrix in native code on its thread pool.
         runtime, A = A._executor, A._matrix
     A, a_exp = lift_matrix(A, dtype)
+    _check_entries(A, "A")
     m_runtime = None
     if isinstance(M, _ParallelPlan) and M._matrix is not None:
         lifted, m_exp = lift_matrix(M._matrix, dtype)
@@ -184,6 +191,7 @@ def _project(A, start, M, m, dtype, compiled, window):
             m_runtime, M = M._executor, lifted
     else:
         M, m_exp = lift_matrix(M, dtype)
+        _check_entries(M, "M")
     if compiled:
         n = len(start)
         product = native(A, n, dtype, inverse=False)
