@@ -190,7 +190,7 @@ from scipy.sparse.linalg import splu
 from schurilu.utils import fd3d
 
 A = fd3d(32, 32)
-b = np.ones(A.shape[0])
+b = np.random.default_rng(0).standard_normal(A.shape[0])
 interface = np.arange(A.shape[0]) % 32 == 16
 p = np.argsort(interface, kind="stable")
 f = si.ilu0(si.permute(A, p), nB=np.count_nonzero(~interface))
@@ -206,14 +206,14 @@ for name, M in [("Diagonal", diagonal), ("Sparse LU", direct)]:
 
 <!-- output -->
 ```text
-Diagonal  iterations=36  info=0
-Sparse LU  iterations=27  info=0
+Diagonal  iterations=37  info=0
+Sparse LU  iterations=29  info=0
 ```
 
 The diagonal matrix is passed as an approximate inverse and applied by
 multiplication; the SciPy `splu` object is used through its `solve`
-method. FGMRES(30) needs 36 iterations with diagonal scaling of $\hat S$
-and 27 with sparse LU.
+method. FGMRES(30) needs 37 iterations with diagonal scaling of $\hat S$
+and 29 with sparse LU.
 
 ### Inspect the blocks and count storage
 
@@ -281,7 +281,7 @@ print(np.allclose((f.S - S).toarray(), 0),
       np.allclose((L_B @ f.F - F).toarray(), 0))
 
 M = f.with_schur_solver(splu(f.S.tocsc()), p=p)
-b = np.ones(n)
+b = np.random.default_rng(0).standard_normal(n)
 print(np.allclose(A @ M(b), b))
 ```
 
@@ -307,7 +307,7 @@ from schurilu.utils import fd3d
 A = fd3d(16, 16)
 n = A.shape[0]
 A = A[:, np.random.default_rng(1).permutation(n)].tocsr()
-b = np.ones(n)
+b = np.random.default_rng(0).standard_normal(n)
 p, q, nB = si.ddpq(A, tol=0.8)  # factor A[p][:, q]
 f = si.ilut(A[p][:, q], nB=nB, droptol=(1e-3, 1e-3, 1e-4))
 M = f.with_schur_solver(si.ilutp(f.S, droptol=1e-4), p=p, q=q)
@@ -318,7 +318,7 @@ print(f"nB={nB}  p equals q: {np.array_equal(p, q)}  iterations={len(history)}")
 
 <!-- output -->
 ```text
-nB=60  p equals q: False  iterations=4
+nB=60  p equals q: False  iterations=3
 ```
 
 `droptol=(1e-3, 1e-3, 1e-4)` sets the ILUT tolerance for $B$, for the

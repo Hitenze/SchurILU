@@ -322,7 +322,8 @@ print("couplings between level-0 domains:",
       int(np.sum(domain[interior.row] != domain[interior.col])))
 
 M = si.GeMSLR(A, p=p, lev_ptr=lev_ptr)
-x, info = si.fgmres(A, np.ones(A.shape[0]), M=M, tol=1e-8)
+b = np.random.default_rng(0).standard_normal(A.shape[0])
+x, info = si.fgmres(A, b, M=M, tol=1e-8)
 print(M.partition, M.nlev, info)
 ```
 

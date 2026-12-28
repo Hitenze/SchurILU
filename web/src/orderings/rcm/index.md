@@ -184,7 +184,7 @@ from schurilu.utils import fd3d
 
 A = fd3d(30, 30)
 A = si.permute(A, np.random.default_rng(1).permutation(A.shape[0]))  # scramble
-b = np.ones(A.shape[0])
+b = np.random.default_rng(0).standard_normal(A.shape[0])
 for name, p in [("natural", np.arange(A.shape[0])), ("rcm", si.rcm(A))]:
     B = si.permute(A, p)
     M = si.iluk(B, lfil=1)
@@ -195,12 +195,12 @@ for name, p in [("natural", np.arange(A.shape[0])), ("rcm", si.rcm(A))]:
 
 <!-- output -->
 ```text
-natural  fill=1.64  iterations=30
-rcm      fill=1.38  iterations=19
+natural  fill=1.64  iterations=29
+rcm      fill=1.38  iterations=21
 ```
 
-On the scrambled grid, RCM gives ILU(1) less fill and needs about a third
-fewer iterations.
+On the scrambled grid, RCM gives ILU(1) less fill and needs about a
+quarter fewer iterations.
 
 ### Parameters
 

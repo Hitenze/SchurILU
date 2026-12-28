@@ -76,6 +76,9 @@ The full reorthogonalization keeps all $q_j$ and $z_j$ in memory ($2m$
 vectors) but avoids the spurious copies of converged Ritz values that
 plain Lanczos produces in floating point. If $(q, M^{-1}q) \le 0$ for some
 vector, `planczos` raises `ValueError`: `M` is then not positive definite.
+It also raises `ValueError` if a complex `A` or `M` gives a quadratic form
+with a clear imaginary part, or if the operator declares
+`is_hermitian = False`.
 The result has at most `m` values (fewer if an invariant subspace is
 found).
 
@@ -85,7 +88,7 @@ import schurilu as si
 from schurilu.utils import fd3d
 
 A = fd3d(20, 20, 20)
-b = np.ones(A.shape[0])
+b = np.random.default_rng(0).standard_normal(A.shape[0])
 v0 = np.random.default_rng(0).random(A.shape[0])
 for name, M in (("none", None), ("ilu0", si.ilu0(A)), ("fsai0", si.fsai0(A))):
     ritz = si.planczos(A, v0, M=M, m=40)
@@ -97,9 +100,9 @@ for name, M in (("none", None), ("ilu0", si.ilu0(A)), ("fsai0", si.fsai0(A))):
 
 <!-- output -->
 ```text
-none   [0.0670, 11.9310]  kappa~ 178.0  pcg iterations=49
-ilu0   [0.0586, 1.1098]  kappa~  18.9  pcg iterations=24
-fsai0  [0.0272, 1.3694]  kappa~  50.3  pcg iterations=35
+none   [0.0670, 11.9310]  kappa~ 178.0  pcg iterations=78
+ilu0   [0.0586, 1.1098]  kappa~  18.9  pcg iterations=28
+fsai0  [0.0272, 1.3694]  kappa~  50.3  pcg iterations=44
 ```
 
 The estimated condition numbers rank the preconditioners in the same

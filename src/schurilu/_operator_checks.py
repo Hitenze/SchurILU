@@ -1,4 +1,4 @@
-"""Array boundaries shared by local Krylov and spectral operator adapters."""
+"""Shape and type checks for the results of operator callbacks."""
 from __future__ import annotations
 
 from typing import Any, Optional, Tuple

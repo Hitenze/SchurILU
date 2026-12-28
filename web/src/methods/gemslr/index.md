@@ -224,7 +224,7 @@ import schurilu as si
 from schurilu.utils import fd3d
 
 A = fd3d(20, 20, 20, shift=0.3)
-b = np.ones(A.shape[0])
+b = np.random.default_rng(0).standard_normal(A.shape[0])
 for rank_k in (0, 5, 20, 50):
     M = si.GeMSLR(A, nlev=3, k=4, rank_k=rank_k)
     history = []
@@ -234,9 +234,9 @@ for rank_k in (0, 5, 20, 50):
 
 <!-- output -->
 ```text
-rank_k= 0  fill=2.43  iterations=96
-rank_k= 5  fill=2.60  iterations=88
-rank_k=20  fill=3.12  iterations=67
+rank_k= 0  fill=2.43  iterations=92
+rank_k= 5  fill=2.60  iterations=83
+rank_k=20  fill=3.12  iterations=59
 rank_k=50  fill=4.19  iterations=49
 ```
 
@@ -255,7 +255,7 @@ import schurilu as si
 from schurilu.utils import fd3d
 
 A = fd3d(20, 20, 20, shift=0.3)
-b = np.ones(A.shape[0])
+b = np.random.default_rng(0).standard_normal(A.shape[0])
 M = si.GeMSLR(A, nlev=3, k=4, rank_k=20)
 for ilu in ({"ilu_type": "ilut", "droptol": 1e-3, "lfil": 20},
             {"ilu_type": "iluk", "level_k": 1}):
@@ -268,7 +268,7 @@ for ilu in ({"ilu_type": "ilut", "droptol": 1e-3, "lfil": 20},
 <!-- output -->
 ```text
 custom ilut fill=5.65 40
-custom iluk fill=2.36 84
+custom iluk fill=2.36 85
 ```
 
 `p` maps new positions to original indices. `lev_ptr` starts at 0, ends

@@ -100,8 +100,12 @@ before it starts:
    unit diagonal and its smallest eigenvalue must exceed
    $64\,\varepsilon$ (double precision). For $n \le 64$ it is computed
    densely; larger matrices with bandwidth at most 16 are tested with a
-   banded Cholesky factorization, and the rest with ARPACK. If ARPACK
-   fails, the check fails.
+   banded Cholesky factorization. The rest are tested with CG from a random
+   vector, where a direction of nonpositive curvature proves that the matrix
+   is not positive definite and convergence accepts it (the chance that the
+   start hides a negative eigenvalue is about $10^{-6}$). If CG does not
+   settle it, the signs of the pivots of a sparse factorization do, unless
+   the matrix is too large to factor; then the check fails.
 
 A failed check, or a failed local factorization, raises
 `scipy.linalg.LinAlgError`. With `repair=True`, `fsai0` instead:
@@ -149,7 +153,7 @@ import schurilu as si
 from schurilu.utils import fd3d
 
 A = fd3d(20, 20, 20)
-b = np.ones(A.shape[0])
+b = np.random.default_rng(0).standard_normal(A.shape[0])
 for name, M in [("none", None), ("fsai0", si.fsai0(A)), ("ilu0", si.ilu0(A))]:
     history = []
     x, info = si.pcg(A, b, M=M, tol=1e-8, callback=history.append)
@@ -159,14 +163,14 @@ for name, M in [("none", None), ("fsai0", si.fsai0(A)), ("ilu0", si.ilu0(A))]:
 
 <!-- output -->
 ```text
-none   fill=0.00  iterations=49  info=0
-fsai0  fill=0.57  iterations=35  info=0
-ilu0   fill=1.00  iterations=24  info=0
+none   fill=0.00  iterations=78  info=0
+fsai0  fill=0.57  iterations=44  info=0
+ilu0   fill=1.00  iterations=28  info=0
 ```
 
 $G$ stores only the lower triangle of $A$, a fill ratio of 0.57 here.
-FSAI(0) cuts the iteration count by about 30%, ILU(0) by about half, at
-higher storage and with two triangular solves per application.
+FSAI(0) cuts the iteration count by about 45%, ILU(0) by almost two
+thirds, at higher storage and with two triangular solves per application.
 
 The next example checks the structure of the result:
 
@@ -179,7 +183,7 @@ from schurilu.utils import fd3d
 A = fd3d(10, 10)
 M = si.fsai0(A)
 G = M.L
-b = np.ones(A.shape[0])
+b = np.random.default_rng(0).standard_normal(A.shape[0])
 print(((G != 0) != (tril(A) != 0)).nnz == 0,
       np.allclose((G @ A @ G.T).diagonal(), 1),
       np.allclose(M(b), G.T @ (G @ b)))

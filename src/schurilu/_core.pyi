@@ -42,7 +42,8 @@ def iterate(A: tuple, M: tuple | None, verify: tuple | None, b: _V[_T], x0: _V[_
 def iterate_block(systems: list, M: tuple, b: _V[_T], x0: _V[_T], limit: int, restart: int,
                   absolute: NDArray[np.float64], relative: NDArray[np.float64], exponent: _J,
                   callback: Callable | None, width: int = ...,
-                  runtime: _Executor | None = ..., snapshots: tuple | None = ...) -> tuple[_V[_T], _J]: ...
+                  runtime: _Executor | None = ...,
+                  snapshots: tuple | None = ...) -> tuple[_V[_T], _J]: ...
 def block_pcg(A: tuple, M: tuple, verify: tuple | None, b: _V[_T], x0: _V[_T],
               limits: _V[np.float64], limit: int,
               callback: Callable | None,

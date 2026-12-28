@@ -55,7 +55,7 @@ import schurilu as si
 from schurilu.utils import rlap2d
 
 A = rlap2d(64, 64, 0.01, np.pi / 6)
-b = np.ones(A.shape[0])
+b = np.random.default_rng(0).standard_normal(A.shape[0])
 candidates = {
     "none": lambda: None,
     "ilu0": lambda: si.ilu0(A),
@@ -75,15 +75,15 @@ for name, build in candidates.items():
 <!-- output -->
 ```text
 n=4096  nnz=36100
-none            fill=0.00  iterations=803  info=0
-ilu0            fill=1.00  iterations=133  info=0
-iluk(2)         fill=1.86  iterations= 36  info=0
-ilut(1e-2, 10)  fill=2.25  iterations= 14  info=0
-iluc(1e-2, 10)  fill=2.04  iterations= 15  info=0
+none            fill=0.00  iterations=663  info=0
+ilu0            fill=1.00  iterations=113  info=0
+iluk(2)         fill=1.86  iterations= 43  info=0
+ilut(1e-2, 10)  fill=2.25  iterations= 13  info=0
+iluc(1e-2, 10)  fill=2.04  iterations= 14  info=0
 ```
 
 ILU(2) and ILUT store about twice as many entries as `A`, but ILUT
-needs 14 iterations where ILU(2) needs 36. Level-based fill chooses the
+needs 13 iterations where ILU(2) needs 43. Level-based fill chooses the
 pattern from the structure of `A` alone, while ILUT keeps the entries
 that are large; that matters when, as here, the coefficients of the
 stencil differ by orders of magnitude. Crout ILU behaves like ILUT. On
@@ -129,7 +129,7 @@ import schurilu as si
 from schurilu.utils import rlap2d
 
 A = rlap2d(64, 64, 0.01, np.pi / 6)
-b = np.ones(A.shape[0])
+b = np.random.default_rng(0).standard_normal(A.shape[0])
 for order in ("natural", "rcm", "amd", "nd"):
     p = np.arange(A.shape[0]) if order == "natural" else si.reorder(A, order)
     B = si.permute(A, p)
@@ -149,20 +149,20 @@ print(f"residual of the original system: {residual:.0e}")
 
 <!-- output -->
 ```text
-natural  ILU(0): fill=1.00 iterations=133   ILUT: fill=2.25 iterations= 14
-rcm      ILU(0): fill=1.00 iterations= 15   ILUT: fill=0.86 iterations= 14
-amd      ILU(0): fill=1.00 iterations=180   ILUT: fill=1.74 iterations= 40
-nd       ILU(0): fill=1.00 iterations=169   ILUT: fill=1.75 iterations= 38
-residual of the original system: 9e-09
+natural  ILU(0): fill=1.00 iterations=113   ILUT: fill=2.25 iterations= 13
+rcm      ILU(0): fill=1.00 iterations= 14   ILUT: fill=0.86 iterations= 13
+amd      ILU(0): fill=1.00 iterations=147   ILUT: fill=1.74 iterations= 35
+nd       ILU(0): fill=1.00 iterations=141   ILUT: fill=1.75 iterations= 35
+residual of the original system: 8e-09
 ```
 
 Here the fill-reducing orderings AMD and nested dissection make both
 factorizations worse, while RCM helps, as the literature reports. The
-size of the RCM gain is specific to this matrix: SchurILU's C++ RCM
-starts the sweep at a different corner of the grid from SciPy's RCM
-(which the Python backend uses). Both orderings have the same bandwidth,
-yet with SciPy's ordering ILU(0) needs 113 iterations instead of 15, a
-sign that the direction of the sweep matters on an anisotropic problem.
+size of the RCM gain is specific to this matrix: SciPy's RCM (which the
+Python backend uses) can start the sweep at a different corner of the
+grid from SchurILU's C++ RCM. Both orderings have the same bandwidth,
+yet ILU(0) then needs about 97 iterations instead of 14, a sign that
+the direction of the sweep matters on an anisotropic problem.
 Compare orderings on your own matrix and reuse the winner.
 
 ## From the literature
