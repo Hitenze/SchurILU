@@ -498,41 +498,38 @@ template <class T> int normalize_exponent(T *x, idx_t n) {
     return exponent;
 }
 
-// Estimate the norm of an operator by two power steps, divided by 2^exponent.
+// Norm of apply(x) - apply(u) - apply(x - u) for a random u of the size of x.
 template <class T, class Apply>
-double operator_size(const Apply &apply, idx_t n, int exponent) {
+double rounding_error(const Apply &apply, const T *x, idx_t n) {
     std::mt19937_64 random(0);
-    std::vector<T> x(n), y(n);
-    for (T &v : x) v = T(real_t<T>(std::ldexp(double(random() >> 11), -53) - .5));
-    double size = 0;
-    int shift = 0;
-    for (int step = 0; step < 2; ++step) {
-        const auto norm = real_t<T>(length(x.data(), n));
-        for (T &v : x) v /= norm;
-        apply(x.data(), y.data());
-        shift = normalize_exponent(y.data(), n);
-        size = length(y.data(), n);
-        if (!size) break;
-        x.swap(y);
+    std::vector<T> u(n), v(n), total(n), part(n);
+    for (T &t : u) t = T(real_t<T>(std::ldexp(double(random() >> 11), -53) - .5));
+    const auto factor = real_t<T>(length(x, n) / length(u.data(), n));
+    for (idx_t i = 0; i < n; ++i) {
+        u[i] *= factor;
+        v[i] = x[i] - u[i];
     }
-    return std::ldexp(size, shift - exponent);
+    apply(x, total.data());
+    for (const auto &w : {u, v}) {
+        apply(w.data(), part.data());
+        axpy(total.data(), T(-1), part.data(), n);
+    }
+    return length(total.data(), n);
 }
 
 // Return x* y for y = apply(x) / 2^exponent. Reject a clearly complex value.
 template <class T, class Apply>
 real_t<T> real_energy(const T *x, const T *y, idx_t n, const char *message, const Apply &apply,
-                      int exponent = 0) {
-    using R = real_t<T>;
+                      int exponent = 0, bool definite = false) {
     const T value = dot(x, y, n);
     bool valid = std::isfinite(std::real(value)) && std::isfinite(std::imag(value));
     if constexpr (is_complex<T>::value) {
         const double imag = std::abs(std::imag(value));
         const double size = length(x, n);
-        const double limit = std::sqrt(double(std::numeric_limits<R>::epsilon())) * size;
-        // For x close to the null space y is mostly rounding error,
-        // which has the size of the operator.
-        if (valid && imag > limit * length(y, n))
-            valid = imag <= limit * size * operator_size<T>(apply, n, exponent);
+        // The rounding of a solve has a complex part of about a tenth of eps * cond.
+        if (valid && imag > .5 * (definite ? std::abs(double(std::real(value))) : size * length(y, n)))
+            // For x close to the null space y is only rounding error.
+            valid = imag <= 10. * size * std::ldexp(rounding_error(apply, x, n), -exponent);
     }
     if (!valid) throw std::invalid_argument(message);
     return std::real(value);
@@ -548,7 +545,8 @@ real_t<T> weighted_direction(T *q, T *z, const Action<T> &M, idx_t n) {
     const auto inverse = [&](const T *x, T *y) { precondition(M, x, y, n); };
     inverse(q, z);
     const int ze = normalize_exponent(z, n);
-    const R metric = real_energy(q, z, n, "M must be Hermitian with finite products", inverse, ze);
+    const R metric = real_energy(q, z, n, "M must be Hermitian with finite products", inverse, ze,
+                                 true);
     if (!(metric > 0)) throw std::invalid_argument("M must apply a positive definite inverse");
     const int half = ze >= 0 ? ze / 2 : (ze - 1) / 2;
     const R norm = std::sqrt(std::ldexp(metric, ze - 2 * half));

@@ -126,9 +126,15 @@ def checked(op, n, dtype, inverse=True, *, owned=False):
     """
     apply = action(op, inverse)
     apply_block = apply
-    if _uses_matvec(op, inverse) or (apply == getattr(op, "matvec", None) and
-                                     getattr(op, "accepts_blocks", False)):
-        apply_block = getattr(op, "matmat", apply)
+    if _uses_matvec(op, inverse):
+        apply_block = op.matmat
+    elif (getattr(op, "accepts_blocks", False) and apply == getattr(op, "matvec", None) and
+          callable(getattr(op, "matmat", None))):
+        def apply_block(X):
+            try:
+                return op.matmat(X)
+            except NotImplementedError:
+                return apply(X)
     what = "preconditioner" if inverse else "operator"
     copy = not (owned or issparse(op) or isinstance(op, np.ndarray))
 
