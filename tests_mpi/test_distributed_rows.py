@@ -337,9 +337,11 @@ def test_equal_metadata_with_other_bytes():
     pair = (word, word) if RANK else (word, "".join(["a", "b"]))
     keys = ["x", "y"] if RANK else ["y", "x"]
     rows.require_same({k: [pair, float("nan"), np.arange(3.)] for k in keys})
+    rows.require_same(SimpleNamespace(x=np.arange(3.)))
     if SIZE > 1:
         for value in (RANK, float(RANK), 1 if RANK else 1., 1 if RANK else True,
-                      np.arange(2.) + (RANK == 1), {"x": min(RANK, 1)}, [0]*(1 + min(RANK, 1))):
+                      np.arange(2.) + (RANK == 1), {"x": min(RANK, 1)}, [0]*(1 + min(RANK, 1)),
+                      SimpleNamespace(x=np.arange(2.) + (RANK == 1))):
             with pytest.raises(ValueError, match="same on all ranks"):
                 rows.require_same(value)
     assert rows.sum(1) == SIZE
