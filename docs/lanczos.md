@@ -1,16 +1,16 @@
 # Lanczos projections and quadrature
 
-`schurilu.planczos` keeps its original array return type. Use
-`lanczos_tridiagonal` when a quadrature or estimator needs the recurrence.
+`schurilu.planczos` returns the Ritz values. Use `lanczos_tridiagonal`
+when a quadrature or estimator needs the recurrence.
 
 ```python
 import numpy as np
 import schurilu as si
 
 A = np.diag([1., 2., 4., 8.])
-b = np.ones(4)
+b = np.random.default_rng(0).normal(size=4)
 t = si.lanczos_tridiagonal(A, b, m=4)
-np.testing.assert_allclose(t.quadrature(np.log), np.log(64.))
+np.testing.assert_allclose(t.quadrature(np.log), b**2 @ np.log(np.diag(A)))
 np.testing.assert_allclose(t.quadrature(np.reciprocal), b @ np.linalg.solve(A, b))
 w, p = t.nodes_weights(k=2)
 np.testing.assert_allclose(p.sum(), 1.)
@@ -33,7 +33,8 @@ the dimension, or stop early on an invariant subspace. Both Python and
 compiled backends compute these data in a single run.
 
 Both Lanczos interfaces require Hermitian products and a positive definite
-inverse action. They reject a declared incompatible operator and detect a
-significant imaginary part of a projected diagonal or inverse quadratic
-form. These checks use the product of the two vector norms to allow for
-roundoff. They cannot certify an arbitrary callback on unvisited vectors.
+inverse action. They raise `ValueError` if an operator declares
+`is_hermitian = False` (or `is_symmetric = False` for real data), or if a
+quadratic form of a complex operator has an imaginary part above the square
+root of machine epsilon relative to the size of the operator. Smaller
+deviations and directions that the run does not visit go unnoticed.

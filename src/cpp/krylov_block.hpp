@@ -6,6 +6,7 @@
 // to the next one.
 
 #include "block_vectors.hpp"
+#include <functional>
 #include <memory>
 
 namespace schurilu::krylov {

@@ -1,6 +1,7 @@
 #include "bind_operators.hpp"
 #include "arnoldi.hpp"
 #include "krylov_block.hpp"
+#include <algorithm>
 
 using namespace schurilu::krylov;
 

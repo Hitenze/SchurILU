@@ -8,6 +8,8 @@ import numpy as np
 from schurilu import distributed, krylov
 from schurilu._operators import on_columns
 from schurilu._params import check_int
+from schurilu.distributed._statistics import _operator_size as _row_operator_size
+from schurilu.krylov.planczos import _operator_size
 
 from ._probes import TraceEstimate, _Probes, _real
 
@@ -118,6 +120,14 @@ def trace(A, *, probes=16, seed: int = 0, batch_size: int = 8,
     plan.same(width, "probe batch size")
     apply = plan.all("trace operator", on_columns, A, plan.nloc, plan.dtype, False)
 
+    def product(x):
+        return plan.local("trace product", apply, x[:, None])[:, 0]
+
+    def operator_size():
+        if plan.rows is None:
+            return np.ldexp(*_operator_size(product, plan.nloc, plan.dtype))
+        return np.ldexp(*_row_operator_size(plan.rows, product, plan.dtype))
+
     def evaluate(B, ids):
         Y = plan.local("trace product", apply, B)
         dt = np.result_type(Y, np.float64)
@@ -127,8 +137,12 @@ def trace(A, *, probes=16, seed: int = 0, batch_size: int = 8,
         # The local parts of a Hermitian quadratic form can be complex.
         # Test the global form against the same roundoff scale as Lanczos.
         if np.any(v.imag):
-            bound = 256.*np.finfo(plan.dtype).eps*plan.column_norms(B)*plan.column_norms(Y)
-            if not np.isfinite(v.imag).all() or np.any(np.abs(v.imag) > bound):
+            size = plan.column_norms(B)
+            limit = np.sqrt(np.finfo(plan.dtype).eps)*size
+            valid = np.abs(v.imag) <= limit*plan.column_norms(Y)
+            if np.isfinite(v).all() and not valid.all():
+                valid = np.abs(v.imag) <= limit*size*operator_size()
+            if not valid.all():
                 raise ValueError("trace requires a Hermitian operator")
         return v.real
 

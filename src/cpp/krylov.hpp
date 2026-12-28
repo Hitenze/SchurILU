@@ -1,6 +1,7 @@
 #pragma once
 
 #include "operators.hpp"
+#include <random>
 #include <stdexcept>
 
 namespace schurilu::krylov {
@@ -497,17 +498,43 @@ template <class T> int normalize_exponent(T *x, idx_t n) {
     return exponent;
 }
 
-template <class T>
-real_t<T> real_energy(const T *x, const T *y, idx_t n, const char *message) {
+// Estimate the norm of an operator by two power steps, divided by 2^exponent.
+template <class T, class Apply>
+double operator_size(const Apply &apply, idx_t n, int exponent) {
+    std::mt19937_64 random(0);
+    std::vector<T> x(n), y(n);
+    for (T &v : x) v = T(real_t<T>(std::ldexp(double(random() >> 11), -53) - .5));
+    double size = 0;
+    int shift = 0;
+    for (int step = 0; step < 2; ++step) {
+        const auto norm = real_t<T>(length(x.data(), n));
+        for (T &v : x) v /= norm;
+        apply(x.data(), y.data());
+        shift = normalize_exponent(y.data(), n);
+        size = length(y.data(), n);
+        if (!size) break;
+        x.swap(y);
+    }
+    return std::ldexp(size, shift - exponent);
+}
+
+// Return x* y for y = apply(x) / 2^exponent. Reject a clearly complex value.
+template <class T, class Apply>
+real_t<T> real_energy(const T *x, const T *y, idx_t n, const char *message, const Apply &apply,
+                      int exponent = 0) {
     using R = real_t<T>;
     const T value = dot(x, y, n);
-    if (!std::isfinite(std::real(value))) throw std::invalid_argument(message);
+    bool valid = std::isfinite(std::real(value)) && std::isfinite(std::imag(value));
     if constexpr (is_complex<T>::value) {
-        const R imag = std::abs(std::imag(value));
-        if (!std::isfinite(imag) ||
-            (imag && imag > 256. * std::numeric_limits<R>::epsilon() * length(x, n) * length(y, n)))
-            throw std::invalid_argument(message);
+        const double imag = std::abs(std::imag(value));
+        const double size = length(x, n);
+        const double limit = std::sqrt(double(std::numeric_limits<R>::epsilon())) * size;
+        // For x close to the null space y is mostly rounding error,
+        // which has the size of the operator.
+        if (valid && imag > limit * length(y, n))
+            valid = imag <= limit * size * operator_size<T>(apply, n, exponent);
     }
+    if (!valid) throw std::invalid_argument(message);
     return std::real(value);
 }
 
@@ -518,9 +545,10 @@ real_t<T> weighted_direction(T *q, T *z, const Action<T> &M, idx_t n) {
     const R magnitude = R(length(q, n));
     if (magnitude == 0) return 0;
     for (idx_t i = 0; i < n; ++i) q[i] /= magnitude;
-    precondition(M, q, z, n);
+    const auto inverse = [&](const T *x, T *y) { precondition(M, x, y, n); };
+    inverse(q, z);
     const int ze = normalize_exponent(z, n);
-    const R metric = real_energy(q, z, n, "M must be Hermitian with finite products");
+    const R metric = real_energy(q, z, n, "M must be Hermitian with finite products", inverse, ze);
     if (!(metric > 0)) throw std::invalid_argument("M must apply a positive definite inverse");
     const int half = ze >= 0 ? ze / 2 : (ze - 1) / 2;
     const R norm = std::sqrt(std::ldexp(metric, ze - 2 * half));
@@ -548,14 +576,17 @@ auto planczos(const Action<T> &A, const Action<T> &M, const T *v, idx_t n, idx_t
     if (beta0 == 0) throw std::invalid_argument("v0 must be nonzero");
     if (initial) *initial = beta0;
     const R eps = std::numeric_limits<R>::epsilon();
+    const auto product = [&](const T *x, T *y) {
+        A(x, y);
+        check_finite(y, n, "operator returned NaN or Inf");
+    };
     for (idx_t j = 0; j < m; ++j) {
         T *q = Q.data() + (j % width) * n, *z = Z.data() + (j % width) * n;
         const idx_t next_col = (j + 1) % width;
         T *w = j + 1 < m ? Q.data() + next_col * n : scratch.data();
-        A(z, w);
-        check_finite(w, n, "operator returned NaN or Inf");
+        product(z, w);
         if (j) axpy(w, T(-off.back()), Q.data() + ((j - 1) % width) * n, n);
-        R alpha = real_energy(z, w, n, "A must be Hermitian with finite products");
+        R alpha = real_energy(z, w, n, "A must be Hermitian with finite products", product);
         d.push_back(alpha);
         if (j + 1 == m) break;
         axpy(w, T(-alpha), q, n);

@@ -92,6 +92,23 @@ def test_quadratic_form_must_be_real(backend, dtype, method):
     method(B, x, m=2, backend=backend)
 
 
+@pytest.mark.parametrize("dtype", [np.complex64, np.complex128])
+@pytest.mark.parametrize("method", [si.planczos, si.lanczos_tridiagonal])
+def test_start_in_small_eigenspaces(backend, dtype, method):
+    # The products are rounding errors with an arbitrary phase.
+    rng = np.random.default_rng(3)
+    Q = np.linalg.qr(rng.normal(size=(30, 30)) + 1j*rng.normal(size=(30, 30)))[0]
+    for small in (0., 10*np.finfo(dtype).eps):
+        A = (Q * np.r_[small, np.linspace(-1., 1., 29)]) @ Q.conj().T
+        P = (Q * np.r_[max(small, 1e-4), np.linspace(1., 2., 29)]) @ Q.conj().T
+        for scale in (1., 2.**100):
+            args = scale*A.astype(dtype), Q[:, 0].astype(dtype)
+            eigs = method(*args, m=1, backend=backend)
+            eigs = eigs if method is si.planczos else eigs.d
+            assert abs(eigs[0]) < 100*np.finfo(dtype).eps*scale
+            method(*args, P.astype(dtype), m=2, backend=backend)
+
+
 def test_lanczos_checks_declared_symmetry(backend):
     from scipy.sparse.linalg import LinearOperator
     A = LinearOperator((3, 3), matvec=lambda x: x, dtype=float)

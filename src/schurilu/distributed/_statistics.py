@@ -45,6 +45,31 @@ def pcg_snapshots(A, b, M=None, *, base: int, maxiter: int, depths=None,
     return rows.checked("finish snapshots", rec.finish, x, status)
 
 
+def _operator_size(rows, apply, dtype):
+    """Estimate the norm of an operator by two power steps, as size * 2**exponent."""
+    bits = np.random.PCG64(0).advance(rows.start)
+    x = (np.random.Generator(bits).random(rows.nloc) - .5).astype(dtype)
+    for _ in range(2):
+        x = apply((x / rows.norm(x)).astype(dtype, copy=False))
+        exponent = int(_powers(rows, x[:, None])[0])
+        x = _normalized(x, exponent)
+        size = rows.norm(x)
+        if not size:
+            break
+    return size, exponent
+
+
+def _is_real(rows, value, x, y, apply, exponent=0):
+    """Accept rounding in value = x* y for y = apply(x) / 2**exponent."""
+    imag, limit = abs(value.imag), float(np.sqrt(np.finfo(x.dtype).eps)) * rows.norm(x)
+    if not np.isfinite(value) or imag <= limit * rows.norm(y):
+        return bool(np.isfinite(value))
+    # For x close to the null space y is mostly rounding error,
+    # which has the size of the operator.
+    size, shift = _operator_size(rows, apply, x.dtype)
+    return bool(imag <= limit * rows.norm(x) * np.ldexp(size, shift - exponent))
+
+
 def _direction(rows, x, solve):
     # Scale each vector independently before taking an inner product. The
     # original exponents can exceed the range of a squared vector norm.
@@ -52,13 +77,15 @@ def _direction(rows, x, solve):
     q = _normalized(x, e)
     if rows.norm(q) == 0.:
         return None
-    z = q.copy() if solve is None else rows.checked("Lanczos inverse", solve, q.copy()).copy()
+
+    def inverse(v):
+        return v.copy() if solve is None else rows.checked("Lanczos inverse", solve, v.copy()).copy()
+    z = inverse(q)
     f = int(_powers(rows, z[:, None])[0])
     z = _normalized(z, f)
     with np.errstate(under="ignore"):
         energy = rows.dot(q, z)
-    if (not np.isfinite(energy) or energy.real <= 0 or
-            (energy.imag and abs(energy.imag) > 256.*np.finfo(q.dtype).eps*rows.norm(q)*rows.norm(z))):
+    if not _is_real(rows, energy, q, z, inverse, f) or energy.real <= 0:
         raise ValueError("M must apply a positive definite Hermitian inverse")
     half, odd = divmod(f, 2)
     # Reductions accumulate in float64. Do not silently promote q and z,
@@ -104,15 +131,17 @@ def lanczos_tridiagonal(A, v0, M=None, m: int = 50, *, reorth: Optional[int] = N
     d: list[float] = []
     e: list[float] = []
     eps = np.finfo(v.dtype).eps
+
+    def product(x):
+        return op.matvec(x.copy()).copy()
     for j in range(limit):
         history.append((q, z))
-        w = op.matvec(z.copy()).copy()
+        w = product(z)
         with np.errstate(under="ignore"):
             if previous is not None:
                 w -= e[-1] * previous
             alpha = rows.dot(z, w)
-            if not np.isfinite(alpha) or (alpha.imag and
-                    abs(alpha.imag) > 256*eps*rows.norm(z)*rows.norm(w)):
+            if not _is_real(rows, alpha, z, w, product):
                 raise ValueError("operator must be Hermitian with finite products")
             d.append(alpha.real)
             if j+1 == limit:

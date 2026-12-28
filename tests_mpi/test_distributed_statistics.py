@@ -7,6 +7,7 @@ import pytest
 pytest.importorskip("mpi4py")
 import schurilu as si
 from schurilu import distributed as dist
+from schurilu import estimators
 
 
 def problem(n=17, dtype=np.float64):
@@ -162,3 +163,28 @@ def test_reject_nonhermitian_energy(dtype):
         op.is_hermitian = False
     with pytest.raises(ValueError, match="Hermitian"):
         dist.lanczos_tridiagonal(op, x, m=1)
+
+
+@pytest.mark.parametrize("dtype", [np.complex64, np.complex128])
+def test_forms_in_small_eigenspaces(dtype):
+    # The products are rounding errors with an arbitrary phase.
+    n = 30
+    rng = np.random.default_rng(3)
+    Q = np.linalg.qr(rng.normal(size=(n, n)) + 1j*rng.normal(size=(n, n)))[0]
+    A = ((Q[:, 1:]*np.linspace(-1., 1., n-1)) @ Q[:, 1:].conj().T).astype(dtype)
+    P = ((Q*np.r_[1.e-4, np.linspace(1., 2., n-1)]) @ Q.conj().T).astype(dtype)
+    b = Q[:, :1].astype(dtype)
+    rows = dist.RowLayout.from_global_size(n)
+    op = dist.RowOperator.from_local_matrix(rows, A[rows.rows])
+    inverse = dist.RowOperator.from_local_matrix(rows, P[rows.rows])
+    eps = np.finfo(dtype).eps
+    for M in (None, inverse):
+        t = dist.lanczos_tridiagonal(op, b[rows.rows, 0], M=M, m=1)
+        assert abs(t.d[0]) < 100*eps
+    broken = dist.RowOperator.from_local_matrix(rows, A[rows.rows]*dtype(1.+.3j))
+    for C, wrong, probe in ((op, broken, b[rows.rows]), (A, A*dtype(1.+.3j), b)):
+        assert abs(estimators.trace(C, probes=probe).value) < 100*eps
+        with pytest.raises(ValueError, match="Hermitian"):
+            estimators.trace(wrong, probes=Q[:len(probe), 1:3].astype(dtype) + 1.)
+    with pytest.raises(ValueError, match="Hermitian"):
+        dist.lanczos_tridiagonal(broken, b[rows.rows, 0] + 1., m=3)

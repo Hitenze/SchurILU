@@ -31,11 +31,28 @@ def _check_hermitian(A, M, dtype):
                 raise ValueError(f"{label} must be Hermitian")
 
 
-def _real_energy(x, y, name):
-    """Reject a complex quadratic form beyond the dot product roundoff scale."""
+def _operator_size(apply, n, dtype):
+    """Estimate the norm of an operator by two power steps, as size * 2**exponent."""
+    x = np.random.default_rng(0).normal(size=n).astype(dtype)
+    for _ in range(2):
+        x, exponent = scaled_vector(apply(x / norm(x)))
+        size = float(norm(x))
+        if not size:
+            break
+    return size, exponent
+
+
+def _real_energy(x, y, name, apply, exponent=0):
+    """Return x* y for y = apply(x) / 2**exponent. Reject a clearly complex value."""
     value = np.vdot(x, y)
-    if not np.isfinite(value) or (value.imag and
-            abs(float(value.imag)) > 256.*np.finfo(x.dtype).eps*float(norm(x))*float(norm(y))):
+    imag, limit = abs(float(value.imag)), float(np.sqrt(np.finfo(x.dtype).eps) * norm(x))
+    valid = np.isfinite(value)
+    if valid and imag > limit * float(norm(y)):
+        # For x close to the null space y is mostly rounding error,
+        # which has the size of the operator.
+        size, shift = _operator_size(apply, len(x), x.dtype)
+        valid = imag <= limit * float(norm(x)) * float(np.ldexp(size, shift - exponent))
+    if not valid:
         raise ValueError(f"{name} must be Hermitian with finite products")
     return value.real
 
@@ -45,7 +62,7 @@ def _weighted_direction(v, psolve):
     magnitude = norm(q)
     q = q / magnitude
     z, z_exp = scaled_vector(psolve(q))
-    metric = _real_energy(q, z, "M")
+    metric = _real_energy(q, z, "M", psolve, z_exp)
     if not metric > 0:
         raise ValueError("M must apply a positive definite inverse")
     half, odd = divmod(z_exp, 2)
@@ -205,7 +222,7 @@ def _recurrence(A, v0, M, m, dtype, window):
         w = matvec(z)
         if previous is not None:
             w = w - offdiag[-1] * previous
-        alpha = _real_energy(z, w, "A")
+        alpha = _real_energy(z, w, "A", matvec)
         diagonal.append(alpha)
         if j + 1 == m:
             break
