@@ -337,6 +337,15 @@ def test_fsai_check_without_factorization(monkeypatch):
         fsai0(_shifted_power(3, 0), repair=True)
 
 
+def test_fsai_random_start_depends_on_matrix():
+    # The start with seed 0 has no component along the eigenvector for -0.1.
+    A = sparse.identity(80, format="lil")
+    A[0, 1] = A[1, 0] = 0.7887840206348058
+    A[0, 17] = A[17, 0] = -0.7666940516211082
+    with pytest.raises(np.linalg.LinAlgError, match="needs a symmetric positive definite"):
+        fsai0(A.tocsr())
+
+
 def test_fsai_rejects_singular_neumann_laplacian():
     A = -fd3d(30, 30, 1)
     A.setdiag(0)

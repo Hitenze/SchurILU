@@ -102,7 +102,8 @@ before it starts:
    densely; larger matrices with bandwidth at most 16 are tested with a
    banded Cholesky factorization. The rest are tested with CG from a random
    vector, where a direction of nonpositive curvature proves that the matrix
-   is not positive definite and convergence shows that it is. If CG does not
+   is not positive definite and convergence accepts it (the chance that the
+   start hides a negative eigenvalue is about $10^{-6}$). If CG does not
    settle it, the signs of the pivots of a sparse factorization do, unless
    the matrix is too large to factor; then the check fails.
 

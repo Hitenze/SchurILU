@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import warnings
+import zlib
 from typing import Any, Optional, Union
 
 import numpy as np
@@ -81,9 +82,10 @@ def _curvature_test(B, maxiter):
 
     While all curvatures are positive, the residual component along an eigenvector with
     eigenvalue <= 0 never shrinks. A residual far below its random start rules them out.
+    The seed depends on B: a matrix built around one known start would pass otherwise.
     """
     n = B.shape[0]
-    rng = np.random.default_rng(0)
+    rng = np.random.default_rng(zlib.crc32(B.indices, zlib.crc32(B.data)))
     r = rng.standard_normal(n)
     if np.iscomplexobj(B):
         r = r + 1j * rng.standard_normal(n)
@@ -106,10 +108,11 @@ def _curvature_test(B, maxiter):
 def _envelope(rows, cols, n):
     pattern = csr_matrix((np.ones(rows.size, dtype=np.int8), (rows, cols)), shape=(n, n))
     position = np.empty(n, dtype=np.int64)
-    position[reverse_cuthill_mckee(pattern, symmetric_mode=True)] = np.arange(n)
-    first = np.arange(n)
+    order = np.arange(n, dtype=np.int64)
+    position[reverse_cuthill_mckee(pattern, symmetric_mode=True)] = order
+    first = order.copy()
     np.minimum.at(first, position[rows], position[cols])
-    return int((np.arange(n) - first + 1).sum())
+    return int((order - first + 1).sum())
 
 
 def _has_positive_pivots(B):
