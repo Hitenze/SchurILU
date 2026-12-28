@@ -271,8 +271,25 @@ entries. They also support partial factorization through `nB`. The default
 - **ILUTP** searches the remaining row by default. Set `permtol=0` or
   `mband=0` to disable column swaps. For `M = ilutp(A)`, the factors approximate
   `A[:, M.perm]`. The `solve` method undoes the permutation. Inspect `M.npivots`
-  for column swaps and `M.nzero_pivots` for exact zero replacements.
+  for column swaps and `M.nzero_pivots` for replaced pivots.
   These replacements also appear in `M.n_pivot_replaced` and `M.first_pivot_replaced`.
+
+The same `droptol` means different things to the three methods. With `t`
+its value, an entry is dropped when its magnitude is below:
+
+| Method | Entry of L | Entry of U |
+|---|---|---|
+| `ilut` | `t * row_mean` | `t * row_mean` |
+| `ilut`, `row_scale="l2"` | `t * row_norm` | `t * row_norm` |
+| `iluc`, `drop=0` | `0.9 * t` | `0.9 * t * abs(pivot)` |
+| `iluc`, `drop=1` | `0.9 * t * column_mean / abs(pivot)` | `0.9 * t * row_mean` |
+| `iluc`, `drop="matlab"` | `t * column_norm / abs(pivot)` | `t * row_norm` |
+| `ilutp` | `t` | `t * row_mean` |
+
+L holds multipliers, that is, entries after division by the pivot. The means
+and 2-norms are those of the original row or column. Only `iluc` with
+`drop=1` takes them from the working row and column, with the pivot included.
+Rules `2`, `3` and `4` tighten rule `0` where the inverse factors are large.
 
 ### Pivot handling
 
@@ -287,7 +304,14 @@ sign or complex phase. Exact zeros receive a positive real value.
 Modified ILU(0) raises tiny pivots only to the floor to preserve near-zero
 row sums. These routines warn once per factorization with replacements.
 Check `M.n_pivot_replaced` and `M.first_pivot_replaced` (zero-based, `-1` if
-none). Crout ILU, ILUTP and ARMS use their own pivot rules.
+none).
+
+Crout ILU, ILUTP and ARMS replace a pivot only if it is zero or so small that
+its reciprocal overflows. The new magnitude is `1e-4 + t` times the mean
+magnitude of the entries of the row (Crout ILU: of the row and the column
+without the pivot). In the leading blocks of ARMS it is `1e-4 + t` itself when
+`scale=True`, since scaled rows have size about one. These methods count and
+warn in the same way. For ARMS the counts cover all levels.
 
 ### Schur complements and ILUResult
 
@@ -384,6 +408,11 @@ eliminating explicit zeros, or 50 for the empty matrix. Set
 The armsC variant starts with incomplete SuperLU on the final block, tries
 complete LU on failure, and then tries ILUT. It warns on fallback.
 `droptol_last=0` starts with complete LU. `last="ilut"` uses ILUT directly.
+With `last="ilut"`, `drop_fill=True` makes the setup much cheaper: small fill
+is dropped as it is created and not at the end of each row. On a 20 x 20 x 20
+Laplacian the setup took 0.025 s and not 0.130 s, and FGMRES needed 11
+iterations and not 9.
+
 Complex SuperLU factorizations on this block run in a separate process with
 a 60-second timeout per attempt. Inspect `M.params` for expanded parameters
 and `M.last_solver` for the solver actually used.

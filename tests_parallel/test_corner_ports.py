@@ -161,3 +161,24 @@ def test_large_python_fgmrez_matches_cpp():
     xc, ic = si.fgmrez(A, b, tol=1e-12, maxiter=8, restart=4, backend="cpp")
     assert ip == ic
     np.testing.assert_array_equal(xp, xc)
+
+
+def test_arms_counts_replaced_pivots():
+    # Elimination cancels the last pivot of every leading block exactly.
+    block = np.array([[0., 0, 1, 1], [1, 0, 0, -1], [-2, 1, 0, 1], [-1, 0, 1, 2]])
+    A = sparse.kron(sparse.eye(200), block, format="csr")
+    options = dict(nlev=1, bsize=1, tol_dd=.3, scale=False, droptol=0, lfil=50)
+    ref, ref_msgs = _quiet(si.arms, A, backend="cpp", **options)
+    assert ref.n_pivot_replaced == 200 and ref_msgs == [
+        f"arms: replaced 200 zero or tiny pivot(s), first in row {ref.first_pivot_replaced}"]
+    before = torch.get_num_threads()
+    try:
+        for threads in THREADS:
+            torch.set_num_threads(threads)
+            M, msgs = _quiet(parallel.arms, A, **options)
+            assert msgs == ref_msgs
+            assert M.factor.n_pivot_replaced == 200
+            assert M.factor.first_pivot_replaced == ref.first_pivot_replaced
+            np.testing.assert_array_equal(M.factor.levels[0].piv, ref.levels[0].piv)
+    finally:
+        torch.set_num_threads(before)
