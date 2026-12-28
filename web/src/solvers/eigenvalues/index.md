@@ -76,6 +76,9 @@ The full reorthogonalization keeps all $q_j$ and $z_j$ in memory ($2m$
 vectors) but avoids the spurious copies of converged Ritz values that
 plain Lanczos produces in floating point. If $(q, M^{-1}q) \le 0$ for some
 vector, `planczos` raises `ValueError`: `M` is then not positive definite.
+It also raises `ValueError` if a complex `A` or `M` gives a quadratic form
+with a clear imaginary part, or if the operator declares
+`is_hermitian = False`.
 The result has at most `m` values (fewer if an invariant subspace is
 found).
 

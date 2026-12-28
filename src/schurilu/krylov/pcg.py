@@ -73,7 +73,7 @@ def pcg(
     return run_solver(_pcg, A, M, right, x0, dtype, tol, atol, maxiter, 0, callback, backend)
 
 
-def _pcg(A, M, state, maxiter, restart, reports):
+def _pcg(A, M, state, maxiter, restart, reports, snapshots=None):
     right, x, tolerance, _ = state
     A_work, matrix_shift = iteration_matrix(A, x.dtype)
     matvec, psolve = operators(A_work, M, len(right), x.dtype)
@@ -128,6 +128,10 @@ def _pcg(A, M, state, maxiter, restart, reports):
             r = residual.astype(x.dtype)
             p = None
         stop = rnorm <= threshold or k == maxiter
+        if snapshots is not None:
+            column, depths, record = snapshots
+            if stop or k in depths:
+                record(column, k, x)
         yield k, rnorm, exponent, stop
         if stop:
             return x, 0 if rnorm <= threshold else maxiter

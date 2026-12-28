@@ -2,7 +2,17 @@
 
 from schurilu import backend
 from schurilu.backend import get_backend, set_backend, use_backend
-from schurilu.krylov import fgmres, fgmrez, pcg, planczos, solve
+from schurilu.krylov import (
+    LanczosResult,
+    PCGSnapshots,
+    fgmres,
+    fgmrez,
+    lanczos_tridiagonal,
+    pcg,
+    pcg_snapshots,
+    planczos,
+    solve,
+)
 from schurilu.preconditioners import (
     ARMSResult,
     FSAI0Result,
@@ -61,6 +71,10 @@ __all__ = [
     "fgmrez",
     "pcg",
     "planczos",
+    "lanczos_tridiagonal",
+    "LanczosResult",
+    "pcg_snapshots",
+    "PCGSnapshots",
     "solve",
     "GeMSLR",
     "arnoldi",

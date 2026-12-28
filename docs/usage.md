@@ -483,6 +483,9 @@ for Hermitian positive definite systems with a compatible positive definite
 preconditioner. `planczos` requires Hermitian `A` and a fixed Hermitian
 positive definite inverse action `M`. It estimates the eigenvalues of the
 left-preconditioned operator in the corresponding weighted inner product.
+A complex operator whose quadratic form is not real raises `ValueError`.
+[`lanczos_tridiagonal`](lanczos.md) also returns the tridiagonal matrix,
+for quadrature. [`pcg_snapshots`](pcg-snapshots.md) returns selected PCG iterates.
 
 `fgmres`, `fgmrez` and `pcg` return `(x, info)`. Success (`info=0`) requires
 the recomputed residual to satisfy `||b - A x|| <= max(atol, tol * ||b||)`.
@@ -593,7 +596,8 @@ finished column repeats its last norm.
 **Operators that take several vectors at once.** `A` and `M` can receive an
 `(n, w)` array in one call. A `LinearOperator` does so if it defines `matmat`.
 For a function, or an `M` with a `solve` method, which comes before `matmat`,
-set `accepts_blocks`:
+set `accepts_blocks`. An object with `matvec` and `matmat` then receives these
+arrays through `matmat`:
 
 ```python
 def matvec(X):  # (n,) or (n, w)
