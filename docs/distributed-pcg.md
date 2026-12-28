@@ -54,8 +54,7 @@ A callback has to return products within the range of its dtype.
 - `method="auto"` uses a scalar recurrence for one right-hand side and
   true block CG for two or more columns. This follows the serial PCG API.
 - `method="block"` shares a search space among active right-hand sides.
-  A rank-revealing factorization of the global energy Gram matrix removes
-  dependent directions. All columns receive the Galerkin update, including
+  A rank-revealing factorization removes dependent directions. All columns receive the Galerkin update, including
   exact duplicates. The driver checks converged columns against the
   original system and removes verified solutions immediately.
 - `method="pseudo"` batches products with active columns and keeps the
@@ -84,15 +83,18 @@ assert np.all(info == 0)
 assert np.all(rows.column_norms(B - A @ X) <= 1e-9*rows.column_norms(B))
 ```
 
-The true block recurrence retains the latest A-conjugate search block
-and its image. It factors the small projected matrix on rank zero and
-broadcasts a common basis to all ranks. It scales residual columns
-independently and uses conjugate inner products with at least double
-precision accumulation. A failed convergence check restarts the
-remaining shared space. For independent PCG only the affected recurrence
-restarts. If the projection detects indefinite curvature or an unusable
-basis, the remaining columns switch to independent recurrences with the
-remaining budget. This isolates failing columns.
+The true block recurrence is the one of the serial solver, Dubrulle's
+DR-BCG. It replaces the residual block by an orthonormal basis in the inner
+product of the preconditioner, so it keeps its short iteration counts for
+ill-conditioned matrices and nearly dependent residuals. Small matrices are
+factored on rank zero and broadcast. Residual columns are scaled
+independently, and inner products accumulate in double precision. A
+column that fails its convergence check stays in the block until the other
+columns are done. The block then restarts from the true residuals. For
+independent PCG only the affected recurrence restarts. If the matrix or the
+preconditioner is not positive definite on the block, the remaining columns
+switch to independent recurrences with the remaining budget. This isolates
+failing columns.
 
 ## Preconditioners and execution
 
