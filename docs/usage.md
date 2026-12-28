@@ -1,5 +1,8 @@
 # Using SchurILU
 
+For rows spread over MPI ranks see [distributed rows](distributed.md) and
+[PCG over distributed rows](distributed-pcg.md).
+
 ## Choosing the kernels
 
 Use `backend="python"` or `backend="cpp"` on individual calls. Factors

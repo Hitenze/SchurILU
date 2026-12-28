@@ -14,6 +14,7 @@ env:
   OPENBLAS_NUM_THREADS: '1'
   OMP_NUM_THREADS: '1'
   VECLIB_MAXIMUM_THREADS: '1'
+  MPI_MODULES: '*/schurilu/distributed/*'
 
 jobs:
   test:
@@ -49,9 +50,9 @@ jobs:
         if: matrix.python-version != '3.8'
         run: SCHURILU_BACKEND=python pytest -q --cov=schurilu --cov-append
 
-      - name: Check coverage threshold
+      - name: Check coverage outside the separately tested MPI modules
         run: |
-          coverage report --fail-under=80
+          coverage report --omit="$MPI_MODULES" --fail-under=80
 
   compiled:
     runs-on: ${{ matrix.os }}
@@ -83,6 +84,33 @@ jobs:
         run: python -c "import schurilu; assert schurilu.get_backend() == 'cpp', schurilu.get_backend()"
       - name: Test
         run: pytest -q -p no:cacheprovider
+
+  mpi:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      # Ranks waiting for a peer should yield on oversubscribed runners.
+      OMPI_MCA_mpi_yield_when_idle: '1'
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - name: Install MPI and the numerical package
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y openmpi-bin libopenmpi-dev
+          python -m pip install ".[dev,mpi]"
+      - name: Test on 1, 2 and 4 ranks
+        run: |
+          for ranks in 1 2 4; do
+            timeout -k 10s 600s mpiexec --oversubscribe --bind-to none -n "$ranks" \
+              python -m coverage run --parallel-mode --source=schurilu \
+              -m pytest -q -o addopts='' -p no:cacheprovider --tb=short \
+              -o faulthandler_timeout=240 --durations=10 tests_mpi
+          done
+          python -m coverage combine
+          python -m coverage report --include="$MPI_MODULES" --fail-under=80
 
   parallel:
     timeout-minutes: 30

@@ -148,6 +148,14 @@ def test_explicit_matrix_that_is_not_hermitian(backend, dtype, wrap):
                 si.planczos(*args, m=3, backend=backend)
 
 
+def test_complex_operator_with_a_wrong_shape():
+    b, eye = np.ones(3, dtype=complex), np.eye(3, dtype=complex)
+    wide = np.ones((3, 4), dtype=complex)
+    for args in ((wide, b), (csc_matrix(wide), b), (eye, b, wide)):
+        with pytest.raises(ValueError, match="must have shape|mismatch"):
+            si.planczos(*args, m=1)
+
+
 def test_lanczos_checks_declared_symmetry(backend):
     from scipy.sparse.linalg import LinearOperator
     A = LinearOperator((3, 3), matvec=lambda x: x, dtype=float)
