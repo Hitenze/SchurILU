@@ -367,7 +367,7 @@ def _solve_block(steps, A, M, B, x0, dtype, tol, atol, maxiter, restart, callbac
     if callback is not None:
         def report(norms):
             callback(np.ldexp(norms, lifts))
-    groups = [(lift, np.flatnonzero(lifts == lift)) for lift in np.unique(lifts)[::-1]]
+    groups = [(lift, np.flatnonzero(lifts == lift)) for lift in np.unique(lifts)[::-1].tolist()]
     if _backend._use_compiled(dtype, backend):
         systems = [(*native_matrix(lift_matrix(A, dtype, lift)[0], n, dtype, runtime is not None),
                     ids) for lift, ids in groups]

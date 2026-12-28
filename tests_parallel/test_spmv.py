@@ -16,7 +16,7 @@ def test_product_uneven_and_empty_rows(dtype):
     rows, cols = 40711, 1024
     i = np.repeat(np.arange(0, rows, 11), rng.integers(1, 145, (rows + 10) // 11))
     j = rng.integers(cols, size=i.size)
-    data = rng.normal(size=i.size)
+    data: np.ndarray = rng.normal(size=i.size)
     if np.issubdtype(dtype, np.complexfloating):
         data = data + 1j * rng.normal(size=i.size)
     A = sparse.csr_matrix((data.astype(dtype), (i, j)), shape=(rows, cols))
