@@ -135,7 +135,7 @@ import schurilu as si
 from schurilu.utils import fd3d
 
 A = fd3d(16, 16)
-b = np.ones(A.shape[0])
+b = np.random.default_rng(0).standard_normal(A.shape[0])
 methods = {
     "ilu0": si.ilu0(A),
     "iluk": si.iluk(A, lfil=2),
@@ -157,15 +157,15 @@ for name, M in methods.items():
 
 <!-- output -->
 ```text
-ilu0     ILUResult      fill=1.00  iterations=16
-iluk     ILUResult      fill=1.72  iterations=10
+ilu0     ILUResult      fill=1.00  iterations=20
+iluk     ILUResult      fill=1.72  iterations=11
 ilut     ILUResult      fill=3.90  iterations=6
 iluc     ILUResult      fill=4.39  iterations=5
 ilutp    ILUTPResult    fill=4.55  iterations=5
 arms     ARMSResult     fill=4.35  iterations=6
 gemslr   GeMSLR         fill=1.95  iterations=10
-fsai0    FSAI0Result    fill=0.61  iterations=24
-superlu  SuperLUResult  fill=3.12  iterations=4
+fsai0    FSAI0Result    fill=0.61  iterations=30
+superlu  SuperLUResult  fill=3.12  iterations=3
 ```
 
 A single small problem says little about which method is best: the

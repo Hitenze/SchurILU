@@ -89,7 +89,7 @@ import schurilu as si
 from schurilu.utils import fd3d
 
 A = fd3d(20, 20, 20)
-b = np.ones(A.shape[0])
+b = np.random.default_rng(0).standard_normal(A.shape[0])
 for droptol, fill_factor in [(1e-2, 20), (1e-3, 20), (1e-4, 20), (1e-4, 40), (0, 20)]:
     M = si.superlu(A, droptol=droptol, fill_factor=fill_factor)
     history = []
@@ -103,7 +103,7 @@ for droptol, fill_factor in [(1e-2, 20), (1e-3, 20), (1e-4, 20), (1e-4, 40), (0,
 ```text
 droptol=0.01  fill_factor=20  fill=4.01  iterations=15
 droptol=0.001  fill_factor=20  fill=9.81  iterations=7
-droptol=0.0001  fill_factor=20  fill=16.85  iterations=14
+droptol=0.0001  fill_factor=20  fill=16.85  iterations=12
 droptol=0.0001  fill_factor=40  fill=17.02  iterations=4
 droptol=0  fill_factor=20  fill=28.07  iterations=1
 ```
@@ -111,7 +111,7 @@ droptol=0  fill_factor=20  fill=28.07  iterations=1
 With `droptol=0` the factorization is exact and FGMRES converges in one
 iteration, at a fill ratio of 28. Note the third and fourth lines:
 raising `fill_factor` from 20 to 40 hardly changes the final fill (16.85
-against 17.02) but brings the iterations from 14 down to 4: the bound
+against 17.02) but brings the iterations from 12 down to 4: the bound
 changed which entries were kept, although the fill ratio by this count
 stayed below 20. If a smaller tolerance makes the preconditioner worse, try a
 larger `fill_factor`.
@@ -151,7 +151,7 @@ from scipy.sparse.linalg import LinearOperator, gmres
 from schurilu.utils import fd3d
 
 A = fd3d(32, 32)
-b = np.ones(A.shape[0])
+b = np.random.default_rng(0).standard_normal(A.shape[0])
 interface = np.arange(A.shape[0]) % 32 == 16
 p = np.argsort(interface, kind="stable")
 f = si.ilu0(si.permute(A, p), nB=np.count_nonzero(~interface))
@@ -169,13 +169,13 @@ print(f"SciPy GMRES: info={info}  "
 
 <!-- output -->
 ```text
-two-level, SuperLU on S: iterations=27  info=0
+two-level, SuperLU on S: iterations=29  info=0
 SciPy GMRES: info=0  converged=True
 ```
 
 The first line repeats the
 [two-level example](/methods/partial-ilu/#compare-two-schur-complement-solvers)
-with `superlu` in place of SciPy's `splu`, with the same 27 iterations.
+with `superlu` in place of SciPy's `splu`, with the same 29 iterations.
 `factor_nnz` counts the entries of $L$ and $U$ with each pivot once.
 
 ### Parameters

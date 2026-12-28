@@ -188,7 +188,7 @@ import schurilu as si
 from schurilu.utils import fd3d
 
 A = fd3d(20, 20, 20)
-b = np.ones(A.shape[0])
+b = np.random.default_rng(0).standard_normal(A.shape[0])
 M = si.arms(A)
 print(M.variant, M.nlev, M.last_solver)
 for lv in M.levels:
@@ -226,7 +226,7 @@ import schurilu as si
 from schurilu.utils import fd3d
 
 A = fd3d(20, 20, 20)
-b = np.ones(A.shape[0])
+b = np.random.default_rng(0).standard_normal(A.shape[0])
 for nlev in (0, 1, 2, 3):
     M = si.arms(A, nlev)
     history = []
@@ -262,7 +262,7 @@ import schurilu as si
 from schurilu.utils import fd3d
 
 A = fd3d(20, 20, 20)
-b = np.ones(A.shape[0])
+b = np.random.default_rng(0).standard_normal(A.shape[0])
 for tol_ind in (0.2, 0.8):
     M = si.arms(A, variant="armsc", tol_ind=tol_ind)
     sizes = [lv.nB for lv in M.levels]

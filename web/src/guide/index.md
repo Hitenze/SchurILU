@@ -83,7 +83,7 @@ import schurilu as si
 from schurilu.utils import fd3d
 
 A = fd3d(10, 10, 10)
-b = np.ones(A.shape[0])
+b = np.random.default_rng(0).standard_normal(A.shape[0])
 M = si.ilut(A, droptol=1e-3, lfil=20)
 x, info = si.fgmres(A, b, M=M, tol=1e-10)
 
@@ -93,7 +93,7 @@ print(f"info={info}, relative residual={residual:.1e}")
 
 <!-- output -->
 ```text
-info=0, relative residual=5.2e-11
+info=0, relative residual=4.9e-11
 ```
 
 The next example uses a partial factorization. On a 32 × 32 grid, one
@@ -110,7 +110,7 @@ from scipy.sparse.linalg import splu
 from schurilu.utils import fd3d
 
 A = fd3d(32, 32)
-b = np.ones(A.shape[0])
+b = np.random.default_rng(0).standard_normal(A.shape[0])
 interface = np.arange(A.shape[0]) % 32 == 16
 p = np.argsort(interface, kind="stable")
 f = si.ilu0(si.permute(A, p), nB=np.count_nonzero(~interface))
@@ -127,8 +127,8 @@ for name, M in [("diagonal of S", diagonal), ("sparse LU of S", direct)]:
 <!-- output -->
 ```text
 interior: 992  interface: 32
-diagonal of S   iterations=36  info=0
-sparse LU of S  iterations=27  info=0
+diagonal of S   iterations=37  info=0
+sparse LU of S  iterations=29  info=0
 ```
 
 Both preconditioners act in the original ordering because `p` is passed

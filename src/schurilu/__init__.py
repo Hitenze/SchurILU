@@ -6,8 +6,17 @@ from typing import TYPE_CHECKING
 
 from schurilu import backend
 from schurilu.backend import get_backend, set_backend, use_backend
-from schurilu.krylov import LanczosResult, fgmres, fgmrez, lanczos_tridiagonal, pcg, planczos, solve
-from schurilu.krylov import PCGSnapshots, pcg_snapshots
+from schurilu.krylov import (
+    LanczosResult,
+    PCGSnapshots,
+    fgmres,
+    fgmrez,
+    lanczos_tridiagonal,
+    pcg,
+    pcg_snapshots,
+    planczos,
+    solve,
+)
 from schurilu.preconditioners import (
     ARMSResult,
     FSAI0Result,

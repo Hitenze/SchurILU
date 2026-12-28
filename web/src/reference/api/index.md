@@ -16,22 +16,6 @@ implementations work without MPI or Torch.
 | [`schurilu.estimators`](/guide/kernel-matrices/#estimate-a-log-determinant-and-predict) | `trace`, `slq`, `logdet`, `logdet_gradient`, `ptss_logdet`, `ptss_loss` |
 | [`schurilu.gp`](/guide/kernel-matrices/#estimate-a-log-determinant-and-predict) | `fit_regressor`, `fit_classifier` |
 
-### lanczos_tridiagonal {#lanczos_tridiagonal}
-
-`schurilu.lanczos_tridiagonal(A, b, m=...)` returns a `LanczosResult`
-with diagonal `d`, subdiagonal `e`, starting weight and stopping reason.
-Use `result.nodes_weights(k=...)` or `result.quadrature(f)` to evaluate a
-projection. A positive definite preconditioner changes the projected
-operator and the initial weight.
-
-### pcg_snapshots {#pcg_snapshots}
-
-`schurilu.pcg_snapshots(A, B, base=..., maxiter=..., depths=...)` returns
-`PCGSnapshots` with the base iterate, preceding iterates and increments.
-Each column follows an independent PCG recurrence. Alternatively, use
-`nsamples` and `seed` to sample depths. The mean of the randomized
-estimate targets the finite terminal iterate.
-
 ## Sparse methods
 
 The sparse factorization routines use the following conventions.
@@ -684,6 +668,56 @@ curvature or $r^H z$), positive when `maxiter` is reached. A
 preconditioner that returns NaN or Inf raises `ValueError`. For several
 right-hand sides `x` and `info` are arrays as in `fgmres`.
 
+### pcg_snapshots {#pcg_snapshots}
+
+<!-- no-run -->
+```python
+def pcg_snapshots(
+    A: Operator,
+    b: npt.ArrayLike,
+    M: Optional[Preconditioner] = None,
+    *,
+    base: int,
+    maxiter: int,
+    depths: Optional[npt.ArrayLike] = None,
+    probabilities: Optional[npt.ArrayLike] = None,
+    nsamples: int = 1,
+    seed: int = 0,
+    tol: Optional[npt.ArrayLike] = None,
+    atol: npt.ArrayLike = 0.0,
+    backend: Optional[str] = None,
+) -> PCGSnapshots:
+```
+
+Selected iterates of one PCG run from zero, for randomized truncation. Each
+column of `b` follows its own recurrence. New after version 0.3.0.
+[Details](https://github.com/Hitenze/SchurILU/blob/main/docs/pcg-snapshots.md)
+
+| Parameter | Default | Meaning |
+| --- | --- | --- |
+| `base` | | Iterate that is always kept. |
+| `maxiter` | | Largest depth that can be sampled. |
+| `depths` | `None` | Depths in `base+1, …, maxiter`; `None` draws them. |
+| `probabilities` | `None` | One positive weight per depth (uniform). |
+| `nsamples`, `seed` | `1`, `0` | Number of draws with replacement and their seed. |
+| `tol`, `atol` | `None`, `0.0` | Stopping tolerances as in [`pcg`](#pcg); `None` means 32 machine epsilons. |
+
+**Returns** a [`PCGSnapshots`](#pcgsnapshots). A breakdown raises
+`numpy.linalg.LinAlgError`.
+
+### PCGSnapshots {#pcgsnapshots}
+
+| Attribute | Meaning |
+| --- | --- |
+| `x_base` | Iterate at depth `base`, with the shape of `b`. |
+| `x_prev`, `x_diff` | For each sample `j`, the iterate `x_{j-1}` and the increment `x_j - x_{j-1}`; the first axis is the sample. |
+| `samples`, `prob` | Sampled depths and their probabilities. |
+| `steps`, `info` | Iterations and status of each column. |
+| `base`, `maxiter` | The arguments. |
+
+`estimate()` averages `x_base + x_diff / prob` over the samples. Its
+expectation is the iterate at depth `maxiter`.
+
 ### solve {#solve}
 
 <!-- no-run -->
@@ -722,7 +756,8 @@ def planczos(
 
 Preconditioned Lanczos: Ritz values of $MA$ for Hermitian `A` and a fixed
 Hermitian positive definite inverse action `M`, computed in the
-$M^{-1}$ inner product. [Method page](/solvers/eigenvalues/)
+$M^{-1}$ inner product. A complex `A` or `M` that is found not to be
+Hermitian raises `ValueError`. [Method page](/solvers/eigenvalues/)
 
 | Parameter | Default | Meaning |
 | --- | --- | --- |
@@ -732,6 +767,41 @@ $M^{-1}$ inner product. [Method page](/solvers/eigenvalues/)
 
 **Returns** the Ritz values as a real array in ascending order. Fewer
 than `m` are returned when the recurrence terminates early.
+
+### lanczos_tridiagonal {#lanczos_tridiagonal}
+
+<!-- no-run -->
+```python
+def lanczos_tridiagonal(
+    A: Operator,
+    v0: npt.ArrayLike,
+    M: Optional[Preconditioner] = None,
+    m: int = 50,
+    *,
+    reorth: Optional[int] = None,
+    backend: Optional[str] = None,
+) -> LanczosResult:
+```
+
+The Lanczos recurrence of [`planczos`](#planczos) with its tridiagonal
+matrix, for Gauss quadrature of $v_0^* f(A) v_0$. New after version 0.3.0.
+[Details](https://github.com/Hitenze/SchurILU/blob/main/docs/lanczos.md)
+
+`A`, `v0`, `M` and `m` are those of `planczos`. `reorth` limits the
+reorthogonalization to the last `reorth` vectors; `None` uses all of them
+and `0` only the three-term recurrence. **Returns** a
+[`LanczosResult`](#lanczosresult).
+
+### LanczosResult {#lanczosresult}
+
+| Attribute or method | Meaning |
+| --- | --- |
+| `d`, `e` | Diagonal and subdiagonal of the tridiagonal matrix. |
+| `weight` | $v_0^* M v_0$. |
+| `steps`, `reason` | Completed steps, and why the run ended: `"steps"`, `"dimension"` or `"invariant_subspace"`. |
+| `reorth`, `backend` | Reorthogonalization window and backend used. |
+| `nodes_weights(k=None)` | Gauss nodes and weights (with sum 1) of the leading `k` steps. |
+| `quadrature(f, k=None, normalized=False)` | `weight` times the weighted sum of `f` at the nodes; `normalized=True` leaves out `weight`. |
 
 ### arnoldi {#arnoldi}
 

@@ -104,7 +104,7 @@ import schurilu as si
 from schurilu.utils import fd3d
 
 A = fd3d(20, 20, 20)
-b = np.ones(A.shape[0])
+b = np.random.default_rng(0).standard_normal(A.shape[0])
 for droptol, lfil in [(1e-1, 5), (1e-2, 10), (1e-3, 20), (1e-4, 40)]:
     M = si.ilut(A, droptol=droptol, lfil=lfil)
     history = []
@@ -115,10 +115,10 @@ for droptol, lfil in [(1e-1, 5), (1e-2, 10), (1e-3, 20), (1e-4, 40)]:
 
 <!-- output -->
 ```text
-droptol=0.1  lfil= 5  fill=1.21  iterations=33
-droptol=0.01  lfil=10  fill=2.34  iterations=19
-droptol=0.001  lfil=20  fill=5.59  iterations=13
-droptol=0.0001  lfil=40  fill=11.51  iterations=10
+droptol=0.1  lfil= 5  fill=1.21  iterations=34
+droptol=0.01  lfil=10  fill=2.34  iterations=18
+droptol=0.001  lfil=20  fill=5.59  iterations=12
+droptol=0.0001  lfil=40  fill=11.51  iterations=9
 ```
 
 Each step (tolerance ÷10, `lfil` ×2) roughly doubles the stored entries

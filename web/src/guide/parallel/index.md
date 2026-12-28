@@ -46,7 +46,7 @@ from schurilu.utils import fd3d
 
 torch.set_num_threads(4)
 A = fd3d(24, 24, 24)
-b = np.ones(A.shape[0])
+b = np.random.default_rng(0).standard_normal(A.shape[0])
 M = sip.ilut(A, droptol=1e-2, lfil=10)
 x, info = si.fgmres(A, b, M=M, tol=1e-8)
 print(info, np.linalg.norm(b - A @ x) <= 1e-8 * np.linalg.norm(b))
@@ -104,7 +104,7 @@ import schurilu.parallel as sip
 from schurilu.utils import fd3d
 
 A = fd3d(24, 24, 24)
-b = np.ones(A.shape[0])
+b = np.random.default_rng(0).standard_normal(A.shape[0])
 for ordering in ("wavefront", "multicolor", "nd"):
     M = sip.ilut(A, droptol=1e-2, lfil=10, ordering=ordering)
     history = []
@@ -114,9 +114,9 @@ for ordering in ("wavefront", "multicolor", "nd"):
 ```
 
 ```text
-wavefront   fill=2.36  iterations=22
-multicolor  fill=2.02  iterations=32
-nd          fill=2.08  iterations=29
+wavefront   fill=2.36  iterations=20
+multicolor  fill=2.02  iterations=31
+nd          fill=2.08  iterations=28
 ```
 
 `M.p` is the ordering: `M.factor` factors `A[M.p][:, M.p]`. `M.solve`
@@ -152,7 +152,7 @@ from schurilu.reordering import multilevel_partition_kway
 from schurilu.utils import fd3d
 
 A = fd3d(30, 30, 30)
-b = np.ones(A.shape[0])
+b = np.random.default_rng(0).standard_normal(A.shape[0])
 S = si.GeMSLR(A, nlev=3, k=4)
 p, lev_ptr, _ = multilevel_partition_kway(A, nlev=3, k=4)
 M = sip.GeMSLR(A, p=p, lev_ptr=lev_ptr)

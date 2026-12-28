@@ -102,7 +102,7 @@ from schurilu.utils import fd3d
 
 A = fd3d(20, 20, 20, shift=0.3)
 n = A.shape[0]
-b = np.ones(n)
+b = np.random.default_rng(0).standard_normal(n)
 Mz = si.ilut(A - 0.1j * sp.eye(n), droptol=1e-2, lfil=10)
 try:
     si.fgmres(A, b, M=lambda v: Mz.solve(v))
@@ -117,8 +117,8 @@ for solver, P in ((si.fgmres, Mz), (si.fgmrez, lambda v: Mz.solve(v))):
 <!-- output -->
 ```text
 fgmres: preconditioner returned complex values in a real solve; use fgmrez
-fgmres complex128 0 6.9e-09
-fgmrez complex128 0 6.9e-09
+fgmres complex128 0 7.8e-09
+fgmrez complex128 0 7.8e-09
 ```
 
 Passing the factor object itself lets `fgmres` see its complex dtype.
@@ -165,7 +165,7 @@ import schurilu as si
 from schurilu.utils import fd3d
 
 A = fd3d(20, 20, 20, shift=0.3)
-b = np.ones(A.shape[0])
+b = np.random.default_rng(0).standard_normal(A.shape[0])
 M = si.ilut(A, droptol=1e-2, lfil=10)
 for restart in (15, 20, 30, 50):
     history = []
@@ -176,10 +176,10 @@ for restart in (15, 20, 30, 50):
 
 <!-- output -->
 ```text
-restart=15  info=0  iterations=393
-restart=20  info=0  iterations=227
-restart=30  info=0  iterations=145
-restart=50  info=0  iterations=74
+restart=15  info=0  iterations=311
+restart=20  info=0  iterations=293
+restart=30  info=0  iterations=164
+restart=50  info=0  iterations=82
 ```
 
 Each iteration of a cycle orthogonalizes against all earlier basis
@@ -199,7 +199,7 @@ import schurilu as si
 from schurilu.utils import fd3d
 
 A = fd3d(20, 20, 20)
-b = np.ones(A.shape[0])
+b = np.random.default_rng(0).standard_normal(A.shape[0])
 M = si.ilu0(A)
 calls = []
 
@@ -215,11 +215,11 @@ print(f"{np.linalg.norm(b - A @ x) / np.linalg.norm(b):.1e}")
 
 <!-- output -->
 ```text
-info=0  outer=7  inner=34
-2.1e-09
+info=0  outer=8  inner=41
+8.6e-10
 ```
 
-Seven outer iterations use 34 inner PCG iterations in total. Standard
+Eight outer iterations use 41 inner PCG iterations in total. Standard
 GMRES would need a fixed operator here; FGMRES does not, because it
 updates the solution with the stored $z_j$.
 
