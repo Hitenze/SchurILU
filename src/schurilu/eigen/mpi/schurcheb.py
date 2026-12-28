@@ -46,7 +46,7 @@ import scipy.linalg as sla
 import scipy.sparse as sp
 
 from schurilu import backend as _backend
-from schurilu.distributed import RowLayout
+from schurilu.distributed import RowLayout, _messages
 from schurilu.eigen._kernels import csr_matvec
 from schurilu.eigen._params import check_int, check_interval, check_pencil, check_positive
 from schurilu.eigen._result import DDQualityWarning, EigResult
@@ -191,7 +191,7 @@ def _bcast_layout(world, A, M, ndom, nrow, partition, seed, strict) -> _Layout:
             name, text = err_all
             raise (ValueError(text) if name == "ValueError"
                    else RuntimeError(f"rank 0 failed: {name}: {text}"))
-        lay = world.bcast(lay, root=0)
+        lay = _messages.bcast(world, lay)
     elif err is not None:
         raise err
     assert lay is not None

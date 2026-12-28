@@ -17,7 +17,7 @@ from typing import Any, List, Optional, Sequence
 
 import numpy as np
 
-from schurilu.eigen.mpi._row_type import row_type
+from schurilu.distributed._messages import bcast_buffer, row_type
 
 
 def mpi():
@@ -62,7 +62,7 @@ def sum_all(comm, x) -> np.ndarray:
     MPI = mpi()
     out = np.empty_like(x)
     comm.Reduce(x, out, op=MPI.SUM, root=0)
-    comm.Bcast(out, root=0)
+    bcast_buffer(comm, out)
     return out
 
 
@@ -73,7 +73,7 @@ def bcast_array(comm, x: Optional[np.ndarray], root: int = 0) -> np.ndarray:
     shape = comm.bcast(None if x is None else np.shape(x), root=root)
     buf = (np.ascontiguousarray(x, dtype=np.float64) if comm.rank == root
            else np.empty(shape, dtype=np.float64))
-    comm.Bcast(buf, root=root)
+    bcast_buffer(comm, buf, root)
     return buf
 
 

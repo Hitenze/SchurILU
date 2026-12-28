@@ -29,6 +29,7 @@ import numpy as np
 import scipy.sparse as sp
 
 from schurilu import backend as _backend
+from schurilu.distributed import _messages
 from schurilu.eigen._evsl._dos import ProbeCounts
 from schurilu.eigen._evsl._refine import check_refinement, refine_pairs
 from schurilu.eigen._evsl.solver import (_GENERALIZED, _STANDARD, _check_options, _merge,
@@ -79,7 +80,7 @@ def _share_matrix(comm: Any, X: Any, name: str) -> Any:
         return None
     if missing[0]:
         raise ValueError(f"{name} must be given on rank 0 (or on every process)")
-    X0 = comm.bcast(root_call(comm, lambda: sp.csr_matrix(X)), root=0)
+    X0 = _messages.bcast(comm, root_call(comm, lambda: sp.csr_matrix(X)))
     return X0 if X is None else X
 
 
@@ -361,7 +362,7 @@ def evsl(A: Any, M: Optional[Any] = None, a: float = 0.0, b: float = 1.0,
                 except Exception as e:  # noqa: BLE001 - re-raised on every process
                     exc = e
             _sync(comm, exc)
-            allq = comm.allgather(quad if lay.is_leader else [])
+            allq = _messages.allgather(comm, quad if lay.is_leader else [])
             D_ = lanczos_dos(n, lmin, lmax, dos_deg, [q for part in allq for q in part])
         # Each probe's scalar contribution is already reduced within one
         # group. Preserve probe order and count each group exactly once.
@@ -416,7 +417,7 @@ def evsl(A: Any, M: Optional[Any] = None, a: float = 0.0, b: float = 1.0,
 
         # Merge on rank 0, then send the result to everybody.
         t0 = time.perf_counter()
-        parts = comm.gather(mine, root=0)
+        parts = _messages.gather(comm, mine)
         payload, exc = None, None
         arrays: List[np.ndarray] = []
         if rank == 0:

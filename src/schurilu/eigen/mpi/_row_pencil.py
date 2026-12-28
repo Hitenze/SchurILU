@@ -46,17 +46,17 @@ def _matrix_series(op, c, cc, dd, x):
         if w.ndim not in (1, 2) or w.shape[0] != layout.nloc:
             raise ValueError(f"expected {layout.nloc} local rows, got shape {w.shape}")
         full = np.empty((layout.n,) + w.shape[1:], w.dtype)
-        return (w, [full, layout._partition(w.shape[1:])]), (w.shape[1:], w.dtype.str)
+        return (w, full), (w.shape[1:], w.dtype.str)
 
-    w1, target = _checked_same(layout.comm, "mass polynomial", prepare)
+    w1, full = _checked_same(layout.comm, "mass polynomial", prepare)
     w0, y, error = None, c[0] * w1, None
     for j in range(1, len(c)):
         # A rank whose local work failed still takes part in the exchanges.
-        layout.comm.Allgatherv(w1, target)
+        layout._allgather_rows(w1, full)
         if error is not None:
             continue
         try:
-            w2 = rows @ target[0] - cc * w1
+            w2 = rows @ full - cc * w1
             w2 = w2 / dd if j == 1 else 2.0 / dd * w2 - w0
             y += c[j] * w2
             w0, w1 = w1, w2
