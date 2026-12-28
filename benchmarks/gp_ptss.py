@@ -121,7 +121,7 @@ def benchmark(args):
     tasks = {}
     for c in (1, 2, 3):
         if c == 1:
-            y = np.cos(3. * x[:, 0]) + .3 * x[:, 1]
+            y: np.ndarray = np.cos(3. * x[:, 0]) + .3 * x[:, 1]
             score = gp.regression_loss(k, y[train_rows], probes="basis", m=len(x), tol=1.e-11)
             regression = gp.fit_regressor(k, y[train_rows], tol=1.e-11)
             reg = regression.predict(z[test_rows], batch_size=3, include_noise=True)
