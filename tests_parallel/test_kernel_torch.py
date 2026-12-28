@@ -67,7 +67,7 @@ def test_rectangular_and_empty(direct):
 
 def test_large_offsets_and_extreme_scales():
     rng = np.random.default_rng(101)
-    x = rng.uniform(size=(9, 16)).astype(np.float32)
+    x: np.ndarray = rng.uniform(size=(9, 16)).astype(np.float32)
     x[1] = x[0] + 1.e-4
     k = kernels.matrix(x, engine="torch", length_scale=4.e-4)
     assert k.direct

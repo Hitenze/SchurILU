@@ -288,10 +288,10 @@ class DistCSR:
         # receive plan: from each owner a contiguous run of ghost_cols
         self.recv: List[Tuple[int, int, int]] = []
         req_lists: List[np.ndarray] = [np.zeros(0, np.int64) for _ in range(p)]
-        for q in np.unique(owner):
+        for q in np.unique(owner).tolist():
             idx = np.flatnonzero(owner == q)
-            self.recv.append((int(q), int(idx[0]), int(idx[-1]) + 1))
-            req_lists[int(q)] = self.ghost_cols[idx]
+            self.recv.append((q, int(idx[0]), int(idx[-1]) + 1))
+            req_lists[q] = self.ghost_cols[idx]
         # send plan: which of my rows each neighbour asked for
         asked = _messages.alltoall(self.comm, req_lists) if p > 1 else req_lists
         self.send: List[Tuple[int, np.ndarray]] = []
