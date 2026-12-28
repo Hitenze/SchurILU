@@ -351,7 +351,7 @@ def _group_width(A, M, n, restart):
 
 
 def _solve_block(steps, A, M, B, x0, dtype, tol, atol, maxiter, restart, callback, backend,
-                 runtime=None):
+                 runtime=None, snapshots=None):
     n, k = B.shape
     tols = tolerances(tol, k, "tol")
     atols = tolerances(0. if atol is None else atol, k, "atol")
@@ -380,10 +380,17 @@ def _solve_block(steps, A, M, B, x0, dtype, tol, atol, maxiter, restart, callbac
             np.array(absolute, dtype=np.float64), np.array(relative, dtype=np.float64),
             np.array(exponent, dtype=np.int64), report,
             _group_width(systems[0][0], precond, n, restart), runtime,
+            **({} if snapshots is None else {"snapshots": snapshots}),
         )
         return X.reshape(k, n).T, info
     lifted = {lift: lift_matrix(A, dtype, lift)[0] for lift, _ in groups}
-    runs = [steps(lifted[s.lift], M, s, maxiter, restart, report is not None) for s in states]
+    if snapshots is None:
+        runs = [steps(lifted[s.lift], M, s, maxiter, restart, report is not None) for s in states]
+    else:
+        depths, record = snapshots
+        wanted = set(depths)
+        runs = [steps(lifted[s.lift], M, s, maxiter, restart, False, (j, wanted, record))
+                for j, s in enumerate(states)]
     results = _finish(runs, report)
     return np.array([x for x, _ in results]).T, np.array([info for _, info in results])
 

@@ -6,6 +6,7 @@
 // to the next one.
 
 #include "block_vectors.hpp"
+#include <functional>
 #include <memory>
 
 namespace schurilu::krylov {
@@ -20,6 +21,9 @@ template <class T> struct Columns {
     bool report;
     idx_t *info;
     double *norms;
+    // Optional observer for independent PCG iterates. Supplies one strided
+    // column before its slot is reused, with its own depth and stopping flag.
+    std::function<void(idx_t, idx_t, const T *, idx_t, bool)> observe;
 };
 
 template <class T> class Batch {
@@ -224,6 +228,7 @@ public:
                     c.previous = 0;
                 }
                 done = converged(c) || c.k == job.limit;
+                if (job.observe) job.observe(c.id, c.k, X.data() + j, w, done);
                 if (done) finish(c, j, converged(c) ? 0 : c.k);
             }
             note(c);
@@ -320,7 +325,7 @@ void solve_columns(const std::vector<System<T>> &systems,
     std::vector<std::unique_ptr<Batch<T>>> batches;
     for (size_t s = 0; s < systems.size(); ++s) {
         const idx_t count = ids[s].size();
-        if (!job.report && job.width == 1) {
+        if (!job.report && !job.observe && job.width == 1) {
             System<T> sys = systems[s];
             for (idx_t j : ids[s]) {
                 T *x = job.X + j * sys.n;

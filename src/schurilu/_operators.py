@@ -8,6 +8,7 @@ from scipy.sparse.linalg import LinearOperator, SuperLU
 
 from schurilu import backend
 from schurilu import backend as _backend
+from schurilu._operator_checks import product_array
 from schurilu.utils._helpers import _canonical_csr
 
 if TYPE_CHECKING:
@@ -34,9 +35,7 @@ def vector(v, n, name="b") -> np.ndarray:
     a = np.asarray(v)
     if a.shape not in ((n,), (n, 1)):
         raise ValueError(f"{name} must be a vector of length {n}, got shape {a.shape}")
-    if a.dtype.kind not in "biufc":
-        raise TypeError(f"{name} must be numeric")
-    return a if a.ndim == 1 else a.reshape(-1)
+    return product_array(a, (n,), name, allow_column=True)
 
 
 def vectors(v, n, name="b") -> np.ndarray:
@@ -57,9 +56,11 @@ def apply_native(op, b):
 
 
 def solve_columns(solve, B, dtype):
-    if not B.shape[1]:
-        return np.empty(B.shape, dtype=dtype)
-    return np.column_stack([solve(b) for b in B.T])
+    # Snapshot each result before the next call can reuse its storage.
+    out = np.empty(B.shape, dtype=dtype)
+    for j, b in enumerate(B.T):
+        out[:, j] = vector(solve(b), B.shape[0], "column solve")
+    return out
 
 
 def superlu_solve(solve, dtype, b):
@@ -124,7 +125,16 @@ def checked(op, n, dtype, inverse=True, *, owned=False):
     that it does not use again (owned).
     """
     apply = action(op, inverse)
-    apply_block = op.matmat if _uses_matvec(op, inverse) else apply
+    apply_block = apply
+    if _uses_matvec(op, inverse):
+        apply_block = op.matmat
+    elif (getattr(op, "accepts_blocks", False) and apply == getattr(op, "matvec", None) and
+          callable(getattr(op, "matmat", None))):
+        def apply_block(X):
+            try:
+                return op.matmat(X)
+            except NotImplementedError:
+                return apply(X)
     what = "preconditioner" if inverse else "operator"
     copy = not (owned or issparse(op) or isinstance(op, np.ndarray))
 
@@ -134,15 +144,16 @@ def checked(op, n, dtype, inverse=True, *, owned=False):
         if x.ndim == 1:
             y = vector(apply(x), n, f"{what} output")
         else:
-            y = np.asarray(apply_block(x))
-            if y.shape != x.shape:
-                raise ValueError(f"{what} output must have shape {x.shape}, got {y.shape}")
-            if y.dtype.kind not in "biufc":
-                raise TypeError(f"{what} output must be numeric")
+            # A callback can change the shape of its scratch argument.
+            shape = x.shape
+            y = product_array(apply_block(x), shape, f"{what} output")
         if not np.isfinite(y).all():
             raise ValueError(f"{what} returned NaN or Inf")
         if np.iscomplexobj(y) and np.dtype(dtype).kind != "c":
             raise TypeError(f"{what} returned complex values in a real solve; use fgmrez")
+        if copy:
+            # The caller can hold onto a search direction across callbacks.
+            return np.array(y, dtype=dtype, order="C", copy=True)
         return np.ascontiguousarray(y, dtype=dtype)
 
     return call
