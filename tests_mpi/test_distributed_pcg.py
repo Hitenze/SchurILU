@@ -3,12 +3,14 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+from scipy.sparse import csr_matrix
 
 pytest.importorskip("mpi4py")
 from mpi4py import MPI
 
-from schurilu.distributed import RowLayout, RowOperator, pcg
-from schurilu.distributed._pcg import _pcg
+from schurilu.distributed import RowLayout, RowOperator, pcg, pcg_snapshots
+from schurilu.distributed._pcg import _pcg, _true_residual
+from schurilu.krylov import pcg as serial_pcg
 
 COMM = MPI.COMM_WORLD
 
@@ -237,3 +239,111 @@ def test_failure_propagation():
             pcg(op, b, M=other)
     x, info = pcg(op, b, M=lambda v: v/d)
     assert info == 0 and rows.norm(op @ x-b) < 1e-10
+
+
+@pytest.mark.parametrize("wrap", [np.asarray, csr_matrix])
+@pytest.mark.parametrize("dtype", [np.float32, np.float64, np.complex64, np.complex128])
+def test_coefficients_near_the_limits_of_the_dtype(dtype, wrap):
+    limits = np.finfo(dtype)
+    n = 5
+    rows = RowLayout.from_global_size(n)
+    T = 2*np.eye(n) - np.eye(n, k=1) - np.eye(n, k=-1)
+    Y = np.column_stack([np.arange(1., n+1), np.arange(n, 0., -1)])
+    kwargs = dict(tol=200*limits.eps, maxiter=20)
+    for power in (limits.minexp - limits.nmant, limits.maxexp - 2):
+        op = RowOperator.from_local_matrix(rows, wrap(rows.local(np.ldexp(T, power).astype(dtype))))
+        # All entries of A, X and B are exact.
+        X = rows.local(np.ldexp(Y, -(power//2)).astype(dtype))
+        B = rows.local(np.ldexp(T @ Y, power - power//2).astype(dtype))
+        np.testing.assert_array_equal(op @ X, B)
+        for method in ("pseudo", "block"):
+            Z, info = pcg(op, B, method=method, **kwargs)
+            np.testing.assert_array_equal(info, 0)
+            np.testing.assert_allclose(Z, X, rtol=1e4*limits.eps)
+        z, info = pcg(op, B[:, 0], **kwargs)
+        assert info == 0
+        sample = pcg_snapshots(op, B[:, 0], base=0, maxiter=n, depths=range(1, n+1))
+        np.testing.assert_allclose(sample.estimate(), z, rtol=1e4*limits.eps)
+
+
+@pytest.mark.parametrize("dtype,condition", [(np.complex64, 1e4), (np.complex128, 1e6),
+                                             (np.complex128, 1e9)])
+def test_ill_conditioned_complex_systems(dtype, condition):
+    # The complex part of p* A p is rounding, far above eps times its real part.
+    tol = 1e-3 if dtype == np.complex64 else 1e-6
+    for n in (2, 6):
+        rows = RowLayout.from_global_size(n)
+        for seed in range(10):
+            rng = np.random.default_rng(seed)
+            Q = np.linalg.qr(rng.normal(size=(n, n)) + 1j*rng.normal(size=(n, n)))[0]
+            A = (Q*np.geomspace(1., 1./condition, n)) @ Q.conj().T
+            A = ((A + A.conj().T)/2).astype(dtype)
+            b = (rng.normal(size=n) + 1j*rng.normal(size=n)).astype(dtype)
+            op = RowOperator.from_local_matrix(rows, rows.local(A))
+            assert serial_pcg(A, b, tol=tol, maxiter=200)[1] == 0
+            x, info = pcg(op, rows.local(b), tol=tol, maxiter=200)
+            assert info == 0
+            assert rows.norm(op @ x - rows.local(b)) <= 1.01*tol*np.linalg.norm(b)
+            sample = pcg_snapshots(op, rows.local(b), base=0, maxiter=200, depths=[200], tol=tol)
+            assert sample.info[0] == 0
+            np.testing.assert_array_equal(sample.x_prev[0] + sample.x_diff[0], x)
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.complex64])
+def test_single_precision_residuals_are_checked_in_double(dtype):
+    n = 200
+    rows = RowLayout.from_global_size(n)
+    tol = 2.e-7
+    for seed in range(3):
+        rng = np.random.default_rng(seed)
+        Q = np.linalg.qr(rng.normal(size=(n, n)))[0]
+        A = (Q*np.linspace(1., 20., n)) @ Q.T
+        A = ((A + A.T)/2).astype(dtype)
+        B = rng.normal(size=(n, 2)).astype(dtype)
+        op = RowOperator.from_local_matrix(rows, rows.local(A))
+        for method in ("pseudo", "block"):
+            X, info = pcg(op, rows.local(B), tol=tol, maxiter=3000, method=method)
+            np.testing.assert_array_equal(info, 0)
+            R = B.astype(complex) - A.astype(complex) @ rows.allgather(X)
+            limits = tol*np.linalg.norm(B.astype(complex), axis=0)
+            assert np.all(np.linalg.norm(R, axis=0) <= limits)
+
+
+def faulty(rows, d, first):
+    """Products with diag(d), except that the first one is first(x)."""
+    calls = []
+
+    def product(x):
+        calls.append(x.shape)
+        return first(x) if len(calls) == 1 else d.reshape((-1,) + (1,)*(x.ndim-1)) * x
+    return RowOperator(rows, product, matmat=product)
+
+
+@pytest.mark.parametrize("method,steps", [("pseudo", 6), ("block", 3)])
+def test_restart_after_a_failed_residual_check(method, steps):
+    # The recurrence residual vanishes after the wrong product. Finite
+    # termination needs new search directions from there.
+    n = 6
+    rows = RowLayout.from_global_size(n)
+    d = np.arange(1., n+1)[rows.rows]
+    b = rows.random(4, 2)
+    X, info = pcg(faulty(rows, d, np.copy), b, tol=1e-11, maxiter=steps+1, method=method)
+    np.testing.assert_array_equal(info, 0)
+    np.testing.assert_allclose(X, b/d[:, None], rtol=1e-9)
+
+
+def test_last_iterate_is_checked():
+    rows = RowLayout.from_global_size(4)
+    e = rows.local(np.array([1., -1., 0., 0.]))
+    history = []
+    x, info = pcg(faulty(rows, np.ones(rows.nloc), lambda x: x + e), np.ones(rows.nloc),
+                  maxiter=1, callback=history.append)
+    assert info == 0 and history == [0.]
+    np.testing.assert_array_equal(x, 1.)
+
+
+def test_residual_beyond_the_range_of_the_dtype():
+    rows = RowLayout.from_global_size(3)
+    B = np.column_stack([np.full(rows.nloc, 1e308), np.ones(rows.nloc)])
+    R, power = _true_residual(RowOperator(rows, np.copy), B, -B)
+    np.testing.assert_array_equal(np.ldexp(R, power - 1), B)
