@@ -7,6 +7,7 @@ import numpy as np
 from scipy.linalg import eigh, qr, svd
 
 from schurilu._params import check_int, check_real
+from schurilu.distributed import _messages
 
 
 def _checked(layout, stage, fn, *args):
@@ -74,13 +75,13 @@ def _eigh(layout, matrix):
             return eigh(_symmetric(matrix))
         return None
     pair = _checked(layout, "small symmetric eigenproblem", decompose)
-    return pair if layout is None else layout.comm.bcast(pair, root=0)
+    return pair if layout is None else _messages.bcast(layout.comm, pair)
 
 
 def _thin_svd(layout, U):
     """Orthonormal local rows, squared singular values and right vectors of a tall matrix."""
     q, r = _checked(layout, "Nyström orthogonalization", lambda: qr(U, mode="economic"))
-    parts = [r] if layout is None else layout.comm.gather(r, root=0)
+    parts = [r] if layout is None else _messages.gather(layout.comm, r)
 
     def reduce():
         if layout is not None and layout.rank != 0:
@@ -93,8 +94,8 @@ def _thin_svd(layout, U):
     if layout is None:
         pieces, sigma, right = result
         return q @ pieces[0], sigma*sigma, right
-    sigma, right = layout.comm.bcast(None if result is None else result[1:], root=0)
-    piece = layout.comm.scatter(None if result is None else result[0], root=0)
+    sigma, right = _messages.bcast(layout.comm, None if result is None else result[1:])
+    piece = _messages.scatter(layout.comm, None if result is None else result[0])
     return q @ piece, sigma*sigma, right
 
 

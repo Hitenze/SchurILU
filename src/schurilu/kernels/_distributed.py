@@ -6,7 +6,7 @@ from typing import Any, Optional, Tuple
 import numpy as np
 
 from schurilu._params import check_int
-from schurilu.distributed import RowLayout, RowOperator
+from schurilu.distributed import RowLayout, RowOperator, _messages
 from ._custom import CustomKernel
 from ._matrix import KernelOperator, _indices, _ParameterSnapshot
 
@@ -20,10 +20,10 @@ def _fetch(layout, points, idx):
         return where, [None if i == layout.rank or not w.size else idx[w] - layout.offsets[i]
                        for i, w in enumerate(where)]
     where, ids = layout.checked("point requests", requests)
-    incoming = layout.comm.alltoall(ids)
+    incoming = _messages.alltoall(layout.comm, ids)
     outgoing = layout.checked("point replies", lambda: [
         None if v is None else points[v] for v in incoming])
-    replies = layout.comm.alltoall(outgoing)
+    replies = _messages.alltoall(layout.comm, outgoing)
 
     def unpack():
         out = np.empty((idx.size, points.shape[1]), dtype=points.dtype)
@@ -42,19 +42,20 @@ def _ring(source, packet, visit):
     a[:len(packet)] = packet
     rank, p = source.rank, source.size
     error = None
-    for step in range(p):
-        owner = (rank - step) % p
-        n = source.counts[owner]
-        if n and error is None:
-            try:
-                visit(owner, a[:n])
-            except Exception as exc:
-                error = exc
-        if step + 1 < p:
-            m = source.counts[(owner - 1) % p]
-            source.comm.Sendrecv(a[:n], dest=(rank + 1) % p, recvbuf=b[:m],
-                                 source=(rank - 1) % p)
-            a, b = b, a
+    with _messages.row_type(shape[1], packet.itemsize) as kind:
+        for step in range(p):
+            owner = (rank - step) % p
+            n = source.counts[owner]
+            if n and error is None:
+                try:
+                    visit(owner, a[:n])
+                except Exception as exc:
+                    error = exc
+            if step + 1 < p:
+                m = source.counts[(owner - 1) % p]
+                source.comm.Sendrecv([a[:n], n, kind], dest=(rank + 1) % p,
+                                     recvbuf=[b[:m], m, kind], source=(rank - 1) % p)
+                a, b = b, a
     source.agree(error, "kernel ring")
 
 

@@ -5,6 +5,7 @@ import numpy as np
 from scipy.sparse import csr_matrix
 from scipy.sparse.linalg import spsolve_triangular
 
+from schurilu.distributed import _messages
 from ._nystrom import _checked
 
 
@@ -21,14 +22,14 @@ class _Halo:
             positions = [slice(i, j) for i, j in zip(parts[:-1], parts[1:])]
             return positions, [ids[s] - offset for s, offset in zip(positions, rows.offsets)]
         self.positions, requests = rows.checked("sparse halo requests", request)
-        self.supply = rows.comm.alltoall(requests)
+        self.supply = _messages.alltoall(rows.comm, requests)
 
     def pull(self, B):
         rows = self.rows
         if rows is None:
             return B[self.ids]
         values = rows.checked("sparse halo pack", lambda: [B[s] for s in self.supply])
-        packets = rows.comm.alltoall(values)
+        packets = _messages.alltoall(rows.comm, values)
         return rows.checked("sparse halo unpack", np.concatenate, packets)
 
     def push(self, B):
@@ -36,7 +37,7 @@ class _Halo:
         if rows is None:
             return B
         chunks = rows.checked("transpose halo pack", lambda: [B[s] for s in self.positions])
-        incoming = rows.comm.alltoall(chunks)
+        incoming = _messages.alltoall(rows.comm, chunks)
 
         def add():
             out = np.zeros((rows.nloc, B.shape[1]), dtype=B.dtype)
@@ -127,7 +128,7 @@ class _Lower:
                 out[:] = solve(B - lower @ earlier)
                 return [out[s] if j > owner else None for j, s in enumerate(halo.supply)]
             parts = rows.checked("triangular substitution", packets)
-            values = rows.comm.scatter(parts, root=owner)
+            values = _messages.scatter(rows.comm, parts, owner)
             if transpose and rows.rank < owner:
                 out[halo.supply[owner]] += values
             if not transpose and rows.rank > owner:

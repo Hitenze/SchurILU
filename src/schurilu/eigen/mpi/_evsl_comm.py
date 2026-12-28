@@ -26,10 +26,11 @@ import numpy as np
 import scipy.sparse as sp
 
 from schurilu._operators import scale_power2
+from schurilu.distributed import _messages
+from schurilu.distributed._messages import bcast_buffer, row_type
 from schurilu.eigen._evsl._ops import SQUARES
 from schurilu.eigen._kernels import csr_matvec
 from schurilu.eigen._params import component_maximum
-from schurilu.eigen.mpi._row_type import row_type
 
 
 def _mpi():
@@ -210,7 +211,7 @@ def bcast_array(comm: Any, x: Optional[np.ndarray], root: int = 0) -> np.ndarray
         x = np.empty(meta[0], dtype=np.dtype(meta[1]))
     else:
         x = np.ascontiguousarray(x)
-    comm.Bcast(x, root=root)
+    bcast_buffer(comm, x, root)
     return x
 
 
@@ -249,15 +250,7 @@ def root_eigh(comm: Any, G: Optional[np.ndarray], H: Optional[np.ndarray] = None
                 return (sla.eigh_tridiagonal(tridiag[0], tridiag[1], eigvals_only=True),)
             return sla.eigh_tridiagonal(tridiag[0], tridiag[1])
         assert G is not None
-        if H is None:
-            return np.linalg.eigh(G)
-        try:
-            return sla.eigh(G, H)
-        except np.linalg.LinAlgError:
-            if np.iscomplexobj(H) or np.iscomplexobj(G):
-                # A non-positive projected mass invalidates the pencil.
-                raise
-            return np.linalg.eigh(G)
+        return np.linalg.eigh(G) if H is None else sla.eigh(G, H)
 
     out = root_call(comm, solve)
     if comm.Get_size() > 1:
@@ -300,7 +293,7 @@ class DistCSR:
             self.recv.append((int(q), int(idx[0]), int(idx[-1]) + 1))
             req_lists[int(q)] = self.ghost_cols[idx]
         # send plan: which of my rows each neighbour asked for
-        asked = self.comm.alltoall(req_lists) if p > 1 else req_lists
+        asked = _messages.alltoall(self.comm, req_lists) if p > 1 else req_lists
         self.send: List[Tuple[int, np.ndarray]] = []
         for q in range(p):
             if q != self.comm.Get_rank() and asked[q].size:

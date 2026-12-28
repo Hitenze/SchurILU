@@ -8,6 +8,7 @@ from collections.abc import Mapping
 import numpy as np
 
 from schurilu.distributed import RowLayout
+from schurilu.distributed._messages import TAG, row_type
 from schurilu.eigen.mpi._evsl_comm import Layout, bcast_array
 from schurilu.eigen.mpi._inputs import row_pencil, scatter_pencil
 from schurilu.eigen.mpi._row_pencil import RowPencil
@@ -38,20 +39,27 @@ class _Exchange:
         self.pcount, self.poff = _overlap(parent, dst)
         self.gcount, self.goff = _overlap(group, src)
 
-    def _exchange(self, buf, sendcounts, sendoff, nrecv, recvcounts, recvoff):
+    def _exchange(self, buf, sendcounts, sendoff, nrecv, recvcounts, recvoff, widths=None):
+        """Counts are rows, `buf` is a vector or block. `widths` gives the columns
+        of each sender. Receive offsets and `nrecv` count values."""
         from mpi4py import MPI
 
-        def prepare():
-            limit = np.iinfo(np.int32).max
-            if MPI.Get_version()[0] < 4 and any(np.max(x) > limit for x in
-                                                (sendcounts, sendoff, recvcounts, recvoff)):
-                raise OverflowError("slice row exchange exceeds MPI-3 counts")
-            return np.ascontiguousarray(buf, dtype=self.dtype), np.empty(nrecv, dtype=self.dtype)
-
-        src, dst = self.parent.checked("slice row buffers", prepare)
-        kind = MPI.C_DOUBLE_COMPLEX if self.dtype.kind == "c" else MPI.DOUBLE
-        self.parent.comm.Alltoallv([src, sendcounts, sendoff, kind],
-                                   [dst, recvcounts, recvoff, kind])
+        src, dst = self.parent.checked("slice row buffers", lambda: (
+            np.ascontiguousarray(buf, dtype=self.dtype), np.empty(nrecv, dtype=self.dtype)))
+        width = src.shape[1] if src.ndim == 2 else 1
+        widths = np.ones(self.parent.size, dtype=np.int64) if widths is None else widths
+        comm, requests = self.parent.comm, []
+        for r in range(self.parent.size):
+            if recvcounts[r] and widths[r]:
+                piece = dst[recvoff[r]:recvoff[r] + recvcounts[r] * widths[r]]
+                with row_type(int(widths[r]), dst.itemsize) as kind:
+                    requests.append(comm.Irecv([piece, recvcounts[r], kind], r, TAG))
+        for r in range(self.parent.size):
+            if sendcounts[r] and width:
+                piece = src[sendoff[r]:sendoff[r] + sendcounts[r]]
+                with row_type(width, src.itemsize) as kind:
+                    requests.append(comm.Isend([piece, sendcounts[r], kind], r, TAG))
+        MPI.Request.Waitall(requests)
         return dst
 
     def start(self, v0):
@@ -69,8 +77,8 @@ class _Exchange:
         # Keep incoming blocks contiguous in group order. Individual slice
         # views then need no second redistribution or global vector gather.
         offsets = self.parent.nloc * col[group_of_rank] + self.poff * width
-        data = self._exchange(X, self.gcount * X.shape[1], self.goff * X.shape[1],
-                              self.parent.nloc * col[-1], self.pcount * width, offsets)
+        data = self._exchange(X, self.gcount, self.goff, self.parent.nloc * col[-1],
+                              self.pcount, offsets, width)
         out = []
         for g, recs in enumerate(records):
             lo, hi = self.parent.nloc * col[g:g+2]

@@ -6,7 +6,8 @@ from __future__ import annotations
 import numpy as np
 import scipy.sparse as sp
 
-from schurilu.distributed import RowOperator
+from schurilu.distributed import RowOperator, _messages
+from schurilu.distributed._messages import bcast_buffer
 from schurilu.eigen._evsl._dos import _trlan_end
 from schurilu.eigen._params import SYM_TOL
 from schurilu.eigen.mpi._evsl_comm import root_call
@@ -96,7 +97,7 @@ def _partition_graph(A, M, layout):
     if M is not None:
         graph = graph + sp.csr_matrix((np.ones(M.nnz, dtype=np.int8), M.indices, M.indptr),
                                       shape=M.shape)
-    indices = layout.comm.gather((np.diff(graph.indptr), graph.indices), root=0)
+    indices = _messages.gather(layout.comm, (np.diff(graph.indptr), graph.indices))
 
     def assemble():
         lengths, cols = zip(*indices)
@@ -135,7 +136,7 @@ def _broadcast_panel(X, grid, layout):
 
     arrays = layout.checked("node panel buffers", allocate)
     for buf in arrays:
-        grid.row.Bcast(buf, root=0)
+        bcast_buffer(grid.row, buf)
     return sp.csr_matrix(arrays, shape=X.shape, copy=False)
 
 

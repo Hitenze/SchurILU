@@ -11,6 +11,8 @@ import numpy as np
 
 from schurilu._params import check_int
 
+from ._messages import row_type
+
 _T = TypeVar("_T")
 
 
@@ -210,24 +212,24 @@ class RowLayout:
             raise ValueError("root must be a rank in the communicator")
         return r
 
-    def _partition(self, tail):
-        width = tail[0] if tail else 1
-        counts = tuple(n * width for n in self.counts)
-        offsets = tuple(n * width for n in self.offsets[:-1])
-        if max(max(counts), max(offsets)) > np.iinfo(np.int32).max and _mpi().Get_version()[0] < 4:
-            raise OverflowError("MPI-3 count or displacement too large, use smaller blocks")
-        return counts, offsets
+    def _allgather_rows(self, a, out):
+        """Fill `out` with the C-contiguous rows `a` of all ranks, without checks."""
+        if out.size:
+            with row_type(out[0].size, out.itemsize) as kind:
+                self.comm.Allgatherv([a, self.nloc, kind],
+                                     [out, (self.counts, self.offsets[:-1]), kind])
 
     def _gather(self, x, root):
         def prepare():
             a = _buffer(x, self.nloc)
             tail = a.shape[1:]
             out = np.empty((self.n,) + tail, a.dtype) if root is None or self.rank == root else None
-            return a, self._partition(tail), out, (root, tail, a.dtype.str)
+            return a, out, (root, tail, a.dtype.str)
 
-        a = parts = out = metadata = error = None
+        a: Any = None
+        out = metadata = error = None
         try:
-            a, parts, out, metadata = prepare()
+            a, out, metadata = prepare()
         except Exception as exc:
             error = exc
         # Different layouts can share a communicator and a global size.
@@ -236,9 +238,11 @@ class RowLayout:
         if any(report != (n, metadata) for n, report in zip(self.counts, reports)):
             raise ValueError("gather metadata must be the same on all ranks")
         if root is None:
-            self.comm.Allgatherv(a, [out, parts])
-        else:
-            self.comm.Gatherv(a, [out, parts] if out is not None else None, root=root)
+            self._allgather_rows(a, out)
+        elif self.n and all(a.shape[1:]):
+            with row_type(int(np.prod(a.shape[1:])), a.itemsize) as kind:
+                rows = None if out is None else [out, (self.counts, self.offsets[:-1]), kind]
+                self.comm.Gatherv([a, self.nloc, kind], rows, root=root)
         return out
 
     def gather(self, x: Any, root: int = 0) -> Optional[np.ndarray]:
@@ -259,10 +263,13 @@ class RowLayout:
         def prepare():
             if counts != self.counts:
                 raise ValueError("scatter row counts must be the same on all ranks")
-            return self._partition(tail), np.empty((self.nloc,) + tail, dtype)
+            return np.empty((self.nloc,) + tail, dtype)
 
-        parts, out = self.checked("scatter allocation", prepare)
-        self.comm.Scatterv(None if a is None else [a, parts], out, root=root)
+        out = self.checked("scatter allocation", prepare)
+        if self.n and all(tail):
+            with row_type(int(np.prod(tail)), out.itemsize) as kind:
+                rows = None if a is None else [a, (self.counts, self.offsets[:-1]), kind]
+                self.comm.Scatterv(rows, [out, self.nloc, kind], root=root)
         return out
 
     def _reduce(self, x, op, name, operand_shapes=None):

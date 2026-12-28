@@ -5,6 +5,8 @@ from typing import Any
 
 import numpy as np
 
+from schurilu.distributed import _messages
+
 
 def _bytes(data):
     if isinstance(data, np.ndarray):
@@ -41,7 +43,7 @@ class Team:
     def all(self, payload):
         if self.size == 1:
             return [payload]
-        received = self.rows.comm.allgather(payload)
+        received = _messages.allgather(self.rows.comm, payload)
         self.sent += (self.size-1)*_bytes(payload)
         self.received += sum(_bytes(v) for r, v in enumerate(received) if r != self.rank)
         return received
@@ -49,7 +51,7 @@ class Team:
     def exchange(self, payload):
         if self.size == 1:
             return payload
-        received = self.rows.comm.alltoall(payload)
+        received = _messages.alltoall(self.rows.comm, payload)
         self.sent += sum(_bytes(v) for r, v in enumerate(payload) if r != self.rank)
         self.received += sum(_bytes(v) for r, v in enumerate(received) if r != self.rank)
         return received

@@ -7,7 +7,7 @@ from typing import Any, Optional, Tuple
 
 import numpy as np
 
-from schurilu.distributed import RowLayout, RowOperator, as_row_operator
+from schurilu.distributed import RowLayout, RowOperator, _messages, as_row_operator
 from schurilu.eigen._hermitian import check_products, hermitian_mode
 from schurilu.eigen._params import check_operator_metadata, check_pencil
 from schurilu.eigen.mpi._evsl_comm import root_call
@@ -100,6 +100,6 @@ def scatter_pencil(layout: RowLayout, pencil: Any,
     def scatter(index):
         pieces = root_call(comm, lambda: [
             pencil[index][start:stop] for start, stop in zip(layout.offsets, layout.offsets[1:])])
-        return RowOperator.from_local_matrix(layout, comm.scatter(pieces, root=0))
+        return RowOperator.from_local_matrix(layout, _messages.scatter(comm, pieces))
 
     return scatter(0), scatter(1) if generalized else None

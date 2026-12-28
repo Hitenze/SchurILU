@@ -1,6 +1,7 @@
 """Local and row-distributed views of a nested representation."""
 from __future__ import annotations
 
+import warnings
 from typing import Any
 
 import numpy as np
@@ -187,6 +188,9 @@ class DistributedHierarchy(_Methods, RowOperator):
 
 class _HSS:
     _ulv = None
+    _rep: Any
+    _options: Any
+    X: Any
 
     def factorize(self, *, shift=0., max_bytes=None, max_front_bytes=None):
         """Build reusable SPD factors of this HSS approximation plus shift I."""
@@ -195,8 +199,45 @@ class _HSS:
     def solve(self, B):
         """Lazily retain unshifted ULV factors and solve the compressed system."""
         if self._ulv is None:
-            self._ulv = self.factorize()
+            factor = self.factorize()
+            self._check_solutions(factor)
+            self._ulv = factor
         return self._ulv.solve(B)
+
+    def _check_solutions(self, factor, count=64):
+        """Warn if solutions of the compressed system miss the source by far.
+
+        The compression error grows by up to the condition number. Compare
+        the solution for random signs with the source on a few rows.
+        """
+        rep = self._rep
+        tree, team = rep.tree, rep.team
+        tol = self._options["compression_tol"]
+        stream = np.random.PCG64(0).advance(0 if team.rows is None else team.rows.start)
+        b = np.where(np.random.Generator(stream).random(len(self.X)) > .5, -1., 1.)
+        try:
+            x = np.asarray(factor.solve(b), dtype=float)
+        except FloatingPointError:    # out of range for this scale of B only
+            return
+        x, b = tree.perm.pull(np.column_stack((x, b))).T
+        count = min(count, tree.n)
+        rows = (2*np.arange(count) + 1)*tree.n//(2*count)
+        points = tree.samples(rows)
+
+        def residual():
+            r = rep.eval(points, tree.X) @ x
+            own = np.flatnonzero((rows >= tree.start) & (rows < tree.stop))
+            local = rows[own] - tree.start
+            r[own] += rep.shift*x[local] - b[local]
+            return r
+        r = team.total(team.checked("HSS residual", residual))
+        error = float(np.sqrt(np.mean(r*r)))
+        if error > 100*tol:
+            warnings.warn(
+                f"solutions of the HSS system leave a relative residual of about {error:.1g} "
+                f"in the kernel system (compression_tol={tol:g}). Reduce "
+                "compression_tol, or use factorize() as a preconditioner for pcg",
+                RuntimeWarning, stacklevel=3)
 
 
 class LocalHSS(_HSS, HierarchicalOperator):
