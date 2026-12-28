@@ -1,8 +1,7 @@
 # Selected PCG iterates
 
 Use `si.pcg_snapshots` to retain the starting approximation and sampled
-increments of independent PCG runs from zero. The ordinary `pcg` callback
-and result stay unchanged. Snapshot collection is opt-in.
+increments of independent PCG runs from zero.
 
 ```python
 import numpy as np
