@@ -27,7 +27,7 @@ import scipy.sparse as sp
 
 from schurilu._operators import scale_power2
 from schurilu.distributed import _messages
-from schurilu.distributed._messages import bcast_buffer, row_type
+from schurilu.distributed._messages import bcast_buffer, error_text, row_type
 from schurilu.eigen._evsl._ops import SQUARES
 from schurilu.eigen._kernels import csr_matvec
 from schurilu.eigen._params import component_maximum
@@ -225,7 +225,7 @@ def root_call(comm: Any, work: Callable[[], Any]) -> Any:
             result = work()
         except Exception as exc:
             error = exc
-    message = comm.bcast(None if error is None else str(error), root=0)
+    message = comm.bcast(None if error is None else error_text(error), root=0)
     if error is not None:
         raise error
     if message is not None:

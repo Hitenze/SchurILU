@@ -25,6 +25,7 @@ import numpy as np
 import scipy.linalg as sla
 import scipy.sparse as sp
 
+from schurilu.distributed._messages import error_text
 from schurilu.eigen._evsl._filter import ChebFilter, RatFilter
 from schurilu.eigen._evsl._lsrat import LSRatFilter
 from schurilu.eigen._evsl._mass import apply_series as cheb_apply_dist
@@ -137,7 +138,7 @@ def plan_group(group: Any, As: sp.csr_matrix, Bs: Optional[sp.csr_matrix], ratio
             lu = _factor_spd(Bs)
             nnzlu = int(lu.L.nnz + lu.U.nnz)
         except Exception as exc:  # shared with the group before proceeding
-            err = str(exc)
+            err = error_text(exc)
     if g > 1:
         quiet_wait(group)
         err, nnzlu = group.bcast((err, nnzlu), root=0)

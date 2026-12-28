@@ -343,3 +343,16 @@ def test_equal_metadata_with_other_bytes():
             with pytest.raises(ValueError, match="same on all ranks"):
                 rows.require_same(value)
     assert rows.sum(1) == SIZE
+
+
+@pytest.mark.skipif(SIZE < 2, reason="needs another rank")
+def test_schurcheb_agreement_without_a_readable_message():
+    from schurilu.eigen.mpi._schurcheb_comm import agree
+
+    class Unreadable(Exception):
+        def __str__(self):
+            raise ValueError("cannot format")
+
+    with pytest.raises(RuntimeError if RANK else Unreadable):
+        agree(COMM, None if RANK else Unreadable())
+    assert COMM.allreduce(1) == SIZE
