@@ -1,7 +1,9 @@
+import warnings
+
 import numpy as np
 import pytest
 
-from schurilu import kernels
+from schurilu import kernels, pcg
 
 
 @pytest.mark.parametrize("engine", ["scipy", "torch"])
@@ -78,3 +80,29 @@ def test_short_range_interactions_across_cluster_boundaries(n, d, scale, kind):
 def test_regular_grid_with_a_short_length_scale():
     K = kernels.matrix(np.linspace(0., 1., 4000)[:, None], length_scale=5.e-3, noise=.01)
     assert kernels.hss(K, compression_tol=1.e-6).check_error(5) < 1.e-6
+
+
+def test_warning_when_conditioning_spoils_the_solution():
+    X = np.linspace(0, 1, 700)[:, None]
+    b = np.random.default_rng(3).normal(size=700)
+
+    def relative(K, H):
+        return np.linalg.norm(K @ H.solve(b) - b) / np.linalg.norm(b)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        K = kernels.matrix(X, length_scale=.3, noise=.5)
+        assert relative(K, kernels.hss(K)) < 1.e-4
+    # The operator is just as accurate, but the condition number is 1e6.
+    K = kernels.matrix(X, length_scale=.3, noise=3.e-4)
+    H = kernels.hss(K)
+    assert H.check_error() < 1.e-6
+    with pytest.warns(RuntimeWarning, match="relative residual") as record:
+        error = relative(K, H)
+    assert error > 1.e-4
+    reported = float(str(record[0].message).split("about ")[1].split()[0])
+    assert error/5 < reported < 5*error
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        H.solve(b)                  # reported once
+        x, info = pcg(K, b, M=kernels.hss(K).factorize(), tol=1.e-10)
+    assert info == 0 and np.linalg.norm(K @ x - b) < 1.e-8*np.linalg.norm(b)

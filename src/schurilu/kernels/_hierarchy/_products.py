@@ -82,6 +82,7 @@ class Representation:
         leaves = {t:self.tree.X[self.tree.slice(t)] for t in self.tree.levels[-1]}
         self.near = Interactions(N, N.links.near, leaves, True)
         self.far = Interactions(N, N.links.far, N.skeletons, False)
+        self.eval = N.eval
         self.symmetric = N.eval.symmetric
         self.shift = N.eval.shift
         self.sent = self.received = 0

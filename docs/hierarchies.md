@@ -156,9 +156,13 @@ changes the represented system. No shift is inserted automatically. `P.solve(B)`
 `P.logdet()` refer to that shifted representation. `P.factor(B)` and
 `P.factor(B, inverse_transpose=True)` apply F and F⁻ᵀ for its implicit
 square root F Fᵀ. Reuse the factorization across calls. For convenience,
-`S.solve(B)` lazily caches unshifted factors. Their additional array bytes
-appear separately in `S.storage_stats()` as `local_cached_factor_bytes`
-and `total_cached_factor_bytes`. A factor returned directly by `factorize`
+`S.solve(B)` lazily caches unshifted factors. When it builds them it also
+solves for random signs and compares the result with K on 64 rows. The
+compression error grows by up to the condition number of K, so a small
+noise term can spoil the solution of an accurate S. A warning reports
+relative residuals above 100 times `compression_tol`. The array bytes of
+the cached factors appear separately in `S.storage_stats()` as
+`local_cached_factor_bytes` and `total_cached_factor_bytes`. A factor returned directly by `factorize`
 is owned by the caller and reports its own statistics.
 
 `P.storage_stats()` reports local factor bytes, maximum front order, root

@@ -52,3 +52,15 @@ def test_short_range_interactions_across_ranks():
     np.testing.assert_allclose(D @ b[r.rows], (S @ b)[r.rows], atol=1.e-10)
     x = D.solve(b[r.rows])
     np.testing.assert_allclose(x, S.solve(b)[r.rows], atol=1.e-7)
+
+
+def test_same_solution_warning_on_all_ranks():
+    r = dist.RowLayout.from_global_size(400)
+    X = np.linspace(0, 1, 400)[:, None]
+    options = dict(length_scale=.3, noise=3.e-4)
+    messages = []
+    for K in (kernels.matrix(X, **options), kernels.matrix(X[r.rows], layout=r, **options)):
+        with pytest.warns(RuntimeWarning, match="relative residual") as record:
+            kernels.hss(K, leaf_size=24).solve(np.ones(K.X.shape[0]))
+        messages.append(str(record[0].message))
+    assert messages[0] == messages[1]
