@@ -27,7 +27,7 @@ def nonsymmetric(n, dtype):
     rng = np.random.default_rng(713)
     row = np.repeat(np.arange(n), 5)
     col = np.minimum(n - 1, row // 11 * 11 + rng.integers(0, 11, len(row)))
-    data = rng.normal(size=len(row))
+    data: np.ndarray = rng.normal(size=len(row))
     if np.issubdtype(dtype, np.complexfloating):
         data = data + 1j * rng.normal(size=len(row))
     A = sparse.csr_matrix((data.astype(dtype), (row, col)), shape=(n, n))

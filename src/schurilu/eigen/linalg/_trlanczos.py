@@ -104,7 +104,8 @@ class SequentialSpace:
         return cgs2_column(Q, x)
 
     def eigh(self, T: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
-        return np.linalg.eigh(T)
+        w, V = np.linalg.eigh(T)
+        return w, V
 
     def random(self) -> np.ndarray:
         return self.rng.random(self.nloc)

@@ -48,7 +48,7 @@ def benchmark(args: Any):
         return float(np.median(result))
 
     def relative(X, Y):
-        norm = np.linalg.norm if rows is None else rows.norm
+        norm: Any = np.linalg.norm if rows is None else rows.norm
         return float(norm(X-Y)/max(norm(Y), 1.e-300))
 
     def peak():
