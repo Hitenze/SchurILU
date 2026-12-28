@@ -149,7 +149,7 @@ import schurilu as si
 from schurilu.utils import fd3d
 
 A = fd3d(20, 20, 20)
-b = np.ones(A.shape[0])
+b = np.random.default_rng(0).standard_normal(A.shape[0])
 for name, M in [("none", None), ("fsai0", si.fsai0(A)), ("ilu0", si.ilu0(A))]:
     history = []
     x, info = si.pcg(A, b, M=M, tol=1e-8, callback=history.append)
@@ -159,14 +159,14 @@ for name, M in [("none", None), ("fsai0", si.fsai0(A)), ("ilu0", si.ilu0(A))]:
 
 <!-- output -->
 ```text
-none   fill=0.00  iterations=49  info=0
-fsai0  fill=0.57  iterations=35  info=0
-ilu0   fill=1.00  iterations=24  info=0
+none   fill=0.00  iterations=78  info=0
+fsai0  fill=0.57  iterations=44  info=0
+ilu0   fill=1.00  iterations=28  info=0
 ```
 
 $G$ stores only the lower triangle of $A$, a fill ratio of 0.57 here.
-FSAI(0) cuts the iteration count by about 30%, ILU(0) by about half, at
-higher storage and with two triangular solves per application.
+FSAI(0) cuts the iteration count by about 45%, ILU(0) by almost two
+thirds, at higher storage and with two triangular solves per application.
 
 The next example checks the structure of the result:
 
@@ -179,7 +179,7 @@ from schurilu.utils import fd3d
 A = fd3d(10, 10)
 M = si.fsai0(A)
 G = M.L
-b = np.ones(A.shape[0])
+b = np.random.default_rng(0).standard_normal(A.shape[0])
 print(((G != 0) != (tril(A) != 0)).nnz == 0,
       np.allclose((G @ A @ G.T).diagonal(), 1),
       np.allclose(M(b), G.T @ (G @ b)))

@@ -128,7 +128,7 @@ import schurilu as si
 from schurilu.utils import fd3d
 
 A = fd3d(32, 32)
-b = np.ones(A.shape[0])
+b = np.random.default_rng(0).standard_normal(A.shape[0])
 e = np.ones(A.shape[0])
 for modified in (False, True):
     M = si.ilu0(A, modified=modified)
@@ -143,13 +143,13 @@ for modified in (False, True):
 
 <!-- output -->
 ```text
-modified=False  fill=1.00  row-sum error=0.59  iterations=28
+modified=False  fill=1.00  row-sum error=0.59  iterations=37
 modified=True   fill=1.00  row-sum error=0.00  iterations=24
 ```
 
 Both factors store exactly as many entries as $A$ (a fill ratio of 1).
-MILU(0) reproduces the row sums to rounding error and saves a few
-iterations on this problem.
+MILU(0) reproduces the row sums to rounding error and saves about a third
+of the iterations on this problem.
 
 `M` is an [`ILUResult`](/reference/api/#iluresult). `M.solve(b)` (or
 `M(b)`) applies $(LU)^{-1}$, `M.to_complete()` returns $L$ and $U$ with

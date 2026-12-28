@@ -43,7 +43,7 @@ import schurilu as si
 from schurilu.utils import fd3d
 
 A = fd3d(10, 10, 10)
-b = np.ones(A.shape[0])
+b = np.random.default_rng(0).standard_normal(A.shape[0])
 M = si.ilut(A, droptol=1e-3, lfil=20)
 x, info = si.fgmres(A, b, M=M, tol=1e-10)
 
@@ -53,7 +53,7 @@ print(f"info={info}, relative residual={residual:.1e}")
 
 <!-- output -->
 ```text
-info=0, relative residual=5.2e-11
+info=0, relative residual=4.9e-11
 ```
 
 `info == 0` means FGMRES converged. The [getting started](/guide/getting-started/)

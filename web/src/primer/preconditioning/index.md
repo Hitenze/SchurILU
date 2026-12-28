@@ -111,7 +111,7 @@ import schurilu as si
 from schurilu.utils import fd3d
 
 A = fd3d(20, 20, 20)
-b = np.ones(A.shape[0])
+b = np.random.default_rng(0).standard_normal(A.shape[0])
 d = A.diagonal()
 preconditioners = {
     "none": None,
@@ -127,16 +127,16 @@ for name, M in preconditioners.items():
 
 <!-- output -->
 ```text
-none            info=0  iterations= 72
-Jacobi          info=0  iterations= 72
-ILU(0)          info=0  iterations= 24
-ILUT(1e-3, 20)  info=0  iterations= 13
+none            info=0  iterations=103
+Jacobi          info=0  iterations=103
+ILU(0)          info=0  iterations= 27
+ILUT(1e-3, 20)  info=0  iterations= 12
 ```
 
 Jacobi changes nothing here: the diagonal of this matrix is constant, so
 $D^{-1}A$ is a multiple of $A$ and Krylov methods are invariant under
-scaling. ILU(0) cuts the count by a factor of three at the cost of one
-extra copy of $A$. ILUT keeps more fill and does better again.
+scaling. ILU(0) cuts the count by almost a factor of four at the cost of
+one extra copy of $A$. ILUT keeps more fill and does better again.
 
 ## Clustering the spectrum
 
@@ -177,7 +177,7 @@ For a large SPD problem you cannot form $M^{-1}A$, but
 [`planczos`](/reference/api/#planczos) estimates its extreme eigenvalues
 by the Lanczos process in the $M$-inner product. It needs $A$ Hermitian
 and $M$ fixed and Hermitian positive definite, so the example uses
-ILU(0). The start vector is random. On this symmetric grid a constant
+ILU(0). The start vector `b` is random. On this symmetric grid a constant
 vector is orthogonal to every eigenvector with an even wave number in some
 direction, including the one of the largest eigenvalue, so Lanczos started
 from it would never see that eigenvalue.
@@ -188,10 +188,9 @@ import schurilu as si
 from schurilu.utils import fd3d
 
 A = fd3d(20, 20, 20)
-b = np.ones(A.shape[0])
-v0 = np.random.default_rng(0).standard_normal(A.shape[0])
+b = np.random.default_rng(0).standard_normal(A.shape[0])
 for name, M in [("none", None), ("ILU(0)", si.ilu0(A))]:
-    ritz = si.planczos(A, v0, M=M, m=80)
+    ritz = si.planczos(A, b, M=M, m=80)
     history = []
     si.pcg(A, b, M=M, tol=1e-8, callback=history.append)
     print(f"{name:7s} Ritz range [{ritz.min():.3f}, {ritz.max():.3f}]  "
@@ -202,15 +201,15 @@ print(f"exact for A    [{6 - 6 * c:.3f}, {6 + 6 * c:.3f}]")
 
 <!-- output -->
 ```text
-none    Ritz range [0.067, 11.933]  ratio= 178.1  PCG iterations=49
-ILU(0)  Ritz range [0.059, 1.110]  ratio=  18.9  PCG iterations=24
+none    Ritz range [0.067, 11.933]  ratio= 178.1  PCG iterations=78
+ILU(0)  Ritz range [0.059, 1.110]  ratio=  18.9  PCG iterations=28
 exact for A    [0.067, 11.933]
 ```
 
 The Ritz values match the exact extremes of $A$. ILU(0) barely moves the
 smallest eigenvalue but pulls the largest one from 12 down to about 1.1,
 cutting the eigenvalue ratio by a factor of nine and the PCG iteration
-count by half.
+count by almost two thirds.
 
 ## Flexible preconditioning
 
@@ -257,7 +256,7 @@ import schurilu as si
 from schurilu.utils import fd3d
 
 A = fd3d(20, 20, 20)
-b = np.ones(A.shape[0])
+b = np.random.default_rng(0).standard_normal(A.shape[0])
 ilu = si.ilu0(A)
 inner_steps = []
 
@@ -275,10 +274,10 @@ print(f"info={info}  outer iterations={len(outer)}  inner CG steps={inner_steps}
 
 <!-- output -->
 ```text
-info=0  outer iterations=7  inner CG steps=[6, 3, 4, 3, 4, 7, 7]
+info=0  outer iterations=8  inner CG steps=[2, 5, 6, 5, 7, 5, 6, 5]
 ```
 
-Seven outer iterations reach $10^{-8}$. The total work (34 inner
+Eight outer iterations reach $10^{-8}$. The total work (41 inner
 iterations) is not smaller than plain PCG with ILU(0) here; inner-outer
 schemes pay off when the outer iteration is expensive or the inner solver
 is very strong.

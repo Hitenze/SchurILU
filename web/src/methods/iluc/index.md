@@ -181,7 +181,7 @@ import schurilu as si
 from schurilu.utils import fd3d
 
 A = fd3d(30, 30, shift=0.05)
-b = np.ones(A.shape[0])
+b = np.random.default_rng(0).standard_normal(A.shape[0])
 runs = [(0, 1e-2), (1, 1e-2), (2, 1e-2), (3, 1e-2), (4, 1e-2),
         ("matlab", 1e-2), (0, 2e-3)]
 for drop, droptol in runs:
@@ -196,18 +196,19 @@ for drop, droptol in runs:
 <!-- output -->
 ```text
 drop=0       droptol=0.01  fill=2.46  iterations=21
-drop=1       droptol=0.01  fill=9.18  iterations=9
+drop=1       droptol=0.01  fill=9.18  iterations=8
 drop=2       droptol=0.01  fill=6.63  iterations=13
 drop=3       droptol=0.01  fill=7.12  iterations=12
 drop=4       droptol=0.01  fill=7.12  iterations=12
-drop=matlab  droptol=0.01  fill=1.75  iterations=26
-drop=0       droptol=0.002  fill=7.38  iterations=12
+drop=matlab  droptol=0.01  fill=1.75  iterations=27
+drop=0       droptol=0.002  fill=7.38  iterations=11
 ```
 
 At the same tolerance, the rules keep very different amounts of fill,
 because their thresholds have different scales. The last line lowers the
 tolerance of rule 0 until it reaches the fill of rule 3, and the iteration
-counts match. Compare drop rules at equal fill, not at equal tolerance.
+counts nearly match. Compare drop rules at equal fill, not at equal
+tolerance.
 
 With no dropping and no fill limit, ILUC reproduces the LU factorization
 without pivoting. A `float32` matrix gives `float32` factors:

@@ -9,7 +9,7 @@ from schurilu.utils import fd3d
 def main():
     side = 32
     A = fd3d(side, side)
-    b = np.ones(A.shape[0])
+    b = np.random.default_rng(0).standard_normal(A.shape[0])
     interface = np.arange(A.shape[0]) % side == side // 2
     p = np.r_[np.flatnonzero(~interface), np.flatnonzero(interface)]
     f = si.ilu0(si.permute(A, p), nB=int(np.count_nonzero(~interface)))

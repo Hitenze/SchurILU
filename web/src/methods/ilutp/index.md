@@ -126,7 +126,7 @@ A = fd3d(24, 24)
 n = A.shape[0]
 A = A[:, np.random.default_rng(0).permutation(n)].tocsr()
 print("zero diagonal entries:", np.count_nonzero(A.diagonal() == 0), "of", n)
-b = np.ones(n)
+b = np.random.default_rng(0).standard_normal(n)
 for permtol, mband in [(0.0, None), (0.1, None), (0.5, None), (0.1, 50)]:
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")  # zero pivots are replaced with a warning
@@ -172,7 +172,7 @@ n = A.shape[0]
 A = A[:, np.random.default_rng(0).permutation(n)].tocsr()
 M = si.ilutp(A, droptol=0, lfil=n)
 L, U = M.to_complete()
-b = np.ones(n)
+b = np.random.default_rng(0).standard_normal(n)
 print(np.allclose((L @ U - A[:, M.perm]).toarray(), 0),
       np.allclose(A @ M(b), b))
 ```

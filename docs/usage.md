@@ -12,8 +12,9 @@ import schurilu as si
 from schurilu.utils import fd3d
 
 A = fd3d(12, 12)
+b = np.random.default_rng(0).standard_normal(A.shape[0])
 M = si.ilut(A, backend="python")
-x, info = si.fgmres(A, np.ones(A.shape[0]), M=M, backend="auto")
+x, info = si.fgmres(A, b, M=M, backend="auto")
 print(M.backend, info, si.factor_nnz(M) / A.nnz)
 ```
 
@@ -78,9 +79,10 @@ from schurilu.utils import fd3d
 torch.set_num_threads(4)
 A = fd3d(24, 24, 24)
 M = sip.ilut(A, droptol=1e-2, lfil=10, ordering="nd")
-B = torch.ones((A.shape[0], 8), dtype=torch.float64)
+B = torch.from_numpy(np.random.default_rng(0).standard_normal((A.shape[0], 8)))
 X = M.solve(B)
-x, info = si.fgmres(A, np.ones(A.shape[0]), M=M, tol=1e-8)
+b = np.random.default_rng(0).standard_normal(A.shape[0])
+x, info = si.fgmres(A, b, M=M, tol=1e-8)
 ```
 
 Set the thread count to at most the number of physical cores. Sparse
@@ -97,7 +99,7 @@ rectangular matrices, and the solvers require a square system.
 ```python
 op = sip.SpMV(A)
 Y = op @ B
-x, info = si.fgmres(op, np.ones(A.shape[0]), tol=1e-8)
+x, info = si.fgmres(op, b, tol=1e-8)
 ```
 
 `si.planczos` also keeps a `sip.SpMV` operator and a parallel preconditioner
@@ -404,7 +406,7 @@ from schurilu import GeMSLR, fgmres
 from schurilu.utils import fd3d
 
 A = fd3d(12, 12)
-b = np.ones(A.shape[0])
+b = np.random.default_rng(0).standard_normal(A.shape[0])
 M = GeMSLR(A, nlev=3, k=3, partition="spectral", rank_k=5)
 x, info = fgmres(A, b, M=M, tol=1e-8)
 print(info, M.partition, M.nlev, M.fill_factor())
@@ -467,7 +469,7 @@ from schurilu import fsai0, pcg
 from schurilu.utils import fd3d
 
 A = fd3d(12, 12)
-b = np.ones(A.shape[0])
+b = np.random.default_rng(0).standard_normal(A.shape[0])
 x, info = pcg(A, b, M=fsai0(A), tol=1e-8)
 print(info)
 ```
@@ -507,7 +509,7 @@ from schurilu import fgmres
 from schurilu.utils import fd3d
 
 A = fd3d(8, 8)
-b = np.ones((A.shape[0], 1))
+b = np.random.default_rng(0).standard_normal((A.shape[0], 1))
 x, info = fgmres(A, b)
 rhs = b.ravel()
 error = norm(rhs - A @ x)

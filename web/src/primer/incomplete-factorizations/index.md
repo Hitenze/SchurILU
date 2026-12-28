@@ -153,7 +153,7 @@ from scipy.sparse.linalg import norm
 from schurilu.utils import fd3d
 
 A = fd3d(20, 20, 20)
-b = np.ones(A.shape[0])
+b = np.random.default_rng(0).standard_normal(A.shape[0])
 factors = {
     "ILU(0)": si.ilu0(A),
     "MILU(0)": si.ilu0(A, modified=True),
@@ -176,13 +176,13 @@ for name, M in factors.items():
 
 <!-- output -->
 ```text
-ILU(0)          fill=1.00  |R|/|A|=0.066  max|Re|=1.10  iterations=24
-MILU(0)         fill=1.00  |R|/|A|=0.268  max|Re|=0.00  iterations=23
-ILU(1)          fill=1.81  |R|/|A|=0.023  max|Re|=0.50  iterations=18
+ILU(0)          fill=1.00  |R|/|A|=0.066  max|Re|=1.10  iterations=27
+MILU(0)         fill=1.00  |R|/|A|=0.268  max|Re|=0.00  iterations=24
+ILU(1)          fill=1.81  |R|/|A|=0.023  max|Re|=0.50  iterations=19
 ILU(2)          fill=3.09  |R|/|A|=0.010  max|Re|=0.32  iterations=15
 ILU(3)          fill=5.56  |R|/|A|=0.005  max|Re|=0.19  iterations=12
-ILUT(1e-2, 10)  fill=2.34  |R|/|A|=0.018  max|Re|=0.42  iterations=19
-ILUT(1e-3, 20)  fill=5.59  |R|/|A|=0.005  max|Re|=0.19  iterations=13
+ILUT(1e-2, 10)  fill=2.34  |R|/|A|=0.018  max|Re|=0.42  iterations=18
+ILUT(1e-3, 20)  fill=5.59  |R|/|A|=0.005  max|Re|=0.19  iterations=12
 ```
 
 Three things to notice:
@@ -195,7 +195,7 @@ Three things to notice:
   meant for matrices with irregular values, where levels are a poor guide
   to size.
 - MILU(0) zeroes the row sums but has a larger $R$ (the diagonal
-  compensation is itself an error term). Here it saves one iteration.
+  compensation is itself an error term). Here it saves three iterations.
 
 ## Stability
 
@@ -237,8 +237,9 @@ import numpy as np
 import schurilu as si
 from schurilu.utils import fd3d
 
-A = fd3d(30, 30)[np.random.default_rng(0).permutation(900)]  # shuffle the rows
-b = np.ones(A.shape[0])
+rows = np.random.default_rng(0).permutation(900)
+A = fd3d(30, 30)[rows]  # shuffle the rows
+b = np.random.default_rng(0).standard_normal(A.shape[0])[rows]
 print("zero diagonal entries:", np.sum(A.diagonal() == 0), "of", A.shape[0])
 
 def solve(name, A, b, M):
@@ -262,7 +263,7 @@ solve("ddPQ + ILUT", B, b[p], si.ilut(B, droptol=1e-3, lfil=20))
 zero diagonal entries: 897 of 900
 ILU(0)       info=300  iterations=300
 ILUT         preconditioner returned NaN or Inf
-ILUTP        info=  0  iterations=10
+ILUTP        info=  0  iterations=9
 ddPQ + ILUT  info=  0  iterations=9
 ```
 
