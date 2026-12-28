@@ -316,3 +316,21 @@ def test_limit_and_history_with_a_column_that_misses_the_tolerance():
     assert 5 < len(history) < 25
     assert np.all(rows.column_norms(B - d[:, None]*X) <= np.array(tol)*rows.column_norms(B))
     np.testing.assert_allclose(history[-1], rows.column_norms(B - d[:, None]*X), rtol=1e-3)
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64, np.complex128])
+def test_residuals_that_are_only_rounding(dtype):
+    # The block space is exhausted long before the limit. It starts again
+    # from the true residual, so the last iterate stays accurate.
+    n = 12
+    rows = RowLayout.from_global_size(n)
+    A, B = spd(n, 1e2, dtype, 9)
+    for matrix in (A, np.eye(n, dtype=dtype)):
+        op = RowOperator.from_local_matrix(rows, rows.local(matrix))
+        history = []
+        X, info = pcg(op, rows.local(B), tol=0., maxiter=25, method="block",
+                      callback=history.append)
+        assert np.all((info == 25) | (info == 0)) and (len(history) == 25 or not info.any())
+        R = B - matrix.astype(complex) @ rows.allgather(X)
+        limits = 1e3*np.finfo(dtype).eps*np.linalg.norm(B, axis=0)
+        assert np.all(np.linalg.norm(R, axis=0) <= limits)

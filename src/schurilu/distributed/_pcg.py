@@ -362,9 +362,12 @@ def _solve(op, B, X, rt, at, scalar, limit, solve, blocks, callback, observe, ze
         return keep, check
 
     def fresh(columns):
+        """Return the unsolved columns with their true residuals."""
         R, shift = _verify_block(op, B, X, columns, width)
+        done = converged(columns, np.sqrt(_square_norms(rows, R)), shift)
+        info[columns[done]] = 0
         with np.errstate(all="ignore"):
-            return R.astype(B.dtype, copy=False), shift
+            return columns[~done], R[:, ~done].astype(B.dtype, copy=False), shift[~done]
 
     if width:
         for group in np.array_split(ids, -(-len(ids) // width)):
@@ -480,7 +483,10 @@ def _group(rows, product, X, ids, R, powers, limit, precondition, finish, fresh)
             with np.errstate(all="ignore"):
                 left = state.follow(keep)
             if not left:
-                state, (R, powers) = None, fresh(ids)
+                state = None
+                ids, R, powers = fresh(ids)
+                if not len(ids):
+                    return
     except _Breakdown:
         # Isolate negative curvature or an unusable block without redoing a
         # successful step or a callback.
