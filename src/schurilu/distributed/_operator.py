@@ -209,7 +209,8 @@ def as_row_operator(A: Any, *, comm: Any = None) -> RowOperator:
     group = layout.comm if isinstance(layout, RowLayout) else _comm(comm)
     dt, mv, mm = _checked(group, "square operator", validate)
     assert isinstance(layout, RowLayout)
-    layout.require_same((layout.counts, dt.str, isinstance(A, RowOperator)), "square operator")
+    layout.require_same((layout.counts, dt.str, isinstance(A, RowOperator),
+                         getattr(A, "_local_rows", None) is not None), "square operator")
     if isinstance(A, RowOperator):
         return A
     return RowOperator(layout, mv, matmat=mm, dtype=dt)

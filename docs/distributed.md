@@ -39,7 +39,7 @@ communicator is `MPI.COMM_WORLD`.
 | `random(seed, columns)` | Local rows of a uniform PCG64 array for a shared seed. Omit `columns` for a vector |
 | `scatter(X, root)` | Distribute a full array from root. Other ranks may pass `None` |
 | `gather(x, root)`, `allgather(x)` | Collect rows on root, returning `None` elsewhere, or on every rank |
-| `sum(x)`, `max(x)` | Reduce a scalar or identically shaped numeric arrays, with real inputs for maximum |
+| `sum(x)`, `max(x)` | Reduce a scalar or identically shaped numeric arrays as `np.sum` and `np.max` would. Small integers are summed in 64 bits, and a NaN on any rank is a NaN in the maximum, which takes real inputs |
 | `dot(X,Y)` | Global Hermitian inner product or Gram matrix |
 | `norm(X)`, `column_norms(X)` | Global Euclidean or Frobenius norm, or a norm per column |
 
@@ -67,6 +67,18 @@ local work with `rows.checked("stage", function, *args)`. Alternatively pass
 an exception or `None` to `rows.agree(error, "stage")`. The first rank that
 failed and the stage are reported to all participants. Each process can
 handle the error before starting another collective.
+
+`require_same` compares types and values. Lists, tuples, dictionaries and
+arrays are compared entry by entry, a dictionary regardless of its order.
+Other objects need an `==` that still holds after pickling.
+
+The reported exception is a new one, for one process as well. It is a
+`ValueError`, `TypeError`, `IndexError`, `OverflowError`,
+`FloatingPointError`, `MemoryError`, `ImportError`, `NotImplementedError` or
+`LinAlgError` if the original has this type, and otherwise a `RuntimeError`,
+for example for a `KeyError` or your own exception class. The message names
+the original type. On the ranks that failed `__cause__` is their own
+original exception.
 
 Inside communicating callbacks, perform checks **before** the next exchange
 and complete outstanding sends and receives. A Python error check cannot

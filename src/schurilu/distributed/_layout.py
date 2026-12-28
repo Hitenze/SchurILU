@@ -39,7 +39,13 @@ def _agree(comm, error, stage, value=None):
     """Raise a failure of any rank everywhere, or return the values of all ranks."""
     # Exchange strings, never arbitrary exception objects. A rank can fail
     # during validation while its peers are about to enter a buffer collective.
-    failure = None if error is None else (type(error).__name__, str(error))
+    failure = None
+    if error is not None:
+        try:
+            text = str(error)
+        except Exception:
+            text = "no readable message"
+        failure = type(error).__name__, text
     status = stage, failure, value if error is None else None
     statuses = comm.allgather(status) if comm.size > 1 else [status]
     for rank, (where, reason, _) in enumerate(statuses):
@@ -80,13 +86,31 @@ def _checked_same(comm, stage, func, *args):
     return result
 
 
+def _identical(a, b) -> bool:
+    """Whether plain data have the same types and values. NaN equals NaN."""
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, (list, tuple)):
+        return len(a) == len(b) and all(map(_identical, a, b))
+    if isinstance(a, dict):
+        return a.keys() == b.keys() and all(_identical(a[k], b[k]) for k in a)
+    if isinstance(a, np.ndarray):
+        return a.dtype == b.dtype and a.shape == b.shape and _identical(a.tolist(), b.tolist())
+    return bool(a == b or (a != a and b != b))
+
+
 def _same(comm, value: Any, name: str):
     if comm.size > 1:
         # Compare small metadata even when it contains arrays. Serializing it
         # before the collective makes a local serialization failure recoverable.
         packed = _checked(comm, name, pickle.dumps, value, 4)
-        vals = comm.allgather(packed)
-        if any(v != vals[0] for v in vals):
+        first, *others = dict.fromkeys(comm.allgather(packed))
+
+        # The bytes also depend on object identity and on the order of a dict.
+        def same():
+            value = pickle.loads(first)
+            return all(_identical(value, pickle.loads(v)) for v in others)
+        if others and not _checked(comm, name, same):
             raise ValueError(f"{name} must be the same on all ranks")
 
 
@@ -235,8 +259,11 @@ class RowLayout:
         # Different layouts can share a communicator and a global size.
         # Exchange one count per rank to keep metadata linear in group size.
         reports = _agree(self.comm, error, "gather rows", (self.nloc, metadata))
-        if any(report != (n, metadata) for n, report in zip(self.counts, reports)):
-            raise ValueError("gather metadata must be the same on all ranks")
+        # A rank can hold another partition without a change of its own size.
+        # Then only some ranks see a difference, so agree on the outcome.
+        same = all(report == (n, metadata) for n, report in zip(self.counts, reports))
+        self.agree(None if same else ValueError("gather metadata must be the same on all ranks"),
+                   "gather rows")
         if root is None:
             self._allgather_rows(a, out)
         elif self.n and all(a.shape[1:]):
@@ -277,20 +304,37 @@ class RowLayout:
         # Norms and Gram products can hide incompatible column dimensions
         # behind identical result shapes. Check both in the same exchange.
         self.require_same((a.shape, a.dtype.str, operand_shapes), name)
-        if a.dtype.kind == "b":
-            a = a.astype(np.int64)
-        if name == "max" and a.dtype.kind == "c":
-            raise TypeError("max requires real inputs")
+        dtype = a.dtype
+        if name == "max":
+            if dtype.kind == "c":
+                raise TypeError("max requires real inputs")
+            if dtype.kind == "b":
+                a = a.astype(np.uint8)
+            elif dtype.kind == "f":
+                # MPI leaves the maximum with a NaN undefined.
+                nan = np.isnan(a)
+                a = np.stack([np.where(nan, -np.inf, a).astype(dtype), nan])
+        else:
+            a = np.asarray(np.sum(a, axis=()))    # in the dtype of np.sum
         out = self.checked("reduction allocation", np.empty_like, a)
         self.comm.Allreduce(a, out, op=op)
+        if name == "max" and dtype.kind == "f":
+            out = np.where(out[1] > 0, np.nan, out[0])
+        out = out.astype(dtype if name == "max" else out.dtype, copy=False)
         return out[()] if out.ndim == 0 else out
 
     def sum(self, x: Any) -> Any:
-        """Sum a scalar or identically shaped array across ranks."""
+        """Sum a scalar or identically shaped array across ranks.
+
+        Integers and booleans are summed as in np.sum, small ones in 64 bits.
+        """
         return self._reduce(x, _mpi().SUM, "sum")
 
     def max(self, x: Any) -> Any:
-        """Elementwise maximum of a real scalar or array across ranks."""
+        """Elementwise maximum of a real scalar or array across ranks.
+
+        The dtype is kept. NaN on any rank gives NaN, as in np.max.
+        """
         return self._reduce(x, _mpi().MAX, "max")
 
     def dot(self, x: Any, y: Any) -> Any:
@@ -323,7 +367,7 @@ class RowLayout:
         safe = np.where(scale > 0, scale, 1.)
         # Tiny components can round to zero on just one rank. Each nonzero
         # norm already has a scaled component of magnitude one globally.
-        with np.errstate(under="ignore"):
+        with np.errstate(all="ignore"):
             q = np.sum(np.square(real / safe), axis=axis)
             if imag is not None:
                 q += np.sum(np.square(imag / safe), axis=axis)

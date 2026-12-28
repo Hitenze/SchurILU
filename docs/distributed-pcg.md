@@ -23,7 +23,9 @@ assert np.max(rows.column_norms(A @ X - B)) < 1e-10
 For a vector or a one-column input the solver returns a vector and an
 integer status. For a block each column has its own status. A zero status
 requires that the recomputed norm of `b - A @ x` is at most
-`max(atol, tol * norm(b))`. `atol` defaults to zero. Both tolerances may be
+`max(atol, tol * norm(b))`. `atol` defaults to zero. For a zero right-hand
+side with a nonzero initial guess, set `atol` or start from zero, since
+`tol` alone asks for an exact solution. Both tolerances may be
 a real scalar or one real value per right-hand side. A positive status
 is the iteration count at the limit, or one for an unsolved initial guess
 with `maxiter=0`.
@@ -36,6 +38,16 @@ Each iteration uses collective reductions for inner products and stopping
 criteria. Callbacks run on every rank after each iteration and receive a
 scalar or an array of global residual norms, keeping the final values for
 finished columns. Recurrence norms are used between direct residual checks.
+
+In single precision, the direct check multiplies the local rows of
+`RowOperator.from_local_matrix` in double precision, as the serial solver
+does. The products of your own callback are rounded to the dtype of the
+operator. With a single-precision callback the residual is only known up to
+this rounding, so choose `tol` well above `eps * norm(A) * norm(x) / norm(b)`.
+
+Rows from `from_local_matrix` with entries near the smallest or largest
+floating point numbers are scaled by a power of two during the iteration.
+A callback has to return products within the range of its dtype.
 
 ## Choosing a block method
 
