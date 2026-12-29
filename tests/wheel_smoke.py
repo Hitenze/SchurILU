@@ -65,7 +65,7 @@ def main():
     assert "torch" not in sys.modules
     metadata = distribution("schurilu").metadata
     assert "parallel" in (metadata.get_all("Provides-Extra") or ())
-    assert "mpi" in (metadata.get_all("Provides-Extra") or ())
+    assert "distributed" in (metadata.get_all("Provides-Extra") or ())
     assert metadata["Version"] == schurilu.__version__
     location = Path(schurilu.__file__).resolve()
     assert Path(sys.prefix).resolve() in location.parents, location
