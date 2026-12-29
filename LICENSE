@@ -15,6 +15,9 @@ LICENSE.LGPL-2.1-only.
     src/cpp/ilutp.hpp
     src/cpp/parallel_partition.hpp
 
+It also applies to the files in src/schurilu/eigen/ and tests/eigen/
+marked with "SPDX-License-Identifier: LGPL-2.1-only".
+
 The MIT license below applies to all other SchurILU source files.
 Third-party components retain their own licenses. See NOTICE.
 

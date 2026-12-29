@@ -53,9 +53,10 @@ __version__ = "0.3.0"
 
 if TYPE_CHECKING:
     from schurilu import distributed as distributed
+    from schurilu import eigen as eigen
 
 
-_SUBMODULES = ("distributed",)
+_SUBMODULES = ("distributed", "eigen")
 
 
 def __getattr__(name: str) -> ModuleType:
@@ -70,6 +71,7 @@ def __dir__():
 
 __all__ = [
     "distributed",
+    "eigen",
     "backend",
     "get_backend",
     "set_backend",

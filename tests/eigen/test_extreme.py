@@ -1,0 +1,256 @@
+"""Extreme operators, product budgets and multiplicity checks."""
+
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+import scipy.sparse as sp
+from scipy.sparse.linalg import LinearOperator, splu
+
+from schurilu import eigen
+
+
+@pytest.mark.parametrize("which", ["SA", "LA"])
+@pytest.mark.parametrize("form", ["dense", "sparse", "operator"])
+def test_extreme_pairs(which, form):
+    values = np.array([1., 1., 1., 2., 2.00001, *range(3, 29)])
+    q = np.linalg.qr(np.random.default_rng(18).normal(size=(len(values), len(values))))[0]
+    A = (q * values) @ q.T
+    M = {"dense": A, "sparse": sp.csc_matrix(A),
+         "operator": LinearOperator(A.shape, matvec=A.__matmul__, dtype=float)}[form]
+    res = eigen.extreme(M, 3, which=which, m=14, seed=3, tol=1e-9)
+    w, V = res
+    assert isinstance(res, eigen.EigResult) and isinstance(res, eigen.ExtremeResult)
+    assert res.converged and res.nconv == 3 and res.restarts >= 1
+    assert res.matvecs <= res.info["budget"]
+    np.testing.assert_allclose(w, values[:3] if which == "SA" else values[:-4:-1], atol=1e-10)
+    np.testing.assert_allclose(V.T @ V, np.eye(3), atol=1e-12)
+    np.testing.assert_allclose(res.residuals, np.linalg.norm(A @ V - V*w, axis=0), atol=1e-12)
+    if which == "SA":
+        np.testing.assert_allclose(V @ V.T, q[:, :3] @ q[:, :3].T, atol=2e-9)
+
+
+@pytest.mark.parametrize("method", ["trlan", "lobpcg"])
+def test_positive_absolute_tolerance_below_machine_epsilon(method):
+    scale = 1.e-20
+    d = np.arange(25.)
+    tol = scale*1.e-8
+    r = eigen.extreme(np.diag(scale*d), 3, method=method, tol=tol)
+    assert r.converged and r.info["tol"] == tol
+    w, V = r
+    np.testing.assert_allclose(w/scale, d[:3], atol=1.e-10, rtol=0.)
+    assert max(np.linalg.norm(d[:, None]*V - V*(w/scale), axis=0)) <= 1.e-8
+    assert max(r.residuals) <= tol
+    zero = eigen.extreme(np.zeros((6, 6)), 1, method=method, tol=0.)
+    assert zero.converged and zero.info["tol"] == np.finfo(float).eps
+
+
+@pytest.mark.parametrize("scale", [1.e-200, 1.e200])
+def test_trlan_avoids_squaring_extreme_lengths(scale):
+    d = np.arange(25.)
+    result = eigen.extreme(np.diag(scale*d), 3, m=9, tol=scale*1.e-8)
+    assert result.converged and result.info["multiplicity"] == "independent_search"
+    assert result.matvecs <= result.info["budget"]
+    w, V = result
+    np.testing.assert_allclose(w/scale, d[:3], atol=1.e-10, rtol=0.)
+    reference = np.linalg.norm(d[:, None]*V - V*(w/scale), axis=0)
+    np.testing.assert_allclose(result.residuals/scale, reference, atol=1.e-14)
+    assert max(reference) <= 1.e-8
+
+
+def test_dense_symmetrization_preserves_large_finite_entries():
+    A = np.diag([1.05e308, 1.12e308])
+    r = eigen.extreme(A, 1, allow_dense=True, m=2, tol=1.e300)
+    assert r.converged
+    np.testing.assert_allclose(r.eigenvalues, [A[0, 0]])
+
+
+@pytest.mark.parametrize("check", [True, False])
+def test_single_step_cycles_can_retain_the_requested_pairs(check):
+    d = np.arange(6.)
+    products = []
+
+    def action(x):
+        products.append(x.copy())
+        return d*x
+
+    A = LinearOperator((6, 6), matvec=action, dtype=float)
+    r = eigen.extreme(A, 3, m=1, tol=1e-8, maxiter=100, check_multiplicity=check)
+    assert r.converged and r.nconv == 3
+    assert len(products) == r.matvecs <= r.info["budget"] == 103
+    np.testing.assert_allclose(r.eigenvalues, d[:3], atol=1.e-10)
+    np.testing.assert_allclose(d[:, None]*r.eigenvectors, r.eigenvectors*d[:3], atol=1.e-8)
+
+
+def test_zero_residual_at_smallest_positive_tolerance():
+    tol = np.nextafter(0., 1.)
+    r = eigen.extreme(np.zeros((20, 20)), 3, tol=tol, m=4, maxiter=10)
+    assert r.converged and r.info["tol"] == tol
+    np.testing.assert_array_equal(r.residuals, np.zeros(3))
+
+
+def test_budget_includes_final_verification():
+    a = np.arange(50., dtype=float)
+    calls = []
+    buf = np.zeros_like(a)
+
+    def mv(x):
+        calls.append(1)
+        buf[:] = x * a
+        return buf
+
+    op = SimpleNamespace(matvec=mv, shape=(50, 50), dtype=float)
+    short = eigen.extreme(op, 3, m=6, maxiter=1, tol=1e-12)
+    assert len(calls) == short.matvecs == 9 == short.info["budget"]
+    assert short.info["reason"] == "iteration_limit"
+    assert not short.converged and short.nconv == 0
+    np.testing.assert_allclose(
+        short.residuals, np.linalg.norm(a[:, None]*short.eigenvectors
+                                        - short.eigenvectors*short.eigenvalues, axis=0))
+    calls.clear()
+    start = np.r_[np.zeros(5), np.ones(45)] * 1.e300
+    full = eigen.extreme(op, 3, v0=start, m=15, maxiter=80, tol=1e-9)
+    assert len(calls) == full.matvecs <= 15 * 80 + 3
+    assert full.converged and full.info["multiplicity"] == "independent_search"
+    np.testing.assert_allclose(full.eigenvalues, [0, 1, 2], atol=1e-9)
+    assert all(full.residuals <= 1e-9)
+
+
+def test_dense_opt_in_and_scalar():
+    calls = []
+    A = SimpleNamespace(shape=(3, 3), dtype=float, matvec=lambda x: calls.append(None) or -x)
+    for kw in (dict(k=3), dict(k=1, m=3)):
+        with pytest.raises(ValueError, match="allow_dense"):
+            eigen.extreme(A, **kw)
+    assert not calls
+    r = eigen.extreme(A, 3, allow_dense=True)
+    assert r.converged and r.info["dense"] and len(calls) == r.matvecs
+    np.testing.assert_allclose(r.eigenvalues, -1)
+    np.testing.assert_allclose(eigen.extreme([[7.]], 1).eigenvalues, [7.])
+    with pytest.raises(ValueError, match="nonzero"):
+        eigen.extreme([[7.]], 1, v0=[0.])
+    r = eigen.extreme(np.diag([1., 2., 3.]), 2)
+    assert r.converged and not r.info["dense"]
+
+
+@pytest.mark.parametrize("options", [
+    dict(k=0), dict(k=True), dict(k=7), dict(k=2, which="LM"),
+    dict(k=1, method="unknown"), dict(k=1, tol=np.nan), dict(k=2, m=0),
+    dict(k=2, tr_factor=1.1), dict(k=2, seed=-2), dict(k=1, maxiter=-3),
+    dict(k=1, allow_dense=1), dict(k=1, check_multiplicity="true"),
+])
+def test_option_checks(options):
+    with pytest.raises((TypeError, ValueError)):
+        eigen.extreme(sp.eye(6), **options)
+
+
+def test_operator_checks():
+    with pytest.raises(TypeError, match="shape"):
+        eigen.extreme(lambda x: x, 3)
+    with pytest.raises(ValueError, match="symmetric"):
+        eigen.extreme(np.array([[1., 2.], [3., 4.]]), 1)
+    fake = SimpleNamespace(shape=(4, 3), dtype=np.float64)
+    with pytest.raises(ValueError, match="square"):
+        eigen.extreme(fake, 2)
+    fake.shape = (4, 4)
+    with pytest.raises(TypeError, match="matvec"):
+        eigen.extreme(fake, 2)
+    fake.matvec = lambda x: x
+    fake.is_symmetric = False
+    with pytest.raises(ValueError, match="symmetric"):
+        eigen.extreme(fake, 2)
+    fake.is_symmetric = True
+    fake.is_hermitian = False
+    with pytest.raises(ValueError, match="symmetric"):
+        eigen.extreme(fake, 2)
+    fake.is_hermitian = True
+    fake.dtype = np.float32
+    with pytest.raises(TypeError, match="float64"):
+        eigen.extreme(fake, 2)
+    fake.dtype = np.complex128
+    with pytest.raises(TypeError, match="real"):
+        eigen.extreme(fake, 2, method="trlan")
+    fake.dtype = float
+    fake.matvec = lambda x: 1j * x
+    with pytest.raises(TypeError, match="real"):
+        eigen.extreme(fake, 2)
+    fake.layout = object()
+    with pytest.raises(TypeError, match="row-distributed"):
+        eigen.extreme(fake, 2)
+
+
+def test_repeated_zero_converges_after_independent_restarts():
+    # Retained vectors couple to the new Krylov basis at the level of their
+    # residuals. Losing part of these couplings stopped the search for good.
+    n, zeros = 40, 21
+    Q = np.linalg.qr(np.random.default_rng(0).standard_normal((n, n)))[0]
+    A = (Q * np.r_[np.zeros(zeros), np.arange(1., n-zeros+1)]) @ Q.T
+    A = (A + A.T)/2
+    for seed in range(20):
+        r = eigen.extreme(A, 6, seed=seed)
+        assert r.converged, (seed, r.info)
+        np.testing.assert_allclose(r.eigenvalues, 0., atol=1e-10)
+        np.testing.assert_allclose(r.eigenvectors.T @ r.eigenvectors, np.eye(6), atol=1e-12)
+
+
+def test_dense_solution_reports_an_unreachable_tolerance():
+    A = np.random.default_rng(4).standard_normal((30, 30))
+    A = A + A.T
+    r = eigen.trlan(A.__matmul__, 30, 3, m=30, tol=np.nextafter(0., 1.))
+    assert not r.converged and r.nconv < 3 == r.ritz_converged
+    assert eigen.trlan(A.__matmul__, 30, 3, m=30).converged
+
+
+@pytest.mark.parametrize("m", [1, 2])
+def test_trlan_checks_the_residuals_of_a_full_basis(m):
+    A = 1e8 * np.array([[1., 2.], [2., 3.]])
+    calls = []
+
+    def multiply(x):
+        calls.append(1)
+        return A @ x
+
+    r = eigen.trlan(multiply, 2, 1, m=m, tol=1e-12, nreturn=2)
+    assert r.matvecs == len(calls) == 3 and len(r.residuals) == 1
+    assert r.converged == (r.residuals[0] <= 1e-12) and r.nconv == int(r.converged)
+    calls.clear()
+    r = eigen.trlan(multiply, 2, 2, m=1, maxiter=1)
+    assert len(calls) == r.matvecs == 2 and not r.converged
+
+
+def test_restart_skips_a_random_vector_inside_the_basis():
+    for seed in range(20):
+        n = 4 + seed % 8
+        start = np.random.default_rng(seed).random(n)
+        with np.errstate(invalid="raise", divide="raise"):
+            r = eigen.extreme(np.eye(n), 2, v0=start, seed=seed)
+        assert r.converged
+        np.testing.assert_allclose(r.eigenvalues, 1.)
+        np.testing.assert_allclose(r.eigenvectors.T @ r.eigenvectors, np.eye(2), atol=1e-12)
+
+
+@pytest.mark.parametrize("method", ["trlan", "lobpcg"])
+def test_harmless_underflow_and_a_shape_given_as_a_list(method):
+    d = np.r_[1e-200, np.arange(2., 31.)]
+    start = np.full(30, 1e-200)
+    start[0] = 1.
+    A = SimpleNamespace(shape=[30, 30], dtype=float, matvec=lambda x: d*x)
+    with np.errstate(all="raise"):
+        r = eigen.extreme(A, 2, method=method, v0=start)
+    assert r.converged
+    np.testing.assert_allclose(r.eigenvalues, d[:2], atol=1e-10)
+
+
+def test_large_entries_do_not_hide_small_eigenvalues():
+    # Boundary rows fixed by a penalty of 1e12.
+    n = 200
+    d = np.full(n, 2.)
+    d[::20] += 1e12
+    A = sp.diags([d, -np.ones(n-1), -np.ones(n-1)], [0, 1, -1]).tocsr()
+    exact = 2. - 2.*np.cos(np.pi/20)     # ten decoupled segments of 19 points
+    for preconditioner in (None, splu(A.tocsc())):
+        for seed in range(5):
+            r = eigen.extreme(A, 3, seed=seed, preconditioner=preconditioner)
+            assert r.converged
+            # The limit is 0.01 here, and the next eigenvalue is 0.07 away.
+            np.testing.assert_allclose(r.eigenvalues, exact, atol=.02, rtol=0.)
