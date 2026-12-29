@@ -145,10 +145,12 @@ class _Inverse:
         self.max_relative_residual = max(self.max_relative_residual, rel)
         return Y
 
-    def explain(self, reason):
+    def explain(self, R):
         """Name solves that missed the tolerance as the cause of an unfinished search."""
-        missed = reason != "converged" and self.max_relative_residual > self.tol
-        return "shift_residual" if missed else reason
+        unfinished = R.reason in ("iteration_limit", "selection_unverified", "start_unverified")
+        # A search in the whole space does not depend on the solves.
+        missed = R.m < self.op.space.n and self.max_relative_residual > self.tol
+        return "shift_residual" if unfinished and missed else R.reason
 
 
 def _adjoint(A, op):
@@ -235,7 +237,7 @@ def _eigs(A, k, which, sigma, left, solve_shift, solve_adjoint_shift, shift_tol,
     else:
         limit = np.full(len(w), tol)
     valid = res <= limit
-    reason = R.reason if inverse is None else inverse.explain(R.reason)
+    reason = R.reason if inverse is None else inverse.explain(R)
     rank = R.rank
     LV = Lres = cond = None
     restarts = R.restarts
@@ -262,7 +264,7 @@ def _eigs(A, k, which, sigma, left, solve_shift, solve_adjoint_shift, shift_tol,
         if reason == "converged":
             if L.reason != "converged":
                 reason = "left_" + (L.reason if adj_inverse is None
-                                    else adj_inverse.explain(L.reason))
+                                    else adj_inverse.explain(L))
             elif not np.all(valid):
                 reason = "left_residual"
         restarts += L.restarts
