@@ -1,8 +1,8 @@
 """Locally optimal block preconditioned CG for Hermitian definite pencils.
 
 The trial space is [X, D, W] with an M-orthonormal eigenvector block X,
-old search directions D and preconditioned residuals W. Soft locking omits
-converged columns when forming W. See Knyazev, SIAM J. Sci. Comput. 23
+old search directions D and preconditioned residuals W. Converged columns stay
+in X and are omitted when forming W. See Knyazev, SIAM J. Sci. Comput. 23
 (2001), 517-541, DOI 10.1137/S1064827500366124.
 """
 from __future__ import annotations
@@ -123,25 +123,38 @@ def _orth(space, M, S, Q, MQ):
     return S, MS
 
 
-def _project(H, G, width, largest, active):
+def _project(H, G, width, largest, active, fixed):
     """Rayleigh-Ritz and a complementary basis for the old directions.
 
-    Express old active vectors in the unused Ritz basis, then use an SVD
-    there. This avoids subtracting nearly identical converged eigenvectors.
+    The `fixed` columns of the block stay as they are and the others are
+    sought in their complement. Express old active vectors in the unused Ritz
+    basis, then use an SVD there. This avoids subtracting nearly identical
+    converged eigenvectors.
     """
     H, G = _hermitian(H), _hermitian(G)
+    metric = G
+    basis = np.eye(len(H), dtype=H.dtype)
+    held, free = basis[:, fixed], np.delete(basis, fixed, axis=1)
+    values = H.diagonal().real[fixed] / G.diagonal().real[fixed]
+    if len(fixed):
+        free = free - held @ la.solve(held.T @ G @ held, held.T @ G @ free)
+        H, G = (_hermitian(free.conj().T @ B @ free) for B in (H, G))
     try:
         w, V = la.eigh(H, G)
     except la.LinAlgError as exc:
         raise ValueError("projected mass matrix must be positive definite") from exc
     if largest:
         w, V = w[::-1], V[:, ::-1]
-    Y, F = V[:, :width], V[:, width:]
+    V = free @ V
+    count = width - len(fixed)
+    F = V[:, count:]
     if F.shape[1]:
-        C = F.conj().T @ G[:, active]
+        C = F.conj().T @ metric[:, active]
         U, singular, _ = la.svd(C, full_matrices=False)
         F = F @ U[:, singular > 64*_EPS]
-    return w[:width], Y, F
+    w, Y = np.r_[values, w[:count]], np.hstack([held, V[:, :count]])
+    order = np.argsort(-w if largest else w, kind="stable")
+    return w[order], Y[:, order], F
 
 
 def _growth(space, X, AX):
@@ -150,10 +163,11 @@ def _growth(space, X, AX):
     return float(np.max(space.norms(AX)[keep] / lengths[keep], initial=0.))
 
 
-def _ritz(space, Z, AZ, MZ, width, largest, active):
+def _ritz(space, Z, AZ, MZ, width, largest, active, fixed=()):
     H = _projected_form(space, Z, AZ, "A")
     G = _projected_form(space, Z, MZ, "M")
-    w, Y, F = space.root("LOBPCG projection", _project, H, G, width, largest, active)
+    w, Y, F = space.root("LOBPCG projection", _project, H, G, width, largest, active,
+                         np.asarray(fixed, dtype=int))
     return w, (Z @ Y, AZ @ Y, MZ @ Y), (Z @ F, AZ @ F, MZ @ F)
 
 
@@ -214,6 +228,7 @@ def lobpcg(A, k, *, which, M, preconditioner, constraints, tol, m, maxiter, v0,
     restarts = 0
     stalled = False
     step = 0
+    searched = width
     while True:
         X, AX, MX = vectors
         D, AD, MD = directions
@@ -238,6 +253,13 @@ def lobpcg(A, k, *, which, M, preconditioner, constraints, tol, m, maxiter, v0,
         if ready or step == maxiter or stalled:
             break
         active = np.flatnonzero(projected > limit)
+        # Rounding would keep rotating a converged vector into its neighbors,
+        # and then the others hardly converge. Hold it fixed between two
+        # refreshes, and start new directions when the set of searched ones changes.
+        fixed = np.flatnonzero(projected <= limit) if step % 20 else ()
+        if len(active) != searched:
+            D, AD, MD = directions = tuple(a[:, :0] for a in directions)
+            searched = len(active)
         W = R[:, active]
         if prec is not None:
             W = prec(W)
@@ -258,7 +280,7 @@ def lobpcg(A, k, *, which, M, preconditioner, constraints, tol, m, maxiter, v0,
             size = max(size, _growth(space, W, AW))
         AZ = np.hstack([AX, AD, AW])
         MZ = np.hstack([MX, MD, MW])
-        w, vectors, directions = _ritz(space, Z, AZ, MZ, width, largest, active)
+        w, vectors, directions = _ritz(space, Z, AZ, MZ, width, largest, active, fixed)
         step += 1
 
     metric = _projected_form(space, X[:, :k], MX[:, :k], "M")

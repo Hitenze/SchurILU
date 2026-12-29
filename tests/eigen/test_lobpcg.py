@@ -191,3 +191,19 @@ def test_indefinite_hermitian_zero_rayleigh_quotient():
     r = eigen.extreme(A, 1, v0=x, check_multiplicity=False)
     assert r.converged and r.info["orthogonality_error"] < 1.e-12
     np.testing.assert_allclose(r.eigenvalues, [-1.])
+
+
+@pytest.mark.parametrize("complex_data", [False, True])
+def test_repeated_zero_next_to_a_wide_spectrum(complex_data):
+    # A converged vector must not disturb the search for the remaining ones.
+    n = 22
+    for seed in range(3):
+        rng = np.random.default_rng(seed)
+        C = rng.standard_normal((n, n))
+        if complex_data:
+            C = C + 1j*rng.standard_normal((n, n))
+        Q = la.qr(C)[0]
+        A = (Q * np.r_[np.zeros(n//2), np.geomspace(1e-3, 1e3, n//2)]) @ Q.conj().T
+        r = eigen.extreme((A + A.conj().T)/2, 3, method="lobpcg", maxiter=1000, seed=seed)
+        assert r.converged
+        np.testing.assert_allclose(r.eigenvalues, 0., atol=1e-9)
