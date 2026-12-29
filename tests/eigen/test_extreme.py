@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 import scipy.sparse as sp
-from scipy.sparse.linalg import LinearOperator
+from scipy.sparse.linalg import LinearOperator, splu
 
 from schurilu import eigen
 
@@ -248,8 +248,9 @@ def test_large_entries_do_not_hide_small_eigenvalues():
     d[::20] += 1e12
     A = sp.diags([d, -np.ones(n-1), -np.ones(n-1)], [0, 1, -1]).tocsr()
     exact = 2. - 2.*np.cos(np.pi/20)     # ten decoupled segments of 19 points
-    for seed in range(5):
-        r = eigen.extreme(A, 3, seed=seed)
-        assert r.converged
-        # The limit is 0.01 here, and the next eigenvalue is 0.07 away.
-        np.testing.assert_allclose(r.eigenvalues, exact, atol=.02, rtol=0.)
+    for preconditioner in (None, splu(A.tocsc())):
+        for seed in range(5):
+            r = eigen.extreme(A, 3, seed=seed, preconditioner=preconditioner)
+            assert r.converged
+            # The limit is 0.01 here, and the next eigenvalue is 0.07 away.
+            np.testing.assert_allclose(r.eigenvalues, exact, atol=.02, rtol=0.)

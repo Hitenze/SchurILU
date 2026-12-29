@@ -29,12 +29,9 @@ from scipy.linalg import norm
 
 from schurilu._operator_checks import real_product
 
-from schurilu.eigen._params import check_int, check_nonneg, check_tol, residual_limits
+from schurilu.eigen._params import (
+    EXTREME_FLOOR, check_int, check_nonneg, check_tol, residual_limits)
 from schurilu.eigen.linalg._orth import cgs2_column
-
-# Close to the rounding error of a product, so that a few very large entries
-# do not pass inaccurate small eigenvalues as converged.
-FLOOR = 1e-14
 
 __all__ = ["TRLanResult", "trlan", "VectorSpace", "SequentialSpace"]
 
@@ -213,7 +210,7 @@ def trlan(matvec: Callable[[np.ndarray], np.ndarray], n: int, nev: int, *,
         nr = nev if nreturn is None else max(nev, min(int(nreturn), n))
         idx = np.arange(nr) if which == "SA" else np.arange(n - 1, n - 1 - nr, -1)
         wanted = idx[:nev]
-        top = (residual_limits(w[wanted], np.max(np.abs(w)), floor=FLOOR) if tol is None
+        top = (residual_limits(w[wanted], np.max(np.abs(w)), floor=EXTREME_FLOOR) if tol is None
                else np.full(nev, tol))
         X = space.local_rows(U)[:, idx].copy()
         measured = _residuals(space, matvec, w[wanted], X[:, :nev])[1]
@@ -282,7 +279,7 @@ def trlan(matvec: Callable[[np.ndarray], np.ndarray], n: int, nev: int, *,
             theta, Y = theta[::-1], Y[:, ::-1]
         beta = H[msz, msz - 1].real if msz < n else 0.0
         anorm = max(anorm, float(np.max(np.abs(theta))))
-        limit = residual_limits(theta, anorm, floor=FLOOR) if tol is None else np.full(msz, tol)
+        limit = residual_limits(theta, anorm, floor=EXTREME_FLOOR) if tol is None else np.full(msz, tol)
         # Leave room for the residual of retained vectors after a fresh start.
         # Half the smallest positive tolerance rounds to zero. A zero
         # estimate still qualifies for the independent residual check.

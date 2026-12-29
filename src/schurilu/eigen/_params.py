@@ -51,6 +51,12 @@ def as_symmetric_csr(A: Any, name: str = "A") -> sp.csr_matrix:
     return A
 
 
+# The limit relative to ||A|| for extreme eigenpairs. It stays close to the
+# rounding error of a product, so that a few very large entries do not pass
+# inaccurate small eigenvalues as converged.
+EXTREME_FLOOR = 1e-14
+
+
 def residual_limits(w: Any, size: Any, mass: Any = 1., floor: float = 1e-12) -> np.ndarray:
     """Default residual limits ``max(1e-8 |lambda| ||M x||, floor ||A|| ||x||)``.
 
