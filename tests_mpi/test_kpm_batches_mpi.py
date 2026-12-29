@@ -38,10 +38,10 @@ def test_strided_slice_ids_and_reductions(monkeypatch, mode):
     actual = _evsl_dos.kpm_moments(P, -1., 1., deg, ids, seed, samples)
     T = np.cos(np.outer(np.arccos(w), np.arange(deg + 1)))
     V = np.array([np.random.default_rng([seed, 1, i]).standard_normal(n) for i in ids])
-    moments = V**2 @ T
+    moments = V**2 @ T / np.sum(V**2, axis=1, keepdims=True)
     np.testing.assert_array_equal(empty, np.zeros(deg + 1))
     np.testing.assert_allclose(actual, moments.sum(axis=0), atol=1e-8)
-    np.testing.assert_allclose(samples.values[ids], moments @ samples.weights, atol=1e-9)
+    np.testing.assert_allclose(samples.values[ids], n * (moments @ samples.weights), atol=1e-9)
     np.testing.assert_array_equal(samples.values[::2], 0.)
     assert calls == [(16, deg + 1), (2, deg + 1)]
     assert P.matvecs == P.solves == len(ids) * deg

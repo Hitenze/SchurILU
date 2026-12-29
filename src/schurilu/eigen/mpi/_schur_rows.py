@@ -84,7 +84,7 @@ def _spd(M, layout):
         return d * (local @ np.concatenate([y, halo.exchange(y)]))
 
     pencil = RowPencil(RowOperator(layout, scaled), None, 0)
-    lam, _ = _trlan_end(pencil, "SA", 30, 10, 1e-4, np.random.default_rng(0))
+    lam = _trlan_end(pencil, "SA", 30, 10, 1e-4, np.random.default_rng(0))[0]
     if not np.isfinite(lam) or lam <= 1e-12:
         raise ValueError(f"M must be positive definite, smallest scaled Ritz value {lam:g}")
 

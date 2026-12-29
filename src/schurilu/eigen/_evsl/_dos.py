@@ -24,78 +24,113 @@ from scipy.special import erf
 
 from schurilu import backend as _backend
 from schurilu.eigen._evsl._filter import damping_factors
-from schurilu.eigen._evsl._ops import Pencil, borth, random_bunit
+from schurilu.eigen._evsl._ops import EPS, Pencil, borth, random_bunit
 from schurilu.eigen._kernels import cheb_apply
 
 
 # -- extreme eigenvalues -------------------------------------------------------
+def _residual(pencil: Any, theta: float, x: np.ndarray) -> float:
+    """``|B^{-1} A x - theta x|`` in the B norm. An eigenvalue lies within it of ``theta``."""
+    empty = np.zeros((len(x), 0))
+    return borth(empty, empty, pencil.op(x) - theta * x, pencil)[4]
+
+
 def _trlan_end(pencil: Any, which: str, m: int, maxit: int, tol: float,
-               rng: Any) -> Tuple[float, float]:
-    """One extreme eigenvalue of ``B^{-1}A`` and its residual norm.
+               rng: Any) -> Tuple[float, float, bool]:
+    """One extreme eigenvalue of ``B^{-1}A``, its residual norm and whether it converged.
 
     ``tol`` is relative to the eigenvalue, or to 1e-4 times the largest Ritz
-    value for an end closer to zero, as in a singular semidefinite matrix.
-    ``pencil`` is the sequential ``Pencil`` or the parallel ``DPencil`` (see
-    :mod:`schurilu.eigen._evsl._solvers` for the operations used).
+    value for an end closer to zero, but at most to the width of the spectrum.
+    The search also ends when rounding or an inexact solve with ``B`` dominates
+    the residual. ``pencil`` is the sequential ``Pencil`` or the parallel
+    ``DPencil`` (see :mod:`schurilu.eigen._evsl._solvers` for the operations used).
     """
     n = pencil.n
     m = min(m, n)
     V = np.zeros((pencil.nloc, m + 1), dtype=pencil.dtype)
     BV = np.zeros((pencil.nloc, m + 1), dtype=pencil.dtype)
-    H = np.zeros((m + 1, m + 1), dtype=pencil.dtype)
+    H = np.zeros((m, m), dtype=pencil.dtype)
     V[:, 0], BV[:, 0] = random_bunit(pencil, rng)
     start = 0
     theta = res = 0.0
     for _ in range(maxit):
+        size, beta = m, 0.
         for j in range(start, m):
-            w = pencil.op(V[:, j])
-            w, Bw, h, nrm0, beta = borth(V[:, :j + 1], BV[:, :j + 1], w, pencil)
-            H[:j + 1, j] = h
-            if j + 1 >= n or beta <= 1e-12 * max(nrm0, 1e-300):
-                beta = 0.0
-                m = j + 1
+            w, Bw, H[:j + 1, j], _, beta = borth(V[:, :j + 1], BV[:, :j + 1],
+                                                 pencil.op(V[:, j]), pencil)
+            if j + 1 == n:
+                beta = 0.
                 break
-            V[:, j + 1], BV[:, j + 1] = w / beta, Bw / beta
-            H[j + 1, j] = beta
-        T = H[:m, :m]
-        T = 0.5 * (T + T.conj().T)
-        w_, S = pencil.eigh(T)
-        i = 0 if which == "SA" else m - 1
-        theta = float(w_[i])
-        beta = H[m, m - 1].real if m < n else 0.0
-        res = abs(beta * S[m - 1, i])
-        size = max(abs(theta), 1e-4 * float(np.max(np.abs(w_))), 1e-300)
-        if res <= tol * size or beta == 0.0:
-            return theta, res
+            scale = beta
+            if not beta:
+                # Invariant subspace: continue with a random direction.
+                w, Bw, _, _, scale = borth(V[:, :j + 1], BV[:, :j + 1], pencil.random(rng), pencil)
+                if not scale:
+                    size = j + 1
+                    break
+            V[:, j + 1], BV[:, j + 1] = w / scale, Bw / scale
+        # The columns of H hold V^H A V. Its Ritz values stay inside the spectrum
+        # when the vectors come from rounding errors, as for A = c B.
+        T = np.triu(H[:size, :size], 1)
+        diagonal = H.diagonal()[:size].real
+        with np.errstate(over="ignore"):
+            shift = float(diagonal[0])
+            if not np.isfinite(diagonal - shift).all():
+                shift = 0.
+            values, S = pencil.eigh(T + T.conj().T + np.diag(diagonal - shift))
+            width = float(values[-1] - values[0])
+        i = 0 if which == "SA" else size - 1
+        theta = shift + float(values[i])
+        x = V[:, :size] @ S[:, i]
+        estimate, res = beta * abs(S[-1, i]), _residual(pencil, theta, x)
+        peak = max(abs(shift + values[0]), abs(shift + values[-1]))
+        limit = max(tol * min(max(abs(theta), 1e-4 * peak), width), 2 * EPS * peak)
+        if estimate <= max(limit, 0.7 * res) or size == n:
+            return theta, max(res, estimate), True
         # Restart with the wanted Ritz vector and a few neighbours.
-        p = min(max(1, m // 4), m - 1)
-        idx = np.arange(p) if which == "SA" else np.arange(m - 1, m - 1 - p, -1)
-        V[:, :p] = V[:, :m] @ S[:, idx]
-        BV[:, :p] = BV[:, :m] @ S[:, idx]
-        V[:, p], BV[:, p] = V[:, m], BV[:, m]
+        p = min(max(1, m // 4), size - 1)
+        idx = np.arange(p) if which == "SA" else np.arange(size - 1, size - 1 - p, -1)
+        V[:, :p] = V[:, :size] @ S[:, idx]
+        BV[:, :p] = BV[:, :size] @ S[:, idx]
+        V[:, p], BV[:, p] = V[:, size], BV[:, size]
         H[:, :] = 0.0
-        H[np.arange(p), np.arange(p)] = w_[idx]
-        H[p, :p] = beta * S[m - 1, idx]
-        H[:p, p] = H[p, :p].conj()
+        H[np.arange(p), np.arange(p)] = shift + values[idx]
         start = p
-    return theta, res
+    return theta, res, False
+
+
+def bounds_or_point(pencil: Any, *, lanm: int = 50, maxit: int = 200, tol: float = 1e-8,
+                    rng: Optional[np.random.Generator] = None) -> Tuple[float, float, bool]:
+    """:func:`lanczos_bounds` and whether rounding hides the width of the spectrum."""
+    rng = rng if rng is not None else np.random.default_rng(0)
+    if pencil.n <= max(lanm, 2) and not getattr(pencil, "matrix_free", False):
+        ends, X = pencil.dense_ends()
+        lo, hi = ends
+        rlo, rhi = _residual(pencil, lo, X[:, 0]), _residual(pencil, hi, X[:, 1])
+        done = True
+    else:
+        lo, rlo, first = _trlan_end(pencil, "SA", lanm, maxit, tol, rng)
+        hi, rhi, second = _trlan_end(pencil, "LA", lanm, maxit, tol, rng)
+        done = first and second
+    with np.errstate(over="ignore"):
+        width, peak = hi - lo, max(abs(lo), abs(hi))
+    if not done and max(rlo, rhi) > max(tol, 1e-4) * min(width, peak):
+        warnings.warn(f"the spectral bounds have not converged after {maxit} Lanczos cycles, "
+                      "increase lanm or maxit", RuntimeWarning, stacklevel=3)
+    if not np.isfinite([lo, hi, rlo, rhi]).all():
+        raise ValueError("the spectrum leaves the range of float64, scale the matrix")
+    point = done and width <= 8 * (rlo + rhi) + 32 * EPS * peak
+    return float(min(lo - rlo, hi - rhi)), float(max(lo + rlo, hi + rhi)), bool(point)
 
 
 def lanczos_bounds(pencil: Any, *, lanm: int = 50, maxit: int = 200, tol: float = 1e-8,
                    rng: Optional[np.random.Generator] = None) -> Tuple[float, float]:
     """``(lmin, lmax)`` enclosing the spectrum of the pencil (sequential or parallel).
 
-    Warns when ``maxit`` leaves a residual above 1e-4 times the spectral radius.
+    Warns when ``maxit`` leaves a residual above 1e-4 times the width or the
+    largest eigenvalue in magnitude, whichever is smaller.
     """
-    rng = rng if rng is not None else np.random.default_rng(0)
-    if pencil.n <= max(lanm, 2) and not getattr(pencil, "matrix_free", False):
-        return pencil.dense_bounds()
-    lo, rlo = _trlan_end(pencil, "SA", lanm, maxit, tol, rng)
-    hi, rhi = _trlan_end(pencil, "LA", lanm, maxit, tol, rng)
-    if max(rlo, rhi) > max(tol, 1e-4) * max(abs(lo), abs(hi)):
-        warnings.warn(f"the spectral bounds have not converged after {maxit} Lanczos cycles, "
-                      "increase lanm or maxit", RuntimeWarning, stacklevel=2)
-    return lo - rlo, hi + rhi
+    return bounds_or_point(pencil, lanm=lanm, maxit=maxit, tol=tol, rng=rng)[:2]
 
 
 # -- density of states ---------------------------------------------------------
@@ -123,6 +158,78 @@ def kpm_integral(a: float, b: float, cc: float, dd: float, deg: int) -> np.ndarr
     return np.r_[lo - hi, 2 * (np.sin(lo * k) - np.sin(hi * k)) / k] / np.pi
 
 
+def gauss_curves(nodes: np.ndarray, weights: np.ndarray, sigma: float, n: int,
+                 lmin: float, lmax: float):
+    """Density, count and share of each node up to a point.
+
+    A Gaussian around a node inside ``[lmin, lmax]`` is cut at these ends and
+    rescaled, so that the curve holds the whole spectrum between them.
+    """
+    if not np.isfinite(sigma) or sigma <= 0:
+        raise ValueError("sigma must be positive and finite")
+    # A zero spectrum widened by a tiny guard interval can have a valid
+    # nonzero width whose square underflows even in double precision.
+    width = np.sqrt(2.) * sigma
+    nodes = np.where(np.abs(nodes - np.clip(nodes, lmin, lmax)) <= sigma,
+                     np.clip(nodes, lmin, lmax), nodes)
+    inside = (nodes >= lmin) & (nodes <= lmax)
+    first = np.where(inside, erf((lmin - nodes) / width), -1.)
+    mass = np.where(inside, erf((lmax - nodes) / width), 1.) - first
+
+    def density(x: np.ndarray) -> np.ndarray:
+        x = np.asarray(x, dtype=np.float64)[..., None]
+        seen = ~inside | ((x >= lmin) & (x <= lmax))
+        with np.errstate(over="ignore"):
+            z = (x - nodes) / width
+            return ((np.exp(-z * z) * seen * 2 / mass) @ weights) / (np.sqrt(np.pi) * width)
+
+    def share(x: Any) -> np.ndarray:
+        x = np.asarray(x, dtype=np.float64)[..., None]
+        x = np.where(inside, np.clip(x, lmin, lmax), x)
+        return (erf((x - nodes) / width) - first) / mass
+
+    def cumulative(x: np.ndarray) -> np.ndarray:
+        return n * (share(x) @ weights)
+
+    return density, cumulative, share
+
+
+def kpm_interval(lmin: float, lmax: float, deg: int) -> Tuple[float, float]:
+    """Centre and half width of the interval mapped to ``[-1, 1]``."""
+    cc, dd = 0.5 * lmax + 0.5 * lmin, 0.5 * lmax - 0.5 * lmin
+    if deg ** 2 * EPS * (abs(cc) + dd) > 2e-3 * dd:
+        # The recurrence amplifies rounding errors by deg^2 at the ends of its interval.
+        dd *= 1.01
+    return cc, dd
+
+
+def kpm_curve(c: np.ndarray, first: float, last: float) -> Callable[[np.ndarray], np.ndarray]:
+    """Cumulative share of the spectrum from damped moments ``c`` with ``c[0] = 1``.
+
+    The spectrum lies in ``[first, last]`` inside ``[-1, 1]``. The part of the
+    smoothed curve outside is reflected, so that the eigenvalues at the ends
+    keep their weight.
+    """
+    k = np.arange(1, len(c))
+
+    def series(s: np.ndarray) -> np.ndarray:
+        th = np.arccos(np.clip(s, -1.0, 1.0))
+        val = c[0] * (np.pi - th) - 2.0 * (np.sin(np.multiply.outer(th, k)) @ (c[1:] / k))
+        return val / np.pi
+
+    return lambda s: series(s) - series(2 * first - s) + 1 - series(2 * last - s)
+
+
+def kpm_weights(a: float, b: float, lmin: float, lmax: float, cc: float, dd: float,
+                deg: int) -> np.ndarray:
+    """Weights of the moments in the change of :func:`kpm_curve` from ``a`` to ``b``."""
+    a, b = max(a, lmin), min(b, lmax)
+    w = kpm_integral(a, b, cc, dd, deg)
+    for end in (lmin, lmax):
+        w = w + kpm_integral(end - (b - end), end - (a - end), cc, dd, deg)
+    return w
+
+
 def count_stderr(counts: np.ndarray) -> float:
     if len(counts) < 2:
         return float("nan")
@@ -132,25 +239,26 @@ def count_stderr(counts: np.ndarray) -> float:
 class ProbeCounts:
     """One scalar per probe for the fixed target of an interval solve.
 
-    KPM uses the same moment sum as before. Only the query integral is
+    KPM uses the same moment sum as the density. Only the query integral is
     saved for each sample, so space stays O(degree + number of probes).
     """
 
     def __init__(self, n, lmin, lmax, a, b, method, deg, damping, nvec):
         self.n, self.a, self.b = n, a, b
+        self.lmin, self.lmax = lmin, lmax
         self.values = np.zeros(nvec)
         if method == "kpm":
-            cc, dd = (lmin + lmax) * .5, (lmax - lmin) * .5
-            self.weights = damping_factors(deg, damping) * kpm_integral(a, b, cc, dd, deg)
+            cc, dd = kpm_interval(lmin, lmax, deg)
+            self.weights = damping_factors(deg, damping) * kpm_weights(a, b, lmin, lmax, cc, dd, deg)
         else:
-            self.width = np.sqrt(2.) * ((lmax - lmin) / (2 * min(deg, n)))
+            self.sigma = (lmax - lmin) / (2 * min(deg, n))
 
     def kpm(self, i, moments):
-        self.values[i] = moments @ self.weights
+        self.values[i] = self.n * (moments @ self.weights) / moments[0]
 
     def lanczos(self, i, nodes, weights):
-        delta = erf((self.b - nodes) / self.width) - erf((self.a - nodes) / self.width)
-        self.values[i] = self.n * .5 * (delta @ weights)
+        share = gauss_curves(nodes, weights, self.sigma, self.n, self.lmin, self.lmax)[2]
+        self.values[i] = self.n * (weights @ (share(self.b) - share(self.a)))
 
     def stderr(self):
         return count_stderr(self.values) if self.b > self.a else 0.
@@ -162,16 +270,18 @@ def _kpm_width(n: int, deg: int) -> int:
     return min(16, max(1, (1 << 19) // max(n, deg + 1)))
 
 
-def _kpm_block(pencil: Any, v: np.ndarray, cc: float, dd: float, deg: int) -> np.ndarray:
-    """Local inner products for one probe or a block of independent real probes."""
+def _kpm_block(pencil: Any, v: np.ndarray, cc: float, dd: float, deg: int,
+               weighted: bool = False) -> np.ndarray:
+    """Local inner products for one probe or a block of independent real probes.
+
+    The left vector of each moment is ``v``, or ``B v`` if ``weighted``.
+    """
     cols = 1 if v.ndim == 1 else v.shape[1]
     moments = np.empty((cols, deg + 1))
+    left = (pencil.bmul(v) if weighted else v).conj()
 
     def record(k, w):
-        if v.ndim == 1:
-            moments[0, k] = np.vdot(v, w).real
-        else:
-            np.einsum("ij,ij->j", v, w, out=moments[:, k])
+        moments[:, k] = np.einsum("i...,i...->...", left, w).real
 
     w0 = v
     record(0, w0)
@@ -179,7 +289,7 @@ def _kpm_block(pencil: Any, v: np.ndarray, cc: float, dd: float, deg: int) -> np
         w1 = (pencil.op(w0) - cc * w0) / dd
         record(1, w1)
         for k in range(2, deg + 1):
-            w2 = 2.0 / dd * (pencil.op(w1) - cc * w1) - w0
+            w2 = 2.0 * ((pencil.op(w1) - cc * w1) / dd) - w0
             record(k, w2)
             w0, w1 = w1, w2
     if cols > 1:
@@ -191,22 +301,49 @@ def _kpm_block(pencil: Any, v: np.ndarray, cc: float, dd: float, deg: int) -> np
     return moments
 
 
+def _check_moments(moments: np.ndarray, cc: float, dd: float) -> None:
+    """``|T_k| <= 1`` on the spectrum if the bounds enclose it."""
+    if not np.all((moments[:, 0] > 0) & np.isfinite(moments[:, 0])):
+        raise ValueError("the density needs finite nonzero probes, check bsqrt and M")
+    rounding = min(8 * moments.shape[1] * EPS * (abs(cc) / dd + 1.), 0.1)
+    if not np.all(np.abs(moments) <= (1.01 + rounding) * moments[:, :1]):
+        raise ValueError(f"bounds [{cc - dd:g}, {cc + dd:g}] do not enclose the spectrum, "
+                         "or rounding errors are too large for method='kpm'")
+
+
 def kpm_batches(pencil: Any, lmin: float, lmax: float, deg: int, probes: Sequence[int],
-                draw: Callable[[int], np.ndarray]) -> Iterator[Tuple[Sequence[int], np.ndarray]]:
-    """Keep RNG order and individual statistics while sharing sparse products."""
-    cc, dd = 0.5 * (lmax + lmin), 0.5 * (lmax - lmin)
+                draw: Callable[[int], np.ndarray], *, weighted: bool = False,
+                reduce: Callable[[np.ndarray], np.ndarray] = lambda x: x
+                ) -> Iterator[Tuple[Sequence[int], np.ndarray]]:
+    """Keep RNG order and individual statistics while sharing sparse products.
+
+    ``weighted`` maps a Gaussian probe ``g`` to ``W g`` with ``W W^H = B^{-1}``
+    (``pencil.inv_sqrt``), whose variance does not grow with the condition
+    number of ``B``, and checks that the bounds enclose the spectrum.
+    ``reduce`` sums the moments over processes.
+    """
+    cc, dd = 0.5 * lmax + 0.5 * lmin, 0.5 * lmax - 0.5 * lmin
+    W = pencil.inv_sqrt if weighted else None
+
+    def probe(i):
+        g = draw(i)
+        return g if W is None else W(g)
+
     # Only pencils that provide real block products opt in. Complex probes
     # and vector-only callbacks retain their original call shapes and order.
     width = _kpm_width(pencil.n, deg) if getattr(pencil, "_kpm_blocks", False) else 1
     for offset in range(0, len(probes), width):
         batch = probes[offset:offset + width]
         if len(batch) == 1:
-            v = draw(batch[0])
+            v = probe(batch[0])
         else:
             v = np.empty((pencil.nloc, len(batch)))
             for j, i in enumerate(batch):
-                v[:, j] = draw(i)
-        yield batch, _kpm_block(pencil, v, cc, dd, deg)
+                v[:, j] = probe(i)
+        moments = reduce(_kpm_block(pencil, v, cc, dd, deg, weighted))
+        if weighted:
+            _check_moments(moments, cc, dd)
+        yield batch, moments
 
 
 def kpm_dos(pencil: Pencil, lmin: float, lmax: float, *, deg: int = 300, nvec: int = 60,
@@ -214,25 +351,27 @@ def kpm_dos(pencil: Pencil, lmin: float, lmax: float, *, deg: int = 300, nvec: i
             _counts: Optional[ProbeCounts] = None) -> DOS:
     """Kernel polynomial DOS with ``deg`` Chebyshev moments and ``nvec`` probes."""
     rng = rng if rng is not None else np.random.default_rng(0)
-    n = pencil.n
-    cc, dd = 0.5 * (lmax + lmin), 0.5 * (lmax - lmin)
+    cc, dd = kpm_interval(lmin, lmax, deg)
     mom = np.zeros(deg + 1)
-    for ids, block in kpm_batches(pencil, lmin, lmax, deg, range(nvec), lambda i: pencil.random(rng)):
+    for ids, block in kpm_batches(pencil, cc - dd, cc + dd, deg, range(nvec),
+                                  lambda i: pencil.random(rng)):
         for i, sample in zip(ids, block):
-            mom += sample
+            mom += sample / sample[0]
             if _counts is not None:
                 _counts.kpm(i, sample)
-    mom /= nvec * n                      # mom[k] ~ trace(T_k) / n
-    g = damping_factors(deg, damping)
-    c = g * mom
-    kk = np.arange(1, deg + 1)
+    return moment_dos(pencil.n, lmin, lmax, mom, nvec, damping)
+
+
+def moment_dos(n: int, lmin: float, lmax: float, mom_sum: np.ndarray, nvec: int,
+               damping: int) -> DOS:
+    """KPM cumulative count from the sum of the normalized moments of ``nvec`` probes."""
+    deg = mom_sum.size - 1
+    cc, dd = kpm_interval(lmin, lmax, deg)
+    first, last = (lmin - cc) / dd, (lmax - cc) / dd
+    below = kpm_curve(damping_factors(deg, damping) * mom_sum / nvec, first, last)
 
     def cumulative(x: np.ndarray) -> np.ndarray:
-        t = np.clip((np.asarray(x, dtype=np.float64) - cc) / dd, -1.0, 1.0)
-        th = np.arccos(t)
-        # integral from -1 to t of the DOS: (1/pi)[c0 (pi - th) - 2 sum c_k sin(k th)/k]
-        val = c[0] * (np.pi - th) - 2.0 * (np.sin(np.multiply.outer(th, kk)) @ (c[1:] / kk))
-        return n * val / np.pi
+        return n * below(np.clip((np.asarray(x, dtype=np.float64) - cc) / dd, first, last))
 
     return DOS(n, lmin, lmax, cumulative)
 
@@ -302,7 +441,7 @@ def lanczos_dos(pencil: Pencil, lmin: float, lmax: float, *, msteps: int = 80, n
             w = pencil.op(V[:, j])
             w, Bw, h, nrm0, bt = borth(V[:, :j + 1], BV[:, :j + 1], w, pencil)
             alpha.append(h[j].real)
-            if j + 1 == m or bt <= 1e-12 * max(nrm0, 1e-300):
+            if j + 1 == m or bt <= 2 * EPS * nrm0:
                 mm = j + 1
                 break
             beta.append(bt)
@@ -313,16 +452,10 @@ def lanczos_dos(pencil: Pencil, lmin: float, lmax: float, *, msteps: int = 80, n
         weights.append(S[0, :] ** 2)
         if _counts is not None:
             _counts.lanczos(i, th, weights[-1])
-    xs = np.concatenate(nodes)
-    ws = np.concatenate(weights) / nvec
     sigma = (lmax - lmin) / (2.0 * m)
-
-    def cumulative(x: np.ndarray) -> np.ndarray:
-        x = np.asarray(x, dtype=np.float64)
-        z = (np.subtract.outer(x, xs)) / (np.sqrt(2.0) * sigma)
-        return n * (0.5 * (1.0 + erf(z))) @ ws
-
-    return DOS(n, lmin, lmax, cumulative)
+    curves = gauss_curves(np.concatenate(nodes), np.concatenate(weights) / nvec, sigma, n,
+                          lmin, lmax)
+    return DOS(n, lmin, lmax, curves[1])
 
 
 def slice_interval(dos: Any, a: float, b: float, nslices: int, npts: int) -> np.ndarray:
@@ -348,8 +481,8 @@ def slice_interval(dos: Any, a: float, b: float, nslices: int, npts: int) -> np.
         f0, f1 = F[i - 1], F[i]
         t = 0.0 if f1 == f0 else (target - f0) / (f1 - f0)
         s[k] = x[i - 1] + t * (x[i] - x[i - 1])
-    for k in range(1, nslices + 1):          # keep the slices strictly increasing
-        if s[k] <= s[k - 1]:
-            s[k] = s[k - 1] + (b - a) * 1e-12
-    s[-1] = b
+    for k in range(1, nslices):              # keep the slices strictly increasing
+        s[k] = max(s[k], s[k - 1] + (b - a) * 1e-12, np.nextafter(s[k - 1], np.inf))
+    if not np.all(np.diff(s) > 0):
+        s = np.linspace(a, b, nslices + 1)
     return s

@@ -82,9 +82,10 @@ BINV_MAX_DEG = 2000
 OVERHEAD = 20000
 
 
-def _dense_bounds(As: sp.csr_matrix, Bs: Optional[sp.csr_matrix]) -> Tuple[float, float]:
-    w = sla.eigh(As.toarray(), None if Bs is None else Bs.toarray(), eigvals_only=True)
-    return float(w[0]), float(w[-1])
+def _dense_ends(As: sp.csr_matrix, Bs: Optional[sp.csr_matrix]
+                ) -> Tuple[Tuple[float, float], np.ndarray]:
+    w, X = sla.eigh(As.toarray(), None if Bs is None else Bs.toarray())
+    return (float(w[0]), float(w[-1])), X[:, [0, -1]]
 
 
 def cheb_interval(bbounds: Tuple[float, float]) -> Tuple[float, float]:
@@ -292,12 +293,12 @@ class DPencil:
     def apply_filter(self, f: Any, X: np.ndarray) -> np.ndarray:
         return filter_apply(f, self, X)
 
-    def dense_bounds(self) -> Tuple[float, float]:
-        """Extreme eigenvalues by a dense solve on the first process (small n only)."""
-        out = root_call(self.comm, lambda: _dense_bounds(self._As, self._Bs))
+    def dense_ends(self) -> Tuple[Tuple[float, float], np.ndarray]:
+        """Both extreme eigenpairs by a dense solve on the first process (small n only)."""
+        out = root_call(self.comm, lambda: _dense_ends(self._As, self._Bs))
         out = self.comm.bcast(out, root=0) if self.comm.Get_size() > 1 else out
         assert out is not None
-        return out
+        return out[0], self.dist.local(out[1])
 
     def random(self, rng: np.random.Generator, k: Optional[int] = None) -> np.ndarray:
         """Local rows of a Gaussian vector/block drawn in full, so it does not depend on the layout."""

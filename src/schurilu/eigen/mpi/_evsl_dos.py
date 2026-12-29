@@ -16,54 +16,35 @@ from __future__ import annotations
 from typing import Callable, Iterator, List, Optional, Sequence, Tuple
 
 import numpy as np
-from scipy.special import erf
 
-from schurilu.eigen._evsl._dos import DOS, ProbeCounts, kpm_batches
-from schurilu.eigen._evsl._filter import damping_factors
-from schurilu.eigen._evsl._ops import borth
+from schurilu.eigen._evsl._dos import DOS, ProbeCounts, gauss_curves, kpm_batches, kpm_interval
+from schurilu.eigen._evsl._ops import EPS, borth
 from schurilu.eigen.mpi._evsl_comm import allsum, root_eigh
 from schurilu.eigen.mpi._evsl_ops import DPencil, cheb_apply_dist, cheb_interp
 
 
 # -- density of states ----------------------------------------------------------------
 def kpm_samples(dp: DPencil, lmin: float, lmax: float, deg: int, probes: Sequence[int],
-                seed: int) -> Iterator[Tuple[Sequence[int], np.ndarray]]:
+                seed: int, weighted: bool = False) -> Iterator[Tuple[Sequence[int], np.ndarray]]:
     """Reduce all local moments of a batch in a single collective."""
     def draw(i):
         return dp.random(np.random.default_rng([seed, 1, int(i)]))
 
-    for ids, local in kpm_batches(dp, lmin, lmax, deg, probes, draw):
-        yield ids, allsum(dp.comm, local)
+    return kpm_batches(dp, lmin, lmax, deg, probes, draw, weighted=weighted,
+                       reduce=lambda local: allsum(dp.comm, local))
 
 
 def kpm_moments(dp: DPencil, lmin: float, lmax: float, deg: int, probes: Sequence[int],
                 seed: int, counts: Optional[ProbeCounts] = None) -> np.ndarray:
-    """Sum over the given probes of ``v^T T_k(op) v``, ``k = 0..deg``."""
+    """Sum over the given probes of ``v^T T_k(op) v / v^T v``, ``k = 0..deg``."""
     mom = np.zeros(deg + 1)
-    for ids, block in kpm_samples(dp, lmin, lmax, deg, probes, seed):
+    cc, dd = kpm_interval(lmin, lmax, deg)
+    for ids, block in kpm_samples(dp, cc - dd, cc + dd, deg, probes, seed):
         for i, sample in zip(ids, block):
-            mom += sample
+            mom += sample / sample[0]
             if counts is not None:
                 counts.kpm(i, sample)
     return mom
-
-
-def kpm_dos(n: int, lmin: float, lmax: float, mom_sum: np.ndarray, nvec: int,
-            damping: int) -> DOS:
-    """KPM cumulative count from the moment sums of ``nvec`` probes."""
-    deg = mom_sum.size - 1
-    cc, dd = 0.5 * (lmax + lmin), 0.5 * (lmax - lmin)
-    mom = mom_sum / (nvec * n)
-    c = damping_factors(deg, damping) * mom
-    k = np.arange(1, deg + 1)
-
-    def cumulative(x: np.ndarray) -> np.ndarray:
-        t = np.clip((np.asarray(x, dtype=np.float64) - cc) / dd, -1.0, 1.0)
-        th = np.arccos(t)
-        val = c[0] * (np.pi - th) - 2.0 * (np.sin(np.multiply.outer(th, k)) @ (c[1:] / k))
-        return n * val / np.pi
-
-    return DOS(n, lmin, lmax, cumulative)
 
 
 class DistInvSqrtB:
@@ -111,7 +92,7 @@ def lanczos_quadrature(dp: DPencil, msteps: int, probes: Sequence[int], seed: in
             w = dp.op(V[:, j])
             w, Bw, h, nrm0, bt = borth(V[:, :j + 1], BV[:, :j + 1], w, dp)
             alpha.append(h[j].real)
-            if j + 1 == m or bt <= 1e-12 * max(nrm0, 1e-300):
+            if j + 1 == m or bt <= 2 * EPS * nrm0:
                 mm = j + 1
                 break
             beta.append(bt)
@@ -131,12 +112,5 @@ def lanczos_dos(n: int, lmin: float, lmax: float, msteps: int,
     nvec = len(quad)
     nodes = np.concatenate([q[1] for q in quad])
     weights = np.concatenate([q[2] for q in quad]) / nvec
-    m = min(msteps, n)
-    sigma = (lmax - lmin) / (2.0 * m)
-
-    def cumulative(x: np.ndarray) -> np.ndarray:
-        x = np.asarray(x, dtype=np.float64)
-        z = (np.subtract.outer(x, nodes)) / (np.sqrt(2.0) * sigma)
-        return n * (0.5 * (1.0 + erf(z))) @ weights
-
-    return DOS(n, lmin, lmax, cumulative)
+    sigma = (lmax - lmin) / (2.0 * min(msteps, n))
+    return DOS(n, lmin, lmax, gauss_curves(nodes, weights, sigma, n, lmin, lmax)[1])
