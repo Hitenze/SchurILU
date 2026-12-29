@@ -96,6 +96,7 @@ def check_products(A, M, layout=None):
 
     Explicit inputs are already checked entry by entry. A short test cannot
     certify arbitrary operators, which remain a contract with the caller.
+    Serial operators with a real dtype get real probes.
     """
     for name, op in (("A", A), ("M", M)):
         if op is None or sp.issparse(op):
@@ -110,7 +111,8 @@ def check_products(A, M, layout=None):
                 return np.random.default_rng(seed).random((n, columns)) - .5
             return layout.random(seed, columns) - .5
 
-        X = draw(3413) + 1j * draw(3414)
+        real = layout is None and np.dtype(op.dtype).kind == "f"
+        X = draw(3413) if real else draw(3413) + 1j * draw(3414)
         Y = op @ X
         peak = component_maximum(Y)
         if layout is not None:
@@ -124,9 +126,9 @@ def check_products(A, M, layout=None):
             G = layout.dot(X, Y)
             scale = layout.norm(X) * layout.norm(Y)
         if not np.isfinite(G).all() or np.linalg.norm(G - G.conj().T) > SYM_TOL * scale:
-            raise ValueError(f"{name} failed the Hermitian product check")
+            raise ValueError(f"{name} failed the {'symmetric' if real else 'Hermitian'} product check")
         if name == "M" and np.min(np.linalg.eigvalsh((G + G.conj().T) / 2)) <= 0:
-            raise ValueError("M must be Hermitian positive definite")
+            raise ValueError(f"M must be {'symmetric' if real else 'Hermitian'} positive definite")
 
 
 def hermitian_pencil(A, M, n=None):

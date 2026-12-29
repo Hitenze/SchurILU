@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import warnings
 from dataclasses import dataclass
 from typing import Any, Callable, Iterator, Optional, Sequence, Tuple
 
@@ -32,6 +33,8 @@ def _trlan_end(pencil: Any, which: str, m: int, maxit: int, tol: float,
                rng: Any) -> Tuple[float, float]:
     """One extreme eigenvalue of ``B^{-1}A`` and its residual norm.
 
+    ``tol`` is relative to the eigenvalue, or to 1e-4 times the largest Ritz
+    value for an end closer to zero, as in a singular semidefinite matrix.
     ``pencil`` is the sequential ``Pencil`` or the parallel ``DPencil`` (see
     :mod:`schurilu.eigen._evsl._solvers` for the operations used).
     """
@@ -61,7 +64,8 @@ def _trlan_end(pencil: Any, which: str, m: int, maxit: int, tol: float,
         theta = float(w_[i])
         beta = H[m, m - 1].real if m < n else 0.0
         res = abs(beta * S[m - 1, i])
-        if res <= tol * max(abs(theta), 1e-300) or beta == 0.0:
+        size = max(abs(theta), 1e-4 * float(np.max(np.abs(w_))), 1e-300)
+        if res <= tol * size or beta == 0.0:
             return theta, res
         # Restart with the wanted Ritz vector and a few neighbours.
         p = min(max(1, m // 4), m - 1)
@@ -79,12 +83,18 @@ def _trlan_end(pencil: Any, which: str, m: int, maxit: int, tol: float,
 
 def lanczos_bounds(pencil: Any, *, lanm: int = 50, maxit: int = 200, tol: float = 1e-8,
                    rng: Optional[np.random.Generator] = None) -> Tuple[float, float]:
-    """``(lmin, lmax)`` enclosing the spectrum of the pencil (sequential or parallel)."""
+    """``(lmin, lmax)`` enclosing the spectrum of the pencil (sequential or parallel).
+
+    Warns when ``maxit`` leaves a residual above 1e-4 times the spectral radius.
+    """
     rng = rng if rng is not None else np.random.default_rng(0)
     if pencil.n <= max(lanm, 2) and not getattr(pencil, "matrix_free", False):
         return pencil.dense_bounds()
     lo, rlo = _trlan_end(pencil, "SA", lanm, maxit, tol, rng)
     hi, rhi = _trlan_end(pencil, "LA", lanm, maxit, tol, rng)
+    if max(rlo, rhi) > max(tol, 1e-4) * max(abs(lo), abs(hi)):
+        warnings.warn(f"the spectral bounds have not converged after {maxit} Lanczos cycles, "
+                      "increase lanm or maxit", RuntimeWarning, stacklevel=2)
     return lo - rlo, hi + rhi
 
 

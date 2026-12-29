@@ -67,13 +67,13 @@ def mass_series(lo, hi, exponent, tol, cap, fallback=True):
     when a factorization can replace it (``fallback=False``).
     """
     try:
-        return _interpolate(lo, hi, exponent, tol, cap)
+        return interpolate_power(lo, hi, exponent, tol, cap)
     except ValueError:
         if exponent != -.5:
             raise
     if not fallback:
         return None
-    return _interpolate(lo, hi, exponent, max(tol, PROBE_TOL), max(cap, PROBE_DEG), strict=False)
+    return interpolate_power(lo, hi, exponent, max(tol, PROBE_TOL), max(cap, PROBE_DEG), strict=False)
 
 
 def check_probe(err):
@@ -83,8 +83,12 @@ def check_probe(err):
                       RuntimeWarning, stacklevel=2)
 
 
-def _interpolate(lo, hi, exponent, tol, cap, strict=True):
-    """Relative error on a Chebyshev grid, with an explicit degree limit."""
+def interpolate_power(lo, hi, exponent, tol, cap, strict=True):
+    """Chebyshev interpolant of ``t^exponent`` with its largest relative error on a grid.
+
+    Returns ``(coefficients, centre, half width, error)``. The degree is at
+    most ``cap``. An error above ``tol`` raises if ``strict``.
+    """
     cc, dd = (hi + lo) / 2, (hi - lo) / 2
     if dd <= 32 * np.finfo(float).eps * cc:
         return np.array([cc ** exponent]), cc, 1.0, 0.0
