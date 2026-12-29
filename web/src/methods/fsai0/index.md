@@ -104,8 +104,10 @@ before it starts:
    vector, where a direction of nonpositive curvature proves that the matrix
    is not positive definite and convergence accepts it (the chance that the
    start hides a negative eigenvalue is about $10^{-6}$). If CG does not
-   settle it, the signs of the pivots of a sparse factorization do, unless
-   the matrix is too large to factor; then the check fails.
+   settle it, the signs of the pivots of a sparse factorization do. If the
+   factor would have more than $10^8$ entries, CG runs once more on
+   $G A G^H$, which has eigenvalues of the same signs. If that does not settle
+   it either, the check fails.
 
 A failed check, or a failed local factorization, raises
 `scipy.linalg.LinAlgError`. With `repair=True`, `fsai0` instead:

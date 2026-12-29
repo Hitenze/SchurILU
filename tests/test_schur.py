@@ -11,6 +11,19 @@ BACKENDS = ["python", "cpp"] if si.backend.compiled_available() else ["python"]
 
 
 @pytest.mark.parametrize("name", BACKENDS)
+@pytest.mark.parametrize("modified", [False, True])
+@pytest.mark.parametrize("method, options", [
+    (si.ilu0, {}), (si.iluk, {"lfil": 2}), (si.ilut, {"droptol": 1e-3, "lfil": 20})])
+def test_factors_have_sorted_rows(name, modified, method, options):
+    A = fd3d(7, 6, 5, .1)
+    r = method(A, nB=130, modified=modified, backend=name, **options)
+    for block in (r.L, r.U, r.E, r.F, r.S):
+        # Rebuild the matrix, since SciPy may have cached the answer.
+        rows = csr_matrix((block.data, block.indices, block.indptr), shape=block.shape)
+        assert rows.has_canonical_format
+
+
+@pytest.mark.parametrize("name", BACKENDS)
 @pytest.mark.parametrize("k", [0, 1, 5, 11])
 @pytest.mark.parametrize("dtype", [np.float32, np.float64, np.complex64, np.complex128])
 def test_exact_two_level(name, k, dtype):

@@ -589,7 +589,8 @@ def test_armsc_rejects_overflowed_superlu(monkeypatch):
 
 def test_arms_nonfinite_factors():
     with np.errstate(over="ignore"), pytest.raises(RuntimeError, match="non-finite factors"):
-        arms(np.diag([1.0, 1e-310]), nlev=0, scale=False, last_ordering=False)
+        arms(np.array([[1e-307, 1.0], [100.0, 1.0]]), nlev=0, scale=False, last_ordering=False,
+             last_pivot=False)
 
 
 def test_arms_nonfinite_solve():

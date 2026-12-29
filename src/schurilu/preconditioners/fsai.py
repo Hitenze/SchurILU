@@ -14,6 +14,7 @@ from scipy.sparse.linalg import LinearOperator, splu
 from schurilu import backend as _backend
 from schurilu._operators import apply_native, csr, solve_columns, vectors
 from schurilu.preconditioners._base import _factor_csr, _magnitudes
+from schurilu.reordering.ordering import nested_dissection
 from schurilu.utils._helpers import ensure_csr, get_dtype
 
 
@@ -73,26 +74,28 @@ def _principal_submatrix(
     return out
 
 
-# Largest envelope (entries) for which the matrix may be factored to settle the check.
+# Largest envelope or factor (entries) for which the matrix may be factored to settle the check.
 _MAX_ENVELOPE = 10**8
 
 
-def _curvature_test(B, maxiter):
+def _curvature_test(B, maxiter, G=None):
     """Run CG on B from a random residual: True, False, or None if undecided.
 
     While all curvatures are positive, the residual component along an eigenvector with
     eigenvalue <= 0 never shrinks. A residual far below its random start rules them out.
     The seed depends on B: a matrix built around one known start would pass otherwise.
+    A nonsingular G replaces B by G B G^H, which has eigenvalues of the same signs.
     """
     n = B.shape[0]
     rng = np.random.default_rng(zlib.crc32(B.indices, zlib.crc32(B.data)))
     r = rng.standard_normal(n)
     if np.iscomplexobj(B):
         r = r + 1j * rng.standard_normal(n)
+    GH = None if G is None else G.conjugate().T.tocsr()
     p = r.copy()
     rho = np.vdot(r, r).real
     for _ in range(maxiter):
-        q = B @ p
+        q = B @ p if G is None else G @ (B @ (GH @ p))
         curvature = np.vdot(p, q).real
         if not curvature > 0:
             return False
@@ -115,9 +118,26 @@ def _envelope(rows, cols, n):
     return int((order - first + 1).sum())
 
 
-def _has_positive_pivots(B):
+def _fits_after_elimination(B, limit):
+    """Whether the Cholesky factor of B has at most `limit` entries."""
+    n = B.shape[0]
+    children: list[list[np.ndarray]] = [[] for _ in range(n)]
+    total = 0
+    for j in range(n):
+        cols = B.indices[B.indptr[j]:B.indptr[j + 1]]
+        column = np.unique(np.concatenate([cols[cols > j], *children[j]]))
+        children[j] = []
+        total += column.size + 1
+        if total > limit:
+            return False
+        if column.size:
+            children[column[0]].append(column[1:])
+    return True
+
+
+def _has_positive_pivots(B, permc_spec="MMD_AT_PLUS_A"):
     try:
-        lu = splu(B.tocsc(), permc_spec="MMD_AT_PLUS_A", diag_pivot_thresh=0.0,
+        lu = splu(B.tocsc(), permc_spec=permc_spec, diag_pivot_thresh=0.0,
                   options={"SymmetricMode": True})
     except RuntimeError:  # exactly singular
         return False
@@ -159,6 +179,13 @@ def _is_positive_definite(A, diag, off, radii):
     definite = _curvature_test(B, 500 if small else 20000)
     if definite is None and small:
         definite = _has_positive_pivots(B)
+    if definite is None:
+        p = nested_dissection(B)
+        P = B[p][:, p]
+        if _fits_after_elimination(P, _MAX_ENVELOPE):
+            definite = _has_positive_pivots(P, "NATURAL")
+        else:
+            definite = _curvature_test(B, 20000, _factor(B).L)
     if definite is None:
         raise LinAlgError("fsai0 could not verify positive definiteness")
     return definite
