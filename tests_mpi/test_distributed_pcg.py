@@ -163,6 +163,17 @@ def test_block_preconditioner_and_snapshots():
     np.testing.assert_allclose(X, Y)
 
 
+def test_preconditioner_with_a_product_uses_solve():
+    op, d = diagonal()
+    rows = op.layout
+    M = SimpleNamespace(layout=rows, shape=op.shape, accepts_blocks=True, matvec=op.matvec,
+                        matmat=op.matmat, solve=lambda X: X/d.reshape((-1,)+(1,)*(X.ndim-1)))
+    b = rows.random(24, 2)
+    X, info = pcg(op, b, M=M, tol=1.e-10, method="pseudo", maxiter=1)
+    np.testing.assert_array_equal(info, 0)
+    np.testing.assert_allclose(op @ X, b, atol=1.e-11)
+
+
 def test_hss_preconditioner_uses_solve():
     from schurilu import kernels
 
