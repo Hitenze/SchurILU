@@ -11,6 +11,7 @@ from typing import Deque, Optional
 
 import numpy as np
 import scipy.linalg as la
+from scipy.optimize import linear_sum_assignment
 
 from schurilu._operators import scale_power2
 from ._params import EXTREME_FLOOR, component_maximum, residual_limits
@@ -116,7 +117,11 @@ def _exchange_adjacent(T, Z, j, i):
 
 def _ordered(H, k, keep, which, sigma=None, targets=None):
     """Order diagonal blocks, preserving real pairs across both cutoffs."""
-    T, Z = la.schur(H)
+    # Tiny entries would underflow in the iterations of LAPACK.
+    exponent = np.frexp(component_maximum(H))[1]
+    T, Z = la.schur(scale_power2(H, -exponent))
+    sigma = None if sigma is None else complex(scale_power2(np.asarray(sigma), -exponent))
+    targets = None if targets is None else scale_power2(np.asarray(targets), -exponent)
     try:
         exchange = la.lapack.get_lapack_funcs("trexc", (T,))
     except ValueError:
@@ -139,9 +144,10 @@ def _ordered(H, k, keep, which, sigma=None, targets=None):
             s = i
         if i < len(T):
             r = i
+    T = scale_power2(T, exponent)
     # A run with given targets matches an earlier selection.
-    guard = _guard(T, Z, s, which) if targets is None and sigma is None else None
-    return T[:s, :s], Z[:, :max(s, r)], s, guard
+    rest = _unselected(T, Z, s) if targets is None and sigma is None else None
+    return T[:s, :s], Z[:, :max(s, r)], s, rest
 
 
 def _eigenpairs(T):
@@ -180,29 +186,25 @@ def _orth(space, Q, x):
     return x / length
 
 
-def _same(w, previous, limit):
+def _same(w, previous, limit, spread):
     """Whether two searches selected the same values, up to their conditioning."""
     if len(w) != len(previous):
         return False
     distance = np.abs(w[:, None] - previous[None, :])
-    slack = max(1e-6 * float(np.max(np.abs(w))), 100. * float(np.max(limit)))
+    slack = max(1e-6 * min(spread, float(np.max(np.abs(w)))), 100. * float(np.max(limit)))
     return bool(np.all(distance.min(axis=0) <= slack) and np.all(distance.min(axis=1) <= slack))
 
 
-def _guard(T, Z, s, which):
-    """The best unselected Ritz value and its vector in the unordered basis.
+def _unselected(T, Z, s):
+    """The other Ritz values and their unit vectors in the unordered basis.
 
-    With a converged selection the residual of this vector is the one in its
-    orthogonal complement.
+    With a converged selection the residuals of these vectors are the ones in
+    its orthogonal complement.
     """
     if s == len(T):
         return None
-    block = T[s:, s:]
-    starts, w = _blocks(block)
-    theta = w[np.searchsorted(starts, _first_block(block, which, None, None))]
-    values, Y = la.eig(block)
-    y = Y[:, np.argmin(np.abs(values - theta))]
-    return theta, Z[:, s:] @ (y / la.norm(y))
+    theta, Y = _eigenpairs(T[s:, s:])
+    return theta, Z[:, s:] @ (Y / la.norm(Y, axis=0))
 
 
 def _merit(w, which, real):
@@ -229,11 +231,28 @@ class SearchResult:
     start_recheck: bool
     reason: str
     size: float
+    spread: float
+    m: int
 
 
-def search(space, op, inverse, k, which, m, maxiter, seed, start, dtype, tol, targets=None,
-           scale=0.):
-    """Build a local-row Krylov decomposition and retain a leading Schur block."""
+def assign(w, aim):
+    """Match two lists of values. Returns the index in w for each entry of aim."""
+    return linear_sum_assignment(np.abs(aim[:, None] - w[None, :]))[1]
+
+
+def search(space, op, inverse, k, which, m, maxiter, seed, start, dtype, tol, aim=None,
+           scale=0., spread=0., grow=False):
+    """Build a local-row Krylov decomposition and retain a leading Schur block.
+
+    With ``aim`` find the pairs at these values. ``grow`` allows a larger
+    space than ``m`` within the budget of ``m * maxiter`` steps.
+    """
+    budget = m * maxiter
+    largest = m if not grow else space.n if space.n <= 200 else min(space.n, 4*m)
+    targets = aim
+    if aim is not None and inverse is not None:
+        with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
+            targets = 1./(aim - inverse.sigma)
     Q = np.empty((space.nloc, m), dtype=dtype)
     FQ = np.empty_like(Q)
     transform = op if inverse is None else inverse
@@ -241,6 +260,7 @@ def search(space, op, inverse, k, which, m, maxiter, seed, start, dtype, tol, ta
     rel = EXTREME_FLOOR if inverse is None else 1e-12
     count = random_index = breakdowns = steps = 0
     rechecked = False
+    grown = 0
     previous: Optional[np.ndarray] = None
     # A scalar Krylov space can contain at most one direction from an
     # exactly repeated eigenspace. Use independent chains and an extra
@@ -252,6 +272,13 @@ def search(space, op, inverse, k, which, m, maxiter, seed, start, dtype, tol, ta
     if start.shape[1]:
         pending[0] = start.astype(dtype)
     for iteration in range(maxiter):
+        # A search that makes no progress needs a larger space, sooner once
+        # its selection has converged.
+        if m < largest and iteration - grown >= (10 if previous is None else 3):
+            m = min(2*m, largest)
+            Q, FQ = (np.hstack((X[:, :count], np.empty((space.nloc, m-count), dtype=dtype)))
+                     for X in (Q, FQ))
+            grown = iteration
         while count < m:
             x = pending.popleft()
             candidate = None if x is None else _orth(space, Q[:, :count], x)
@@ -277,14 +304,20 @@ def search(space, op, inverse, k, which, m, maxiter, seed, start, dtype, tol, ta
         # For a shift the largest inverse Ritz values are nearest the target.
         # Extract eigenpairs from the original operator restricted to the
         # selected subspace. This avoids reciprocal error magnification.
+        if inverse is not None and m == space.n:
+            # The whole space does not need the inverse, whose rounding errors
+            # are large next to an eigenvalue.
+            FQ = op(Q)
         H = space.dot(Q, FQ)
         if inverse is None:
             # Q is orthonormal, so this is a lower bound for the norm.
             scale = max(scale, float(np.max(space.norms(FQ))))
+            spread = max(spread, float(np.max(space.norms(FQ - Q*H.diagonal()))))
         # The second search also has to retain the next Ritz value.
         low = k if previous is None else min(len(previous)+1, m-1)
         keep = max(low, min(m//2, m-len(pending)-1)) if m < space.n else k
-        T, Z, s, guard = space.root("Schur ordering", _ordered, H, k, keep, which, None, targets)
+        near, wanted = (None, targets) if inverse is None or m < space.n else (inverse.sigma, aim)
+        T, Z, s, rest = space.root("Schur ordering", _ordered, H, k, keep, which, near, wanted)
         chosen = _blocks(T)[1]
         S = Q @ Z[:, :s]
         if inverse is None:
@@ -296,45 +329,60 @@ def search(space, op, inverse, k, which, m, maxiter, seed, start, dtype, tol, ta
             S, AS = S @ U, AS @ U
         w, C = space.root("Schur eigenvectors", _eigenpairs, T)
         X = S @ C
-        projected = space.norms(AS @ C - X*w)
-        limit = residual_limits(w, scale, floor=rel) if tol is None else np.full(len(w), tol)
-        last = iteration + 1 == maxiter or m == space.n or s == m
+        value = w
+        if aim is not None and len(aim) == s:
+            value = np.empty_like(aim)
+            value[space.root("target matching", assign, w, aim)] = aim
+        projected = space.norms(AS @ C - X*value)
+        if tol is not None:
+            limit = np.full(s, tol)
+        else:
+            shifted = np.inf if inverse is None else np.abs(value - inverse.sigma)
+            limit = residual_limits(value, scale, floor=rel, spread=np.minimum(spread, shifted))
+        # The vectors cannot fit an inaccurate target any better.
+        off_target = aim is not None and bool(
+            np.any(np.abs(value - w) > 1.1*limit)
+            and np.all(space.norms(AS @ C - X*w) <= .1*limit))
+        last = (iteration + 1 == maxiter or steps + m > budget or m == space.n or s == m
+                or off_target)
         # The second search below cannot reduce the residuals of the first
         # any more. Leave room for rotations within the selection.
         margin = 1. if previous is not None or last or targets is not None else .25
         if last or np.all(projected <= margin * limit):
-            res = space.norms(op(X) - X*w)
+            res = space.norms(op(X) - X*value)
             schur_res = space.norms(op(S) - S @ T)
             verified = (np.all(res <= margin * limit)
                         and np.all(schur_res <= margin * np.max(limit)))
-            # An eigenvalue better than the selected ones first shows up as the
-            # next Ritz value. Resolve that one up to its distance from them,
-            # and well below it in the second search if m has room to keep it:
-            # on a loose test it can still be moving toward a better one.
+            # An eigenvalue better than the selected ones first shows up in the
+            # other Ritz values. The residual of the next one has to exclude
+            # that it moves into the selection. The second search asks this of
+            # all of them, up to a factor of two: a part of each residual
+            # belongs to eigenvalues on the far side.
             settled = True
-            if verified and guard is not None:
-                theta, y = guard
-                y = y[:, None]
-                error = space.norms(FQ @ y - Q @ (H @ y))[0]
-                lead = np.min(_merit(chosen, which, dtype.kind != "c")) - _merit(
-                    theta, which, dtype.kind != "c")
+            if verified and rest is not None:
+                theta, Y = rest
+                real = dtype.kind != "c"
+                error = space.norms((FQ - Q @ H) @ Y)
+                lead = np.min(_merit(chosen, which, real)) - _merit(theta, which, real)
                 floor = residual_limits(theta, float(np.max(space.norms(FQ))), floor=rel)
-                if previous is not None and Z.shape[1] > s:
-                    lead *= .01
-                settled = bool(error <= max(lead, floor))
+                nearest = np.argmin(lead)
+                settled = bool(error[nearest] <= max(lead[nearest], floor[nearest]))
+                if previous is not None:
+                    settled = settled and bool(np.all(error <= np.maximum(2.*lead, floor)))
             if (verified and settled and not last and targets is None
-                    and (previous is None or not _same(w, previous, limit))):
+                    and (previous is None or not _same(w, previous, limit, spread))):
                 # Short chains can overlook an eigenvector. Keep the selection
                 # and search its complement with one long random chain. The
                 # block above has already looked for repeated eigenvalues.
                 previous = w
+                grown = iteration
                 Q[:, :s], FQ[:, :s] = Q @ Z[:, :s], FQ @ Z[:, :s]
                 count = s
                 pending = deque([space.random(1, seed+random_index, dtype)])
                 random_index += 1
                 continue
             settled = settled and (m == space.n or targets is not None or previous is not None
-                                   and _same(w, previous, limit))
+                                   and _same(w, previous, limit, spread))
             if (verified and settled) or last:
                 rank, cond = space.root("eigenvector independence", _conditioning, C)
                 defect = float(np.max(np.abs(space.dot(S, S) - np.eye(s))))
@@ -360,6 +408,8 @@ def search(space, op, inverse, k, which, m, maxiter, seed, start, dtype, tol, ta
                     reason = "converged"
                 elif verified:
                     reason = "selection_unverified"
+                elif off_target:
+                    reason = "residual"
                 elif np.all(res <= limit):
                     reason = "subspace_residual"
                 elif m == space.n:
@@ -370,7 +420,7 @@ def search(space, op, inverse, k, which, m, maxiter, seed, start, dtype, tol, ta
                     reason = "iteration_limit"
                 return SearchResult(w, X, res, S, T, schur_res, iteration, width,
                                     breakdowns, steps, rank, cond, defect, rechecked, reason,
-                                    scale)
+                                    scale, spread, m)
 
         # Save the residual directions of all chains before truncation.
         # Rotating Q and FQ retains the Arnoldi decomposition without

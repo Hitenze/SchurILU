@@ -183,7 +183,8 @@ def _near(solver, options, v0):
     def limits(w, U):
         if tol is not None:
             return np.full(len(w), tol)
-        return residual_limits(w, size * space.lengths(U), space.lengths(solver.mass(U)))
+        return residual_limits(w, size * space.lengths(U), space.lengths(solver.mass(U)),
+                               spread=np.abs(w - sigma))
 
     limit = limits(w, U)
     # A small residual in the inverse equation may still be magnified
@@ -246,7 +247,7 @@ def near(A: Any, k: int, sigma: float, *, M: Any = None, n: Optional[int] = None
     residual check (shift_tol). Final pairs are checked independently in
     the original pencil. By default ‖A x - λ M x‖ may be at most
     1e-8 |λ| ‖M x‖, or 1e-12 ‖A‖ ‖x‖ close to zero, with ‖A‖ estimated from
-    one product. A given tol is absolute. info["tol"] holds the largest limit
+    one product. |λ - sigma| replaces |λ| if it is smaller, down to 1e-12 |λ|. A given tol is absolute. info["tol"] holds the largest limit
     in use. Inspect info["converged"] even when all k residuals passed.
     """
     if getattr(A, "layout", None) is not None:

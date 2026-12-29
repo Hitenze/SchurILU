@@ -421,7 +421,8 @@ Inspect `info` for timings, the selected backend, and driver diagnostics.
 The default residual limits follow the scale of the problem. `extreme`, `near`
 and `eigs` accept a pair with a residual of at most `1e-8 |λ| ‖M x‖`, or
 `1e-12 ‖A‖ ‖x‖` for eigenvalues close to zero. `extreme` and `eigs` without a
-shift use `1e-14` in place of `1e-12`. EVSL multiplies the default of its method
+shift use `1e-14` in place of `1e-12`. The width of the spectrum, or the distance
+to the shift, replaces `|λ|` where it is smaller, down to `1e-12 |λ|`. EVSL multiplies the default of its method
 (`1e-6` to `1e-10`) by `max(|a|, |b|) ‖M x‖` and keeps a roundoff floor.
 A given `tol` is absolute in all of them. `info["tol"]` reports the largest
 limit in use. If a slice cannot converge the driver warns and can return a

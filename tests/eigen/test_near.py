@@ -149,3 +149,15 @@ def test_stiffness_proportional_to_an_ill_conditioned_mass(scale, cond):
         V = r.eigenvectors
         np.testing.assert_allclose(V.T @ M @ V, np.eye(3), atol=1e-6)
         assert cond > 1e4 or r.info["converged"]
+
+
+@pytest.mark.parametrize("offset", [1e4, 1e8])
+def test_near_resolves_eigenvalues_far_from_zero(offset):
+    n = 200
+    A = sp.diags([-np.ones(n-1), np.full(n, 2. + offset), -np.ones(n-1)], [-1, 0, 1]).tocsr()
+    d = 2. - 2.*np.cos(np.arange(1, n+1)*np.pi/(n+1))
+    r = eigen.near(A, 4, sigma=offset + 1.003)
+    assert r.info["converged"] and r.info["tol"] <= max(1e-9, 1e-12*offset*1.01)
+    np.testing.assert_allclose(np.sort(r.eigenvalues - offset),
+                               np.sort(d[np.argsort(np.abs(d - 1.003))[:4]]),
+                               rtol=0., atol=1e-13*offset)

@@ -181,7 +181,7 @@ def _project(H, G, width, largest, active, fixed):
         w, V = la.eigh(H, G)
     except la.LinAlgError as exc:
         raise ValueError("projected mass matrix must be positive definite") from exc
-    peak = float(np.max(np.abs(w), initial=0.))
+    bounds = (float(np.min(w)), float(np.max(w))) if len(w) else (np.inf, -np.inf)
     if largest:
         w, V = w[::-1], V[:, ::-1]
     V = free @ V
@@ -193,7 +193,7 @@ def _project(H, G, width, largest, active, fixed):
         F = F @ U[:, singular > 64*_EPS]
     w, Y = np.r_[values, w[:count]], np.hstack([held, V[:, :count]])
     order = np.argsort(-w if largest else w, kind="stable")
-    return w[order], Y[:, order], F, peak
+    return w[order], Y[:, order], F, bounds
 
 
 def _growth(space, X, AX):
@@ -205,9 +205,9 @@ def _growth(space, X, AX):
 def _ritz(space, Z, AZ, MZ, sizes, width, largest, active, fixed=()):
     H = _projected_form(space, Z, AZ, "A", sizes[0])
     G = _projected_form(space, Z, MZ, "M", sizes[1])
-    w, Y, F, peak = space.root("LOBPCG projection", _project, H, G, width, largest, active,
-                               np.asarray(fixed, dtype=int))
-    return w, (Z @ Y, AZ @ Y, MZ @ Y), (Z @ F, AZ @ F, MZ @ F), peak
+    w, Y, F, bounds = space.root("LOBPCG projection", _project, H, G, width, largest, active,
+                                 np.asarray(fixed, dtype=int))
+    return w, (Z @ Y, AZ @ Y, MZ @ Y), (Z @ F, AZ @ F, MZ @ F), bounds
 
 
 def _independent(space, C):
@@ -322,11 +322,11 @@ def lobpcg(A, k, *, which, M, preconditioner, constraints, tol, m, maxiter, v0,
     target = min(width, k + initial_rank)
     largest = which == "LA"
     AX = op(X)
-    # The largest amplification seen estimates the norm of A, and the largest
-    # Ritz value that of the pencil.
+    # The largest amplification seen estimates the norm of A, and the extreme
+    # Ritz values the norm and the spectral width of the pencil.
     op.size = max(op.size, _growth(space, X, AX))
     sizes = lambda: (op.size, 1. if mass is None else mass.size)
-    w, vectors, directions, peak = _ritz(space, X, AX, MX, sizes(), width, largest,
+    w, vectors, directions, (low, high) = _ritz(space, X, AX, MX, sizes(), width, largest,
                                          np.arange(width))
     rank_drops = 0
     restarts = 0
@@ -349,13 +349,14 @@ def lobpcg(A, k, *, which, M, preconditioner, constraints, tol, m, maxiter, v0,
             if tol is None:
                 op.size = max(op.size, _growth(space, X, AX))
                 limit = residual_limits(w, op.size * space.norms(X), space.norms(MX),
-                                        EXTREME_FLOOR)
+                                        EXTREME_FLOOR, high - low)
             else:
                 limit = np.full(width, tol)
             small = projected <= limit
             if tol is None and mass is not None and small.any():
                 dual = _dual_norms(space, B, R[:, small], inverse)
-                small[small] = dual <= residual_limits(w[small], peak, floor=EXTREME_FLOOR)
+                small[small] = dual <= residual_limits(w[small], max(abs(low), abs(high)),
+                                                       floor=EXTREME_FLOOR, spread=high - low)
             ready = bool(small[:target].all())
             if not (ready or step == maxiter or stalled or (step and step % 20 == 0)):
                 break
@@ -387,9 +388,9 @@ def lobpcg(A, k, *, which, M, preconditioner, constraints, tol, m, maxiter, v0,
         op.size = max(op.size, _growth(space, W, AW))
         AZ = np.hstack([AX, AD, AW])
         MZ = np.hstack([MX, MD, MW])
-        w, vectors, directions, top = _ritz(space, Z, AZ, MZ, sizes(), width, largest,
+        w, vectors, directions, (first, final) = _ritz(space, Z, AZ, MZ, sizes(), width, largest,
                                             active, fixed)
-        peak = max(peak, top)
+        low, high = min(low, first), max(high, final)
         step += 1
 
     metric = _projected_form(space, X[:, :k], MX[:, :k], "M", sizes()[1])

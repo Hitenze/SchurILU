@@ -10,12 +10,11 @@ from typing import Any, Optional
 import numpy as np
 import scipy.linalg as la
 import scipy.sparse as sp
-from scipy.optimize import linear_sum_assignment
 from scipy.sparse.linalg import splu
 
 from ._block_space import BlockMap, BlockSpace
 from ._extreme import ExtremeResult
-from ._krylov_schur import search
+from ._krylov_schur import assign, search
 from ._params import EXTREME_FLOOR, check_int, check_positive, residual_limits
 
 _EPS = np.finfo(float).eps
@@ -49,7 +48,8 @@ def _options(n, k, which, sigma, left, shift, adjoint, shift_tol, tol, m, maxite
             raise TypeError(f"{name} must be a boolean")
     if n > 1 and k == n and not dense:
         raise ValueError("k == n requires allow_dense=True")
-    if m is None:
+    grow = m is None
+    if grow:
         m = min(n, max(24, 3*k + 4))
     m = check_int(m, "m", 1)
     if not min(n, k+2) <= m <= n:
@@ -78,7 +78,7 @@ def _options(n, k, which, sigma, left, shift, adjoint, shift_tol, tol, m, maxite
             raise ValueError("left=True with solve_shift requires solve_adjoint_shift")
     return (k, which, sigma, bool(left), check_positive(shift_tol, "shift_tol"),
             None if tol is None else check_positive(tol, "tol"), m, check_int(maxiter, "maxiter", 1),
-            check_int(seed, "seed", 0), bool(dense), shift is not None)
+            check_int(seed, "seed", 0), bool(dense), shift is not None, grow)
 
 
 def _factor(A, sigma, dtype):
@@ -104,8 +104,10 @@ def _factor(A, sigma, dtype):
 def _norm_bound(A):
     """Bound the 2-norm by the row and column sums."""
     A = abs(A)
-    rows, cols = (float(np.max(np.asarray(A.sum(axis=i)), initial=0.)) for i in (1, 0))
-    return float(np.sqrt(rows) * np.sqrt(cols))
+    with np.errstate(over="ignore"):
+        rows, cols = (float(np.max(np.asarray(A.sum(axis=i)), initial=0.)) for i in (1, 0))
+    bound = float(np.sqrt(rows) * np.sqrt(cols))
+    return bound if np.isfinite(bound) else 0.
 
 
 class _Inverse:
@@ -155,7 +157,7 @@ def _adjoint(A, op):
                            matvec=A.rmatvec, matmat=getattr(A, "rmatmat", None))
 
 
-def _check_adjoint(space, op, adj, seed):
+def _check_adjoint(space, op, adj, seed, tol):
     """Compare both products on random vectors, since left residuals use the adjoint alone."""
     x, y = (space.unit_columns(space.random(1, seed+i, op.dtype)) for i in (2, 3))
     Ax = op(x)
@@ -163,13 +165,14 @@ def _check_adjoint(space, op, adj, seed):
         By = adj(y)
     except (TypeError, NotImplementedError) as exc:
         raise TypeError("left=True requires an adjoint action H or rmatvec") from exc
-    size = max(space.norms(Ax)[0], space.norms(By)[0])
-    if abs(space.dot(y, Ax) - space.dot(By, x)).item() > 1e-6 * size:
-        raise ValueError("the adjoint action does not match A")
-
-
-def _match(w, z):
-    return linear_sum_assignment(np.abs(w[:, None].conj() - z[None, :]))[1]
+    # The difference of the two forms understates the error by about sqrt(n).
+    root = np.sqrt(space.n)
+    allowed = (1e-12 + _EPS*root) * max(space.norms(Ax)[0], space.norms(By)[0])
+    if tol is not None:
+        allowed = max(allowed, tol / root)
+    difference = abs(space.dot(y, Ax) - space.dot(By, x)).item()
+    if not difference <= allowed:
+        raise ValueError(f"the adjoint action does not match A (difference {difference:.3g})")
 
 
 def _eigs(A, k, which, sigma, left, solve_shift, solve_adjoint_shift, shift_tol, tol, m,
@@ -178,7 +181,7 @@ def _eigs(A, k, which, sigma, left, solve_shift, solve_adjoint_shift, shift_tol,
     opts = space.checked("eigs options", _options, space.n, k, which, sigma, left, solve_shift,
                          solve_adjoint_shift, shift_tol, tol, m, maxiter, seed, allow_dense)
     space.same(opts, "eigs options")
-    k, which, sigma, left, shift_tol, tol, m, maxiter, seed, _, callback = opts
+    k, which, sigma, left, shift_tol, tol, m, maxiter, seed, _, callback, grow = opts
     op = BlockMap(space, A, "A", hermitian=False)
     start = space.initial(v0, "v0")
     if v0 is not None and start.shape[1] != 1:
@@ -195,10 +198,16 @@ def _eigs(A, k, which, sigma, left, solve_shift, solve_adjoint_shift, shift_tol,
         if adj.dtype != op.dtype:
             raise TypeError("adjoint dtype must match A")
         if op.explicit is None:
-            _check_adjoint(space, op, adj, seed)
+            _check_adjoint(space, op, adj, seed, tol)
     inverse = adj_inverse = None
+    scale = spread = 0.
     if sigma is not None:
-        size = 0.
+        # The products of a shifted search only see values next to sigma.
+        x = space.unit_columns(space.random(1, seed+1, dtype))
+        Ax = op(x)
+        scale = float(space.norms(Ax)[0])
+        spread = float(space.norms(Ax - x*space.dot(x, Ax))[0])
+        size = scale + abs(sigma)
         if not callback:
             solve_shift, solve_adjoint_shift = _factor(op.explicit, sigma, dtype)
             size = _norm_bound(op.explicit) + abs(sigma)
@@ -207,15 +216,13 @@ def _eigs(A, k, which, sigma, left, solve_shift, solve_adjoint_shift, shift_tol,
             adj_inverse = _Inverse(adj, np.conj(sigma), solve_adjoint_shift, shift_tol, dtype,
                                    size)
 
-    scale = 0.
-    if tol is None and inverse is not None:
-        # The products of a shifted search only see values next to sigma.
-        x = space.unit_columns(space.random(1, seed+1, dtype))
-        scale = float(space.norms(op(x))[0])
-    R = search(space, op, inverse, k, which, m, maxiter, seed, start, dtype, tol, scale=scale)
+    R = search(space, op, inverse, k, which, m, maxiter, seed, start, dtype, tol, scale=scale,
+               spread=spread, grow=grow)
     w, X, res = R.w, R.vectors, R.residuals
     if tol is None:
-        limit = residual_limits(w, R.size, floor=EXTREME_FLOOR if sigma is None else 1e-12)
+        distance = np.inf if sigma is None else np.abs(w - sigma)
+        limit = residual_limits(w, R.size, floor=EXTREME_FLOOR if sigma is None else 1e-12,
+                                spread=np.minimum(R.spread, distance))
     else:
         limit = np.full(len(w), tol)
     valid = res <= limit
@@ -224,7 +231,7 @@ def _eigs(A, k, which, sigma, left, solve_shift, solve_adjoint_shift, shift_tol,
     LV = Lres = cond = None
     restarts = R.restarts
     info = dict(method="krylov_schur", which=which, sigma=sigma, tol=float(np.max(limit)), seed=seed,
-                k=k, m=m, block_width=R.block_width, start_recheck=R.start_recheck,
+                k=k, m=R.m, block_width=R.block_width, start_recheck=R.start_recheck,
                 real_schur=dtype.kind != "c", breakdowns=R.breakdowns,
                 schur_form=R.schur_form, schur_residuals=R.schur_residuals,
                 schur_orthogonality_error=R.orthogonality,
@@ -234,13 +241,10 @@ def _eigs(A, k, which, sigma, left, solve_shift, solve_adjoint_shift, shift_tol,
     if adj is not None:
         # For complex spectra, conjugation swaps signed imaginary targets.
         which_h = {"LI": "SI", "SI": "LI"}.get(which, which) if dtype.kind == "c" else which
-        targets = w.conj() if R.reason == "converged" else None
-        if targets is not None and adj_inverse is not None:
-            with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
-                targets = 1./(targets - adj_inverse.sigma)
         L = search(space, adj, adj_inverse, len(w), which_h, m, maxiter, seed+1,
-                   start[:, :0], dtype, tol, targets, scale=R.size)
-        order = space.root("left eigenvector matching", _match, w, L.w)
+                   start[:, :0], dtype, tol, w.conj() if R.reason == "converged" else None,
+                   scale=R.size, spread=R.spread, grow=grow)
+        order = space.root("left eigenvector matching", assign, L.w, w.conj())
         LV = L.vectors[:, order]
         Lres = space.norms(adj(LV) - LV*w.conj())
         overlap = np.abs(space.dot(LV, X).diagonal())
@@ -255,7 +259,7 @@ def _eigs(A, k, which, sigma, left, solve_shift, solve_adjoint_shift, shift_tol,
         rank = min(rank, L.rank)
         info.update(left_matvecs=adj.products, left_restarts=L.restarts, left_steps=L.steps,
                     left_eigenvector_rank=L.rank, left_eigenvector_condition=L.condition,
-                    left_breakdowns=L.breakdowns, left_eigenvalues=L.w[order])
+                    left_breakdowns=L.breakdowns, left_m=L.m, left_eigenvalues=L.w[order])
     if inverse is not None:
         solves = [inv for inv in (inverse, adj_inverse) if inv is not None]
         info.update(shift_tol=shift_tol, factorizations=0 if callback else 1,
@@ -286,9 +290,12 @@ def eigs(A: Any, k: int, *, which: str = "LM", sigma: Any = None,
     `(Aᴴ - zI) x = b`. The residual test uses the original equations.
     Its default limit is `1e-8 |λ|`, or `1e-14 ‖A‖` (`1e-12 ‖A‖`
     with `sigma`) close to zero, with ‖A‖
-    estimated from the products of the search. A given `tol` is absolute.
-    `info["tol"]` holds the largest limit in use.
-    `m` bounds the Arnoldi subspace and `maxiter` bounds cycles per side.
+    estimated from the products of the search. The width of the spectrum
+    or `|λ - sigma|` replaces `|λ|` where it is smaller, down to `1e-12 |λ|`.
+    A given `tol` is absolute. `info["tol"]` holds the largest limit in use.
+    `m` bounds the Arnoldi subspace and `maxiter` the cycles per side. By
+    default the subspace starts with `max(24, 3k + 4)` vectors and grows up
+    to four times (up to n for n <= 200) when the search makes no progress.
     """
     return GeneralEigResult(*_eigs(A, k, which, sigma, left, solve_shift, solve_adjoint_shift,
                                    shift_tol, tol, m, maxiter, v0, seed, allow_dense))
