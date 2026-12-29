@@ -138,6 +138,14 @@ def _residuals(space, matvec, w, X):
     return R, np.array([space.norm(r) for r in R.T])
 
 
+def _spectral_width(values: np.ndarray) -> float:
+    """A width beyond float64 cannot tighten any finite residual limit."""
+    lo, hi = sorted((float(values[0]), float(values[-1])))
+    if lo < 0. and hi > np.finfo(float).max + lo:
+        return np.inf
+    return hi - lo
+
+
 @np.errstate(under="ignore")
 def trlan(matvec: Callable[[np.ndarray], np.ndarray], n: int, nev: int, *,
           which: str = "SA", m: Optional[int] = None, maxiter: int = 100,
@@ -154,7 +162,9 @@ def trlan(matvec: Callable[[np.ndarray], np.ndarray], n: int, nev: int, *,
     products to their ``maxiter * m``. When the first cycle already spans the
     whole space the operator is formed explicitly and solved densely.
     By default a pair converges with a residual of at most ``1e-8 |theta|``, or
-    ``1e-14`` times the largest Ritz value in magnitude if that is larger.
+    ``1e-14`` times the largest Ritz value in magnitude if that is larger. The
+    range of the Ritz values replaces ``|theta|`` where it is smaller, down to
+    ``1e-12 |theta|``.
     A positive ``tol`` is absolute in the operator's units and zero selects
     float64 machine epsilon. The result holds the largest limit as ``tol``.
     ``converged`` and ``nconv`` rely on ``residuals``, computed with new products.
@@ -210,8 +220,8 @@ def trlan(matvec: Callable[[np.ndarray], np.ndarray], n: int, nev: int, *,
         nr = nev if nreturn is None else max(nev, min(int(nreturn), n))
         idx = np.arange(nr) if which == "SA" else np.arange(n - 1, n - 1 - nr, -1)
         wanted = idx[:nev]
-        top = (residual_limits(w[wanted], np.max(np.abs(w)), floor=EXTREME_FLOOR) if tol is None
-               else np.full(nev, tol))
+        top = (residual_limits(w[wanted], np.max(np.abs(w)), floor=EXTREME_FLOOR,
+                               spread=_spectral_width(w)) if tol is None else np.full(nev, tol))
         X = space.local_rows(U)[:, idx].copy()
         measured = _residuals(space, matvec, w[wanted], X[:, :nev])[1]
         count = int(np.count_nonzero(measured <= top))
@@ -231,7 +241,7 @@ def trlan(matvec: Callable[[np.ndarray], np.ndarray], n: int, nev: int, *,
     V[:, 0] = v / nrm
     trlen = 0
     matvecs = 0
-    anorm = 0.0
+    anorm = spread = 0.0
     limit = np.zeros(0)
     eps = np.finfo(np.float64).eps
     theta = np.zeros(0)
@@ -279,7 +289,11 @@ def trlan(matvec: Callable[[np.ndarray], np.ndarray], n: int, nev: int, *,
             theta, Y = theta[::-1], Y[:, ::-1]
         beta = H[msz, msz - 1].real if msz < n else 0.0
         anorm = max(anorm, float(np.max(np.abs(theta))))
-        limit = residual_limits(theta, anorm, floor=EXTREME_FLOOR) if tol is None else np.full(msz, tol)
+        if tol is None:
+            spread = max(spread, _spectral_width(theta))
+            limit = residual_limits(theta, anorm, floor=EXTREME_FLOOR, spread=spread)
+        else:
+            limit = np.full(msz, tol)
         # Leave room for the residual of retained vectors after a fresh start.
         # Half the smallest positive tolerance rounds to zero. A zero
         # estimate still qualifies for the independent residual check.
