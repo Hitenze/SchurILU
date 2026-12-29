@@ -71,5 +71,12 @@ def check_tol(tol: Optional[float]) -> Optional[float]:
     return None if tol is None else check_nonneg(tol, "tol") or float(np.finfo(np.float64).eps)
 
 
+def check_positive(value: Any, name: str) -> float:
+    value = check_real(value, name)
+    if not value > 0:
+        raise ValueError(f"{name} must be a positive number, got {value}")
+    return value
+
+
 def check_nonneg(value: Any, name: str) -> float:
     return check_real(value, name)
