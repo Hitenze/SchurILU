@@ -96,13 +96,19 @@ def row_sum_norm(X: sp.spmatrix) -> float:
     return float(np.max(np.asarray(abs(X).sum(axis=1)), initial=0.))
 
 
-def edge_slack(a: float, b: float, size: float, length: np.ndarray) -> np.ndarray:
+def absolute_forms(X: sp.spmatrix, V: np.ndarray, rows: np.ndarray) -> np.ndarray:
+    """``|v|^T |X| |v|`` for each column, with ``rows`` of V matching those of X."""
+    return np.sum(np.abs(rows) * (abs(X) @ np.abs(V)), axis=0)
+
+
+def edge_slack(a: float, b: float, forms: np.ndarray) -> np.ndarray:
     """Rounding error allowed to an eigenvalue on an end of ``[a, b]``.
 
-    ``v^T A v`` carries an error of the order ``eps ||A|| ||v||^2``, which
-    exceeds ``eps |b|`` at the low end of a spectrum.
+    ``v^T A v`` carries an error of the order ``eps |v|^T |A| |v|`` (``forms``),
+    which exceeds ``eps |b|`` at the low end of a spectrum. Unlike
+    ``eps ||A|| ||v||^2`` this does not grow with badly scaled unknowns.
     """
-    return 100 * np.finfo(float).eps * (max(abs(a), abs(b)) + size * length ** 2)
+    return 100 * np.finfo(float).eps * (max(abs(a), abs(b)) + forms)
 
 
 def residual_scale(a: float, b: float, size: float, length: np.ndarray,
@@ -308,7 +314,7 @@ class SchurCheb:
         res_all = column_norms(AQ @ Y - (MQ @ Y) * w)
         QY = Q @ Y
         length = column_norms(QY)
-        slack = edge_slack(a, b, size_a, length)
+        slack = edge_slack(a, b, absolute_forms(self.A, QY, QY))
         inside = (w >= a - slack) & (w <= b + slack)
         errors = res_all / residual_scale(a, b, size_a, length, column_norms(MQ @ Y))
         nconv = int(np.count_nonzero(errors[inside] <= residual_tol))
@@ -390,7 +396,7 @@ class SchurCheb:
             # These are interpolation vectors pooled across shifts. Keep
             # the extra Ritz vectors for the final Rayleigh-Ritz step.
             res = trlan(S.matvec, nc, k, which="SA", m=mm, maxiter=maxiter, tol=tol, v0=v0,
-                        rng=rng, nreturn=nvec, check_multiplicity=False)
+                        rng=rng, nreturn=nvec, check_multiplicity=False, check_residuals=False)
             Z, ok = res.eigenvectors, res.converged
         X = np.vstack([S.extend(Z), Z])
         st = getattr(S, "stats", None)

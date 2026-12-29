@@ -209,7 +209,8 @@ def dtrlan(comm, matvec: Callable[[np.ndarray], np.ndarray], nloc: int, n: int, 
     # vectors and performs a separate global Rayleigh-Ritz step.
     return trlan(matvec, n, nev, which=which, m=m, maxiter=maxiter, tol=tol,
                  tr_factor=tr_factor, v0=v0, nreturn=nreturn,
-                 space=DistSpace(comm, nloc, rand), check_multiplicity=False)
+                 space=DistSpace(comm, nloc, rand), check_multiplicity=False,
+                 check_residuals=False)
 
 
 def projected_pair(comm, Q, AQ, MQ, block):

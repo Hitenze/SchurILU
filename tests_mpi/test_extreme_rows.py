@@ -52,7 +52,7 @@ def test_uneven_random_and_budget():
     A = SimpleNamespace(shape=(18, 18), dtype=float, layout=rows,
                         matvec=lambda x: x * diag[rows.rows])
     r = eigen.mpi.extreme(A, 2, m=7, maxiter=1)
-    assert r.matvecs == 7 and not r.converged and r.residuals is None
+    assert r.matvecs == 9 and not r.converged and r.nconv == 0
     res = eigen.mpi.extreme(A, 2, m=9, seed=11)
     expected = eigen.extreme(np.diag(diag), 2, m=9, seed=11)
     assert res.converged

@@ -86,3 +86,35 @@ def test_nonhermitian_projection_is_rejected_on_every_rank():
     good = RowOperator(rows, lambda x: x, dtype=complex)
     r = eigen.mpi.extreme(good, 2)
     assert r.converged and r.info["orthogonality_error"] < 1.e-12
+
+
+@pytest.mark.parametrize("local", [False, True])
+def test_masses_of_very_different_size(local):
+    n = 50
+    rows = RowLayout.from_global_size(n)
+    m = np.r_[1e8, np.ones(n-1)]
+    K = np.diag(2.*m) - np.eye(n, k=1) - np.eye(n, k=-1)
+    s = 1. / np.sqrt(m)
+    expected = np.linalg.eigvalsh(K * s * s[:, None])[:2]
+    A = RowOperator.from_local_matrix(rows, rows.local(K))
+    M = (RowOperator.from_local_matrix(rows, rows.local(np.diag(m))) if local
+         else RowOperator(rows, lambda v: v*m[rows.rows]))
+    for seed in range(3):
+        r = eigen.mpi.extreme(A, 2, M=M, seed=seed, maxiter=500)
+        assert r.converged
+        np.testing.assert_allclose(r.eigenvalues, expected, rtol=1e-7)
+
+
+def test_independent_constraints_and_invariant_start():
+    rows = RowLayout.from_global_size(30)
+    d = np.r_[1000., 10., 9.99, 9.989, np.linspace(1., 9.988, 26)]
+    A = RowOperator(rows, lambda x: x*d[rows.rows])
+    E = rows.local(np.eye(30)[:, :4])
+    r = eigen.mpi.extreme(A, 2, which="LA", v0=E[:, 2:], tol=1e-9)
+    assert r.converged
+    np.testing.assert_allclose(r.eigenvalues, d[:2], rtol=1e-9)
+    fixed = np.column_stack([E[:, 0], E[:, 0] + 1e-7*E[:, 1], E[:, 0]/3.])
+    B = RowOperator(rows, lambda x: x*np.arange(rows.start + 1., rows.stop + 1.))
+    r = eigen.mpi.extreme(B, 1, constraints=fixed)
+    assert r.converged and r.info["constraint_rank"] == 2
+    np.testing.assert_allclose(r.eigenvalues, 3.)

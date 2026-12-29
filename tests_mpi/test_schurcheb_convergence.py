@@ -10,7 +10,8 @@ from mpi4py import MPI  # noqa: E402
 from schurilu.distributed import RowLayout  # noqa: E402
 from schurilu.eigen.mpi import schurcheb  # noqa: E402
 from tests.eigen._problems import laplacian, reference  # noqa: E402
-from tests.eigen.test_schurcheb_convergence import check_report, coarse_case  # noqa: E402
+from tests.eigen.test_schurcheb_convergence import (  # noqa: E402
+    check_report, coarse_case, scaled_unknowns)
 
 COMM = MPI.COMM_WORLD
 
@@ -49,3 +50,10 @@ def test_interval_with_more_than_neig_eigenvalues():
     with pytest.warns(RuntimeWarning, match="Raise neig"):
         r = schurcheb(A, None, 0., b, neig=9)
     assert len(r.eigenvalues) == 9 and r.info["truncated"] and not r.info["converged"]
+
+
+@pytest.mark.filterwarnings("ignore::RuntimeWarning")
+def test_units_of_the_unknowns_do_not_move_the_interval():
+    A, M, want, b = scaled_unknowns()
+    r = schurcheb(A, M, 0., b, neig=12, ndom=4)
+    np.testing.assert_allclose(r.eigenvalues, want, rtol=1e-6)

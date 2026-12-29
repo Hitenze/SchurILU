@@ -49,35 +49,73 @@ def _options(n, k, which, tol, m, maxiter, seed, tr_factor, check_multiplicity, 
             check_int(seed, "seed"), bool(check_multiplicity), bool(allow_dense))
 
 
-def _check_mass(op):
-    if op is None or op.explicit is None:
-        return
+def _mass_diagonal(op, M):
+    """Check an explicit mass matrix and return its (local) diagonal, None for an operator."""
     B = op.explicit
-    if np.any(B.diagonal().real <= 0.):
+    if B is None:
+        local = getattr(M, "_local_rows", None)
+        if local is None:
+            return None
+        diagonal = local.diagonal(op.space.rows.start) if op.space.nloc else np.zeros(0)
+    else:
+        diagonal = B.diagonal()
+    if np.any(diagonal.real <= 0.):
         raise ValueError("M must be positive definite")
-    if B.shape[0] <= 200:
+    if B is not None and B.shape[0] <= 200:
         try:
             la.cholesky(B.toarray() if sp.issparse(B) else B)
         except la.LinAlgError as exc:
             raise ValueError("M must be positive definite") from exc
+    return diagonal.real.astype(float)
+
+
+def _inverse_scale(space, mass, diagonal, seed):
+    """An approximate diagonal of M⁻¹ that removes large differences in scale.
+
+    An explicit M supplies its diagonal. For an operator, random sign vectors
+    show the row norms, and a few rounds of symmetric scaling equalize them.
+    """
+    if mass is None:
+        return 1.
+    if diagonal is not None:
+        # Only the ratios matter. A tiny M has no representable inverse.
+        return 1. / (diagonal / space.largest(diagonal))[:, None]
+    signs = np.where(space.random(8, seed, np.dtype(float)) < 0., -1., 1.)
+    scale = np.ones((space.nloc, 1))
+    for step in range(8):
+        # The mean of eight samples varies by itself, so ignore small spreads.
+        rows = scale * np.abs(mass(scale * signs))
+        peak = rows.max(axis=1, initial=0., keepdims=True)
+        norms = peak * np.sqrt(np.square(rows / np.where(peak > 0., peak, 1.))
+                               .mean(axis=1, keepdims=True))
+        top = space.largest(norms)
+        if not top:
+            break
+        norms = np.where(norms > 0., norms / top, 1.)
+        if space.largest(1. / norms) < (10. if step else 100.):
+            break
+        scale = scale / np.sqrt(norms)
+    return np.square(scale)
 
 
 def _hermitian(H):
     return .5*H + .5*H.conj().T
 
 
-def _projected_form(space, X, Y, name):
+def _projected_form(space, X, Y, name, size=0.):
     """Reject a visibly non-Hermitian action before averaging its projection.
 
     The projection can vanish by cancellation, particularly for indefinite
-    A. Bound rounding error using absolute products in that case.
+    A, and so can the products of vectors in a null space. Bound the rounding
+    error using absolute products and the norm of the operator (`size`).
     """
     G = space.dot(X, Y)
     defect = np.max(np.abs(G - G.conj().T))
     tolerance = 1.e-8 * np.max(np.abs(G))
     if defect > tolerance:
         products = space.dot(np.abs(X), np.abs(Y))
-        if defect > tolerance + 4096 * _EPS * np.max(products):
+        rounding = np.max(products) + size * np.max(space.norms(X))**2
+        if defect > tolerance + 4096 * _EPS * rounding:
             raise ValueError(f"{name} must be Hermitian on the search space")
     return G
 
@@ -109,7 +147,7 @@ def _orth(space, M, S, Q, MQ):
         return S, S
     for _ in range(2):
         MS = M(S)
-        scale = _projected_form(space, S, MS, "M").diagonal().real
+        scale = _projected_form(space, S, MS, "M", getattr(M, "size", 0.)).diagonal().real
         if np.any(scale <= 0.):
             raise ValueError("M must be positive definite on the search space")
         if Q.shape[1]:
@@ -143,6 +181,7 @@ def _project(H, G, width, largest, active, fixed):
         w, V = la.eigh(H, G)
     except la.LinAlgError as exc:
         raise ValueError("projected mass matrix must be positive definite") from exc
+    peak = float(np.max(np.abs(w), initial=0.))
     if largest:
         w, V = w[::-1], V[:, ::-1]
     V = free @ V
@@ -154,7 +193,7 @@ def _project(H, G, width, largest, active, fixed):
         F = F @ U[:, singular > 64*_EPS]
     w, Y = np.r_[values, w[:count]], np.hstack([held, V[:, :count]])
     order = np.argsort(-w if largest else w, kind="stable")
-    return w[order], Y[:, order], F
+    return w[order], Y[:, order], F, peak
 
 
 def _growth(space, X, AX):
@@ -163,17 +202,53 @@ def _growth(space, X, AX):
     return float(np.max(space.norms(AX)[keep] / lengths[keep], initial=0.))
 
 
-def _ritz(space, Z, AZ, MZ, width, largest, active, fixed=()):
-    H = _projected_form(space, Z, AZ, "A")
-    G = _projected_form(space, Z, MZ, "M")
-    w, Y, F = space.root("LOBPCG projection", _project, H, G, width, largest, active,
-                         np.asarray(fixed, dtype=int))
-    return w, (Z @ Y, AZ @ Y, MZ @ Y), (Z @ F, AZ @ F, MZ @ F)
+def _ritz(space, Z, AZ, MZ, sizes, width, largest, active, fixed=()):
+    H = _projected_form(space, Z, AZ, "A", sizes[0])
+    G = _projected_form(space, Z, MZ, "M", sizes[1])
+    w, Y, F, peak = space.root("LOBPCG projection", _project, H, G, width, largest, active,
+                               np.asarray(fixed, dtype=int))
+    return w, (Z @ Y, AZ @ Y, MZ @ Y), (Z @ F, AZ @ F, MZ @ F), peak
 
 
-def _initialize(space, M, v0, constraints, k, seed, check, dtype):
-    empty = np.empty((space.nloc, 0), dtype=dtype)
-    Q, MQ = _orth(space, M, constraints.astype(dtype), empty, empty)
+def _independent(space, C):
+    """An orthonormal basis of the columns, without those that depend on earlier ones."""
+    Q = C[:, :0]
+    for c in space.unit_columns(C).T:
+        q = c[:, None]
+        for _ in range(2):
+            q = q - Q @ space.dot(Q, q)
+        if space.norms(q)[0] > 64 * _EPS:
+            Q = np.hstack([Q, space.unit_columns(q)])
+        if Q.shape[1] == space.n:
+            break
+    return Q
+
+
+def _constraint_basis(space, M, C, spread):
+    """An M-orthonormal basis of all independent constraints.
+
+    The Gram matrix used by `_orth` squares the condition number and can lose
+    directions, and a lost constraint gives an excluded eigenpair. Pass it a
+    basis that is orthonormal up to the condition of the scaled M.
+    """
+    empty = C[:, :0]
+    if not C.shape[1]:
+        return empty, empty
+    basis = _independent(space, C)
+    scaled = _independent(space, basis / spread) * spread
+    Q, MQ = _orth(space, M, scaled, empty, empty)
+    if Q.shape[1] < scaled.shape[1]:
+        Q = MQ = empty
+        for c in scaled.T:
+            q, mq = _orth(space, M, c[:, None], Q, MQ)
+            Q, MQ = np.hstack([Q, q]), np.hstack([MQ, mq])
+    if Q.shape[1] < basis.shape[1]:
+        raise ValueError("the constraints are numerically dependent in the M inner product")
+    return Q, MQ
+
+
+def _initialize(space, M, v0, constraints, k, seed, check, dtype, spread):
+    Q, MQ = _constraint_basis(space, M, constraints.astype(dtype), spread)
     free = space.n - Q.shape[1]
     if free < k:
         raise ValueError("constraints leave fewer than k available directions")
@@ -182,19 +257,36 @@ def _initialize(space, M, v0, constraints, k, seed, check, dtype):
     X, MX = _orth(space, M, v0.astype(dtype), Q, MQ)
     rank = X.shape[1]
     # With a supplied start, preserve k independent random directions to
-    # search eigenspaces invisible to the given columns. Check one guard.
-    width = min(free, k + rank) if check else k
+    # search eigenspaces invisible to the given columns. One more helps to
+    # resolve clusters at the cutoff for a start of several columns.
+    width = min(free, k + rank + int(rank > 1)) if check else k
     for attempt in range(4):
         if X.shape[1] == width:
             break
-        D, MD = _orth(space, M, space.random(width - X.shape[1], seed+attempt, dtype),
-                      np.hstack([Q, X]), np.hstack([MQ, MX]))
+        start = space.random(width - X.shape[1], seed+attempt, dtype) * spread
+        D, MD = _orth(space, M, start, np.hstack([Q, X]), np.hstack([MQ, MX]))
         X, MX = np.hstack([X, D]), np.hstack([MX, MD])
     if X.shape[1] < width:
         raise ValueError("could not construct a full-rank initial subspace")
     return X, MX, Q, MQ, rank
 
 
+def _dual_norms(space, B, R, inverse):
+    """Lower bounds of the norms of R in M⁻¹, the ones that bound the eigenvalue errors.
+
+    The 2-norm of a residual hides its light entries when the entries of M
+    differ by many orders of magnitude. `inverse` approximates M⁻¹ by a
+    diagonal. The bounds hold for any choice. With the inverse diagonal of M
+    they are sharp up to the condition number of the diagonally scaled M.
+    """
+    Z = R * inverse
+    lengths = space.norms(Z)
+    Z = Z / np.where(lengths > 0., lengths, 1.)
+    masses = space.column_dots(Z, B(Z)).real
+    return np.abs(space.column_dots(Z, R)) / np.sqrt(np.where(masses > 0., masses, 1.))
+
+
+@np.errstate(under="ignore")
 def lobpcg(A, k, *, which, M, preconditioner, constraints, tol, m, maxiter, v0,
            seed, tr_factor, check_multiplicity, allow_dense, rows=None):
     """Shared serial and distributed driver, returning local eigenvectors."""
@@ -207,7 +299,8 @@ def lobpcg(A, k, *, which, M, preconditioner, constraints, tol, m, maxiter, v0,
     fixed = space.initial(constraints, "constraints")
     op = BlockMap(space, A, "A")
     mass = None if M is None else BlockMap(space, M, "M")
-    space.checked("mass matrix", _check_mass, mass)
+    diagonal = None if mass is None else space.checked("mass matrix", _mass_diagonal, mass, M)
+    space.same(diagonal is None, "mass matrix")
     B = (lambda X: X) if mass is None else mass
     dtype = np.result_type(op.dtype, float if mass is None else mass.dtype,
                            init.dtype, fixed.dtype)
@@ -215,15 +308,26 @@ def lobpcg(A, k, *, which, M, preconditioner, constraints, tol, m, maxiter, v0,
         space, preconditioner, "preconditioner", hermitian=False, inverse=True, fallback=dtype)
     if prec is not None:
         dtype = np.result_type(dtype, prec.dtype)
-    X, MX, Q, MQ, initial_rank = _initialize(space, B, init, fixed, k, seed, check, dtype)
+    # The start and the constraints can lie in a null space. Another random
+    # vector shows the size of the operators and of their rounding errors.
+    probe = space.unit_columns(space.random(1, seed+4, np.dtype(float)))
+    for operator in (op,) if mass is None else (op, mass):
+        operator.size = _growth(space, probe, operator(probe))
+    inverse = _inverse_scale(space, mass, diagonal, seed+5)
+    X, MX, Q, MQ, initial_rank = _initialize(space, B, init, fixed, k, seed, check, dtype,
+                                             np.sqrt(inverse))
     width = X.shape[1]
-    target = min(width, k+1)
+    # The supplied columns can be exact eigenvectors that nobody asked for.
+    # Only k further converged pairs show that the search has finished.
+    target = min(width, k + initial_rank)
     largest = which == "LA"
     AX = op(X)
-    # The largest amplification seen estimates the norm of A. The initial
-    # block holds a random direction unless the caller supplied every column.
-    size = 0. if tol is not None else _growth(space, X, AX)
-    w, vectors, directions = _ritz(space, X, AX, MX, width, largest, np.arange(width))
+    # The largest amplification seen estimates the norm of A, and the largest
+    # Ritz value that of the pencil.
+    op.size = max(op.size, _growth(space, X, AX))
+    sizes = lambda: (op.size, 1. if mass is None else mass.size)
+    w, vectors, directions, peak = _ritz(space, X, AX, MX, sizes(), width, largest,
+                                         np.arange(width))
     rank_drops = 0
     restarts = 0
     stalled = False
@@ -243,26 +347,29 @@ def lobpcg(A, k, *, which, M, preconditioner, constraints, tol, m, maxiter, v0,
                 R = R - MQ @ space.dot(Q, R)
             projected = space.norms(R)
             if tol is None:
-                size = max(size, _growth(space, X, AX))
-                limit = residual_limits(w, size * space.norms(X), space.norms(MX))
+                op.size = max(op.size, _growth(space, X, AX))
+                limit = residual_limits(w, op.size * space.norms(X), space.norms(MX))
             else:
                 limit = np.full(width, tol)
-            ready = bool(np.all(projected[:target] <= limit[:target]))
+            small = projected <= limit
+            if tol is None and mass is not None and small.any():
+                dual = _dual_norms(space, B, R[:, small], inverse)
+                small[small] = dual <= residual_limits(w[small], peak)
+            ready = bool(small[:target].all())
             if not (ready or step == maxiter or stalled or (step and step % 20 == 0)):
                 break
         if ready or step == maxiter or stalled:
             break
-        active = np.flatnonzero(projected > limit)
+        active = np.flatnonzero(~small)
         # Rounding would keep rotating a converged vector into its neighbors,
         # and then the others hardly converge. Hold it fixed between two
         # refreshes, and start new directions when the set of searched ones changes.
-        fixed = np.flatnonzero(projected <= limit) if step % 20 else ()
+        fixed = np.flatnonzero(small) if step % 20 else ()
         if len(active) != searched:
             D, AD, MD = directions = tuple(a[:, :0] for a in directions)
             searched = len(active)
         W = R[:, active]
-        if prec is not None:
-            W = prec(W)
+        W = W * inverse if prec is None else prec(W)
         W, MW = _orth(space, B, W, np.hstack([Q, X, D]), np.hstack([MQ, MX, MD]))
         rank_drops += len(active) - W.shape[1]
         if not W.shape[1]:
@@ -276,16 +383,18 @@ def lobpcg(A, k, *, which, M, preconditioner, constraints, tol, m, maxiter, v0,
             continue
         Z = np.hstack([X, D, W])
         AW = op(W)
-        if tol is None:
-            size = max(size, _growth(space, W, AW))
+        op.size = max(op.size, _growth(space, W, AW))
         AZ = np.hstack([AX, AD, AW])
         MZ = np.hstack([MX, MD, MW])
-        w, vectors, directions = _ritz(space, Z, AZ, MZ, width, largest, active, fixed)
+        w, vectors, directions, top = _ritz(space, Z, AZ, MZ, sizes(), width, largest,
+                                            active, fixed)
+        peak = max(peak, top)
         step += 1
 
-    metric = _projected_form(space, X[:, :k], MX[:, :k], "M")
-    orthogonality = float(np.max(np.abs(metric - np.eye(k))))
-    nconv = int(np.count_nonzero(true[:k] <= limit[:k]))
+    metric = _projected_form(space, X[:, :k], MX[:, :k], "M", sizes()[1])
+    orthogonality = float(max(np.max(np.abs(metric - np.eye(k))),
+                              np.max(np.abs(space.dot(Q, MX[:, :k])), initial=0.)))
+    nconv = int(np.count_nonzero(small[:k] & (true[:k] <= limit[:k])))
     converged = ready and nconv == k and orthogonality <= 1.e-8
     if orthogonality > 1.e-8:
         reason = "orthogonality_check"

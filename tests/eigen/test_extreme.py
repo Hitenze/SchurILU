@@ -77,7 +77,7 @@ def test_single_step_cycles_can_retain_the_requested_pairs(check):
     A = LinearOperator((6, 6), matvec=action, dtype=float)
     r = eigen.extreme(A, 3, m=1, tol=1e-8, maxiter=100, check_multiplicity=check)
     assert r.converged and r.nconv == 3
-    assert len(products) == r.matvecs <= r.info["budget"] == 100
+    assert len(products) == r.matvecs <= r.info["budget"] == 103
     np.testing.assert_allclose(r.eigenvalues, d[:3], atol=1.e-10)
     np.testing.assert_allclose(d[:, None]*r.eigenvectors, r.eigenvectors*d[:3], atol=1.e-8)
 
@@ -101,13 +101,16 @@ def test_budget_includes_final_verification():
 
     op = SimpleNamespace(matvec=mv, shape=(50, 50), dtype=float)
     short = eigen.extreme(op, 3, m=6, maxiter=1, tol=1e-12)
-    assert len(calls) == short.matvecs == 6
-    assert short.info["reason"] == "verification_budget"
-    assert not short.converged and short.residuals is None and short.nconv == 0
+    assert len(calls) == short.matvecs == 9 == short.info["budget"]
+    assert short.info["reason"] == "iteration_limit"
+    assert not short.converged and short.nconv == 0
+    np.testing.assert_allclose(
+        short.residuals, np.linalg.norm(a[:, None]*short.eigenvectors
+                                        - short.eigenvectors*short.eigenvalues, axis=0))
     calls.clear()
     start = np.r_[np.zeros(5), np.ones(45)] * 1.e300
     full = eigen.extreme(op, 3, v0=start, m=15, maxiter=80, tol=1e-9)
-    assert len(calls) == full.matvecs <= 15 * 80
+    assert len(calls) == full.matvecs <= 15 * 80 + 3
     assert full.converged and full.info["multiplicity"] == "independent_search"
     np.testing.assert_allclose(full.eigenvalues, [0, 1, 2], atol=1e-9)
     assert all(full.residuals <= 1e-9)
@@ -157,6 +160,10 @@ def test_operator_checks():
     with pytest.raises(ValueError, match="symmetric"):
         eigen.extreme(fake, 2)
     fake.is_symmetric = True
+    fake.is_hermitian = False
+    with pytest.raises(ValueError, match="symmetric"):
+        eigen.extreme(fake, 2)
+    fake.is_hermitian = True
     fake.dtype = np.float32
     with pytest.raises(TypeError, match="float64"):
         eigen.extreme(fake, 2)
@@ -170,3 +177,65 @@ def test_operator_checks():
     fake.layout = object()
     with pytest.raises(TypeError, match="mpi"):
         eigen.extreme(fake, 2)
+
+
+def test_repeated_zero_converges_after_independent_restarts():
+    # Retained vectors couple to the new Krylov basis at the level of their
+    # residuals. Losing part of these couplings stopped the search for good.
+    n, zeros = 40, 21
+    Q = np.linalg.qr(np.random.default_rng(0).standard_normal((n, n)))[0]
+    A = (Q * np.r_[np.zeros(zeros), np.arange(1., n-zeros+1)]) @ Q.T
+    A = (A + A.T)/2
+    for seed in range(20):
+        r = eigen.extreme(A, 6, seed=seed)
+        assert r.converged, (seed, r.info)
+        np.testing.assert_allclose(r.eigenvalues, 0., atol=1e-10)
+        np.testing.assert_allclose(r.eigenvectors.T @ r.eigenvectors, np.eye(6), atol=1e-12)
+
+
+def test_dense_solution_reports_an_unreachable_tolerance():
+    A = np.random.default_rng(4).standard_normal((30, 30))
+    A = A + A.T
+    r = eigen.trlan(A.__matmul__, 30, 3, m=30, tol=np.nextafter(0., 1.))
+    assert not r.converged and r.nconv < 3 == r.ritz_converged
+    assert eigen.trlan(A.__matmul__, 30, 3, m=30).converged
+
+
+@pytest.mark.parametrize("m", [1, 2])
+def test_trlan_checks_the_residuals_of_a_full_basis(m):
+    A = 1e8 * np.array([[1., 2.], [2., 3.]])
+    calls = []
+
+    def multiply(x):
+        calls.append(1)
+        return A @ x
+
+    r = eigen.trlan(multiply, 2, 1, m=m, tol=1e-12, nreturn=2)
+    assert r.matvecs == len(calls) == 3 and len(r.residuals) == 1
+    assert r.converged == (r.residuals[0] <= 1e-12) and r.nconv == int(r.converged)
+    calls.clear()
+    r = eigen.trlan(multiply, 2, 2, m=1, maxiter=1)
+    assert len(calls) == r.matvecs == 2 and not r.converged
+
+
+def test_restart_skips_a_random_vector_inside_the_basis():
+    for seed in range(20):
+        n = 4 + seed % 8
+        start = np.random.default_rng(seed).random(n)
+        with np.errstate(invalid="raise", divide="raise"):
+            r = eigen.extreme(np.eye(n), 2, v0=start, seed=seed)
+        assert r.converged
+        np.testing.assert_allclose(r.eigenvalues, 1.)
+        np.testing.assert_allclose(r.eigenvectors.T @ r.eigenvectors, np.eye(2), atol=1e-12)
+
+
+@pytest.mark.parametrize("method", ["trlan", "lobpcg"])
+def test_harmless_underflow_and_a_shape_given_as_a_list(method):
+    d = np.r_[1e-200, np.arange(2., 31.)]
+    start = np.full(30, 1e-200)
+    start[0] = 1.
+    A = SimpleNamespace(shape=[30, 30], dtype=float, matvec=lambda x: d*x)
+    with np.errstate(all="raise"):
+        r = eigen.extreme(A, 2, method=method, v0=start)
+    assert r.converged
+    np.testing.assert_allclose(r.eigenvalues, d[:2], atol=1e-10)

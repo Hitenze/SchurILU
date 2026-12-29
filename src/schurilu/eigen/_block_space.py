@@ -6,9 +6,9 @@ from typing import Any, Optional
 
 import numpy as np
 import scipy.sparse as sp
-from scipy.sparse.linalg import LinearOperator
+from scipy.sparse.linalg import LinearOperator, SuperLU
 
-from schurilu._operators import scale_power2, takes_blocks
+from schurilu._operators import action, scale_power2, takes_blocks
 from schurilu._params import check_int
 from ._params import component_maximum
 
@@ -24,7 +24,7 @@ def _dtype(A):
 
 
 def _shape(A):
-    return np.shape(A) if isinstance(A, (list, tuple)) else getattr(A, "shape", ())
+    return np.shape(A) if isinstance(A, (list, tuple)) else tuple(getattr(A, "shape", ()))
 
 
 def _values(A):
@@ -62,6 +62,7 @@ class BlockMap:
     def __init__(self, space, A, name, *, hermitian=True, inverse=False, fallback=float):
         self.space, self.name = space, name
         self.products = 0
+        self.size = 0.    # lower bound of the norm
 
         def prepare():
             layout = getattr(A, "layout", None)
@@ -96,15 +97,16 @@ class BlockMap:
             if not inverse and dt.kind in "fc" and dt.itemsize < dtype.itemsize:
                 raise TypeError(f"rebuild {name} in float64 or complex128")
             if inverse and hasattr(A, "solve"):
-                fn = A.solve
-                mm = fn if getattr(A, "accepts_blocks", False) else None
+                # A real SuperLU factor cannot solve for a complex vector itself.
+                fn = action(A)
+                mm = fn if isinstance(A, SuperLU) or getattr(A, "accepts_blocks", False) else None
             else:
                 fn = getattr(A, "matvec", None)
                 mm = getattr(A, "matmat", None)
                 if isinstance(A, LinearOperator) and not takes_blocks(A, inverse=False):
                     mm = None
                 if fn is None:
-                    fn = A if callable(A) else getattr(A, "__matmul__", None)
+                    fn = action(A) if callable(A) else getattr(A, "__matmul__", None)
                     # An implicit @ may implement only the vector action.
                     # Preserve an explicit matmat or an advertised block action.
                     if mm is None and getattr(A, "accepts_blocks", False):
@@ -169,8 +171,14 @@ class BlockSpace:
                                  op=MPI.MAX if maximum else MPI.SUM)
         return out
 
+    def largest(self, x):
+        return float(self._reduce(np.max(x, initial=0., keepdims=True), maximum=True).item())
+
     def dot(self, X, Y):
         return self._reduce(X.conj().T @ Y)
+
+    def column_dots(self, X, Y):
+        return self._reduce((X.conj() * Y).sum(axis=0))
 
     def norms(self, X):
         a = np.abs(X)

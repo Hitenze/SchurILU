@@ -56,12 +56,12 @@ from schurilu.eigen._schurcheb._inexact import interior_options, make_shifted
 from schurilu.eigen._schurcheb._interior import clear_of_poles, coupled_rows, interior_modes
 from schurilu.eigen._schurcheb._structure import ShiftStructure
 from schurilu.eigen._schurcheb.solver import (
-    MODE_MARGIN, _min_eig_interior, chebyshev_nodes, edge_slack, projection_bytes, residual_scale, row_sum_norm,
-    warn_residuals, warn_truncated)
+    MODE_MARGIN, _min_eig_interior, absolute_forms, chebyshev_nodes, edge_slack,
+    projection_bytes, residual_scale, row_sum_norm, warn_residuals, warn_truncated)
 from schurilu.eigen.mpi._evsl_comm import gcolnorms
 from schurilu.eigen.mpi._schurcheb_comm import (
     Grid, agree, allgather_rows, alltoall_blocks, collect_error, get_comm, local_operators, mpi,
-    root_eigh, split_range)
+    root_eigh, split_range, sum_all)
 from schurilu.eigen.mpi._row_result import RowEigResult
 from schurilu.eigen.mpi._schur_rows import ReturnRows, checked_rows, group_panels
 from schurilu.eigen.mpi._schurcheb_linalg import (
@@ -637,7 +637,7 @@ class SchurCheb:
         length, mass = gcolnorms(grid.all, QY), gcolnorms(grid.all, MY)
         times["rayleigh_ritz"] = time.perf_counter() - t0
 
-        slack = edge_slack(a, b, size_a, length)
+        slack = edge_slack(a, b, sum_all(grid.all, absolute_forms(st.A, QQ @ Y, QY)))
         inside = (w >= a - slack) & (w <= b + slack)
         V = Vall = None
         if eigvecs:

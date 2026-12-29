@@ -287,7 +287,7 @@ def test_trlan_multiplicity_checks_respect_budget_and_preserve_last_vectors():
     a = np.arange(20.)
     v0 = np.eye(20)[0]
     r = trlan(lambda x: a * x, len(a), 1, m=4, v0=v0, maxiter=1, tol=1e-10)
-    assert r.matvecs == 4 and r.nconv == 1 and not r.converged
+    assert r.matvecs == 5 and r.nconv == 1 and not r.converged
     X = r.eigenvectors
     np.testing.assert_allclose(X.T @ X, np.eye(1), atol=1e-12)
     np.testing.assert_allclose(X.T @ (a[:, None] * X), np.diag(r.eigenvalues), atol=1e-12)
