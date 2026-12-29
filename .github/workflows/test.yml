@@ -104,7 +104,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y openmpi-bin libopenmpi-dev
-          python -m pip install ".[dev,mpi]"
+          python -m pip install ".[dev,distributed]"
       - name: Check distributed solvers, row-local results and collective failures
         run: |
           for ranks in 1 2 4; do

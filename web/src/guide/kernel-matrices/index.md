@@ -109,7 +109,7 @@ use fixed hyperparameters unless optimization is requested.
 
 ## Distribute rows
 
-Install the `mpi` extra with a compatible MPI runtime. Create a
+Install the `distributed` extra with a compatible MPI runtime. Create a
 `distributed.RowLayout` and pass each rank's own point rows to
 `kernels.matrix(..., layout=rows)`. All ranks enter the same sequence of
 products and solves. The default ring passes source points and right-hand

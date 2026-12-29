@@ -1,6 +1,6 @@
 # Distributed kernel operators
 
-Install `schurilu[mpi]` with an MPI runtime. Run the same Python script on
+Install `schurilu[distributed]` with an MPI runtime. Run the same Python script on
 each process, for example with `mpiexec -n 2 python example.py`.
 
 ```python

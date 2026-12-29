@@ -1,6 +1,6 @@
 # Distributed rows
 
-Install `schurilu[mpi]` and an MPI runtime. Launch the same script on every
+Install `schurilu[distributed]` and an MPI runtime. Launch the same script on every
 process with, for example, `mpiexec -n 4 python example.py`. Importing
 `schurilu.distributed` alone leaves MPI uninitialized.
 

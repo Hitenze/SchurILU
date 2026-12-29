@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-2.1-only
-"""Distributed eigensolvers. Install schurilu[mpi] with an MPI runtime."""
+"""Distributed eigensolvers. Install schurilu[distributed] with an MPI runtime."""
 
 from __future__ import annotations
 

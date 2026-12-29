@@ -462,7 +462,7 @@ The serial and MPI drivers follow `si.use_backend`, `si.set_backend` and
 `SCHURILU_BACKEND`. The compiled path accelerates real CSR products and
 Chebyshev recurrence. Operator callbacks execute in Python.
 
-Install `schurilu[mpi]` with an MPI runtime for distributed work.
+Install `schurilu[distributed]` with an MPI runtime for distributed work.
 Run the same script on each process, for example with `mpiexec -n 2 python example.py`.
 
 ```python
