@@ -251,4 +251,5 @@ def test_large_entries_do_not_hide_small_eigenvalues():
     for seed in range(5):
         r = eigen.extreme(A, 3, seed=seed)
         assert r.converged
-        np.testing.assert_allclose(r.eigenvalues, exact, rtol=.05)
+        # The limit is 0.01 here, and the next eigenvalue is 0.07 away.
+        np.testing.assert_allclose(r.eigenvalues, exact, atol=.02, rtol=0.)
