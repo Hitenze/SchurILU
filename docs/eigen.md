@@ -62,9 +62,9 @@ A single starting vector may see just one direction of a repeated eigenspace.
 By default, TRLan searches for missed directions from a fresh random start
 when requesting several pairs or supplying `v0`. It repeats the search if
 the leading eigenvalues change. This is a probabilistic check. It costs extra
-operator products, including a direct residual check after independent restarts.
-By default TRLan accepts a residual of `1e-8` times the eigenvalue, or `1e-12`
-times the largest Ritz value for an eigenvalue close to zero. A positive `tol`
+operator products. `converged` always relies on residuals from new products.
+By default TRLan accepts a residual of `1e-8` times the eigenvalue, or `1e-14`
+times the largest Ritz value if that is larger. A positive `tol`
 is absolute in the operator's units. Setting `tol=0` selects float64 machine epsilon.
 Use `check_multiplicity=False` for a residual-only stopping rule when that
 tradeoff is appropriate.
@@ -420,8 +420,9 @@ Inspect `info` for timings, the selected backend, and driver diagnostics.
 
 The default residual limits follow the scale of the problem. `extreme`, `near`
 and `eigs` accept a pair with a residual of at most `1e-8 |λ| ‖M x‖`, or
-`1e-12 ‖A‖ ‖x‖` for eigenvalues close to zero. EVSL multiplies the default of
-its method (`1e-6` to `1e-10`) by `max(|a|, |b|) ‖M x‖` and keeps a roundoff floor.
+`1e-12 ‖A‖ ‖x‖` for eigenvalues close to zero. `extreme` and `eigs` without a
+shift use `1e-14` in place of `1e-12`. EVSL multiplies the default of its method
+(`1e-6` to `1e-10`) by `max(|a|, |b|) ‖M x‖` and keeps a roundoff floor.
 A given `tol` is absolute in all of them. `info["tol"]` reports the largest
 limit in use. If a slice cannot converge the driver warns and can return a
 partial or empty result. A small residual certifies an individual approximate

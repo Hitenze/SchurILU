@@ -88,7 +88,8 @@ column norms `info["schur_residuals"]` of `A Q - Q T`.
 verification products and counts real and imaginary calls separately for
 a real black box.
 
-The default residual limit is `1e-8 |λ|`, or `1e-12 ‖A‖` for an eigenvalue
+The default residual limit is `1e-8 |λ|`, or `1e-14 ‖A‖` (`1e-12 ‖A‖`
+with `sigma`) for an eigenvalue
 close to zero, with ‖A‖ estimated from the products of the search. A given
 `tol` is an absolute limit. `info["tol"]` holds the largest limit in use.
 `info["verified_residuals"]` counts pairs with all requested eigenvector

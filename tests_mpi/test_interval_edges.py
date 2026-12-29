@@ -3,13 +3,15 @@
 
 import numpy as np
 import pytest
+import scipy.sparse as sp
+from scipy.sparse.linalg import spsolve
 
 pytest.importorskip("mpi4py")
 from mpi4py import MPI  # noqa: E402
 
 from schurilu.distributed import RowLayout, RowOperator  # noqa: E402
 from schurilu.eigen import mpi  # noqa: E402
-from tests.eigen.test_interval_edges import METHODS, pencil  # noqa: E402
+from tests.eigen.test_interval_edges import METHODS, pencil, penalty_problem  # noqa: E402
 
 COMM = MPI.COMM_WORLD
 
@@ -35,3 +37,22 @@ def test_local_rows():
         for method in ("PLanN", "PLanR", "PSI"):
             r = mpi.evsl(op, None, d.min(), d.min() + 1., method, 2)
             np.testing.assert_allclose(r.eigenvalues, d[d <= 2.], atol=1e-10)
+
+
+@pytest.mark.parametrize("local", [False, True])
+@pytest.mark.parametrize("mass", [False, True])
+def test_large_entries_do_not_widen_the_interval(local, mass):
+    A, (first, second) = penalty_problem()
+    M = sp.eye(A.shape[0], format="csr") if mass else None
+    solve = None
+    if local:
+        rows = RowLayout.from_global_size(A.shape[0])
+        whole, B = A, sp.eye(A.shape[0], format="csc")
+
+        def solve(z, b):
+            return rows.local(spsolve((whole - z*B).tocsc(), rows.allgather(b)))
+
+        A, M = (None if X is None else RowOperator.from_local_matrix(rows, X[rows.rows])
+                for X in (A, M))
+    r = mpi.evsl(A, M, -.01, .5*(first + second), method="RLanR", solve_shift=solve)
+    np.testing.assert_allclose(r.eigenvalues, np.full(5, first), rtol=.05)

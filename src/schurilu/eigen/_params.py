@@ -166,13 +166,19 @@ def check_positive(value: Any, name: str) -> float:
     return value
 
 
-def residual_limits(w: Any, size: Any, mass: Any = 1.) -> np.ndarray:
-    """Default residual limits ``max(1e-8 |lambda| ||M x||, 1e-12 ||A|| ||x||)``.
+# The limit relative to ||A|| for extreme eigenpairs. It stays close to the
+# rounding error of a product, so that a few very large entries do not pass
+# inaccurate small eigenvalues as converged.
+EXTREME_FLOOR = 1e-14
+
+
+def residual_limits(w: Any, size: Any, mass: Any = 1., floor: float = 1e-12) -> np.ndarray:
+    """Default residual limits ``max(1e-8 |lambda| ||M x||, floor ||A|| ||x||)``.
 
     ``size`` is ``||A|| ||x||`` and ``mass`` is ``||M x||``. The second term keeps
-    eigenvalues close to zero within reach of the rounding error.
+    eigenvalues small against ``||A||`` within reach of the rounding error.
     """
-    return np.maximum(1e-8 * np.abs(w) * mass, 1e-12 * np.asarray(size))
+    return np.maximum(1e-8 * np.abs(w) * mass, floor * np.asarray(size))
 
 
 def check_tol(tol: Optional[float]) -> Optional[float]:
