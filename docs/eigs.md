@@ -55,8 +55,10 @@ search stores `2 n m` entries for the basis and its products, needs up to about
 selection and after every 3 cycles of the second search described below, up to
 `max(4 m, 2²³ / n)` with the starting value of `m`, and never above `n`. That is
 at most 64 MB of real numbers for the basis if four times the start is less.
-`info["m"]` holds the final dimension. A given `m` stays as it is, which limits
-the memory. The full basis at `m=n`
+The remaining budget also bounds each step, so `info["m"]`, the final dimension,
+can be any value in between. Every cycle does `O(m³)` dense work, which can
+dominate the time of a cheap operator once `m` reaches several hundred. A given
+`m` stays as it is, which limits both memory and dense work. The full basis at `m=n`
 has quadratic cost and still obtains the operator only through products.
 Requesting `k=n` for `n>1` requires `allow_dense=True`.
 
@@ -123,7 +125,7 @@ of `QᴴQ - I` in magnitude). Interior values can be slow to resolve with `SM`.
 | `iteration_limit` | The budget ended before the residuals met the limit. Raise `maxiter` or `m` |
 | `selection_unverified` | The pairs are accurate, but the budget ended the check that they are the requested ones. Raise `m` |
 | `start_unverified` | The budget ended the repeated search after a start with `v0` |
-| `shift_residual` | The search did not finish and some solves missed `shift_tol`. Move `sigma` |
+| `shift_residual` | The budget ended a search with `m < n`, and some solves missed `shift_tol`. Move `sigma` |
 | `residual_check`, `restart_space` | The limit is out of reach with the full space `m=n`, or no room is left in a space of dimension `m` |
 | `subspace_residual` | The eigenvectors meet the limit, but the Schur vectors do not |
 | `schur_orthogonality` | The Schur vectors lost their orthogonality |

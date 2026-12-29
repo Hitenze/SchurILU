@@ -159,11 +159,19 @@ def _ordered(H, k, keep, which, sigma=None, targets=None):
     return T[:s, :s], Z[:, :max(s, r)], s, rest
 
 
-def _eigenpairs(T):
+def _eigenpairs(T, rounding=0.):
+    """Eigenpairs of a small matrix with entries accurate to ``rounding``."""
     # Keep the small eigensolve in a safe range. Some LAPACK builds
     # return the internally scaled eigenvalues for extreme inputs.
     exponent = np.frexp(component_maximum(T))[1]
-    w, C = la.eig(scale_power2(T, -exponent))
+    T = scale_power2(T, -exponent)
+    w, C = la.eig(T)
+    with np.errstate(over="ignore"):
+        rounding = np.ldexp(rounding, -exponent)
+    center = np.mean(T.diagonal())
+    if la.norm(T - center*np.eye(len(T))) <= rounding and _conditioning(C)[0] < len(T):
+        # One repeated eigenvalue. Rounding errors alone made these vectors.
+        w, C = np.full_like(w, center), np.eye(len(T), dtype=C.dtype)
     return scale_power2(w, exponent), C
 
 
@@ -380,7 +388,7 @@ def search(space, op, inverse, k, which, m, maxiter, seed, start, dtype, tol, ai
             T, U, _, _ = space.root("shifted Schur projection", _ordered,
                                  space.dot(S, AS), s, s, which, inverse.sigma)
             S, AS = S @ U, AS @ U
-        w, C = space.root("Schur eigenvectors", _eigenpairs, T)
+        w, C = space.root("Schur eigenvectors", _eigenpairs, T, EXTREME_FLOOR*scale)
         X = S @ C
         value = w
         if aim is not None and len(aim) == s:
