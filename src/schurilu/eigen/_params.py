@@ -57,13 +57,18 @@ def as_symmetric_csr(A: Any, name: str = "A") -> sp.csr_matrix:
 EXTREME_FLOOR = 1e-14
 
 
-def residual_limits(w: Any, size: Any, mass: Any = 1., floor: float = 1e-12) -> np.ndarray:
+def residual_limits(w: Any, size: Any, mass: Any = 1., floor: float = 1e-12,
+                    spread: Any = np.inf) -> np.ndarray:
     """Default residual limits ``max(1e-8 |lambda| ||M x||, floor ||A|| ||x||)``.
 
     ``size`` is ``||A|| ||x||`` and ``mass`` is ``||M x||``. The second term keeps
     eigenvalues small against ``||A||`` within reach of the rounding error.
+    Eigenvalues close together far from zero have to be told apart. There the
+    width ``spread`` of the spectrum replaces ``|lambda|``, down to a limit of
+    ``1e-12 |lambda| ||M x||``.
     """
-    return np.maximum(1e-8 * np.abs(w) * mass, floor * np.asarray(size))
+    w = np.abs(w)
+    return np.maximum(1e-8 * np.clip(spread, 1e-4 * w, w) * mass, floor * np.asarray(size))
 
 
 def check_tol(tol: Optional[float]) -> Optional[float]:
