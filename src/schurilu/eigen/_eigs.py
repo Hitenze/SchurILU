@@ -18,6 +18,8 @@ from ._extreme import ExtremeResult
 from ._krylov_schur import search
 from ._params import EXTREME_FLOOR, check_int, check_positive, residual_limits
 
+_EPS = np.finfo(float).eps
+
 
 @dataclass
 class GeneralEigResult(ExtremeResult):
@@ -99,9 +101,16 @@ def _factor(A, sigma, dtype):
         raise ValueError(f"cannot factor A - sigma I at sigma={sigma}") from exc
 
 
+def _norm_bound(A):
+    """Bound the 2-norm by the row and column sums."""
+    A = abs(A)
+    rows, cols = (float(np.max(np.asarray(A.sum(axis=i)), initial=0.)) for i in (1, 0))
+    return float(np.sqrt(rows) * np.sqrt(cols))
+
+
 class _Inverse:
-    def __init__(self, op, sigma, callback, tol, dtype):
-        self.op, self.sigma = op, sigma
+    def __init__(self, op, sigma, callback, tol, dtype, size=0.):
+        self.op, self.sigma, self.size = op, sigma, size
         self.callback, self.tol, self.dtype = callback, tol, dtype
         self.solves = 0
         self.max_relative_residual = 0.
@@ -123,8 +132,11 @@ class _Inverse:
         space = self.op.space
         Y = space.checked("shifted solve", self._apply, B[:, 0])
         R = self.op(Y) - self.sigma * Y - B
-        rel = float(space.norms(R)[0] / space.norms(B)[0])
-        if not rel <= self.tol:
+        norm = space.norms(B)[0]
+        rel = float(space.norms(R)[0] / norm)
+        # Next to an eigenvalue the solution is large, and even a stable
+        # factorization leaves a residual in proportion to it.
+        if not rel <= self.tol + 128 * _EPS * self.size * float(space.norms(Y)[0] / norm):
             raise ValueError(f"shifted solve failed residual check ({rel:.3g} > {self.tol:.3g})")
         self.solves += 1
         self.max_relative_residual = max(self.max_relative_residual, rel)
@@ -141,6 +153,19 @@ def _adjoint(A, op):
         raise TypeError("left=True requires an adjoint action H or rmatvec")
     return SimpleNamespace(shape=A.shape, dtype=A.dtype, layout=op.space.rows,
                            matvec=A.rmatvec, matmat=getattr(A, "rmatmat", None))
+
+
+def _check_adjoint(space, op, adj, seed):
+    """Compare both products on random vectors, since left residuals use the adjoint alone."""
+    x, y = (space.unit_columns(space.random(1, seed+i, op.dtype)) for i in (2, 3))
+    Ax = op(x)
+    try:
+        By = adj(y)
+    except (TypeError, NotImplementedError) as exc:
+        raise TypeError("left=True requires an adjoint action H or rmatvec") from exc
+    size = max(space.norms(Ax)[0], space.norms(By)[0])
+    if abs(space.dot(y, Ax) - space.dot(By, x)).item() > 1e-6 * size:
+        raise ValueError("the adjoint action does not match A")
 
 
 def _match(w, z):
@@ -169,13 +194,18 @@ def _eigs(A, k, which, sigma, left, solve_shift, solve_adjoint_shift, shift_tol,
         adj = BlockMap(space, AH, "adjoint", hermitian=False)
         if adj.dtype != op.dtype:
             raise TypeError("adjoint dtype must match A")
+        if op.explicit is None:
+            _check_adjoint(space, op, adj, seed)
     inverse = adj_inverse = None
     if sigma is not None:
+        size = 0.
         if not callback:
             solve_shift, solve_adjoint_shift = _factor(op.explicit, sigma, dtype)
-        inverse = _Inverse(op, sigma, solve_shift, shift_tol, dtype)
+            size = _norm_bound(op.explicit) + abs(sigma)
+        inverse = _Inverse(op, sigma, solve_shift, shift_tol, dtype, size)
         if left:
-            adj_inverse = _Inverse(adj, np.conj(sigma), solve_adjoint_shift, shift_tol, dtype)
+            adj_inverse = _Inverse(adj, np.conj(sigma), solve_adjoint_shift, shift_tol, dtype,
+                                   size)
 
     scale = 0.
     if tol is None and inverse is not None:
@@ -237,6 +267,7 @@ def _eigs(A, k, which, sigma, left, solve_shift, solve_adjoint_shift, shift_tol,
     return w, X, res, info, R.schur_vectors, LV, Lres, cond
 
 
+@np.errstate(under="ignore")
 def eigs(A: Any, k: int, *, which: str = "LM", sigma: Any = None,
          left: bool = False, solve_shift: Any = None, solve_adjoint_shift: Any = None,
          shift_tol: float = 1e-8, tol: Optional[float] = None, m: Optional[int] = None,
@@ -248,7 +279,7 @@ def eigs(A: Any, k: int, *, which: str = "LM", sigma: Any = None,
     imaginary part (absolute imaginary part with real Schur blocks).
     `SI` is not available for real problems with m < n.
     A real Schur pair crossing k returns k+1 vectors. A second search
-    in the complement of the first selection confirms it. Set `sigma` with
+    in the complement of the first selection checks it. Set `sigma` with
     `which="LM"` to target the nearest values. An explicit matrix can
     use LU, otherwise provide `solve_shift(z, b)`. For `left=True` also
     provide an adjoint action and, when using callbacks, a solver for

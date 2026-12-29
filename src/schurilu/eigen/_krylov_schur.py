@@ -57,15 +57,18 @@ def _first_block(T, which, sigma, target):
 
 
 def _exchange_adjacent(T, Z, j, i):
-    """Move block j to i on SciPy versions without the LAPACK trexc wrapper.
+    """Move block j to i one block at a time, without the LAPACK trexc wrapper.
+
+    Where two nearly equal eigenvalues are too close to exchange, the front
+    one moves on in place of the other.
 
     A sorted Schur decomposition (gees) of two adjacent blocks has order
     at most four. Restricting each exchange to two blocks lets us select a
     single copy of a repeated eigenvalue. Apply the same orthogonal/unitary
     similarity to the off-diagonal strips and accumulated Schur vectors.
     """
-    size = 2 if j+1 < len(T) and T[j+1, j] != 0 else 1
     while j > i:
+        size = 2 if j+1 < len(T) and T[j+1, j] != 0 else 1
         start = j-2 if j >= 2 and T[j-1, j-2] != 0 else j-1
         end = j + size
         sl = slice(start, end)
@@ -96,14 +99,18 @@ def _exchange_adjacent(T, Z, j, i):
                 return select_complex(complex(x, abs(y)))
 
             select = select_complex if np.iscomplexobj(T) else select_real
-            block, U, moved = la.schur(window, sort=select)
-            if moved != size or (size == 2 and block[1, 0] == 0):
+            try:
+                block, U, moved = la.schur(window, sort=select)
+            except la.LinAlgError:
+                moved = 0
+            if moved == size and not (size == 2 and block[1, 0] == 0):
+                block.flat[::len(block)+1] += center
+                T[:start, sl] = T[:start, sl] @ U
+                T[sl, end:] = U.conj().T @ T[sl, end:]
+                T[sl, sl] = block
+                Z[:, sl] = Z[:, sl] @ U
+            elif abs(first-second) > 1e-3 * component_maximum(T[sl, sl]):
                 raise la.LinAlgError("Schur blocks are too close to reorder reliably")
-            block.flat[::len(block)+1] += center
-            T[:start, sl] = T[:start, sl] @ U
-            T[sl, end:] = U.conj().T @ T[sl, end:]
-            T[sl, sl] = block
-            Z[:, sl] = Z[:, sl] @ U
         j = start
 
 
@@ -124,7 +131,9 @@ def _ordered(H, k, keep, which, sigma=None, targets=None):
             # trexc counts rows and columns starting at one.
             T, Z, status = exchange(T, Z, j+1, i+1, overwrite_a=True, overwrite_q=True)
             if status:
-                raise la.LinAlgError("Schur blocks are too close to reorder reliably")
+                # T is still a Schur form, with the block part of the way up.
+                j = i + _first_block(T[i:, i:], which, sigma, target)
+                _exchange_adjacent(T, Z, j, i)
         i += 2 if i + 1 < len(T) and T[i+1, i] != 0 else 1
         if i >= k and not s:
             s = i
@@ -171,12 +180,12 @@ def _orth(space, Q, x):
     return x / length
 
 
-def _same(w, previous, scale):
+def _same(w, previous, limit):
     """Whether two searches selected the same values, up to their conditioning."""
     if len(w) != len(previous):
         return False
     distance = np.abs(w[:, None] - previous[None, :])
-    slack = 1e-6 * max(scale, float(np.max(np.abs(w))))
+    slack = max(1e-6 * float(np.max(np.abs(w))), 100. * float(np.max(limit)))
     return bool(np.all(distance.min(axis=0) <= slack) and np.all(distance.min(axis=1) <= slack))
 
 
@@ -273,7 +282,7 @@ def search(space, op, inverse, k, which, m, maxiter, seed, start, dtype, tol, ta
             # Q is orthonormal, so this is a lower bound for the norm.
             scale = max(scale, float(np.max(space.norms(FQ))))
         # The second search also has to retain the next Ritz value.
-        low = k if previous is None else min(k+1, m-1)
+        low = k if previous is None else min(len(previous)+1, m-1)
         keep = max(low, min(m//2, m-len(pending)-1)) if m < space.n else k
         T, Z, s, guard = space.root("Schur ordering", _ordered, H, k, keep, which, None, targets)
         chosen = _blocks(T)[1]
@@ -299,7 +308,9 @@ def search(space, op, inverse, k, which, m, maxiter, seed, start, dtype, tol, ta
             verified = (np.all(res <= margin * limit)
                         and np.all(schur_res <= margin * np.max(limit)))
             # An eigenvalue better than the selected ones first shows up as the
-            # next Ritz value. Resolve that one up to its distance from them.
+            # next Ritz value. Resolve that one up to its distance from them,
+            # and well below it in the second search if m has room to keep it:
+            # on a loose test it can still be moving toward a better one.
             settled = True
             if verified and guard is not None:
                 theta, y = guard
@@ -308,9 +319,11 @@ def search(space, op, inverse, k, which, m, maxiter, seed, start, dtype, tol, ta
                 lead = np.min(_merit(chosen, which, dtype.kind != "c")) - _merit(
                     theta, which, dtype.kind != "c")
                 floor = residual_limits(theta, float(np.max(space.norms(FQ))), floor=rel)
+                if previous is not None and Z.shape[1] > s:
+                    lead *= .01
                 settled = bool(error <= max(lead, floor))
             if (verified and settled and not last and targets is None
-                    and (previous is None or not _same(w, previous, scale))):
+                    and (previous is None or not _same(w, previous, limit))):
                 # Short chains can overlook an eigenvector. Keep the selection
                 # and search its complement with one long random chain. The
                 # block above has already looked for repeated eigenvalues.
@@ -321,7 +334,7 @@ def search(space, op, inverse, k, which, m, maxiter, seed, start, dtype, tol, ta
                 random_index += 1
                 continue
             settled = settled and (m == space.n or targets is not None or previous is not None
-                                   and _same(w, previous, scale))
+                                   and _same(w, previous, limit))
             if (verified and settled) or last:
                 rank, cond = space.root("eigenvector independence", _conditioning, C)
                 defect = float(np.max(np.abs(space.dot(S, S) - np.eye(s))))

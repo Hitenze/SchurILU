@@ -25,6 +25,19 @@ ranks. ParGeMSLR is by Tianshi Xu, Vassilis Kalantzis, Ruipeng Li,
 Yuanzhe Xi, Geoffrey Dillon and Yousef Saad.
 https://doi.org/10.1016/j.parco.2022.102956
 
+Eigenvalue solvers
+src/schurilu/eigen/linalg/_trlanczos.py implements the thick-restart
+Lanczos method of Kesheng Wu and Horst Simon.
+https://doi.org/10.1137/S0895479898334605
+
+src/schurilu/eigen/_lobpcg.py implements the locally optimal block method
+of Andrew Knyazev.
+https://doi.org/10.1137/S1064827500366124
+
+src/schurilu/eigen/_krylov_schur.py implements the Krylov-Schur method of
+G. W. Stewart.
+https://doi.org/10.1137/S0895479800371529
+
 Reference software distributed separately
   ITSOL 2.0 (LGPL-2.1-only)
   https://www-users.cse.umn.edu/~saad/software/ITSOL/COPYRIGHT.html

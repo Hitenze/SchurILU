@@ -10,11 +10,11 @@ modes is [kernel solvers](../examples/05_kernel_solvers.py).
 
 | Problem | Local API | Distributed API and ownership |
 |---|---|---|
-| [Hermitian extremes](distributed-extreme.md) | `eigen.extreme` chooses TRLan or LOBPCG | `eigen.mpi.extreme` keeps vectors by row. The small LOBPCG problem uses globally reduced Gram matrices. |
+| [Hermitian extremes](extreme.md) | `eigen.extreme` chooses TRLan or LOBPCG | [`eigen.mpi.extreme`](distributed-extreme.md) keeps vectors by row. The small LOBPCG problem uses globally reduced Gram matrices. |
 | [Interval and spectral density](eigen.md) | `eigen.solve`, `spectrum_bounds`, `spectral_density`, `eigenvalue_count`, `slice_spectrum` under `eigen` | Corresponding `eigen.mpi` functions. A row operator retains local vectors. The original explicit interval driver returns complete vectors by default. |
 | [Shift targets](eigen.md#eigenpairs-nearest-a-shift) | `eigen.near` with reusable sparse LU or `solve_shift` | `eigen.mpi.near` accepts a collective shifted solve on local rows. |
 | [SchurCheb](eigen.md#schurcheb) | Low-end projection on a real symmetric explicit pencil | A process grid distributes nodes and domains. For explicit row input, the root holds a structural graph and the dense projection. |
-| [General eigenpairs](distributed-eigs.md) | `eigen.eigs` for nonsymmetric or non-Hermitian operators | `eigen.mpi.eigs` keeps right, optional left and Schur vectors by row. |
+| [General eigenpairs](eigs.md) | `eigen.eigs` for nonsymmetric or non-Hermitian operators | [`eigen.mpi.eigs`](distributed-eigs.md) keeps right, optional left and Schur vectors by row. |
 | [Linear systems](distributed-pcg.md) | `pcg` with an inverse action | `distributed.pcg` offers a shared block space or independent recurrences in one batch. |
 | [Krylov statistics](distributed-statistics.md) | [`lanczos_tridiagonal`](lanczos.md) and [`pcg_snapshots`](pcg-snapshots.md) | Same names under `distributed`. Projection coefficients are replicated. Sampled vectors are local. |
 | [Trace, log determinant and scores](estimators.md) | `estimators.trace`, `slq`, `logdet`, `logdet_gradient`, [`ptss_logdet` and `ptss_loss`](truncation.md) | The same functions split each probe across rows, or use `probe_comm` with a complete operator per process. |
