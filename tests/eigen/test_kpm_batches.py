@@ -29,7 +29,7 @@ def test_generalized_probes_against_dense_eigendecomposition(deg):
     lo, hi = np.arccos([-.6, .2])
     primitive = np.r_[lo - hi, 2 * (np.sin(j * lo) - np.sin(j * hi)) / j] / np.pi
     weights = np.cos(np.outer(np.arccos(w - 1.), np.arange(deg + 1))) @ primitive
-    counts = ((V @ Q) * (V @ (M @ Q))) @ weights
+    counts = n * (((V @ Q) * (V @ (M @ Q))) @ weights) / np.sum(V**2, axis=1)
     np.testing.assert_allclose(samples.values, counts, atol=2e-12, rtol=1e-12)
     assert result.count(.4, 1.2) == pytest.approx(np.mean(counts), abs=2e-12)
     assert samples.stderr() == pytest.approx(np.std(counts, ddof=1) / np.sqrt(nvec))

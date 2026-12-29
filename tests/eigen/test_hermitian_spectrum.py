@@ -32,11 +32,13 @@ def test_complex_kpm_matches_direct_probe_quadratic_forms():
     A, M, _, _ = pencil(12)
     dos = eigen.spectral_density(A, M, hermitian=True, bounds=(-2., 14.), method="kpm",
                                  deg=1, nvec=5, damping=0, seed=101)
-    T = (np.linalg.solve(M, A) - 6 * np.eye(12)) / 8
+    d, U = np.linalg.eigh(M)
+    W = (U / np.sqrt(d)) @ U.conj().T
+    T = W @ (A - 6 * M) @ W / 8
     rng = np.random.default_rng(101)
     expected = []
     for _ in range(5):
         x = (rng.standard_normal(12) + 1j * rng.standard_normal(12)) / np.sqrt(2)
-        expected.append(np.vdot(x, .5 * x - (2 / np.pi) * (T @ x)).real)
+        expected.append(12 * np.vdot(x, .5 * x - (2 / np.pi) * (T @ x)).real / np.vdot(x, x).real)
     assert dos.count(-2., 6.) == pytest.approx(np.mean(expected))
     assert dos.count_stderr(-2., 6.) == pytest.approx(np.std(expected, ddof=1) / np.sqrt(5))

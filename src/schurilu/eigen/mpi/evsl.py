@@ -30,7 +30,7 @@ import scipy.sparse as sp
 
 from schurilu import backend as _backend
 from schurilu.distributed import _messages
-from schurilu.eigen._evsl._dos import ProbeCounts
+from schurilu.eigen._evsl._dos import ProbeCounts, moment_dos
 from schurilu.eigen._evsl._refine import check_refinement, refine_pairs
 from schurilu.eigen._evsl.solver import (_GENERALIZED, _STANDARD, _check_options, _merge,
                                       _method_name, _original_pairs, _SliceSolver, cut_slices,
@@ -46,7 +46,7 @@ from schurilu.eigen.mpi._schurcheb_comm import agree
 from schurilu.eigen._evsl._dos import lanczos_bounds
 from schurilu.eigen._evsl._dos import lanczos_bounds as serial_bounds
 from schurilu.eigen._evsl._ops import Pencil
-from schurilu.eigen.mpi._evsl_dos import (DistInvSqrtB, kpm_dos, kpm_moments, lanczos_dos,
+from schurilu.eigen.mpi._evsl_dos import (DistInvSqrtB, kpm_moments, lanczos_dos,
                                             lanczos_quadrature)
 from schurilu.eigen.mpi._evsl_ops import DPencil, plan_group
 from schurilu.eigen.mpi._inputs import collective_hermitian, input_layout
@@ -352,7 +352,7 @@ def evsl(A: Any, M: Optional[Any] = None, a: float = 0.0, b: float = 1.0,
                     exc = e
             _sync(comm, exc)
             mom = allsum(comm, mom if lay.is_leader else np.zeros_like(mom))
-            D_ = kpm_dos(n, lmin, lmax, mom, dos_nvec, opts["kpm_damping"])
+            D_ = moment_dos(n, lmin, lmax, mom, dos_nvec, opts["kpm_damping"])
         else:
             quad = []
             if active:

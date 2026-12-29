@@ -44,7 +44,7 @@ def _quadrature(dp, msteps, nvec, rng):
 
 def _moments(dp, lmin, lmax, deg, nvec, rng):
     moments = np.empty((nvec, deg + 1))
-    for ids, block in kpm_samples(dp, lmin, lmax, deg, range(nvec), dp.seed):
+    for ids, block in kpm_samples(dp, lmin, lmax, deg, range(nvec), dp.seed, weighted=True):
         moments[ids[0]:ids[-1] + 1] = block
     return moments
 

@@ -21,12 +21,13 @@ matrices", SIAM Review 58 (2016)):
   squared first components of its eigenvectors ``w`` are a quadrature rule for
   the spectral measure; each node is replaced by a Gaussian of width
   ``sigma``.  For a pencil the start vectors are ``W g`` with ``W W^T = M^{-1}``.
-* KPM: Chebyshev moments ``trace(T_k)/n`` estimated with random vectors and
-  damped (0 none, 1 Jackson, 2 Lanczos sigma).
+* KPM: Chebyshev moments ``trace(T_k)/n`` estimated with the same random vectors
+  and damped (0 none, 1 Jackson, 2 Lanczos sigma).
 
-Normalization (as EVSL): the density ``y`` integrates to 1 over the whole
-spectrum, so the estimated count in ``[a, b]`` is ``n`` times its integral
-over ``[a, b]``.  The default Gaussian width is EVSL's
+Normalization: the density ``y`` integrates to 1 over ``[lmin, lmax]``, so the
+estimated count in ``[a, b]`` is ``n`` times its integral over ``[a, b]``.
+Unlike EVSL, Gaussians are cut at ``lmin`` and ``lmax`` and rescaled, and the
+KPM moments of a probe are divided by its squared norm.  The default Gaussian width is EVSL's
 ``sigma = H / sqrt(8 ln 1.25)`` with ``H = (lmax - lmin) / (min(msteps, 30) - 1)``.
 """
 
@@ -36,15 +37,15 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import numpy as np
-from scipy.special import erf
 
-from schurilu.eigen._evsl._dos import (count_stderr, kpm_batches, kpm_integral, lanczos_bounds,
-                                      slice_interval)
+from schurilu.eigen._evsl._dos import (_trlan_end, bounds_or_point, count_stderr, gauss_curves,
+                                      kpm_batches, kpm_curve, kpm_interval, kpm_weights,
+                                      lanczos_bounds, slice_interval)
 from schurilu.eigen._evsl._filter import damping_factors
 from schurilu.eigen._evsl._hermitian import HermitianPencil
 from schurilu.eigen._hermitian import check_products, hermitian_mode, hermitian_pencil
 from schurilu.eigen._evsl._operators import OperatorPencil
-from schurilu.eigen._evsl._ops import Pencil, borth, random_bunit
+from schurilu.eigen._evsl._ops import EPS, NEG_TOL, Pencil, borth, random_bunit
 from schurilu.eigen._params import (check_int, check_interval, check_positive, check_real,
                                    component_maximum)
 
@@ -82,11 +83,10 @@ class SpectralDensity:
 
     def count(self, a: float, b: float) -> float:
         if "point" in self.info:
-            return float(self.info["mass"] if a <= self.info["point"] <= b else 0)
+            lo, hi = self.info["point"]
+            return float(self.info["mass"] if a <= hi and lo <= b else 0)
         if b <= a or b < self.lmin or a > self.lmax:
             return 0.0
-        # The Gaussian tails extend beyond the extreme quadrature nodes.
-        # Clipping a wider query to those nodes loses half of each end atom.
         c = self.cumulative(np.array([a, b], dtype=np.float64))
         return float(c[1] - c[0])
 
@@ -134,6 +134,12 @@ def _pencil(A: Any, M: Any, n: Optional[int], bsolve: Any, bsqrt: Any,
         if not np.isfinite(peak) or (peak < 1e-305 and np.any(P.A @ x)):
             raise ValueError("M^-1 A x leaves the range of float64, multiply A and M by "
                              "the same factor")
+        if callable(bsolve):
+            # No factorization or polynomial has looked at M yet.
+            mass = HermitianPencil(P.B) if hermitian else OperatorPencil(P.B)
+            low = _trlan_end(mass, "SA", 30, 1, 1e-8, np.random.default_rng(seed))[0]
+            if low < -NEG_TOL * component_maximum(P.bmul(x)) / component_maximum(x):
+                raise ValueError(f"M must be positive definite, it has a Ritz value {low:.3g}")
         P.matvecs = P.solves = 0
     return P
 
@@ -148,6 +154,12 @@ def spectrum_bounds(A: Any, M: Any = None, *, lanm: int = 50, maxit: int = 200,
     Thick-restart Lanczos for each end, widened by the residual norm (EVSL
     ``LanTrbounds``).  ``A``, ``M`` may be matrices, ``LinearOperator`` objects or
     functions (then ``n``); ``bsolve`` as in :func:`schurilu.eigen.evsl`.
+
+    ``tol`` limits each residual relative to the eigenvalue, or to 1e-4 times
+    the spectral radius for an end closer to zero, and to the width of the
+    spectrum if that is smaller.  Rounding and the error of ``bsolve`` can leave
+    a larger residual, which widens the bounds.  A warning reports bounds
+    that have not converged after ``maxit`` restarts.
     """
     lanm, maxit = check_int(lanm, "lanm", 2), check_int(maxit, "maxit", 1)
     tol = check_positive(tol, "tol")
@@ -178,7 +190,7 @@ def _quadrature(P: Any, msteps: int, nvec: int,
             w = P.op(V[:, j])
             w, Bw, h, nrm0, bt = borth(V[:, :j + 1], BV[:, :j + 1], w, P)
             alpha.append(h[j].real)
-            if j + 1 == m or bt <= 1e-12 * max(nrm0, 1e-300):
+            if j + 1 == m or bt <= 2 * EPS * nrm0:
                 break
             beta.append(bt)
             V[:, j + 1], BV[:, j + 1] = w / bt, Bw / bt
@@ -189,40 +201,20 @@ def _quadrature(P: Any, msteps: int, nvec: int,
     return out
 
 
-def _gauss_curves(nodes: np.ndarray, weights: np.ndarray, sigma: float, n: int):
-    if not np.isfinite(sigma) or sigma <= 0:
-        raise ValueError("sigma must be positive and finite")
-    # A zero spectrum widened by a tiny guard interval can have a valid
-    # nonzero width whose square underflows even in double precision.
-    width = np.sqrt(2.) * sigma
-
-    def density(x: np.ndarray) -> np.ndarray:
-        x = np.asarray(x, dtype=np.float64)
-        with np.errstate(over="ignore"):
-            z = np.subtract.outer(x, nodes) / width
-            return (np.exp(-z * z) @ weights) / (np.sqrt(np.pi) * width)
-
-    def cumulative(x: np.ndarray) -> np.ndarray:
-        x = np.asarray(x, dtype=np.float64)
-        z = np.subtract.outer(x, nodes) / width
-        return n * ((0.5 * (1.0 + erf(z))) @ weights)
-
-    return density, cumulative
-
-
-def _point_density(point: float, n: int, mass: int, method: str,
+def _point_density(lmin: float, lmax: float, n: int, mass: int, method: str,
                    interval: Optional[Tuple[float, float]], npts: int,
                    sigma: Optional[float]) -> SpectralDensity:
-    """Display a single spectral atom on a finite grid and count it exactly."""
-    sig = 1e-8 * max(abs(point), 1.0) if sigma is None else float(sigma)
-    density, cumulative = _gauss_curves(np.array([point]), np.array([mass / n]), sig, n)
+    """Display a single spectral atom, known up to ``[lmin, lmax]``, and count it exactly."""
+    point = 0.5 * lmin + 0.5 * lmax
+    sig = max(1e-8 * max(abs(point), 1.0), lmax - lmin) if sigma is None else float(sigma)
     lo, hi = point - 8 * sig, point + 8 * sig
+    density, cumulative, _ = gauss_curves(np.array([point]), np.array([mass / n]), sig, n, lo, hi)
     a, b = (lo, hi) if interval is None else interval
-    if b < point or a > point or a >= b:
-        raise ValueError(f"interval [{a:g}, {b:g}] does not meet the spectrum [{point:g}, {point:g}]")
+    if b < lmin or a > lmax or a >= b:
+        raise ValueError(f"interval [{a:g}, {b:g}] does not meet the spectrum [{lmin:g}, {lmax:g}]")
     x = np.linspace(max(a, lo), min(b, hi), int(npts))
     return SpectralDensity(x, density(x), n, lo, hi, method, density, cumulative,
-                           dict(point=point, mass=mass, sigma=sig, matvecs=0))
+                           dict(point=(lmin, lmax), mass=mass, sigma=sig, matvecs=0))
 
 
 def spectral_density(A: Any, M: Any = None, *, method: str = "lanczos",
@@ -265,15 +257,27 @@ def _density_options(method, interval, npts, msteps, nvec, deg, damping, sigma, 
         raise ValueError("damping must be 0, 1 or 2")
     return dict(method=method, npts=check_int(npts, "npts", 2),
                 interval=None if interval is None else check_interval(interval),
-                bounds=None if bounds is None else check_interval(bounds, "bounds"),
+                bounds=None if bounds is None else _check_bounds(bounds),
                 sigma=None if sigma is None else check_positive(sigma, "sigma"),
                 nvec=check_int(nvec, "nvec", 1), msteps=check_int(msteps, "msteps", 1),
                 deg=check_int(deg, "deg"), damping=int(damping), seed=check_int(seed, "seed"))
 
 
+def _check_bounds(bounds):
+    """An interval that can be a single point, as for a multiple of the identity."""
+    try:
+        lmin, lmax = (check_real(t, "bounds") for t in bounds)
+    except TypeError:
+        raise TypeError(f"bounds must be a pair of real numbers, got {bounds!r}") from None
+    if lmin > lmax:
+        raise ValueError(f"bounds must satisfy lmin <= lmax, got ({lmin}, {lmax})")
+    return lmin, lmax
+
+
 def _moments(P, lmin, lmax, deg, nvec, rng):
     moments = np.empty((nvec, deg + 1))
-    for ids, block in kpm_batches(P, lmin, lmax, deg, range(nvec), lambda i: P.random(rng)):
+    for ids, block in kpm_batches(P, lmin, lmax, deg, range(nvec), lambda i: P.random(rng),
+                                  weighted=True):
         moments[ids[0]:ids[-1] + 1] = block
     return moments
 
@@ -281,14 +285,18 @@ def _moments(P, lmin, lmax, deg, nvec, rng):
 def _density(P, rng, quadrature, moments, *, method, interval, npts, msteps, nvec, deg,
              damping, sigma, bounds, seed) -> SpectralDensity:
     """Shared DOS normalization and per-probe statistics for serial and MPI."""
-    if bounds is None:
-        lmin, lmax = lanczos_bounds(P, lanm=50, maxit=200, tol=1e-8, rng=rng)
-        if abs(lmax - lmin) <= 32 * np.finfo(float).eps * max(abs(lmin), abs(lmax)):
-            result = _point_density((lmin + lmax) / 2, P.n, P.n, method, interval, npts, sigma)
-            result.info.update(matvecs=P.matvecs, seed=seed, nvec=0)
-            return result
-    else:
-        lmin, lmax = bounds
+    lmin, lmax, point = bounds_or_point(P, rng=rng) if bounds is None else (*bounds, False)
+    if bounds is not None and lmax - lmin <= 1e-4 * max(abs(lmin), abs(lmax)):
+        # Rounding errors can be larger than such a narrow interval.
+        lo, hi, point = bounds_or_point(P, rng=np.random.default_rng(seed))
+        if (lo > lmax or hi < lmin) if point else lmin == lmax:
+            raise ValueError(f"bounds [{lmin:g}, {lmax:g}] do not enclose the spectrum")
+        if point:
+            lmin, lmax = lo, hi
+    if point:
+        result = _point_density(lmin, lmax, P.n, P.n, method, interval, npts, sigma)
+        result.info.update(matvecs=P.matvecs, seed=seed, nvec=0)
+        return result
     a, b = (lmin, lmax) if interval is None else (float(interval[0]), float(interval[1]))
     aa, bb = max(a, lmin), min(b, lmax)
     if not bb > aa:
@@ -302,42 +310,36 @@ def _density(P, rng, quadrature, moments, *, method, interval, npts, msteps, nve
         nodes = np.concatenate([q[1] for q in quad])
         weights = np.concatenate([q[2] for q in quad]) / nvec
         starts = np.cumsum([0] + [len(q[1]) for q in quad[:-1]])
-        density, cumulative = _gauss_curves(nodes, weights, sig, nn)
+        density, cumulative, share = gauss_curves(nodes, weights, sig, nn, lmin, lmax)
         info.update(msteps=msteps, sigma=sig, nodes=nodes, weights=weights)
 
         def gauss_probes(lo, hi):
-            dv = erf((hi - nodes) / (np.sqrt(2) * sig)) - erf((lo - nodes) / (np.sqrt(2) * sig))
-            return (nn * nvec / 2) * np.add.reduceat(weights * dv, starts)
+            return nn * nvec * np.add.reduceat(weights * (share(hi) - share(lo)), starts)
 
         probes = gauss_probes
     else:
-        cc, dd = 0.5 * (lmax + lmin), 0.5 * (lmax - lmin)
-        per_probe = moments(P, lmin, lmax, deg, nvec, rng)
-        # |T_k| <= 1 on the spectrum. A mass matrix adds at most the square
-        # root of its condition number.
-        if not np.max(np.abs(per_probe)) <= (1.01 if P.B is None else 1e8) * np.max(per_probe[:, 0]):
-            raise ValueError(f"bounds [{lmin:g}, {lmax:g}] do not enclose the spectrum")
-        per_probe *= damping_factors(deg, damping) / nn
+        cc, dd = kpm_interval(lmin, lmax, deg)
+        per_probe = moments(P, cc - dd, cc + dd, deg, nvec, rng)
+        # g / |g| is independent of |g|, so this ratio has no bias and less variance.
+        per_probe *= damping_factors(deg, damping) / per_probe[:, :1]
         c = per_probe.mean(axis=0)
-        kk = np.arange(1, deg + 1)
+        first, last = (lmin - cc) / dd, (lmax - cc) / dd
+        below = kpm_curve(c, first, last)
 
         def cumulative(t: np.ndarray) -> np.ndarray:
-            s = np.clip((np.asarray(t, dtype=np.float64) - cc) / dd, -1.0, 1.0)
-            th = np.arccos(s)
-            val = c[0] * (np.pi - th) - 2.0 * (np.sin(np.multiply.outer(th, kk)) @ (c[1:] / kk))
-            return nn * val / np.pi
+            return nn * below(np.clip((np.asarray(t, dtype=np.float64) - cc) / dd, first, last))
 
-        # The series carries the weight 1/sqrt(1 - t^2), which blows up at the
+        # The series carries the weight 1/sqrt(1 - s^2), which blows up at the
         # bounds; the density is taken as the change of the (bounded, smooth)
         # cumulative count over a width below the polynomial's resolution.
-        hh = (lmax - lmin) / (4.0 * max(deg, 1))
-
-        def density(t: np.ndarray, _h: float = hh) -> np.ndarray:
+        def density(t: np.ndarray, _h: float = 0.5 / max(deg, 1)) -> np.ndarray:
             t = np.asarray(t, dtype=np.float64)
-            return (cumulative(t + _h) - cumulative(t - _h)) / (2.0 * _h * nn)
+            s = np.clip((t - cc) / dd, first, last)
+            y = (below(s + _h) - below(s - _h)) / (2.0 * _h * dd)
+            return np.where((t < lmin) | (t > lmax), 0., y)
 
         def kpm_probes(lo, hi):
-            return nn * (per_probe @ kpm_integral(lo, hi, cc, dd, deg))
+            return nn * (per_probe @ kpm_weights(lo, hi, lmin, lmax, cc, dd, deg))
 
         probes = kpm_probes
         info.update(deg=deg, damping=damping, moments=c)
@@ -364,7 +366,7 @@ def exact_density(eigenvalues: Any, bounds: Tuple[float, float], *,
     interval = None if interval is None else check_interval(interval)
     sigma = None if sigma is None else check_positive(sigma, "sigma")
     if lmin == lmax and np.all(ev == lmin):
-        return _point_density(lmin, nn, int(ev.size), "exact", interval, npts, sigma)
+        return _point_density(lmin, lmin, nn, int(ev.size), "exact", interval, npts, sigma)
     if not lmax > lmin:
         raise ValueError("bounds must satisfy lmin < lmax")
     sig = default_sigma(lmin, lmax, 30) if sigma is None else sigma
@@ -372,7 +374,7 @@ def exact_density(eigenvalues: Any, bounds: Tuple[float, float], *,
     if b <= lmin or a >= lmax:
         raise ValueError(f"interval [{a:g}, {b:g}] does not meet the spectrum [{lmin:g}, {lmax:g}]")
     x = np.linspace(max(a, lmin), min(b, lmax), npts)
-    density, cumulative = _gauss_curves(ev, np.full(ev.size, 1.0 / nn), sig, nn)
+    density, cumulative, _ = gauss_curves(ev, np.full(ev.size, 1.0 / nn), sig, nn, lmin, lmax)
     return SpectralDensity(x, density(x), nn, lmin, lmax, "exact", density, cumulative,
                            dict(sigma=sig))
 

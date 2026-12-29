@@ -69,6 +69,32 @@ def test_mass_polynomials_and_point():
     assert point.count_stderr(1., 3.) == 0.
 
 
+@pytest.mark.parametrize("n", [40, 200])
+@pytest.mark.parametrize("explicit", [False, True])
+def test_offsets_and_point_spectra(n, explicit):
+    layout = RowLayout.from_global_size(n)
+    d = np.logspace(-6, 0, n)
+
+    def matrix(x):
+        if explicit:
+            return sp.diags(x) if not layout.rank else None
+        return _diag(layout, x)
+
+    w = 1e8 + np.random.default_rng(3).random(n)
+    lo, hi = eigen.mpi.spectrum_bounds(matrix(w))
+    assert w.min() - 1e-5 <= lo <= w.min() + 1e-7 and w.max() - 1e-7 <= hi <= w.max() + 1e-5
+    M = matrix(d)
+    options = {} if explicit else dict(bsolve=lambda x: x / layout.local(d),
+                                       bsqrt=lambda x: x / np.sqrt(layout.local(d)))
+    for method in ("kpm", "lanczos"):
+        for bounds in (None, (3., 3.)):
+            assert eigen.mpi.eigenvalue_count(matrix(3*d), M, 2., 4., method=method,
+                                              bounds=bounds, **options) == n
+    with pytest.raises(ValueError, match="do not enclose"):
+        eigen.mpi.spectral_density(matrix(d*np.linspace(0, 2, n)), M, method="kpm",
+                                   bounds=(0., 1.9), **options)
+
+
 def test_collective_mass_errors():
     layout = RowLayout.from_global_size(12)
     d = np.arange(1., 13.)
@@ -81,6 +107,9 @@ def test_collective_mass_errors():
         eigen.mpi.spectrum_bounds(A, _diag(layout, d - 2))
     with pytest.raises(ValueError, match="finite"):
         eigen.mpi.spectrum_bounds(A, M, bsolve=lambda x: x if layout.rank else x * np.nan)
+    with pytest.raises(ValueError, match="positive definite"):
+        eigen.mpi.spectral_density(A, _diag(layout, d - 2.5), method="kpm", bounds=(-99., 99.),
+                                   bsolve=lambda x: x / layout.local(d - 2.5))
     with pytest.raises(ValueError, match="bsqrt"):
         eigen.mpi.spectral_density(A, M, bounds=(0, 20), bsqrt=lambda x: x * 0)
     with pytest.raises(ValueError, match="msteps"):

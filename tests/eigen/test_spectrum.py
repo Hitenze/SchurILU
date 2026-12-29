@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: LGPL-2.1-only
 """Spectrum bounds, spectral density and eigenvalue counts (EVSL LanDos/LanDosG/kpmdos/exDOS)."""
 
+import warnings
+
 import numpy as np
 import pytest
 import scipy.linalg as la
@@ -88,7 +90,7 @@ def test_probe_sampling_error(method):
     rng = np.random.default_rng(123)
     samples = rng.standard_normal((7, 6)) ** 2
     if method == "kpm":
-        counts = samples @ (0.5 - 2 / np.pi * diag)
+        counts = 6 * (samples @ (0.5 - 2 / np.pi * diag)) / samples.sum(axis=1)
     else:
         # Use a very narrow Gaussian and exact quadrature.
         counts = 6 * samples[:, :3].sum(axis=1) / samples.sum(axis=1)
@@ -142,10 +144,97 @@ def test_zero_end_takes_few_products():
     assert len(calls) < 1000
 
 
+@pytest.mark.parametrize("offset", [1e3, 1e6, -1e8])
+def test_bounds_with_a_common_offset(offset):
+    for seed in range(20):
+        w = offset + np.random.default_rng(seed).random(400)
+        lo, hi = ae.spectrum_bounds(sp.diags(w).tocsr(), seed=seed)
+        slack = 1e-7 + 4e-16*abs(offset)
+        assert w.min() - 100*slack <= lo <= w.min() + slack
+        assert w.max() - slack <= hi <= w.max() + 100*slack
+
+
+@pytest.mark.parametrize("hermitian", [False, True])
+def test_narrow_spectrum_far_from_zero(hermitian):
+    A = sp.diags(1e12 + np.linspace(0., 1., 1001)).tocsr()
+    lo, hi = ae.spectrum_bounds(A, hermitian=hermitian)
+    assert lo <= 1e12 + 1e-3 and hi >= 1e12 + 1 - 1e-3 and hi - lo < 1.01
+    bounds = (1e12 - .01, 1e12 + 1.01)
+    for method in ("kpm", "lanczos"):
+        dos = ae.spectral_density(A, method=method, bounds=bounds, hermitian=hermitian)
+        assert abs(dos.count(1e12 - .01, 1e12 + .1) - 101) < 30
+        assert dos.count(*bounds) == pytest.approx(1001, rel=1e-2)
+
+
+@pytest.mark.parametrize("n", [30, 120])
+@pytest.mark.parametrize("complex_", [False, True])
+@pytest.mark.parametrize("cond", [1e3, 1e8, 1e12])
+def test_matrix_proportional_to_an_ill_conditioned_mass(n, complex_, cond):
+    M = pencil(n, cond, complex_)[1]
+    slack = 1e-14*cond
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        lo, hi = ae.spectrum_bounds(3*M, M, hermitian=complex_)
+        assert 3 - 10*slack <= lo <= 3 + slack and 3 - slack <= hi <= 3 + 10*slack
+        for method in ("kpm", "lanczos"):
+            assert ae.eigenvalue_count(3*M, M, 2., 4., method=method,
+                                          hermitian=complex_) == pytest.approx(n)
+
+
+def test_given_bounds_of_one_point():
+    I = sp.identity(80, format="csr")
+    for M in (None, I):
+        assert ae.eigenvalue_count(3*I, M, 2., 4., bounds=(3., 3.)) == 80
+        assert ae.eigenvalue_count(3*I, M, 3.5, 4., bounds=(3., 3.)) == 0
+        with pytest.raises(ValueError, match="do not enclose"):
+            ae.eigenvalue_count(3*I, M, 2., 4., bounds=(2., 2.))
+    with pytest.raises(ValueError, match="do not enclose"):
+        ae.eigenvalue_count(sp.diags(np.linspace(2., 4., 80)), None, 2., 4., bounds=(3., 3.))
+
+
+@pytest.mark.parametrize("scale", [1e-320, 1e-307, 1e200, 1e308])
+def test_bounds_in_extreme_units(scale):
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        lo, hi = ae.spectrum_bounds(sp.diags(scale*np.linspace(-1., 1., 200)).tocsr())
+    np.testing.assert_allclose([lo/scale, hi/scale], [-1., 1.], rtol=1e-2)
+    assert lo <= -scale and hi >= scale*(1 - 1e-12)
+
+
+@pytest.mark.parametrize("complex_", [False, True])
+def test_kpm_error_does_not_grow_with_the_mass_condition(complex_):
+    X, M, _ = pencil(n=200, cond=1e8, complex_=complex_)
+    C, Q = la.cholesky(M, lower=True), la.eigh(X)[1]
+    A = ((C @ Q)*np.linspace(0., 1., 200)) @ (C @ Q).conj().T
+    d = ae.spectral_density((A + A.conj().T)/2, M, method="kpm", hermitian=complex_)
+    assert d.count_stderr(.2, .6) < 2
+    assert abs(d.count(.2, .6) - 80) < 6
+
+
+@pytest.mark.parametrize("offset", [0., 1e9])
+@pytest.mark.parametrize("method", ["lanczos", "kpm"])
+def test_eigenvalues_at_the_ends_keep_their_weight(method, offset):
+    w = offset + np.repeat([0., 1.], [200, 400])
+    d = ae.spectral_density(sp.diags(w).tocsr(), method=method)
+    for curve in (d, ae.exact_density(w, (offset, offset + 1.))):
+        lo, hi = curve.lmin, curve.lmax
+        assert curve.count(lo, hi) == pytest.approx(600)
+        assert curve.count(lo - 9., hi + 9.) == pytest.approx(600)
+        np.testing.assert_allclose(curve.cumulative(np.array([lo - 9., hi, hi + 9.])),
+                                   [0., 600., 600.], atol=1e-9)
+        assert abs(curve.count(lo, offset + .5) - 200) < 20
+        x = np.linspace(lo, hi, 20001)
+        assert trapezoid(curve.density(x), x) == pytest.approx(1., abs=.01)
+    for a, b in ((offset - 1., offset + .01), (offset + .3, offset + 2.)):
+        assert np.mean(d._probes(a, b)) == pytest.approx(d.count(a, b), abs=1e-6)
+
+
 def test_unconverged_bounds_warn():
     A = sp.diags(np.linspace(0, 2, 400))
     with pytest.warns(RuntimeWarning, match="not converged"):
         ae.spectrum_bounds(A, lanm=2)
+    with pytest.warns(RuntimeWarning, match="not converged"):
+        ae.spectrum_bounds(A + 1e6*sp.identity(400), lanm=2, maxit=1)
 
 
 def test_polynomials_that_miss_the_tolerance():
@@ -160,11 +249,27 @@ def test_polynomials_that_miss_the_tolerance():
         ae.spectral_density(A, M, hermitian=True, nvec=2, bsolve=lambda x: la.cho_solve(solve, x))
 
 
+@pytest.mark.parametrize("hermitian", [False, True])
+def test_callback_for_an_indefinite_mass(hermitian):
+    m = np.ones(200)
+    m[7] = -.1
+    for M in (sp.diags(m).tocsr(), aslinearoperator(sp.diags(m).tocsr())):
+        with pytest.raises(ValueError, match="positive definite"):
+            ae.eigenvalue_count(sp.identity(200), M, 0., 2., bounds=(-20., 20.),
+                                   bsolve=lambda x: (x.T/m).T, hermitian=hermitian)
+
+
 def test_kpm_bounds_must_enclose_the_spectrum():
     A, M = sp.diags(np.linspace(0, 2, 300)), sp.diags(np.linspace(1, 2, 300))
     for mass in (None, M):
         with pytest.raises(ValueError, match="do not enclose"):
             ae.spectral_density(A if mass is None else A @ M, mass, method="kpm", bounds=(0, 1.8))
+    # A single eigenvalue slightly outside, with a mass matrix of condition 1e8.
+    M = sp.diags(np.logspace(-8, 0, 300))
+    A = M @ sp.diags(np.r_[np.linspace(0, 1, 299), 1.001])
+    with pytest.raises(ValueError, match="do not enclose"):
+        ae.spectral_density(A, M, method="kpm", bounds=(0, 1))
+    ae.spectral_density(A, M, method="kpm", bounds=(0, 1.001))
 
 
 @pytest.mark.parametrize("hermitian", [False, True])
