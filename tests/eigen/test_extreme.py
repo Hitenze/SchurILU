@@ -76,6 +76,17 @@ def test_pencil_with_a_common_offset(offset):
     np.testing.assert_allclose(r.eigenvalues - offset, d[:3], rtol=0., atol=1e-6)
 
 
+@pytest.mark.parametrize("which", ["LA", "SA"])
+@pytest.mark.parametrize("options", [{}, {"m": 2, "allow_dense": True}, {"tol": 1.e300}])
+def test_spectral_width_can_exceed_float64(which, options):
+    A = np.diag([-1.e308, 1.e308])
+    with np.errstate(over="raise", invalid="raise"):
+        r = eigen.extreme(A, 1, which=which, **options)
+    assert r.converged
+    np.testing.assert_allclose(r.eigenvalues / 1.e308, [1. if which == "LA" else -1.])
+    assert np.isfinite(r.info["tol"])
+
+
 def test_multiples_of_the_identity_converge():
     for method in ("trlan", "lobpcg"):
         r = eigen.extreme(1e6*np.eye(50), 4, method=method)
