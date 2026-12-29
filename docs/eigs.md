@@ -78,7 +78,9 @@ right Ritz values. Matrix-free operators provide `H` or
 `rmatvec`, which the driver compares with the products of `A` on random
 vectors. For a simple eigenvalue the condition estimate is
 `1 / |yᴴ x|` for unit left and right eigenvectors. This estimate depends
-on the choice of basis in a repeated eigenspace. Near a defective matrix,
+on the choice of basis in a repeated eigenspace. When it is large, no value
+may meet the limit for both vectors, and the search ends with `left_residual`.
+Both residual arrays are then still valid. Near a defective matrix,
 eigenvectors can be nearly parallel even with small residuals. Inspect the
 orthonormal `schur_vectors`, the reduced `info["schur_form"]` and the
 column norms `info["schur_residuals"]` of `A Q - Q T`.
