@@ -198,7 +198,8 @@ template <bool WithLevels, class T> struct FixedWork {
             if (modified) out.row_sum[i] = sum;
             if constexpr (WithLevels) out.min_level[i] = smallest;
         } else {
-            out.schur(i, i - nB, row[i]);
+            if constexpr (WithLevels) std::sort(upper.begin(), upper.end());
+            upper.insert(std::lower_bound(upper.begin(), upper.end(), i), i);
             for (idx_t c : upper) out.schur(i, c - nB, row[c]);
         }
         out.finish(i, nB);
@@ -409,8 +410,11 @@ template <class T> struct ThresholdWork {
                 upper_sum[i] = reciprocal(out.D[i]) + sum;
             }
         } else {
+            auto next = kept_u.begin();
+            for (; next != kept_u.end() && next->col < i; ++next)
+                out.schur(i, next->col - nB, row[next->col]);
             out.schur(i, i - nB, row[i]);
-            for (const auto &e : kept_u) out.schur(i, e.col - nB, row[e.col]);
+            for (; next != kept_u.end(); ++next) out.schur(i, next->col - nB, row[next->col]);
         }
         out.finish(i, nB);
     }

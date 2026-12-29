@@ -50,7 +50,7 @@ ARMS and GeMSLR. The base install keeps its NumPy and SciPy dependencies.
 
 For the development APIs below, install this checkout. Serial spectral,
 kernel and Gaussian process routines use NumPy and SciPy. For row-distributed
-solves, install an MPI runtime and run `python -m pip install ".[mpi]"`.
+solves, install an MPI runtime and run `python -m pip install ".[distributed]"`.
 Add `parallel` for Torch CPU evaluation. H² products and HSS/ULV solves
 work without an external library. To use the separate PTSS implementation,
 follow the [adapter instructions](docs/kernels-ptss.md). With PTSS installed,

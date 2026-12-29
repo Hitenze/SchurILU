@@ -18,7 +18,7 @@ def input_layout(A: Any, comm: Any) -> Tuple[Any, Optional[RowLayout]]:
     try:
         from mpi4py import MPI
     except ImportError as exc:
-        raise ImportError("schurilu.eigen.mpi needs mpi4py, pip install schurilu[mpi]") from exc
+        raise ImportError("schurilu.eigen.mpi needs mpi4py, pip install schurilu[distributed]") from exc
 
     layout = getattr(A, "layout", None)
     world = layout.comm if isinstance(layout, RowLayout) else (

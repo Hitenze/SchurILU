@@ -82,7 +82,7 @@ def test_interval_validation(interval, options, error):
 def test_optional_mpi_dependency(monkeypatch):
     monkeypatch.setitem(sys.modules, "mpi4py", None)
     for solver in ("evsl", "schurcheb"):
-        with pytest.raises(ImportError, match=r"schurilu\[mpi\]"):
+        with pytest.raises(ImportError, match=r"schurilu\[distributed\]"):
             si.eigen.mpi.solve(np.eye(4), (0., 1.), solver=solver)
     with pytest.raises(AttributeError):
         getattr(si.eigen, "unknown")

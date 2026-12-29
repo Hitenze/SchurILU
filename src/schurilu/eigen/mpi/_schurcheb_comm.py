@@ -25,7 +25,7 @@ def mpi():
         from mpi4py import MPI
     except ImportError as exc:  # pragma: no cover - depends on the environment
         raise ImportError("schurilu.eigen.mpi needs mpi4py; "
-                          "install it with `pip install schurilu[mpi]`") from exc
+                          "install it with `pip install schurilu[distributed]`") from exc
     return MPI
 
 

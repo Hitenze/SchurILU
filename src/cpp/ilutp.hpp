@@ -19,6 +19,10 @@ template <class T> struct PivotedLU {
         : L(n), U(n), D(n), pivots(save_pivots ? n : 0), perm(n) {
         std::iota(perm.begin(), perm.end(), 0);
     }
+
+    void note_zero(idx_t i) {
+        if (zeros++ == 0) first_zero = i;
+    }
 };
 
 template <class T> struct RowEntry {
@@ -136,11 +140,9 @@ PivotedLU<T> ilutp(idx_t n, const I *p, const I *a, const T *v,
                 break;
             }
         }
-        if (d == T(0)) {
-            d = T(R((1e-4 + tol_u) * mean / divisor));
-            if (d == T(0)) d = T(1);
-            if (f.zeros == 0) f.first_zero = i;
-            ++f.zeros;
+        if (vanishing(d)) {
+            d = replacement_pivot(d, R((1e-4 + tol_u) * mean / divisor));
+            f.note_zero(i);
         }
         if (arms_means) f.pivots[i] = d;
         f.D[i] = reciprocal(d);

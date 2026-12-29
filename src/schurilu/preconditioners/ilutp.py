@@ -15,7 +15,7 @@ from schurilu import backend as _backend
 from schurilu._operators import csr
 from schurilu.preconditioners._base import (
     ILUResult, _factor_input, _magnitudes, _reciprocal, _subtract_scaled,
-    _warn_replaced_pivots, _warn_unstable_solve,
+    _replacement_pivot, _vanishing, _warn_replaced_pivots, _warn_unstable_solve,
 )
 
 __all__ = ["ilutp", "ILUTPResult"]
@@ -176,6 +176,7 @@ def _factor(n, indptr, indices, data, tnorm, w, mark, col, pos, dinv,
             L_cols, L_vals, U_cols, U_vals, tol_L, tol_U, lfil_L, lfil_U,
             permtol, band, pivoting, dtype):
     zero = dtype.type(0)
+    limits = np.finfo(dtype)
     npiv = 0
     nzero = 0
     first = -1
@@ -263,10 +264,8 @@ def _factor(n, indptr, indices, data, tnorm, w, mark, col, pos, dinv,
                     pos[cj], pos[ci] = i, jpos
                     npiv += 1
 
-        if diag == 0:
-            diag = dtype.type((1e-4 + tol_U) * mean / divisor)
-            if diag == 0:
-                diag = dtype.type(1.0)
+        if _vanishing(diag, limits):
+            diag = _replacement_pivot(diag, (1e-4 + tol_U) * mean / divisor, limits)
             if nzero == 0:
                 first = i
             nzero += 1
