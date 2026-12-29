@@ -1,0 +1,240 @@
+"""True block CG and independent confirmations on distributed rows."""
+
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+pytest.importorskip("mpi4py")
+from mpi4py import MPI
+
+from schurilu.distributed import RowLayout, RowOperator, pcg
+from schurilu.distributed._pcg import _pcg
+
+
+def diagonal(n=15):
+    rows = RowLayout.from_global_size(n)
+    d = np.linspace(.5, 2., n)[rows.rows]
+    op = RowOperator(rows, lambda x: d*x, matmat=lambda X: d[:, None]*X)
+    return op, d
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64, np.complex64, np.complex128])
+def test_shared_space_converges_in_four_steps(dtype):
+    rng = np.random.default_rng(123)
+    n = 12
+    rows = RowLayout.from_global_size(n)
+    C = rng.normal(size=(n, n))
+    B = rng.normal(size=(n, 3))
+    if np.dtype(dtype).kind == "c":
+        C = C + 1j*rng.normal(size=(n, n))
+        B = B + 1j*rng.normal(size=(n, 3))
+    A = (C.conj().T @ C + n*np.eye(n)).astype(dtype)
+    op = RowOperator.from_local_matrix(rows, rows.local(A))
+    b = rows.local(B.astype(dtype))
+    tol = 2.e-5 if np.finfo(dtype).eps > 1.e-8 else 1.e-9
+    history = []
+    X, info = pcg(op, b, tol=tol, maxiter=4, method="block", callback=history.append)
+    assert X.dtype == dtype and len(history) == 4
+    np.testing.assert_array_equal(info, 0)
+    norm = rows.column_norms(b - op @ X)
+    assert np.all(norm <= tol*rows.column_norms(b))
+    np.testing.assert_allclose(history[-1], norm, atol=tol/3)
+    _, pseudo = pcg(op, b, tol=tol, maxiter=4, method="pseudo")
+    np.testing.assert_array_equal(pseudo, 4)
+
+
+@pytest.mark.parametrize("method", ["auto", "block"])
+def test_block_galerkin_with_initial_guess(method):
+    op, d = diagonal(23)
+    rows = op.layout
+    B = rows.random(3, 4)
+    start = rows.random(2, 4)
+    Z = (B - op @ start) / np.sqrt(d[:, None])
+    P = SimpleNamespace(accepts_blocks=True, solve=lambda X: X/np.sqrt(d[:, None]))
+    X, info = pcg(op, B, x0=start, M=P, tol=0., maxiter=1, method=method)
+    np.testing.assert_array_equal(info, 1)
+    np.testing.assert_allclose(rows.dot(Z, B - op @ X), 0., atol=1.e-11)
+
+
+def test_rank_deficiency_nearly_dependent_and_scaled_columns():
+    op, d = diagonal(18)
+    rows = op.layout
+    B = rows.random(7, 3)
+    B = np.column_stack([B, B[:, 0], B[:, 1] + 1.e-10*B[:, 2], B[:, 0] - B[:, 1]])
+    B = B + 1j*B
+    scales = np.array([1.e-250, 1., 1.e250, 1., 2.e-80, 3.])
+    b = B * scales
+    b.setflags(write=False)
+    x, status = pcg(op, b, tol=1.e-11, method="block", maxiter=70)
+    np.testing.assert_array_equal(status, 0)
+    np.testing.assert_allclose(x / scales, B / d[:, None], rtol=1.e-10, atol=1.e-11)
+    np.testing.assert_allclose(b, B * scales)
+
+
+def test_locking_and_active_column_ids():
+    op, d = diagonal(15)
+    rows = op.layout
+    B = rows.random(11, 5)
+    B[:, 0] = 0.
+    B[:, 1] = rows.local(np.eye(15)[:, 0])
+    x0 = np.zeros_like(B)
+    x0[:, -1] = B[:, -1] / d
+    states = []
+
+    def observe(step, X, active):
+        states.append((step, X.copy(), active))
+
+    X, info = _pcg(op, B, x0=x0, method="block", _observe=observe,
+                   tol=[0., 1.e-9, 1.e-10, 1.e-8, 1.e-9], maxiter=30)
+    np.testing.assert_array_equal(info, 0)
+    np.testing.assert_array_equal(states[0][2], np.arange(5))
+    np.testing.assert_array_equal(states[1][2], [1, 2, 3])
+    np.testing.assert_array_equal(states[2][2], [2, 3])
+    for _, Y, _ in states[1:]:
+        np.testing.assert_array_equal(Y[:, 1], X[:, 1])
+        np.testing.assert_array_equal(Y[:, -1], x0[:, -1])
+
+
+def test_group_sizes_limit_calls_and_callbacks():
+    rows = RowLayout.from_local_size(9 if not MPI.COMM_WORLD.rank else 0)
+    d = np.arange(rows.start, rows.stop) + 1.
+    products = []
+    solves = []
+    history = []
+
+    def action(X):
+        products.append(X.shape[1])
+        return d[:, None]*X
+
+    def precondition(X):
+        solves.append(X.shape[1])
+        X /= d[:, None]
+        return X
+
+    op = RowOperator(rows, lambda x: d*x, matmat=action)
+    M = SimpleNamespace(accepts_blocks=True, solve=precondition)
+    B = rows.random(123, 7)
+    x0 = rows.random(456, 7)
+    X, info = pcg(op, B, x0=x0, M=M, method="block", block_size=3, callback=history.append)
+    np.testing.assert_array_equal(info, 0)
+    np.testing.assert_allclose(d[:, None]*X, B, atol=1.e-11)
+    assert max(products) == 3 and solves == [3, 2, 2]
+    assert len(history) == 3
+    np.testing.assert_allclose(history[0][:3], 0., atol=1.e-11)
+    np.testing.assert_allclose(history[0][3:], rows.column_norms(B[:, 3:] - d[:, None]*x0[:, 3:]))
+    np.testing.assert_allclose(history[-1], 0., atol=1.e-11)
+
+
+def test_curvature_breakdown_and_collective_failures():
+    op, d = diagonal(8)
+    rows = op.layout
+    d[rows.start + np.arange(rows.nloc) == 0] = -1.
+    I = rows.local(np.eye(8))
+    B = np.column_stack([I[:, 0], I[:, 1], I[:, 2]+I[:, 3]])
+    history = []
+    X, info = pcg(op, B, method="block", callback=history.append)
+    np.testing.assert_array_equal(info, [-1, 0, 0])
+    assert len(history) == 2
+    np.testing.assert_allclose(rows.column_norms(B - op @ X), history[-1], atol=1.e-13)
+    with pytest.raises(ValueError, match="block_size"):
+        pcg(op, B, method="block", block_size=0)
+    if rows.size > 1:
+        with pytest.raises(ValueError, match="same"):
+            pcg(op, B, method="block", block_size=rows.rank+1)
+
+    def bad(_):
+        if rows.rank == rows.size-1:
+            raise ValueError("injected")
+
+    with pytest.raises(ValueError, match="injected"):
+        pcg(op, B[:, 1:], method="block", callback=bad)
+    assert rows.sum(1) == rows.size
+
+
+@pytest.mark.parametrize("method", ["pseudo", "block"])
+@pytest.mark.parametrize("dtype", [np.float32, np.float64, np.complex64, np.complex128])
+def test_unrepresentable_solution_isolated_to_one_rhs(method, dtype):
+    rows = RowLayout.from_global_size(2)
+    big = 1.e30 if np.finfo(dtype).eps > 1.e-8 else 1.e300
+    d = rows.local(np.array([1./big, 1.], dtype=dtype))
+    A = RowOperator(rows, lambda x: d*x, matmat=lambda X: d[:, None]*X, dtype=dtype)
+    B = rows.local(np.diag([big, 1.]).astype(dtype))
+    history = []
+    with np.errstate(over="raise", invalid="raise"):
+        X, status = pcg(A, B, method=method, callback=history.append, maxiter=3)
+    np.testing.assert_array_equal(status, [-1, 0])
+    np.testing.assert_array_equal(X[:, 0], 0.)
+    np.testing.assert_array_equal(X[:, 1], B[:, 1])
+    assert len(history) == 1
+    np.testing.assert_allclose(history[-1], rows.column_norms(B - A @ X))
+
+
+@pytest.mark.parametrize("method", ["block", "pseudo"])
+def test_verify_original_block_action_when_one_column_remains(method):
+    rows = RowLayout.from_global_size(3)
+    eps = np.finfo(np.float32).eps
+    # Emulate a few ulps of difference between a GEMV and a GEMM. The
+    # completed solution must meet the tolerance for the block action.
+    A = RowOperator(rows, lambda x: x, matmat=lambda X: (1.+4*eps)*X, dtype=np.float32)
+    B = rows.local(np.eye(3, 2, dtype=np.float32))
+    B[:, 0] = 0.
+    history = []
+    X, status = pcg(A, B, method=method, tol=eps, callback=history.append, maxiter=1)
+    np.testing.assert_array_equal(status, [0, 1])
+    np.testing.assert_allclose(history[-1], rows.column_norms(B - A @ X))
+    X, status = pcg(A, B, method=method, tol=eps, maxiter=2)
+    np.testing.assert_array_equal(status, [0, 0])
+    assert np.all(rows.column_norms(B - A @ X) <= eps*rows.column_norms(B))
+
+
+def test_complex_curvature_and_invalid_preconditioners():
+    rows = RowLayout.from_global_size(2)
+    d = rows.local(np.array([1.+1.j, 1.]))
+    A = RowOperator(rows, lambda x: d*x, matmat=lambda X: d[:, None]*X, dtype=complex)
+    B = rows.local(np.eye(2))
+    X, status = pcg(A, B, method="block")
+    np.testing.assert_array_equal(status, [-1, 0])
+    np.testing.assert_allclose(X[:, 1], B[:, 1])
+    A.is_hermitian = False
+    with pytest.raises(ValueError, match="Hermitian"):
+        pcg(A, B)
+    op, _ = diagonal(2)
+    bad = SimpleNamespace(layout=rows, shape=(3, 3), solve=lambda x: x)
+    with pytest.raises(ValueError, match="shape"):
+        pcg(op, B*0., M=bad)
+    bad = SimpleNamespace(layout=rows, is_hermitian=False, solve=lambda x: x)
+    with pytest.raises(ValueError, match="Hermitian"):
+        pcg(op, B*0., M=bad)
+    with pytest.raises(ValueError, match="real"):
+        pcg(op, B, atol=np.array([0., 1.j]))
+
+
+def test_small_local_gram_products_with_underflow_traps():
+    rows = RowLayout.from_global_size(4)
+    I = np.eye(2, dtype=np.complex128)
+    B = rows.local(np.vstack([I, 1.e-200*I]))
+
+    def action(x):
+        assert np.geterr()["under"] == "raise"
+        return x
+
+    A = RowOperator(rows, action, matmat=action, dtype=B.dtype)
+    with np.errstate(under="raise"):
+        X, status = pcg(A, B, method="block", maxiter=1)
+    np.testing.assert_array_equal(status, 0)
+    np.testing.assert_allclose(X, B, rtol=1.e-12, atol=0.)
+
+
+def test_negative_block_direction_with_positive_individual_curvatures():
+    rows = RowLayout.from_global_size(3)
+    A = RowOperator.from_local_matrix(rows, rows.local(np.diag([1., -1., 2.])))
+    B = rows.local(np.array([[1., 1., 0.], [.5, -.5, 0.], [0., 0., 1.]]))
+    G = rows.dot(B, A @ B)
+    assert np.all(np.diag(G) > 0.) and np.linalg.eigvalsh(G)[0] < 0.
+    history = []
+    X, status = pcg(A, B, method="block", maxiter=4, callback=history.append)
+    np.testing.assert_array_equal(status, [-2, -2, 0])
+    assert len(history) == 2
+    np.testing.assert_allclose(history[-1], rows.column_norms(B - A @ X))
+    np.testing.assert_allclose(X[:, -1], .5*B[:, -1])

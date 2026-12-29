@@ -1,0 +1,216 @@
+"""Local-row callbacks for matrices whose global shape differs from the local one."""
+
+from __future__ import annotations
+
+from typing import Any, Callable, Optional
+
+import numpy as np
+
+from ._layout import RowLayout, _checked, _checked_same, _comm
+
+
+def _numeric(x, n, ndim):
+    a = np.asarray(x)
+    if a.ndim not in ndim or a.shape[0] != n:
+        raise ValueError(f"expected {n} local rows and dimension in {ndim}, got {a.shape}")
+    if a.dtype.kind not in "biufc":
+        raise TypeError("expected a numeric vector or block")
+    if not np.isfinite(a).all():
+        raise ValueError("local rows must be finite")
+    return a
+
+
+def _invoke(fn, x, n, dtype):
+    # A callback may return a view, a read-only array or a reused buffer.
+    shape = (n,) + x.shape[1:]
+    out = np.asarray(fn(x))
+    if out.shape != shape:
+        raise ValueError(f"expected local result shape {shape}, got {out.shape}")
+    if not np.can_cast(out.dtype, dtype, casting="same_kind"):
+        raise TypeError(f"callback result {out.dtype} cannot be used as {dtype}")
+    y = np.array(out, dtype=dtype, copy=True)
+    if not np.isfinite(y).all():
+        raise ValueError("callback result must be finite")
+    return y
+
+
+class RowOperator:
+    """Collective linear map between two row layouts.
+
+    Callbacks map local rows to local rows and perform their own exchanges.
+    `shape` is global. For a rectangular matrix supply the input layout as
+    `column_layout`. The `rmatvec` and `rmatmat` callbacks apply the adjoint.
+    """
+
+    def __init__(self, layout: RowLayout, matvec: Callable, *,
+                 matmat: Optional[Callable] = None, rmatvec: Optional[Callable] = None,
+                 rmatmat: Optional[Callable] = None, column_layout: Optional[RowLayout] = None,
+                 dtype: Any = float):
+        if not isinstance(layout, RowLayout):
+            raise TypeError("layout must be a RowLayout")
+        source = layout if column_layout is None else column_layout
+
+        def validate():
+            if not isinstance(source, RowLayout) or source.comm != layout.comm:
+                raise ValueError("row and column layouts must use the same communicator")
+            if not callable(matvec) or any(f is not None and not callable(f)
+                                           for f in (matmat, rmatvec, rmatmat)):
+                raise TypeError("supply callable products")
+            if rmatmat is not None and rmatvec is None:
+                raise ValueError("rmatmat needs rmatvec")
+            dt = np.dtype(dtype)
+            if not dt.isnative or dt.char not in "fdFD":
+                raise TypeError("dtype must be float32, float64, complex64 or complex128")
+            return dt
+
+        self.dtype = layout.checked("operator setup", validate)
+        layout.require_same((layout.counts, source.counts, self.dtype.str, matmat is not None,
+                             rmatvec is not None, rmatmat is not None), "operator metadata")
+        self.layout, self.column_layout = layout, source
+        self.shape = (layout.n, source.n)
+        self._mv, self._mm = matvec, matmat
+        self._rmv, self._rmm = rmatvec, rmatmat
+        # Sparse or dense local rows, when they are the whole product.
+        self._local_rows: Any = None
+
+    def _apply(self, x, ndim, reverse=False):
+        src, dst = self.column_layout, self.layout
+        mv: Optional[Callable] = self._mv
+        mm = self._mm
+        if reverse:
+            src, dst = dst, src
+            mv, mm = self._rmv, self._rmm
+
+        def prepare():
+            a = _numeric(x, src.nloc, ndim)
+            dtype = np.result_type(a.dtype, self.dtype)
+            return np.asarray(a, dtype), (reverse, a.shape[1:], dtype.str)
+
+        a = _checked_same(src.comm, "operator input", prepare)
+        dtype = a.dtype
+        if mv is None:
+            raise NotImplementedError("this operator has no adjoint callback")
+        if a.ndim == 1:
+            return dst.checked("matvec", _invoke, mv, a, dst.nloc, dtype)
+        if mm is not None and a.shape[1]:
+            return dst.checked("matmat", _invoke, mm, a, dst.nloc, dtype)
+        out = dst.checked("block allocation", np.empty, (dst.nloc, a.shape[1]), dtype)
+        for j in range(a.shape[1]):
+            out[:, j] = dst.checked("matvec", _invoke, mv, a[:, j], dst.nloc, dtype)
+        return out
+
+    def matvec(self, x: Any) -> np.ndarray:
+        return self._apply(x, (1,))
+
+    @property
+    def has_matmat(self) -> bool:
+        """Whether all ranks supplied a block product callback."""
+        return self._mm is not None
+
+    def matmat(self, x: Any) -> np.ndarray:
+        return self._apply(x, (2,))
+
+    def rmatvec(self, x: Any) -> np.ndarray:
+        return self._apply(x, (1,), True)
+
+    def rmatmat(self, x: Any) -> np.ndarray:
+        return self._apply(x, (2,), True)
+
+    def __matmul__(self, x: Any) -> np.ndarray:
+        return self._apply(x, (1, 2))
+
+    @property
+    def H(self) -> RowOperator:
+        """Adjoint, collectively constructed with swapped layouts."""
+        if self._rmv is None:
+            raise NotImplementedError("this operator has no adjoint callback")
+        return RowOperator(self.column_layout, self._rmv, matmat=self._rmm, rmatvec=self._mv,
+                           rmatmat=self._mm, column_layout=self.layout, dtype=self.dtype)
+
+    @property
+    def T(self) -> RowOperator:
+        """Transpose, collectively constructed with swapped layouts."""
+        if self._rmv is None or self.dtype.kind != "c":
+            return self.H
+
+        def conjugate(fn):
+            if fn is not None:
+                return lambda x: np.conj(fn(np.conj(x)))
+            return None
+
+        return RowOperator(self.column_layout, conjugate(self._rmv), matmat=conjugate(self._rmm),
+                           rmatvec=conjugate(self._mv), rmatmat=conjugate(self._mm),
+                           column_layout=self.layout, dtype=self.dtype)
+
+    @classmethod
+    def from_local_matrix(cls, layout: RowLayout, matrix: Any, *,
+                          column_layout: Optional[RowLayout] = None) -> RowOperator:
+        """Wrap local rows of a dense or sparse matrix, with global column indices.
+
+        This reference path collects full RHS vectors on every process. For
+        operators that can exploit sparsity or geometry directly, supply a
+        callback with a more selective exchange pattern.
+        """
+        import scipy.sparse as sp
+
+        src = layout if column_layout is None else column_layout
+
+        def prepare():
+            a = sp.csr_matrix(matrix, copy=True) if sp.issparse(matrix) else np.array(matrix, copy=True)
+            if a.shape != (layout.nloc, src.n):
+                raise ValueError(f"expected local matrix shape {(layout.nloc, src.n)}")
+            if a.dtype.kind not in "biufc":
+                raise TypeError("matrix must be numeric")
+            if not np.isfinite(a.data if sp.issparse(a) else a).all():
+                raise ValueError("matrix must be finite")
+            return a if a.dtype.kind in "fc" else a.astype(np.float64)
+
+        a = layout.checked("local matrix", prepare)
+
+        def forward(x):
+            return a @ src.allgather(x)
+
+        def adjoint(x):
+            y = layout.checked("local adjoint", lambda: a.conj().T @ x)
+            return src.local(layout.sum(y))
+
+        dtype = a.dtype if a.dtype.kind in "fc" else np.float64
+        op = cls(layout, forward, matmat=forward, rmatvec=adjoint, rmatmat=adjoint,
+                 column_layout=src, dtype=dtype)
+        if cls is RowOperator:    # a subclass may override the products
+            op._local_rows = a
+        return op
+
+
+def as_row_operator(A: Any, *, comm: Any = None) -> RowOperator:
+    """Check a square row operator and adapt its local product callbacks.
+
+    Use the operator's communicator even when checking an explicit `comm`.
+    This lets all members report an accidental communicator mismatch.
+    """
+    layout = getattr(A, "layout", None)
+    def validate():
+        if not isinstance(layout, RowLayout):
+            raise TypeError("A must have a RowLayout as its layout")
+        if comm is not None and comm != layout.comm:
+            raise ValueError("comm must match the operator layout")
+        if not layout.compatible(getattr(A, "column_layout", layout)):
+            raise ValueError("A must use identical row and column layouts")
+        if tuple(A.shape) != (layout.n, layout.n):
+            raise ValueError("operator shape must match the global square layout")
+        mv = getattr(A, "matvec", None)
+        mm = getattr(A, "matmat", None)
+        if mv is None:
+            mv = getattr(A, "__matmul__", None)
+            if mm is None:
+                mm = mv
+        return np.dtype(A.dtype), mv, mm
+
+    group = layout.comm if isinstance(layout, RowLayout) else _comm(comm)
+    dt, mv, mm = _checked(group, "square operator", validate)
+    assert isinstance(layout, RowLayout)
+    layout.require_same((layout.counts, dt.str, isinstance(A, RowOperator),
+                         getattr(A, "_local_rows", None) is not None), "square operator")
+    if isinstance(A, RowOperator):
+        return A
+    return RowOperator(layout, mv, matmat=mm, dtype=dt)

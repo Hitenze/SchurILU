@@ -34,7 +34,8 @@ def _check_hermitian(A, M, dtype):
 
 def _check_entries(A, name):
     """Reject an explicit matrix with ||A - A*|| above 0.05 ||A||."""
-    if (issparse(A) or isinstance(A, np.ndarray)) and np.iscomplexobj(A):
+    explicit = (issparse(A) or isinstance(A, np.ndarray)) and np.iscomplexobj(A)
+    if explicit and A.ndim == 2 and A.shape[0] == A.shape[1]:
         A = csr_matrix(A) if issparse(A) else A
         parts = [X.data if issparse(X) else np.ravel(X) for X in (A - A.conj().T, A)]
         skew, size = [norm(X, check_finite=False) if X.size else 0. for X in parts]
