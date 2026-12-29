@@ -132,6 +132,30 @@ template <class T> inline real_t<T> row_mean_abs(const T *row, idx_t len) {
     return len ? sum / R(len) : R(0);
 }
 
+// Give a nonzero pivot a new magnitude and keep its phase; an exact zero becomes positive.
+template <class T> inline T resize_pivot(T pivot, real_t<T> size) {
+    const auto magnitude = absval(pivot);
+    if (magnitude == 0) return T(size);
+    if constexpr (is_complex<T>::value)
+        return mul(T(pivot.real() / magnitude, pivot.imag() / magnitude), T(size));
+    return (pivot / magnitude) * size;
+}
+
+// The factorizations with their own pivot rules (ILUC, ILUTP, ARMS) replace only pivots
+// that are zero or so small that the reciprocal would exceed `largest`.
+template <class T>
+inline bool vanishing(T pivot, real_t<T> largest = std::numeric_limits<real_t<T>>::max()) {
+    return absval(pivot) <= real_t<T>(1) / largest;
+}
+
+template <class T>
+inline T replacement_pivot(T pivot, real_t<T> size,
+                           real_t<T> largest = std::numeric_limits<real_t<T>>::max()) {
+    using R = real_t<T>;
+    if (size == R(0) && pivot == T(0)) return T(1);
+    return resize_pivot(pivot, std::max(size, R(4) / largest));
+}
+
 template <class T>
 inline T inverse_pivot(T pivot, const T *row, idx_t len, double droptol,
                        bool &replaced, bool floor_only = false) {
@@ -146,14 +170,7 @@ inline T inverse_pivot(T pivot, const T *row, idx_t len, double droptol,
             if (!(size > R(0) && std::isfinite(size))) size = R(1);
             if (size < floor) size = floor;
         }
-        if (magnitude == R(0)) {
-            pivot = T(size);
-        } else if constexpr (is_complex<T>::value) {
-            const T phase(pivot.real() / magnitude, pivot.imag() / magnitude);
-            pivot = mul(phase, T(size));
-        } else {
-            pivot = (pivot / magnitude) * size;
-        }
+        pivot = resize_pivot(pivot, size);
     }
     return reciprocal(pivot);
 }

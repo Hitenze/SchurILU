@@ -225,6 +225,7 @@ CsrBuilder<T> reduce(const CsrBuilder<Scaled<T>> &A, Level<T> &level, const Opti
     };
 
     FirstFailure zero_b_row;
+    std::vector<unsigned char> replaced(k, 0);
     auto eliminate = [&](idx_t i, Work &work) {
         auto &w = work.values;
         auto &stamp = work.mark;
@@ -279,7 +280,16 @@ CsrBuilder<T> reduce(const CsrBuilder<Scaled<T>> &A, Level<T> &level, const Opti
                 if (mag > R(drop[1]) * size) row.push_back({c, w[c], mag});
             }
             U.store(i, row, fill[1] - 1);
-            if (pivot == T(0)) pivot = T(R(1e-4 + drop[1]));
+            if (vanishing(pivot)) {
+                // Scaled rows have size about one; other rows need the mean of |a_ij|.
+                R unit = 1;
+                if (!opt.scale) {
+                    const std::vector<T> a(A.val.begin() + A.ptr[i], A.val.begin() + A.ptr[i + 1]);
+                    unit = row_mean_abs(a.data(), idx_t(a.size()));
+                }
+                pivot = replacement_pivot(pivot, R(1e-4 + drop[1]) * unit);
+                replaced[i] = 1;
+            }
             f.pivots[i] = pivot;
             f.D[i] = reciprocal(pivot);
             for (idx_t c : border) {
@@ -332,6 +342,8 @@ CsrBuilder<T> reduce(const CsrBuilder<Scaled<T>> &A, Level<T> &level, const Opti
     if (zero_b_row.failed())
         throw std::invalid_argument("arms: zero row " + std::to_string(zero_b_row.code.load()) +
                                     " in a B block");
+    for (idx_t i = 0; i < k; ++i)
+        if (replaced[i]) f.note_zero(i);
     return schur;
 }
 

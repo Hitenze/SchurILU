@@ -19,7 +19,7 @@ nb::tuple pack(arms::Ordering &o) {
 
 template <class T> nb::tuple pack(PivotedLU<T> &fac) {
     return nb::make_tuple(pack(fac.L), to_numpy(std::move(fac.pivots)),
-                          to_numpy(std::move(fac.D)), pack(fac.U));
+                          to_numpy(std::move(fac.D)), pack(fac.U), fac.zeros, fac.first_zero);
 }
 
 template <class T> void bind_arms_type(nb::module_ &m) {

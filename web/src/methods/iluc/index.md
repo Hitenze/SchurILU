@@ -12,7 +12,7 @@ for dropping rules based on estimates of $\|L^{-1}\|$ and $\|U^{-1}\|$.
 | --- | --- |
 | Matrices | Square, real or complex |
 | Fill control | Drop tolerance `droptol`, drop rule `drop`, and at most `lfil` entries per column of $L$ and row of $U$ |
-| Pivoting | None; exact zero pivots are replaced |
+| Pivoting | None; zero pivots are replaced |
 | Partial factorization | No |
 | Working precision | Always double (`float64` or `complex128`); factors are returned in `dtype` |
 | Kernels | Python and C++ |
@@ -125,11 +125,15 @@ compensation (its §4) is not implemented.
 
 ### Pivots, patterns and precision
 
-- **Zero pivots.** Only an exact zero pivot is replaced, by
+- **Zero pivots.** A pivot is replaced only if it is zero or so small that
+  its reciprocal overflows (below about $5.6 \cdot 10^{-309}$ in double and
+  $2.9 \cdot 10^{-39}$ in single precision). Its new magnitude is
   $(10^{-4} + \tau)$ times the sum of the magnitudes of the original
   entries right of and below the diagonal, divided by the number of
-  entries in $z$ and $w$ before dropping. If that is zero, the pivot
-  becomes 1. Tiny nonzero pivots are kept. Replacements are counted in
+  entries in $z$ and $w$ before dropping, and at least the smallest normal
+  number. A nonzero pivot keeps its sign or complex phase. An exact zero
+  becomes positive, or 1 if there are no such entries. The routine warns, and
+  replacements are counted in
   `M.n_pivot_replaced` and `M.first_pivot_replaced`.
 - **`symmetrize_pattern=True`** stores an explicit zero at $(j, i)$ for
   every stored $(i, j)$ before factoring. The values are unchanged, but the

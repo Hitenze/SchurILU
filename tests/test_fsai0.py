@@ -330,11 +330,42 @@ def test_fsai_check_without_factorization(monkeypatch):
         fsai0(_shifted_power(power, 0))
         with pytest.raises(np.linalg.LinAlgError, match="needs a symmetric positive definite"):
             fsai0(_shifted_power(power, 1.01))
-    monkeypatch.setattr(fsai, "_curvature_test", lambda B, maxiter: None)
+    monkeypatch.setattr(fsai, "_curvature_test", lambda B, maxiter, G=None: None)
     with pytest.raises(np.linalg.LinAlgError, match="could not verify"):
         fsai0(_shifted_power(3, 0))
     with pytest.warns(RuntimeWarning, match="unverified"):
         fsai0(_shifted_power(3, 0), repair=True)
+
+
+@pytest.mark.parametrize("sparse_factor", [True, False])
+@pytest.mark.parametrize("power", [3, 4])
+def test_fsai_check_goes_on_when_cg_is_undecided(monkeypatch, sparse_factor, power):
+    from schurilu.preconditioners import fsai
+
+    curvature_test = fsai._curvature_test
+    monkeypatch.setattr(fsai, "_curvature_test", lambda B, maxiter, G=None:
+                        None if G is None else curvature_test(B, maxiter, G))
+    monkeypatch.setattr(fsai, "_envelope", lambda *args: 2 * fsai._MAX_ENVELOPE)
+    if not sparse_factor:
+        monkeypatch.setattr(fsai, "_fits_after_elimination", lambda B, limit: False)
+    D = sparse.diags(np.exp(1j * np.arange(1600)))
+    for factor in (0, .99):
+        A = _shifted_power(power, factor)
+        fsai0(A)
+        fsai0(D @ A @ D.conj())
+    A = _shifted_power(power, 1.01)
+    for B in (A, D @ A @ D.conj()):
+        with pytest.raises(np.linalg.LinAlgError, match="positive definite"):
+            fsai0(B)
+
+
+def test_fsai_predicts_the_size_of_the_factor():
+    from schurilu.preconditioners.fsai import _fits_after_elimination
+
+    A = fd3d(9, 8, 7)
+    size = np.count_nonzero(np.linalg.cholesky(A.toarray()))
+    assert _fits_after_elimination(A, size)
+    assert not _fits_after_elimination(A, size - 1)
 
 
 def test_fsai_random_start_depends_on_matrix():

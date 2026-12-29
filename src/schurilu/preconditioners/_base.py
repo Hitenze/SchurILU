@@ -127,14 +127,33 @@ def _inverse_pivot(pivot, row, droptol=0.0, floor_only=False):
             size = np.finfo(row.dtype).dtype.type(floor)
         else:
             size = _replacement_pivot_size(row, droptol)
-        if magnitude == 0:
-            pivot = size
-        else:
-            phase = pivot.real / magnitude
-            if np.iscomplexobj(pivot):
-                phase += 1j * (pivot.imag / magnitude)
-            pivot = phase * size
+        pivot = _resize_pivot(pivot, magnitude, size)
     return _reciprocal(row.dtype.type(pivot)), replaced
+
+
+def _resize_pivot(pivot, magnitude, size):
+    """Give a nonzero pivot a new magnitude and keep its phase; an exact zero becomes positive."""
+    if magnitude == 0:
+        return size
+    phase = pivot.real / magnitude
+    if np.iscomplexobj(pivot):
+        phase += 1j * (pivot.imag / magnitude)
+    return phase * size
+
+
+def _vanishing(pivot, limits):
+    """Whether a pivot is zero or so small that its reciprocal exceeds limits.max.
+
+    The factorizations with their own pivot rules (iluc, ilutp, arms) replace only these.
+    """
+    return abs(pivot) <= pivot.real.dtype.type(1) / pivot.real.dtype.type(limits.max)
+
+
+def _replacement_pivot(pivot, size, limits):
+    if size == 0 and pivot == 0:
+        return pivot.dtype.type(1)
+    real = pivot.real.dtype.type
+    return pivot.dtype.type(_resize_pivot(pivot, abs(pivot), max(real(size), real(limits.tiny))))
 
 
 def _warn_replaced_pivots(count: int, first: int, name: str) -> None:

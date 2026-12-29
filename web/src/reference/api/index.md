@@ -464,7 +464,7 @@ factorization) with these additions:
 | --- | --- |
 | `perm`, `iperm` | Column permutation and its inverse; the factors approximate `A[:, perm]`. `solve` undoes it. |
 | `npivots` | Number of column swaps. |
-| `nzero_pivots` | Number of exact zero pivots replaced (also in `n_pivot_replaced`). |
+| `nzero_pivots` | Number of zero pivots replaced (also in `n_pivot_replaced`). |
 
 [Method page](/methods/ilutp/)
 
@@ -517,6 +517,7 @@ Returned by [`arms`](#arms).
 | `levels`, `last` | Per-level data and the factorization of the last Schur complement. |
 | `last_solver` | Solver used on the last block: `"ilutp"` or `"ilut"` (ITSOL), `"spilu"`, `"splu"` or `"ilut"` (armsC). |
 | `params` | The expanded parameters. |
+| `n_pivot_replaced`, `first_pivot_replaced` | Number of replaced pivots over all levels and the row of `A` of the first one (`-1` if none). |
 | `nnz` | Stored entries. |
 | `solve(b)`, `M(b)` | Apply; accepts `(n,)` or `(n, k)` and keeps the shape. |
 | `to_linear_operator()` | SciPy `LinearOperator`. |

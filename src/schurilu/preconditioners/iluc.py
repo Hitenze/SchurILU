@@ -17,8 +17,10 @@ from schurilu.preconditioners._base import (
     ILUResult,
     _factor_input,
     _reciprocal,
+    _replacement_pivot,
     _result_from_arrays,
     _row_norm2,
+    _vanishing,
     _warn_replaced_pivots,
     _warn_unstable_solve,
 )
@@ -141,7 +143,8 @@ def iluc(
 
     with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
         if _backend._use_compiled(dtype, backend):
-            arrays = _backend._core.iluc(*_backend._csr_args(A), n, droptol, limit, rule)
+            arrays = _backend._core.iluc(*_backend._csr_args(A), n, droptol, limit, rule,
+                                            float(np.finfo(dtype).max))
             result = _result_from_arrays(arrays, n, n, dtype)
         else:
             result = _factor(A, droptol, limit, rule, dtype)
@@ -173,6 +176,7 @@ def _factor(A: csr_matrix, tol: float, lfil: int, drop: int, dtype) -> ILUResult
     C = A.tocsc()
     C.sort_indices()
     piv = A.diagonal().copy()
+    limits = np.finfo(dtype)
     npiv, first = 0, -1
     strict = drop != _DROP_MATLAB
     U_idx: List[List[int]] = [[] for _ in range(n)]
@@ -225,13 +229,11 @@ def _factor(A: csr_matrix, tol: float, lfil: int, drop: int, dtype) -> ILUResult
                     wl[r] = -(val[p] * ujk)
 
         pivot = piv[k]
-        if pivot == 0:
+        if _vanishing(pivot, limits):
             count = len(wl) + len(wu)
             size = _sum_abs(vals[cols > k]) + _sum_abs(entries[rows > k])
-            pivot = (1.0e-4 + tol) * (size / count) if count else 0.0
-            if pivot == 0:
-                pivot = 1.0
-            pivot = A.dtype.type(pivot)
+            pivot = _replacement_pivot(
+                pivot, (1.0e-4 + tol) * (size / count) if count else 0.0, limits)
             if npiv == 0:
                 first = k
             npiv += 1
