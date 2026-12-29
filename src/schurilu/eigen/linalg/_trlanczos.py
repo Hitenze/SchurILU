@@ -1,0 +1,335 @@
+# SPDX-License-Identifier: LGPL-2.1-only
+"""Thick-restart Lanczos for a few extreme eigenpairs of a symmetric operator.
+
+At each ordinary restart the method keeps the converged Ritz vectors and
+a fraction ``tr_factor`` of the unconverged ones (most wanted first), with
+room for the target and a guard vector when checking multiplicities. It
+then runs up to ``m`` more Lanczos steps (Wu and Simon, SIAM J. Matrix Anal.
+Appl. 22 (2000)). Every new Krylov vector is fully reorthogonalized with
+two-pass Gram-Schmidt, so the projected matrix is kept as a dense symmetric
+matrix (tridiagonal plus the restart "arrow").
+Convergence uses a limit on the estimated residual ``|beta * s_last|``,
+by default relative to the Ritz value. After an independent restart the requested pairs
+are also checked against the original operator.
+
+The vectors live in a :class:`VectorSpace`: the inner products, the random
+vectors and the small dense eigenproblems go through it, so the same code
+runs on whole vectors (:class:`SequentialSpace`, the default) and on
+row-distributed vectors with global sums as inner products.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any, Callable, Optional, Protocol, Tuple
+
+import numpy as np
+from scipy.linalg import norm
+
+from schurilu._operator_checks import real_product
+
+from schurilu.eigen._params import check_int, check_nonneg, check_tol, residual_limits
+from schurilu.eigen.linalg._orth import cgs2_column
+
+__all__ = ["TRLanResult", "trlan", "VectorSpace", "SequentialSpace"]
+
+
+@dataclass
+class TRLanResult:
+    eigenvalues: np.ndarray
+    eigenvectors: np.ndarray
+    converged: bool
+    nconv: int
+    restarts: int
+    matvecs: int
+    # Populated when the independent restart already verified every pair.
+    residuals: Optional[np.ndarray] = None
+    tol: float = 0.
+    # Largest Ritz value in magnitude, an estimate of the operator's norm.
+    size: float = 0.
+
+
+def _vector(x: np.ndarray, n: int, name: str) -> np.ndarray:
+    return real_product(x, name, (n,))
+
+
+def _dense(matvec: Callable[[np.ndarray], np.ndarray], n: int) -> np.ndarray:
+    S = np.empty((n, n))
+    e = np.zeros(n)
+    for j in range(n):
+        e[j] = 1.0
+        S[:, j] = matvec(e)
+        e[j] = 0.0
+    return 0.5 * S + 0.5 * S.T
+
+
+class VectorSpace(Protocol):
+    """What :func:`trlan` needs to know about where the vectors live."""
+
+    nloc: int                     # rows of each vector held here
+
+    def norm(self, v: np.ndarray) -> float: ...
+
+    def orth(self, Q: np.ndarray, x: np.ndarray) -> Tuple[np.ndarray, np.ndarray, float, float]:
+        """Two-pass Gram-Schmidt of ``x`` against the orthonormal ``Q``:
+        ``(x, coefficients, norm_before, norm_after)``."""
+        ...
+
+    def eigh(self, T: np.ndarray) -> Tuple[np.ndarray, np.ndarray]: ...
+
+    def random(self) -> np.ndarray: ...
+
+    def dense(self, matvec: Callable[[np.ndarray], np.ndarray], n: int) -> np.ndarray:
+        """The whole operator as a dense symmetric matrix (small ``n`` only)."""
+        ...
+
+    def local_rows(self, U: np.ndarray) -> np.ndarray:
+        """The rows of a whole ``n x k`` block held here."""
+        ...
+
+
+class SequentialSpace:
+    """Whole vectors in one process (the default space of :func:`trlan`)."""
+
+    def __init__(self, n: int, rng: np.random.Generator) -> None:
+        self.nloc = n
+        self.rng = rng
+
+    def norm(self, v: np.ndarray) -> float:
+        return float(norm(v, check_finite=False))
+
+    def orth(self, Q: np.ndarray, x: np.ndarray) -> Tuple[np.ndarray, np.ndarray, float, float]:
+        return cgs2_column(Q, x)
+
+    def eigh(self, T: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+        w, V = np.linalg.eigh(T)
+        return w, V
+
+    def random(self) -> np.ndarray:
+        return self.rng.random(self.nloc)
+
+    def dense(self, matvec: Callable[[np.ndarray], np.ndarray], n: int) -> np.ndarray:
+        return _dense(matvec, n)
+
+    def local_rows(self, U: np.ndarray) -> np.ndarray:
+        return U
+
+
+def trlan(matvec: Callable[[np.ndarray], np.ndarray], n: int, nev: int, *,
+          which: str = "SA", m: Optional[int] = None, maxiter: int = 100,
+          tol: Optional[float] = None, tr_factor: float = 0.25, v0: Optional[np.ndarray] = None,
+          rng: Optional[np.random.Generator] = None, nreturn: Optional[int] = None,
+          space: Optional[Any] = None, check_multiplicity: bool = True) -> TRLanResult:
+    """Return ``nev`` eigenpairs of the symmetric operator ``x -> matvec(x)``.
+
+    ``which`` is ``"SA"`` (smallest algebraic) or ``"LA"`` (largest).
+    ``m`` is the number of Lanczos steps per cycle (default
+    ``max(2*nev, min(20, n//2))``, capped at ``n``). The
+    subspace holds the kept Ritz vectors plus these ``m`` vectors (at most ``n``).
+    ``maxiter`` is the number of cycles.  When the first cycle already spans the
+    whole space the operator is formed explicitly and solved densely.
+    By default a pair converges with a residual of at most ``1e-8 |theta|``, or
+    ``1e-12`` times the largest Ritz value in magnitude for a pair close to
+    zero. A positive ``tol`` is absolute in the operator's units and zero selects
+    float64 machine epsilon. The result holds the largest limit as ``tol``.
+    Up to ``nreturn`` (default ``nev``) Ritz pairs are returned. Those beyond the
+    first ``nev`` come from the final subspace and need not be converged.
+    A single starting vector can miss repeated eigenvalues. When requesting
+    multiple pairs or specifying ``v0``, ``check_multiplicity=True`` enables
+    independent searches for missed directions within the same iteration
+    budget. The check is probabilistic. If it runs out of steps,
+    ``converged`` can be false even with ``nconv == nev``. Setting the flag
+    to false checks only convergence of the current Ritz pairs.
+    ``space`` (a :class:`VectorSpace`, default whole vectors with random
+    numbers from ``rng``) says where the vectors live; ``matvec``, ``v0`` and
+    the returned eigenvectors then hold this process's rows only.
+    """
+    if not isinstance(check_multiplicity, (bool, np.bool_)):
+        raise TypeError("check_multiplicity must be a boolean")
+    if which not in ("SA", "LA"):
+        raise ValueError("which must be 'SA' or 'LA'")
+    n = check_int(n, "n", 1)
+    nev = check_int(nev, "nev", 1)
+    if nev > n:
+        raise ValueError("nev must not exceed n")
+    default_m = max(2 * nev, min(20, n // 2))
+    m = min(n, default_m if m is None else check_int(m, "m", 1))
+    maxiter = check_int(maxiter, "maxiter", 1)
+    if nreturn is not None:
+        nreturn = check_int(nreturn, "nreturn", 1)
+    tr_factor = check_nonneg(tr_factor, "tr_factor")
+    if tr_factor > 1.0:
+        raise ValueError("tr_factor must not exceed 1")
+    tol = check_tol(tol)
+    if space is None:
+        space = SequentialSpace(n, rng if rng is not None else np.random.default_rng(0))
+        if v0 is not None:
+            v0 = _vector(v0, n, "v0")
+            if not np.any(v0):
+                raise ValueError("v0 must be nonzero")
+            # The caller's direction is independent of its magnitude.
+            _, exponent = np.frexp(np.max(np.abs(v0)))
+            np.ldexp(v0, -exponent, out=v0)
+        apply = matvec
+
+        def checked_matvec(x: np.ndarray) -> np.ndarray:
+            return _vector(apply(x.copy()), n, "matvec result")
+
+        matvec = checked_matvec
+
+    nloc = space.nloc
+    if m >= n or nev >= n:
+        S = space.dense(matvec, n)
+        w, U = space.eigh(S)
+        nr = nev if nreturn is None else max(nev, min(int(nreturn), n))
+        idx = np.arange(nr) if which == "SA" else np.arange(n - 1, n - 1 - nr, -1)
+        top = residual_limits(w[idx[:nev]], np.max(np.abs(w))) if tol is None else tol
+        return TRLanResult(w[idx], space.local_rows(U)[:, idx].copy(), True, nev, 0, n,
+                           tol=float(np.max(top)), size=float(np.max(np.abs(w))))
+
+    # Internal Hermitian spaces use complex bases and restart couplings.
+    # The public real matvec interface keeps its strict float64 checks.
+    dtype = getattr(space, "dtype", np.float64)
+    V = np.zeros((nloc, min(n, 2 * m + nev) + 1), dtype=dtype)
+    H = np.zeros((V.shape[1], V.shape[1]), dtype=dtype)
+    v = space.random() if v0 is None else np.array(v0, dtype=dtype, copy=True)
+    nrm = space.norm(v)
+    if nrm == 0.0:
+        v = space.random()
+        nrm = space.norm(v)
+    V[:, 0] = v / nrm
+    trlen = 0
+    matvecs = 0
+    anorm = 0.0
+    limit = np.zeros(0)
+    eps = np.finfo(np.float64).eps
+    theta = np.zeros(0)
+    Y = np.zeros((0, 0))
+    msz = 0
+    lead = 0
+    it = 0
+    verify = check_multiplicity and (nev > 1 or v0 is not None)
+    previous: Optional[np.ndarray] = None
+    ok = False
+    for it in range(1, maxiter + 1):
+        msz = min(trlen + m, n)
+        if msz + 1 > V.shape[1]:
+            grow = msz + 1 + m
+            V = np.hstack([V, np.zeros((nloc, grow - V.shape[1]), dtype=dtype)])
+            H2 = np.zeros((grow, grow), dtype=dtype)
+            H2[:H.shape[0], :H.shape[1]] = H
+            H = H2
+        for j in range(trlen, msz):
+            w = matvec(V[:, j])
+            matvecs += 1
+            w, h, nrm0, beta = space.orth(V[:, :j + 1], w)
+            H[:j + 1, j] = h
+            H[j + 1, :j + 1] = 0.0
+            if j + 1 >= n:
+                H[j + 1, j] = 0.0
+                break
+            if beta <= 10 * eps * max(nrm0, anorm):
+                # Invariant subspace: continue with a fresh random direction.
+                w = space.random()
+                w, _, _, b2 = space.orth(V[:, :j + 1], w)
+                V[:, j + 1] = w / b2
+                H[j + 1, j] = 0.0
+            else:
+                V[:, j + 1] = w / beta
+                H[j + 1, j] = beta
+        T = H[:msz, :msz]
+        T = 0.5 * T + 0.5 * T.conj().T
+        theta, Y = space.eigh(T)
+        if which == "LA":
+            theta, Y = theta[::-1], Y[:, ::-1]
+        beta = H[msz, msz - 1].real if msz < n else 0.0
+        anorm = max(anorm, float(np.max(np.abs(theta))))
+        limit = residual_limits(theta, anorm) if tol is None else np.full(msz, tol)
+        # Leave room for the residual of retained vectors after a fresh start.
+        # Half the smallest positive tolerance rounds to zero. A zero
+        # estimate still qualifies for the independent residual check.
+        conv = np.abs(beta * Y[msz - 1, :]) <= (0.5 * limit if verify else limit)
+        lead = 0
+        while lead < min(nev, msz) and conv[lead]:
+            lead += 1
+        # Y refers to the current V. A restart overwrites that basis, so it
+        # is only valid when another cycle will recompute the Ritz vectors.
+        if msz >= n:
+            ok = True
+            break
+        if lead >= nev:
+            # A single start can see only one direction per exact eigenspace.
+            # Retain the wanted Ritz vectors and search their orthogonal
+            # complement from an independent direction. Repeat on a change
+            # anywhere in the list, even if the cutoff itself did not move.
+            gap = np.maximum(limit[:nev], 64 * eps * anorm)
+            if not verify or (v0 is None and abs(theta[0] - theta[nev - 1]) <= np.max(gap)):
+                ok = True
+                break
+            changed = previous is None or np.any(np.abs(theta[:nev] - previous) > gap)
+            if not changed and msz > nev and conv[nev]:
+                ok = True
+                break
+            if changed and it < maxiter:
+                previous = theta[:nev].copy()
+                Q = V[:, :msz] @ Y[:, :nev]
+                u, _, _, unorm = space.orth(Q, space.random())
+                if not np.isfinite(unorm) or unorm <= 0.0:
+                    break
+                V[:, :nev] = Q
+                V[:, nev] = u / unorm
+                H.fill(0.0)
+                H[np.arange(nev), np.arange(nev)] = previous
+                trlen = nev
+                continue
+        if it == maxiter:
+            break
+        # The next cycle needs the wanted directions, an expansion
+        # direction and, for independent searches, a guard. With m=1,
+        # discarding even one column too early caps the basis at two.
+        minimum = nev + 1 + int(verify) - m
+        if msz <= minimum:
+            trlen = msz
+            continue
+        # Thick restart: all converged Ritz vectors plus some unconverged ones.
+        unconv = np.flatnonzero(~conv)
+        # In an independent search keep the target block and a fraction
+        # of the remaining candidates, including at least one guard.
+        target = nev if verify else 0
+        npick = max(minimum, target + max(1, int((unconv.size - target) * tr_factor)))
+        keep = np.sort(np.concatenate([np.flatnonzero(conv), unconv[:npick]]))
+        keep = keep[:max(1, min(keep.size, n - 1, msz - 1))]
+        p = keep.size
+        Vk = V[:, :msz] @ Y[:, keep]
+        resid = V[:, msz].copy()
+        V[:, :p] = Vk
+        V[:, p] = resid
+        H[:, :] = 0.0
+        H[np.arange(p), np.arange(p)] = theta[keep]
+        H[p, :p] = beta * Y[msz - 1, keep]
+        H[:p, p] = H[p, :p].conj()
+        trlen = p
+    nr = nev if nreturn is None else max(nev, min(int(nreturn), msz))
+    X = V[:, :msz] @ Y[:, :nr]
+    # After an independent restart the old Ritz vectors have small but
+    # nonzero residuals outside the new Krylov subspace. The last-row
+    # estimate alone no longer certifies the combined basis.
+    residuals = None
+    if ok and previous is not None:
+        if matvecs + nev > maxiter * m:
+            ok = False
+        else:
+            measured = np.empty(nev)
+            for j in range(nev):
+                res = matvec(X[:, j]) - theta[j] * X[:, j]
+                matvecs += 1
+                measured[j] = space.norm(res)
+                if not (measured[j] <= limit[j]):
+                    lead = j
+                    ok = False
+                    break
+            else:
+                if nr == nev:
+                    residuals = measured
+    return TRLanResult(theta[:nr].copy(), X, ok, lead, it, matvecs, residuals,
+                       float(np.max(limit[:nev])), anorm)

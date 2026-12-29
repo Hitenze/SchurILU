@@ -1,7 +1,8 @@
 # Using SchurILU
 
 For rows spread over MPI ranks see [distributed rows](distributed.md) and
-[PCG over distributed rows](distributed-pcg.md).
+[PCG over distributed rows](distributed-pcg.md). For the smallest or largest
+eigenpairs of a symmetric or Hermitian operator see [extreme eigenpairs](extreme.md).
 
 ## Choosing the kernels
 
