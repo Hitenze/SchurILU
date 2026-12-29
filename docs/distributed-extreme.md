@@ -53,13 +53,12 @@ unpacks as `(eigenvalues, local_eigenvectors)`.
 
 ## Stopping and budgets for TRLan
 
-- By default a pair needs `‖Av − λMv‖₂ <= 1e-8 |λ| ‖Mv‖₂`, or
-  `1e-12 ‖A‖ ‖v‖₂` for an eigenvalue close to zero. The search estimates ‖A‖
-  from its products. A positive `tol` sets an absolute limit in the
-  original units and `info["tol"]` holds the largest limit in use. Both TRLan
-  and LOBPCG use float64 machine epsilon when `tol=0`. `nconv` counts directly
-  verified pairs. `converged` also requires that the requested search has
-  completed. Always inspect `converged` and `info["reason"]`, particularly for
+- By default `‖Av − λMv‖₂` must be at most `1e-8 |λ| ‖Mv‖₂` or
+  `1e-14 ‖A‖ ‖v‖₂`, whichever is larger. The search estimates ‖A‖ from its
+  products. A positive `tol` sets an absolute limit in the original units and
+  `info["tol"]` holds the largest limit in use. Both TRLan and LOBPCG use
+  float64 machine epsilon when `tol=0`. `nconv` counts directly verified pairs.
+  `converged` also requires that the requested search has completed. Always inspect `converged` and `info["reason"]`, particularly for
   a repeated eigenvalue.
 - A small residual bounds the distance to some eigenvalue. With `k=1` and
   eigenvalues closer than about `1e-6` in relative terms, the result can be a
@@ -126,7 +125,7 @@ separately to real and imaginary parts.
   The supplied columns can be exact eigenvectors away from the wanted end,
   and these extra pairs keep the search going.
 - With a mass matrix the default test also needs
-  `|vᴴr| <= max(1e-8 |λ|, 1e-12 θ) ‖v‖_M` for `v = D⁻¹r`, where `r` is the
+  `|vᴴr| <= max(1e-8 |λ|, 1e-14 θ) ‖v‖_M` for `v = D⁻¹r`, where `r` is the
   residual, `D` the diagonal of `M` and `θ` the largest Ritz value in magnitude.
   The 2-norm alone hides errors in the light entries of an `M` with very
   uneven masses. Without a preconditioner the search directions are `D⁻¹r`.

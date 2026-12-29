@@ -135,7 +135,7 @@ def solve_rows(dp, root, algorithm, *, a, b, nslices, tol, bounds, dos, dos_deg,
                     max(abs(lo), abs(hi)), layout)
     inside = (lam >= a - slack) & (lam <= b + slack)
     lam, X, res = _original_pairs(dp.A, dp.B, lam[inside], X[:, inside], None, tol,
-                                  records, slack, layout)
+                                  records, slack, a, b, layout)
     lam, X, res, report = refine_pairs(refinement, dp.A, dp.B, lam, X, res, info["slices"],
                                        tol, slack, layout)
     if dp.shift_solver is not None:

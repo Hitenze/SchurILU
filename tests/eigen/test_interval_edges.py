@@ -95,3 +95,29 @@ def test_range_and_cuts():
         warnings.simplefilter("error")
         assert len(eigen.evsl(3. * sp.identity(6, format="csr"), None, 2., 4., "RLanN", 4,
                               hermitian=True)) == 6
+
+
+def penalty_problem():
+    """Boundary rows fixed by a penalty of 1e12 leave decoupled segments of 19 points."""
+    n = 100
+    d = np.full(n, 2.)
+    d[::20] += 1e12
+    A = sp.diags([d, -np.ones(n-1), -np.ones(n-1)], [0, 1, -1]).tocsr()
+    return A, 2. - 2.*np.cos(np.arange(1, 3)*np.pi/20)
+
+
+@pytest.mark.parametrize("mass", [None, 1., 1e-3])
+def test_large_entries_do_not_widen_the_interval(mass):
+    A, (first, second) = penalty_problem()
+    M = None if mass is None else mass*sp.eye(A.shape[0], format="csr")
+    unit = 1. if mass is None else mass
+    r = eigen.evsl(A, M, -.01/unit, .5*(first + second)/unit, method="RLanR")
+    np.testing.assert_allclose(r.eigenvalues*unit, np.full(5, first), rtol=.05)
+
+
+def test_large_entries_do_not_hide_small_eigenvalues_from_eigs():
+    A, (first, _) = penalty_problem()
+    for seed in range(3):
+        r = eigen.eigs(A, 3, which="SR", seed=seed)
+        assert r.converged
+        np.testing.assert_allclose(r.eigenvalues, first, rtol=.05)

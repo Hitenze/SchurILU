@@ -429,7 +429,7 @@ def evsl(A: Any, M: Optional[Any] = None, a: float = 0.0, b: float = 1.0,
                                 max(abs(lmin), abs(lmax)))
                 inside = (lam >= a - slack) & (lam <= b + slack)
                 lam, X, res = _original_pairs(A, M, lam[inside], X[:, inside], dscale,
-                                              tol, srecs, slack)
+                                              tol, srecs, slack, a, b)
                 lam, X, res, report = refine_pairs(refinement, A, M, lam, X, res, slices,
                                                     tol, slack)
                 payload = (srecs, report)

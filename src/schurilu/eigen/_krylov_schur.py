@@ -13,7 +13,7 @@ import numpy as np
 import scipy.linalg as la
 
 from schurilu._operators import scale_power2
-from ._params import component_maximum, residual_limits
+from ._params import EXTREME_FLOOR, component_maximum, residual_limits
 
 _EPS = np.finfo(float).eps
 
@@ -228,6 +228,8 @@ def search(space, op, inverse, k, which, m, maxiter, seed, start, dtype, tol, ta
     Q = np.empty((space.nloc, m), dtype=dtype)
     FQ = np.empty_like(Q)
     transform = op if inverse is None else inverse
+    # Large entries can hide small eigenvalues of the direct search only.
+    rel = EXTREME_FLOOR if inverse is None else 1e-12
     count = random_index = breakdowns = steps = 0
     rechecked = False
     previous: Optional[np.ndarray] = None
@@ -286,7 +288,7 @@ def search(space, op, inverse, k, which, m, maxiter, seed, start, dtype, tol, ta
         w, C = space.root("Schur eigenvectors", _eigenpairs, T)
         X = S @ C
         projected = space.norms(AS @ C - X*w)
-        limit = residual_limits(w, scale) if tol is None else np.full(len(w), tol)
+        limit = residual_limits(w, scale, floor=rel) if tol is None else np.full(len(w), tol)
         last = iteration + 1 == maxiter or m == space.n or s == m
         # The second search below cannot reduce the residuals of the first
         # any more. Leave room for rotations within the selection.
@@ -305,7 +307,7 @@ def search(space, op, inverse, k, which, m, maxiter, seed, start, dtype, tol, ta
                 error = space.norms(FQ @ y - Q @ (H @ y))[0]
                 lead = np.min(_merit(chosen, which, dtype.kind != "c")) - _merit(
                     theta, which, dtype.kind != "c")
-                floor = residual_limits(theta, float(np.max(space.norms(FQ))))
+                floor = residual_limits(theta, float(np.max(space.norms(FQ))), floor=rel)
                 settled = bool(error <= max(lead, floor))
             if (verified and settled and not last and targets is None
                     and (previous is None or not _same(w, previous, scale))):

@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 import scipy.sparse as sp
-from scipy.sparse.linalg import LinearOperator
+from scipy.sparse.linalg import LinearOperator, splu
 
 from schurilu import eigen
 
@@ -239,3 +239,17 @@ def test_harmless_underflow_and_a_shape_given_as_a_list(method):
         r = eigen.extreme(A, 2, method=method, v0=start)
     assert r.converged
     np.testing.assert_allclose(r.eigenvalues, d[:2], atol=1e-10)
+
+
+def test_large_entries_do_not_hide_small_eigenvalues():
+    # Boundary rows fixed by a penalty of 1e12.
+    n = 200
+    d = np.full(n, 2.)
+    d[::20] += 1e12
+    A = sp.diags([d, -np.ones(n-1), -np.ones(n-1)], [0, 1, -1]).tocsr()
+    exact = 2. - 2.*np.cos(np.pi/20)     # ten decoupled segments of 19 points
+    for preconditioner in (None, splu(A.tocsc())):
+        for seed in range(5):
+            r = eigen.extreme(A, 3, seed=seed, preconditioner=preconditioner)
+            assert r.converged
+            np.testing.assert_allclose(r.eigenvalues, exact, rtol=.05)

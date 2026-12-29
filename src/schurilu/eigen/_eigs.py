@@ -16,7 +16,7 @@ from scipy.sparse.linalg import splu
 from ._block_space import BlockMap, BlockSpace
 from ._extreme import ExtremeResult
 from ._krylov_schur import search
-from ._params import check_int, check_positive, residual_limits
+from ._params import EXTREME_FLOOR, check_int, check_positive, residual_limits
 
 
 @dataclass
@@ -185,7 +185,7 @@ def _eigs(A, k, which, sigma, left, solve_shift, solve_adjoint_shift, shift_tol,
     R = search(space, op, inverse, k, which, m, maxiter, seed, start, dtype, tol, scale=scale)
     w, X, res = R.w, R.vectors, R.residuals
     if tol is None:
-        limit = residual_limits(w, R.size)
+        limit = residual_limits(w, R.size, floor=EXTREME_FLOOR if sigma is None else 1e-12)
     else:
         limit = np.full(len(w), tol)
     valid = res <= limit
@@ -253,7 +253,8 @@ def eigs(A: Any, k: int, *, which: str = "LM", sigma: Any = None,
     use LU, otherwise provide `solve_shift(z, b)`. For `left=True` also
     provide an adjoint action and, when using callbacks, a solver for
     `(Aᴴ - zI) x = b`. The residual test uses the original equations.
-    Its default limit is `1e-8 |λ|`, or `1e-12 ‖A‖` close to zero, with ‖A‖
+    Its default limit is `1e-8 |λ|`, or `1e-14 ‖A‖` (`1e-12 ‖A‖`
+    with `sigma`) close to zero, with ‖A‖
     estimated from the products of the search. A given `tol` is absolute.
     `info["tol"]` holds the largest limit in use.
     `m` bounds the Arnoldi subspace and `maxiter` bounds cycles per side.

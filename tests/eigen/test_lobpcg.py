@@ -204,7 +204,8 @@ def test_repeated_zero_next_to_a_wide_spectrum(complex_data):
             C = C + 1j*rng.standard_normal((n, n))
         Q = la.qr(C)[0]
         A = (Q * np.r_[np.zeros(n//2), np.geomspace(1e-3, 1e3, n//2)]) @ Q.conj().T
-        r = eigen.extreme((A + A.conj().T)/2, 3, method="lobpcg", maxiter=1000, seed=seed)
+        r = eigen.extreme((A + A.conj().T)/2, 3, method="lobpcg", tol=1e-9,
+                          maxiter=1000, seed=seed)
         assert r.converged
         np.testing.assert_allclose(r.eigenvalues, 0., atol=1e-9)
 

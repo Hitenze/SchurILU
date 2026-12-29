@@ -332,10 +332,33 @@ def _merge(A: Any, bmul: Callable[[np.ndarray], np.ndarray], lams: List[np.ndarr
     return np.concatenate(out_l), np.hstack(out_x)
 
 
+def _residual_errors(M: Any, R: np.ndarray, res: np.ndarray, dscale: Optional[np.ndarray],
+                     layout: Any) -> np.ndarray:
+    """Estimates of the norms of R in M⁻¹, which bound the eigenvalue errors."""
+    if M is None:
+        return res
+    # A lower bound, sharp up to the condition of the diagonally scaled M.
+    Z = R if dscale is None else R * dscale[:, None] ** 2
+    peaks = np.max(np.abs(Z), axis=0, initial=0.)
+    if layout is not None:
+        peaks = layout.max(peaks)
+    Z = Z / np.where(peaks > 0., peaks, 1.)
+    forms = np.array([np.einsum("ij,ij->j", Z.conj(), Y).real for Y in (M @ Z, R)])
+    if layout is not None:
+        forms = layout.sum(forms)
+    return np.abs(forms[1]) / np.sqrt(np.where(forms[0] > 0., forms[0], 1.))
+
+
 def _original_pairs(A: Any, M: Any, lam: np.ndarray, X: np.ndarray,
                     dscale: Optional[np.ndarray], tol: float, records: List[SliceResult],
-                    slack: float, layout: Any = None) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Normalize and recheck the actual vectors after merging and unscaling."""
+                    slack: float, a: float, b: float, layout: Any = None
+                    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Normalize and recheck the actual vectors after merging and unscaling.
+
+    ``slack`` follows the spectral radius. When that is huge it can admit
+    eigenvalues well outside ``[a, b]``. Drop those farther away than their
+    residuals explain.
+    """
     if not lam.size:
         # A matvec-only LinearOperator cannot stack zero columns.
         return lam, X, np.zeros(0)
@@ -350,6 +373,11 @@ def _original_pairs(A: Any, M: Any, lam: np.ndarray, X: np.ndarray,
     MX = MX / nrm
     R = A @ X - MX * lam
     res = column_norms(R) if layout is None else layout.column_norms(R)
+    away = np.maximum(a - lam, lam - b)
+    if np.any(away > 0.):
+        near = away <= 10. * (_residual_errors(M, R, res, dscale, layout)
+                              + float(np.finfo(np.float64).eps) * max(abs(a), abs(b)))
+        lam, X, res = lam[near], X[:, near], res[near]
     ok = res < tol
     if not ok.all():
         bad = lam[~ok]
@@ -588,7 +616,8 @@ def evsl(A: Any, M: Optional[Any] = None, a: float = 0.0, b: float = 1.0,
     # Accept eigenvalues on the interval ends up to rounding: a pair whose
     # exact eigenvalue equals a or b must not be lost to a last-bit error.
     inside = (lam >= a - slack) & (lam <= b + slack)
-    lam, X, res = _original_pairs(A, M, lam[inside], X[:, inside], dscale, tol, srecs, slack)
+    lam, X, res = _original_pairs(A, M, lam[inside], X[:, inside], dscale, tol, srecs, slack,
+                                  a, b)
     lam, X, res, info["refinement"] = refine_pairs(refinement, A, M, lam, X, res, slices,
                                                     tol, slack)
     for rec in srecs:
