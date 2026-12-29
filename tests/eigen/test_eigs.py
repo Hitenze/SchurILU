@@ -277,7 +277,7 @@ def test_exact_but_unwanted_start_is_not_a_certificate():
     short = eigen.eigs(A, 1, m=4, v0=v0, maxiter=1)
     assert not short.converged and short.info["reason"] == "start_unverified"
     assert short.info["right_steps"] == 4
-    full = eigen.eigs(A, 1, m=4, v0=v0, maxiter=400)
+    full = eigen.eigs(A, 1, m=6, v0=v0, maxiter=400)
     assert full.converged and full.info["start_recheck"]
     np.testing.assert_allclose(full.eigenvalues, [30.])
 

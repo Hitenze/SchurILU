@@ -17,6 +17,15 @@ from schurilu._operators import scale_power2
 from ._params import EXTREME_FLOOR, component_maximum, residual_limits
 
 _EPS = np.finfo(float).eps
+# Work on the basis goes by blocks of rows or columns, to save memory.
+_ROWS = 1024
+_COLUMNS = 8
+# Searches of the complement that confirm a selection add up to this many
+# vectors besides the selected ones. A single search needs all of them.
+_GUARD = 16
+# A search with the default m may use this many entries for its basis, or
+# four times the starting size if that is more.
+_BASIS_ENTRIES = 2**23
 
 
 def _blocks(T):
@@ -173,17 +182,52 @@ def _conditioning(C):
 
 
 def _orth(space, Q, x):
-    """Twice-applied classical Gram-Schmidt with a scale-aware breakdown test."""
+    """Classical Gram-Schmidt, repeated until a pass leaves the vector as it is.
+
+    A short remainder mostly holds the rounding errors of the pass before.
+    Two passes would let the errors in Q grow from one such vector to the next.
+    """
     x = space.unit_columns(x)
     if not x.shape[1]:
         return None
-    if Q.shape[1]:
-        for _ in range(2):
-            x = x - Q @ space.dot(Q, x)
-    length = space.norms(x)[0]
-    if length <= 128 * _EPS:
-        return None
-    return x / length
+    if not Q.shape[1]:
+        return x
+    remainder = 1.
+    for i in range(6):
+        x = x - Q @ space.dot(Q, x)
+        length = space.norms(x)[0]
+        remainder *= length
+        if remainder <= 128 * _EPS:
+            return None
+        x = x / length
+        if i and length >= .99:
+            return x
+    return None
+
+
+def _rotate(Q, Z):
+    """Q[:, :r] = Q @ Z for Z with r columns, a block of rows at a time."""
+    for i in range(0, len(Q), _ROWS):
+        Q[i:i+_ROWS, :Z.shape[1]] = Q[i:i+_ROWS] @ Z
+
+
+def _product(Q, Y):
+    """Q @ Y without a complex copy of a real Q."""
+    if np.iscomplexobj(Y) and not np.iscomplexobj(Q):
+        return Q @ Y.real + 1j * (Q @ Y.imag)
+    return Q @ Y
+
+
+def _norms(space, fun, columns):
+    """Column norms of a wide array. ``fun`` forms the columns of one slice."""
+    return np.concatenate([space.norms(fun(slice(i, min(i+_COLUMNS, columns))))
+                           for i in range(0, columns, _COLUMNS)])
+
+
+def _enlarge(Q, m):
+    X = np.empty((len(Q), m), dtype=Q.dtype)
+    X[:, :Q.shape[1]] = Q
+    return X
 
 
 def _same(w, previous, limit, spread):
@@ -248,7 +292,7 @@ def search(space, op, inverse, k, which, m, maxiter, seed, start, dtype, tol, ai
     space than ``m`` within the budget of ``m * maxiter`` steps.
     """
     budget = m * maxiter
-    largest = m if not grow else space.n if space.n <= 200 else min(space.n, 4*m)
+    largest = m if not grow else min(space.n, max(4*m, _BASIS_ENTRIES // space.n))
     targets = aim
     if aim is not None and inverse is not None:
         with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
@@ -261,6 +305,7 @@ def search(space, op, inverse, k, which, m, maxiter, seed, start, dtype, tol, ai
     count = random_index = breakdowns = steps = 0
     rechecked = False
     grown = 0
+    passes = 0
     previous: Optional[np.ndarray] = None
     # A scalar Krylov space can contain at most one direction from an
     # exactly repeated eigenspace. Use independent chains and an extra
@@ -272,12 +317,16 @@ def search(space, op, inverse, k, which, m, maxiter, seed, start, dtype, tol, ai
     if start.shape[1]:
         pending[0] = start.astype(dtype)
     for iteration in range(maxiter):
-        # A search that makes no progress needs a larger space, sooner once
-        # its selection has converged.
-        if m < largest and iteration - grown >= (10 if previous is None else 3):
-            m = min(2*m, largest)
-            Q, FQ = (np.hstack((X[:, :count], np.empty((space.nloc, m-count), dtype=dtype)))
-                     for X in (Q, FQ))
+        # A long search needs a larger space, sooner once its selection has
+        # converged.
+        larger = min(2*m, largest, count + budget - steps)
+        if larger > m and iteration - grown >= (10 if previous is None else 3):
+            m = larger
+            # Free each old array before the next one is allocated.
+            Q = Q[:, :count].copy()
+            Q = _enlarge(Q, m)
+            FQ = FQ[:, :count].copy()
+            FQ = _enlarge(FQ, m)
             grown = iteration
         while count < m:
             x = pending.popleft()
@@ -300,6 +349,7 @@ def search(space, op, inverse, k, which, m, maxiter, seed, start, dtype, tol, ai
             steps += 1
             pending.append(FQ[:, count:count+1])
             count += 1
+        x = candidate = None  # A view would keep FQ alive when it is replaced.
 
         # For a shift the largest inverse Ritz values are nearest the target.
         # Extract eigenpairs from the original operator restricted to the
@@ -307,12 +357,15 @@ def search(space, op, inverse, k, which, m, maxiter, seed, start, dtype, tol, ai
         if inverse is not None and m == space.n:
             # The whole space does not need the inverse, whose rounding errors
             # are large next to an eigenvalue.
-            FQ = op(Q)
+            for i in range(0, m, _COLUMNS):
+                FQ[:, i:i+_COLUMNS] = op(Q[:, i:i+_COLUMNS])
         H = space.dot(Q, FQ)
+        size = float(np.max(_norms(space, lambda c: FQ[:, c], m)))
         if inverse is None:
             # Q is orthonormal, so this is a lower bound for the norm.
-            scale = max(scale, float(np.max(space.norms(FQ))))
-            spread = max(spread, float(np.max(space.norms(FQ - Q*H.diagonal()))))
+            scale = max(scale, size)
+            spread = max(spread, float(np.max(_norms(
+                space, lambda c: FQ[:, c] - Q[:, c]*H.diagonal()[c], m))))
         # The second search also has to retain the next Ritz value.
         low = k if previous is None else min(len(previous)+1, m-1)
         keep = max(low, min(m//2, m-len(pending)-1)) if m < space.n else k
@@ -354,35 +407,38 @@ def search(space, op, inverse, k, which, m, maxiter, seed, start, dtype, tol, ai
             verified = (np.all(res <= margin * limit)
                         and np.all(schur_res <= margin * np.max(limit)))
             # An eigenvalue better than the selected ones first shows up in the
-            # other Ritz values. The residual of the next one has to exclude
-            # that it moves into the selection. The second search asks this of
-            # all of them, up to a factor of two: a part of each residual
-            # belongs to eigenvalues on the far side.
+            # other Ritz values. In the second search the residuals of all of
+            # them have to exclude that one moves into the selection, up to a
+            # factor of two: a part of each residual belongs to eigenvalues on
+            # the far side. A narrow space has too few of these values for that.
             settled = True
-            if verified and rest is not None:
+            if verified and rest is not None and previous is not None:
                 theta, Y = rest
                 real = dtype.kind != "c"
-                error = space.norms((FQ - Q @ H) @ Y)
+                HY = H @ Y
+                error = _norms(space, lambda c: _product(FQ, Y[:, c]) - _product(Q, HY[:, c]),
+                               len(theta))
                 lead = np.min(_merit(chosen, which, real)) - _merit(theta, which, real)
-                floor = residual_limits(theta, float(np.max(space.norms(FQ))), floor=rel)
-                nearest = np.argmin(lead)
-                settled = bool(error[nearest] <= max(lead[nearest], floor[nearest]))
-                if previous is not None:
-                    settled = settled and bool(np.all(error <= np.maximum(2.*lead, floor)))
-            if (verified and settled and not last and targets is None
-                    and (previous is None or not _same(w, previous, limit, spread))):
-                # Short chains can overlook an eigenvector. Keep the selection
-                # and search its complement with one long random chain. The
-                # block above has already looked for repeated eigenvalues.
-                previous = w
-                grown = iteration
-                Q[:, :s], FQ[:, :s] = Q @ Z[:, :s], FQ @ Z[:, :s]
-                count = s
-                pending = deque([space.random(1, seed+random_index, dtype)])
-                random_index += 1
-                continue
-            settled = settled and (m == space.n or targets is not None or previous is not None
-                                   and _same(w, previous, limit, spread))
+                floor = residual_limits(theta, size, floor=rel)
+                lead *= 2. if m-s >= _GUARD else 1.
+                settled = bool(np.all(error <= np.maximum(lead, floor)))
+            if verified and settled and targets is None and m < space.n:
+                same = previous is not None and _same(w, previous, limit, spread)
+                passes = passes + 1 if same else 0
+                settled = passes * (m-s) >= _GUARD
+                if not settled and not last:
+                    # Short chains can overlook an eigenvector. Keep the
+                    # selection and search its complement with one long random
+                    # chain. The block above has already looked for repeated
+                    # eigenvalues. A narrow space repeats this search.
+                    previous = w
+                    grown = iteration
+                    _rotate(Q, Z[:, :s])
+                    _rotate(FQ, Z[:, :s])
+                    count = s
+                    pending = deque([space.random(1, seed+random_index, dtype)])
+                    random_index += 1
+                    continue
             if (verified and settled) or last:
                 rank, cond = space.root("eigenvector independence", _conditioning, C)
                 defect = float(np.max(np.abs(space.dot(S, S) - np.eye(s))))
@@ -427,6 +483,6 @@ def search(space, op, inverse, k, which, m, maxiter, seed, start, dtype, tol, ai
         # reapplying the operator to the leading Schur subspace.
         pending = deque(None if x is None else _orth(space, Q, x) for x in pending)
         count = Z.shape[1]
-        Q[:, :count] = Q @ Z
-        FQ[:, :count] = FQ @ Z
+        _rotate(Q, Z)
+        _rotate(FQ, Z)
     raise AssertionError("unreachable iteration limit")

@@ -4,6 +4,8 @@ A search may stop unconverged on these, but a converged one must match a
 dense eigensolver.
 """
 
+import tracemalloc
+
 import numpy as np
 import pytest
 import scipy.linalg as la
@@ -11,6 +13,8 @@ import scipy.sparse as sp
 from scipy.sparse.linalg import LinearOperator
 
 from schurilu import eigen
+from schurilu.eigen import _krylov_schur
+from schurilu.eigen._block_space import BlockSpace
 
 
 def merit(w, which, real):
@@ -205,6 +209,51 @@ def test_default_subspace_grows_within_the_budget():
     assert eigen.eigs(A, 4, which="LR", m=30, maxiter=40).info["m"] == 30
 
 
+def test_ordinary_dense_matrix_needs_a_larger_subspace():
+    # 96 vectors do not separate the leading eigenvalues from the next ones.
+    A = np.random.default_rng(0).normal(size=(1000, 1000))
+    r = eigen.eigs(A, 4)
+    assert r.converged and 96 < r.info["m"] < 1000 and r.info["matvecs"] < 2500
+    check(A, r, "LM", 1e-7)
+
+
+def test_growth_stops_at_the_memory_and_the_budget(monkeypatch):
+    # The eigenvalues lie on a circle, so no selection is ever confirmed.
+    A = sp.csr_matrix(np.roll(np.eye(400), 1, axis=0))
+    r = eigen.eigs(A, 2, maxiter=40)
+    assert not r.converged and 24 < r.info["m"] < 400
+    assert 24*40 - r.info["m"] < r.info["right_steps"] <= 24*40
+    for maxiter in range(11, 40, 4):
+        assert eigen.eigs(A, 2, maxiter=maxiter).info["right_steps"] <= 24*maxiter
+    cycles = r.restarts + 1
+    assert r.info["matvecs"] <= r.info["right_steps"] + 3*3*cycles
+    # The subspace grows quickly here and with little of the budget left.
+    B = np.random.default_rng(0).normal(size=(600, 600))
+    for maxiter in range(31, 37):
+        assert eigen.eigs(B, 3, which="LR", maxiter=maxiter).info["right_steps"] <= 24*maxiter
+    monkeypatch.setattr(_krylov_schur, "_BASIS_ENTRIES", 150*400)
+    assert eigen.eigs(A, 2).info["m"] == 150
+    monkeypatch.setattr(_krylov_schur, "_BASIS_ENTRIES", 0)
+    assert eigen.eigs(A, 2).info["m"] == 96
+
+
+@pytest.mark.parametrize("options", [dict(m=60, top=3.), dict(maxiter=25, top=1.)])
+def test_peak_memory(options):
+    n = 10000
+    d = np.linspace(0., 1., n)
+    d[-1] = options.pop("top")
+    side = .5*np.ones(n - 1)
+    A = sp.diags([d, side, -side], [0, 1, -1]).tocsr()
+    tracemalloc.start()
+    try:
+        r = eigen.eigs(A, 1, which="LR", **options)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert r.converged == (d[-1] > 1.) and r.info["m"] == (60 if r.converged else 96)
+    assert peak <= (2.25*r.info["m"] + 50) * 8*n
+
+
 @pytest.mark.parametrize("offset", [1e4, 1e8])
 @pytest.mark.parametrize("options", [dict(which="LR"), dict(sigma=.3)])
 def test_eigenvalues_close_together_far_from_zero(offset, options):
@@ -218,6 +267,8 @@ def test_eigenvalues_close_together_far_from_zero(offset, options):
         assert r.converged and np.all(r.eigenvalues.imag == 0.)
         np.testing.assert_allclose(r.eigenvalues.real - offset, want, rtol=0.,
                                    atol=1e-7 + 1e-12*offset)
+        # The limit follows the width of the spectrum, not the offset.
+        assert r.info["tol"] <= 1.1e-8 + 1.1e-12*offset
 
 
 def test_left_search_continues_until_it_meets_the_right_values():
@@ -229,6 +280,32 @@ def test_left_search_continues_until_it_meets_the_right_values():
                               * r.eigenvalues.conj(), axis=0) <= r.info["tol"])
     r = eigen.eigs(np.roll(np.eye(40), 1, axis=0), 3, left=True)
     assert r.converged
+
+
+def test_left_search_stops_when_the_right_values_are_out_of_reach():
+    # The second eigenvalue is too ill-conditioned for both residuals.
+    A = np.diag(np.linspace(1., 2., 40)) + .3*np.eye(40, k=1)
+    r = eigen.eigs(A, 2, left=True, m=30)
+    assert r.info["reason"] == "left_residual"
+    assert np.all(r.residuals <= r.info["tol"]) and np.any(r.left_residuals > r.info["tol"])
+    assert r.info["verified_residuals"] == np.sum(r.left_residuals <= r.info["tol"]) < 2
+    assert r.info["left_steps"] < 1000
+
+
+def test_schur_vectors_have_to_meet_the_limit_too():
+    reasons = []
+    for seed in range(150):
+        rng = np.random.default_rng(seed)
+        X = np.eye(11) + 10.**rng.uniform(-1., 1.) * np.triu(rng.normal(size=(11, 11)), 1)
+        d = np.sort(rng.uniform(size=11))[::-1]
+        d[1] = d[0] - 10.**rng.uniform(-9., -3.)
+        r = eigen.eigs(la.solve(X, d[:, None]*X), 3, tol=1e-13, seed=seed)
+        reasons.append(r.info["reason"])
+        if r.converged:
+            assert np.all(r.info["schur_residuals"] <= 1e-13)
+        if reasons[-1] == "subspace_residual":
+            assert np.all(r.residuals <= 1e-13) and np.any(r.info["schur_residuals"] > 1e-13)
+    assert {"converged", "subspace_residual"} <= set(reasons)
 
 
 def test_small_budgets_are_not_converged_too_early():
@@ -261,6 +338,57 @@ def test_shift_next_to_an_eigenvalue(distance, sparse):
         r = eigen.eigs(A, 1, sigma=sigma, solve_shift=lambda z, b: la.lu_solve(factors, b))
         assert r.converged
         np.testing.assert_allclose(r.eigenvalues[0], w, rtol=1e-11)
+
+
+def test_rounding_allowance_does_not_accept_a_wrong_solve():
+    A = np.random.default_rng(0).normal(size=(50, 50))
+    sigma = np.max(la.eigvals(A).real[la.eigvals(A).imag == 0.]) + 1e-5
+    factors = la.lu_factor(A - sigma*np.eye(50))
+    noise = np.random.default_rng(1).normal(size=50)
+
+    def solve(error):
+        def fun(z, b):
+            y = la.lu_solve(factors, b)
+            return y + error*la.norm(b)*noise
+        return fun
+
+    assert eigen.eigs(A, 1, sigma=sigma, solve_shift=solve(0.)).converged
+    with pytest.raises(ValueError, match="failed residual check"):
+        eigen.eigs(A, 1, sigma=sigma, solve_shift=solve(1e-8))
+
+
+def test_unfinished_search_names_inaccurate_solves():
+    A = np.random.default_rng(0).normal(size=(260, 260))
+    r = eigen.eigs(A, 3, sigma=la.eigvals(A)[7]*(1. + 1e-14), maxiter=30, left=True)
+    assert r.info["reason"] == "shift_residual"
+    assert r.info["shift_max_relative_residual"] > r.info["shift_tol"]
+
+
+def test_dense_factors_without_accuracy():
+    A = np.roll(np.eye(280), 1, axis=0)
+    sigma = .6586 + .4713j
+    with pytest.raises(ValueError, match="LU factors .* sparse matrix"):
+        eigen.eigs(A, 2, sigma=sigma)
+    r = eigen.eigs(sp.csr_matrix(A), 2, sigma=sigma)
+    assert r.converged
+    w = np.exp(2j*np.pi*np.arange(280)/280)
+    want = np.sort(np.abs(w - sigma))[:2]
+    np.testing.assert_allclose(np.sort(np.abs(r.eigenvalues - sigma)), want, rtol=1e-7)
+
+
+def test_basis_stays_orthogonal_for_an_almost_singular_shift():
+    # Every new vector is almost in the span of the earlier ones.
+    d = np.random.default_rng(12).uniform(-1., 1., 101)
+    r = eigen.eigs(np.diag(d) + .6*np.eye(101, k=1), 2, sigma=.1, m=24)
+    assert r.info["schur_orthogonality_error"] < 1e-11
+    space = BlockSpace(np.eye(101))
+    rng = np.random.default_rng(0)
+    Q = unitary(rng, 101, True)[:, :8]
+    Q[:, 1] += 1e-7*Q[:, 0]
+    for size in (1e-6, 1e-9, 1e-12):
+        y = _krylov_schur._orth(space, Q, Q[:, :1] + size*rng.normal(size=(101, 1)))
+        assert np.max(np.abs(Q.T @ y)) < 2e-8 and abs(la.norm(y) - 1.) < 1e-14
+    assert _krylov_schur._orth(space, Q, Q @ rng.normal(size=(8, 1))) is None
 
 
 def test_adjoint_is_compared_with_the_matrix():

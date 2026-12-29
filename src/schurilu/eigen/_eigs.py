@@ -111,8 +111,8 @@ def _norm_bound(A):
 
 
 class _Inverse:
-    def __init__(self, op, sigma, callback, tol, dtype, size=0.):
-        self.op, self.sigma, self.size = op, sigma, size
+    def __init__(self, op, sigma, callback, tol, dtype, size=0., advice=""):
+        self.op, self.sigma, self.size, self.advice = op, sigma, size, advice
         self.callback, self.tol, self.dtype = callback, tol, dtype
         self.solves = 0
         self.max_relative_residual = 0.
@@ -139,10 +139,16 @@ class _Inverse:
         # Next to an eigenvalue the solution is large, and even a stable
         # factorization leaves a residual in proportion to it.
         if not rel <= self.tol + 128 * _EPS * self.size * float(space.norms(Y)[0] / norm):
-            raise ValueError(f"shifted solve failed residual check ({rel:.3g} > {self.tol:.3g})")
+            raise ValueError(f"shifted solve failed residual check ({rel:.3g} > {self.tol:.3g})"
+                             + self.advice)
         self.solves += 1
         self.max_relative_residual = max(self.max_relative_residual, rel)
         return Y
+
+    def explain(self, reason):
+        """Name solves that missed the tolerance as the cause of an unfinished search."""
+        missed = reason != "converged" and self.max_relative_residual > self.tol
+        return "shift_residual" if missed else reason
 
 
 def _adjoint(A, op):
@@ -207,14 +213,17 @@ def _eigs(A, k, which, sigma, left, solve_shift, solve_adjoint_shift, shift_tol,
         Ax = op(x)
         scale = float(space.norms(Ax)[0])
         spread = float(space.norms(Ax - x*space.dot(x, Ax))[0])
-        size = scale + abs(sigma)
+        size, advice = scale + abs(sigma), ""
         if not callback:
             solve_shift, solve_adjoint_shift = _factor(op.explicit, sigma, dtype)
             size = _norm_bound(op.explicit) + abs(sigma)
-        inverse = _Inverse(op, sigma, solve_shift, shift_tol, dtype, size)
+            advice = (". The LU factors of A - sigma I are inaccurate. Use another sigma, a "
+                      + ("dense" if sp.issparse(op.explicit) else "sparse")
+                      + " matrix or solve_shift")
+        inverse = _Inverse(op, sigma, solve_shift, shift_tol, dtype, size, advice)
         if left:
             adj_inverse = _Inverse(adj, np.conj(sigma), solve_adjoint_shift, shift_tol, dtype,
-                                   size)
+                                   size, advice)
 
     R = search(space, op, inverse, k, which, m, maxiter, seed, start, dtype, tol, scale=scale,
                spread=spread, grow=grow)
@@ -226,7 +235,7 @@ def _eigs(A, k, which, sigma, left, solve_shift, solve_adjoint_shift, shift_tol,
     else:
         limit = np.full(len(w), tol)
     valid = res <= limit
-    reason = R.reason
+    reason = R.reason if inverse is None else inverse.explain(R.reason)
     rank = R.rank
     LV = Lres = cond = None
     restarts = R.restarts
@@ -252,7 +261,8 @@ def _eigs(A, k, which, sigma, left, solve_shift, solve_adjoint_shift, shift_tol,
         valid &= Lres <= limit
         if reason == "converged":
             if L.reason != "converged":
-                reason = "left_" + L.reason
+                reason = "left_" + (L.reason if adj_inverse is None
+                                    else adj_inverse.explain(L.reason))
             elif not np.all(valid):
                 reason = "left_residual"
         restarts += L.restarts
@@ -293,9 +303,9 @@ def eigs(A: Any, k: int, *, which: str = "LM", sigma: Any = None,
     estimated from the products of the search. The width of the spectrum
     or `|λ - sigma|` replaces `|λ|` where it is smaller, down to `1e-12 |λ|`.
     A given `tol` is absolute. `info["tol"]` holds the largest limit in use.
-    `m` bounds the Arnoldi subspace and `maxiter` the cycles per side. By
-    default the subspace starts with `max(24, 3k + 4)` vectors and grows up
-    to four times (up to n for n <= 200) when the search makes no progress.
+    `m` sets the size of the Arnoldi subspace and `maxiter` bounds the cycles
+    per side. By default the subspace starts with `max(24, 3k + 4)` vectors
+    and doubles in a long search, up to `max(4m, 2**23/n)`.
     """
     return GeneralEigResult(*_eigs(A, k, which, sigma, left, solve_shift, solve_adjoint_shift,
                                    shift_tol, tol, m, maxiter, v0, seed, allow_dense))
