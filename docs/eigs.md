@@ -134,8 +134,8 @@ with custom solves also needs `solve_adjoint_shift(z, b)` for
 one-dimensional vector and return a vector of identical shape.
 
 Each shifted solve must meet `shift_tol` on the relative residual of the
-linear system. The built-in LU may exceed it by its rounding error when the
-solution is large. A callback receives a complex vector when `A`, `sigma` or
+linear system. When the solution is large, next to an eigenvalue, the solve
+may exceed it by the rounding error of a direct method. A callback receives a complex vector when `A`, `sigma` or
 `v0` is complex. The driver extracts eigenpairs from the original operator
 on the selected subspace. `info` includes `shift_solves`, `factorizations`
 and `shift_max_relative_residual`. The factorization count covers built-in

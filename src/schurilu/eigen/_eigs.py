@@ -197,8 +197,12 @@ def _eigs(A, k, which, sigma, left, solve_shift, solve_adjoint_shift, shift_tol,
         if op.explicit is None:
             _check_adjoint(space, op, adj, seed)
     inverse = adj_inverse = None
+    scale = 0.
     if sigma is not None:
-        size = 0.
+        # The products of a shifted search only see values next to sigma.
+        x = space.unit_columns(space.random(1, seed+1, dtype))
+        scale = float(space.norms(op(x))[0])
+        size = scale + abs(sigma)
         if not callback:
             solve_shift, solve_adjoint_shift = _factor(op.explicit, sigma, dtype)
             size = _norm_bound(op.explicit) + abs(sigma)
@@ -207,11 +211,6 @@ def _eigs(A, k, which, sigma, left, solve_shift, solve_adjoint_shift, shift_tol,
             adj_inverse = _Inverse(adj, np.conj(sigma), solve_adjoint_shift, shift_tol, dtype,
                                    size)
 
-    scale = 0.
-    if tol is None and inverse is not None:
-        # The products of a shifted search only see values next to sigma.
-        x = space.unit_columns(space.random(1, seed+1, dtype))
-        scale = float(space.norms(op(x))[0])
     R = search(space, op, inverse, k, which, m, maxiter, seed, start, dtype, tol, scale=scale)
     w, X, res = R.w, R.vectors, R.residuals
     if tol is None:

@@ -185,7 +185,12 @@ def test_shift_next_to_an_eigenvalue(distance, sparse):
         rng = np.random.default_rng(seed)
         A = rng.normal(size=(50, 50)) + (1j*rng.normal(size=(50, 50)) if seed % 2 else 0.)
         w = la.eigvals(A)[7]
-        r = eigen.eigs(sp.csr_matrix(A) if sparse else A, 1, sigma=w*(1. + distance), left=True)
+        sigma = w*(1. + distance)
+        r = eigen.eigs(sp.csr_matrix(A) if sparse else A, 1, sigma=sigma, left=True)
+        assert r.converged
+        np.testing.assert_allclose(r.eigenvalues[0], w, rtol=1e-11)
+        factors = la.lu_factor(A - sigma*np.eye(50))
+        r = eigen.eigs(A, 1, sigma=sigma, solve_shift=lambda z, b: la.lu_solve(factors, b))
         assert r.converged
         np.testing.assert_allclose(r.eigenvalues[0], w, rtol=1e-11)
 
