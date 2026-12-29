@@ -168,10 +168,10 @@ def extreme(A: Any, k: int, *, which: str = "SA", method: str = "auto",
     an approximate inverse and constraints span a subspace to exclude.
     Use float64 or complex128 products for a matrix-free operator.
     By default a pair converges when `‖A x - λ M x‖` is at most
-    `1e-8 |λ| ‖M x‖`, or `1e-12 ‖A‖ ‖x‖` close to zero, with ‖A‖ estimated from
-    the products of the search. Positive tol is an absolute residual
-    tolerance in the original units. A zero tolerance selects float64 machine
-    epsilon. `info["tol"]` holds the largest limit in use.
+    `1e-8 |λ| ‖M x‖` or `c ‖A‖ ‖x‖`, whichever is larger. c is 1e-14 for TRLan
+    and 1e-12 for LOBPCG, with ‖A‖ estimated from the products of the search.
+    Positive tol is an absolute residual tolerance in the original units.
+    A zero tolerance selects float64 machine epsilon. `info["tol"]` holds the largest limit in use.
     TRLan uses up to `maxiter * m` products and k more to check the residuals.
     Always inspect `converged` before using the pairs.
     Asking for the full spectrum or a TRLan cycle spanning all n directions
