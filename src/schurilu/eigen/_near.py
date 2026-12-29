@@ -171,7 +171,7 @@ def _near(solver, options, v0):
     # independent residual tests. Only the latter uses the requested tol.
     inverse_tol = 1.e-12
     out = trlan(apply, n, k, which="SA", m=m, tol=inverse_tol, maxiter=maxiter,
-                v0=v0, space=space, check_multiplicity=check)
+                v0=v0, space=space, check_multiplicity=check, check_residuals=False)
     w, U, res = _extract(space, out.eigenvectors)
     products = out.matvecs
     if tol is None:

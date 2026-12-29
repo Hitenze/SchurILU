@@ -56,15 +56,18 @@ unpacks as `(eigenvalues, local_eigenvectors)`.
 - By default a pair needs `‖Av − λMv‖₂ <= 1e-8 |λ| ‖Mv‖₂`, or
   `1e-12 ‖A‖ ‖v‖₂` for an eigenvalue close to zero. The search estimates ‖A‖
   from its products. A positive `tol` sets an absolute limit in the
-  original units and `info["tol"]` holds the largest limit in use. Both TRLan and LOBPCG use float64 machine epsilon when
-  `tol=0`. `nconv` counts directly verified pairs. `converged` also
-  requires that the requested search has completed. Always inspect
-  `converged` and `info["reason"]`, particularly for a repeated eigenvalue.
+  original units and `info["tol"]` holds the largest limit in use. Both TRLan
+  and LOBPCG use float64 machine epsilon when `tol=0`. `nconv` counts directly
+  verified pairs. `converged` also requires that the requested search has
+  completed. Always inspect `converged` and `info["reason"]`, particularly for
+  a repeated eigenvalue.
+- A small residual bounds the distance to some eigenvalue. With `k=1` and
+  eigenvalues closer than about `1e-6` in relative terms, the result can be a
+  neighbor of the extreme one. Request a few more pairs or a smaller `tol`.
 - The product budget is `m * maxiter`, including independent searches for
-  missed directions and the final direct residuals. If the budget runs
-  out before direct verification, the result holds the current Ritz pairs,
-  `residuals=None` and `converged=False`. `info["ritz_converged"]` records
-  how many leading Ritz pairs passed the inner solver's test.
+  missed directions, plus `k` for the final direct residuals.
+  `info["ritz_converged"]` records how many leading Ritz pairs passed the
+  inner solver's test.
 - `check_multiplicity=True` requests the probabilistic check in
   [TRLan](eigen.md). Disable this option for a residual-only search.
   Direct residuals alone cannot certify that the returned spectrum contains
@@ -118,19 +121,26 @@ separately to real and imaginary parts.
 - Select `method="lobpcg"` explicitly for a real standard problem.
   LOBPCG accepts up to `k` initial columns. It scales each column
   independently, drops dependent columns and fills missing directions
-  with seeded random vectors. With
-  `check_multiplicity=True`, a supplied rank-`r` block retains up to
-  `k+r` vectors, including random search directions and one additional
-  convergence check when space permits. This reduces the risk of
-  overlooking wanted directions with an invariant starting block.
+  with seeded random vectors. With `check_multiplicity=True` and a start of
+  rank `r`, the first `k+r` pairs must converge as far as the space permits.
+  The supplied columns can be exact eigenvectors away from the wanted end,
+  and these extra pairs keep the search going.
+- With a mass matrix the default test also needs
+  `|vᴴr| <= max(1e-8 |λ|, 1e-12 θ) ‖v‖_M` for `v = D⁻¹r`, where `r` is the
+  residual, `D` the diagonal of `M` and `θ` the largest Ritz value in magnitude.
+  The 2-norm alone hides errors in the light entries of an `M` with very
+  uneven masses. Without a preconditioner the search directions are `D⁻¹r`.
+  A few products estimate `D` for a matrix-free `M`. An explicit `tol` only
+  tests `‖r‖₂`, so scale such a problem or keep the default.
 - Constraints define an excluded subspace in the `M` inner product.
-  Supply a known invariant subspace for deflation. A general constraint
+  Supply a known invariant subspace for deflation. Dependent columns count
+  once in `info["constraint_rank"]`. A general constraint
   can yield stationary vectors only for the projected problem. In that
   case `info["reason"]` is `"projected_only"`, `converged` is false and
   `info["projected_residuals"]` gives the constrained residuals.
 - `maxiter` bounds subspace updates. Zero requests the initial projection.
-  The solver soft-locks converged columns by omitting their residuals
-  from the next search. It verifies `residuals` with fresh products using
+  Converged columns add no search directions and are only updated in every
+  20th step. The solver verifies `residuals` with fresh products using
   `‖A x − λ M x‖₂`. The counters `matvecs`, `info["mass_products"]` and
   `info["preconditioner_products"]` count individual columns.
 - The trial space can grow to three times the working block width.
@@ -138,8 +148,9 @@ separately to real and imaginary parts.
   with at most 200 rows a dense Cholesky check runs at setup. On larger
   or matrix-free problems the positivity tests only cover encountered
   directions. The driver rejects non-Hermitian projected operators and
-  checks the returned metric with fresh products. The largest entrywise
-  error in `Xᴴ M X − I` appears in `info["orthogonality_error"]`.
+  checks the returned metric with fresh products. The largest entry of
+  `Xᴴ M X − I` and of the products with the constraints appears in
+  `info["orthogonality_error"]`.
   Matrix-free checks cannot certify the operator on unvisited directions.
   Supply a positive definite metric even when no error is raised.
   A singular preconditioner can stall the search and produce

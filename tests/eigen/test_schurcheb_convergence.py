@@ -5,6 +5,7 @@ import warnings
 
 import numpy as np
 import pytest
+import scipy.sparse as sp
 
 import schurilu.eigen as ae
 
@@ -77,3 +78,19 @@ def test_empty_interval_and_bad_tolerance():
     for tol in (0., -1., np.nan):
         with pytest.raises(ValueError, match="residual_tol"):
             ae.schurcheb(A, a=0., b=1., residual_tol=tol)
+
+
+def scaled_unknowns():
+    """A pencil whose unknowns have units over seven orders of magnitude."""
+    A = laplacian(12, 12)
+    w = reference(A)
+    S = sp.diags(10. ** (7. * np.random.default_rng(1).random(A.shape[0])))
+    return (S @ A @ S).tocsr(), (S @ S).tocsr(), w[:8], .9*w[7] + .1*w[8]
+
+
+def test_units_of_the_unknowns_do_not_move_the_interval():
+    A, M, want, b = scaled_unknowns()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        r = ae.schurcheb(A, M, 0., b, neig=12, ndom=4)
+    np.testing.assert_allclose(r.eigenvalues, want, rtol=1e-6)
