@@ -3,9 +3,61 @@
 
 import numpy as np
 import pytest
+import scipy.sparse as sp
 
 from schurilu import eigen
 from schurilu.eigen import _krylov_schur
+
+
+def test_repeated_selections_match_multiplicities():
+    w = np.array([3., 3., 1.])
+    tol = np.full(3, 1.e-10)
+    assert _krylov_schur._same(w, w[::-1], tol, 3.)
+    assert not _krylov_schur._same(w, np.array([3., 1., 1.]), tol, 3.)
+
+
+def test_largest_imaginary_pair_inside_a_real_interval():
+    # Both rotation blocks are normal. The outer pair is easier to resolve.
+    outer = np.array([[2., -.1], [.1, 2.]])
+    inner = np.array([[0., -.11], [.11, 0.]])
+    A = sp.block_diag([outer, inner, sp.diags(np.linspace(-1., 1., 996))], format="csr")
+    r = eigen.eigs(A, 1, which="LI")
+    assert r.converged and r.nconv == 2
+    np.testing.assert_allclose(np.sort(r.eigenvalues.imag), [-.11, .11], atol=1.e-9)
+    np.testing.assert_allclose(r.eigenvalues.real, 0., atol=1.e-9)
+
+
+@pytest.mark.parametrize("n, k", [(200, 2), (1000, 4), (3000, 6)])
+def test_largest_modulus_near_an_arc(n, k):
+    # The isolated value 1.011j is an excellent Ritz pair, but its
+    # modulus is smaller than that of the value just outside the arc.
+    d = np.r_[np.arange(2., k+1), 1.011j, 1.012,
+              np.exp(1j*np.linspace(-.1, .1, n-k-1))]
+    r = eigen.eigs(sp.diags(d, format="csr"), k)
+    assert r.converged and r.nconv == k
+    np.testing.assert_allclose(r.eigenvalues, np.r_[np.arange(k, 1, -1), 1.012], atol=1.e-9)
+
+
+def test_short_checks_cannot_confirm_an_isolated_runner_up():
+    d = np.r_[1.04j, 1.041, np.exp(1j*np.linspace(-.1, .1, 198))]
+    r = eigen.eigs(sp.diags(d, format="csr"), 1, m=6)
+    assert r.info["m"] == 6
+    if r.converged:
+        np.testing.assert_allclose(r.eigenvalues, [1.041], atol=1.e-8)
+    else:
+        assert r.info["reason"] in ("selection_unverified", "iteration_limit")
+
+
+@pytest.mark.parametrize("inverse", [False, True])
+def test_selection_uses_width_of_search_operator(inverse):
+    # The tolerance for the unselected Ritz values also has to follow
+    # the width of the spectrum, including in the shift-invert search.
+    d = 1.e8 + np.r_[.02+2j, .04, 1j*np.linspace(-1., 1., 78)]
+    A = sp.diags(1./d if inverse else d, format="csr")
+    r = eigen.eigs(A, 1, sigma=0. if inverse else None)
+    assert r.converged
+    w = 1./r.eigenvalues if inverse else r.eigenvalues
+    np.testing.assert_allclose(w - 1.e8, [.04], atol=1.e-5)
 
 
 def merit(w, which, real):

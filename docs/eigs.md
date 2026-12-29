@@ -136,19 +136,26 @@ The residual arrays are valid in every case.
 
 Small residuals do not show that the pairs are the requested ones. After the
 first search the driver keeps the selection and repeats the search in its
-complement from new random directions. It accepts the selection only when the
-residual of every other Ritz value is at most twice its distance to the
-selection. With fewer than 16 vectors besides the selection the limit is that
-distance itself, and the second search repeats until its vectors add up to 16. A
-larger `tol` does not relax these tests, so the search can take many more
-products than the residuals alone need. With a small `m` it often ends with
+complement from new random directions. It matches the two selections one to
+one, including repeated values. It also compares each remaining Ritz residual
+with the gap to the cutoff in the requested ordering. The numerical floor
+for this comparison uses the estimated spectral width of the operator being
+searched, including the shifted inverse when applicable.
+
+Initially the search uses half the gap. Once it has spent 64 steps on the
+same selection, or as many steps as the dimension of the complement if
+smaller, it allows twice the gap. With fewer than 16 vectors besides the
+selection, the later allowance is the gap itself and independent searches
+repeat until their vectors add up to 16. These checks can take many more
+products than the residuals alone need. With a small `m` the search often ends with
 `selection_unverified`, above all when many eigenvalues are almost equally good,
 such as eigenvalues on a circle with `LM`.
 
-The check is probabilistic. It can fail when the eigenvectors are very
-ill-conditioned, and in a very small space. With `m = k + 5`, about 1% of
-the converged results on random matrices of order 40 to 110 missed an eigenvalue.
-There were none with `m >= k + 16` or with the default `m`.
+The check is probabilistic, even for normal matrices with the default
+workspace. A short search can find an isolated eigenvalue before resolving
+a better one close to a cluster. A narrow workspace or ill-conditioned
+eigenvectors increase the risk. For a sensitive selection, compare the
+values and multiplicities across seeds or larger workspaces.
 
 The eigenvalues of a real matrix with the smallest absolute imaginary part lie
 inside the spectrum, where a converged pair does not rule out a better one.
