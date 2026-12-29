@@ -169,7 +169,8 @@ def extreme(A: Any, k: int, *, which: str = "SA", method: str = "auto",
     Use float64 or complex128 products for a matrix-free operator.
     By default a pair converges when `‖A x - λ M x‖` is at most
     `1e-8 |λ| ‖M x‖` or `1e-14 ‖A‖ ‖x‖`, whichever is larger, with ‖A‖ estimated
-    from the products of the search. Positive tol is an absolute residual
+    from the products of the search. The range of the Ritz values replaces
+    `|λ|` where it is smaller, down to `1e-12 |λ|`. Positive tol is an absolute residual
     tolerance in the original units. A zero tolerance selects float64 machine
     epsilon. `info["tol"]` holds the largest limit in use.
     TRLan uses up to `maxiter * m` products and k more to check the residuals.

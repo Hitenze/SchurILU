@@ -48,9 +48,11 @@ versions including SciPy 1.6 use sorted Schur decompositions of adjacent
 blocks of order at most four. Both paths transform the Schur vectors
 and apply the same checks on the original eigenproblem.
 
-`m` bounds the subspace dimension. It defaults to `min(n, max(24, 3*k+4))`
-and must be at least `min(n, k+2)`. It takes `O(n m)` vector
-entries and `O(m²)` small dense workspace. The full basis at `m=n`
+`m` bounds the subspace dimension and must be at least `min(n, k+2)`. The
+search takes `2 n m` vector entries and `O(m²)` small dense workspace. By default
+it starts with `min(n, max(24, 3*k+4))` vectors and doubles that number when it
+makes no progress, up to four times the start, or up to `n` for `n <= 200`.
+`info["m"]` holds the final dimension. Set `m` to limit the memory. The full basis at `m=n`
 has quadratic cost and still obtains the operator only through products.
 Requesting `k=n` for `n>1` requires `allow_dense=True`.
 
@@ -70,13 +72,12 @@ For clusters, compare subspaces across seeds or larger workspaces.
 
 ## Left vectors and diagnostics
 
-`left=True` runs an independent search on the adjoint. Schur ordering
-targets the conjugates of converged right Ritz values to resolve ties,
-including in shifted searches. The driver then matches the two lists
-one-to-one and checks the left residuals against the conjugates of the
-right Ritz values. Matrix-free operators provide `H` or
-`rmatvec`, which the driver compares with the products of `A` on random
-vectors. For a simple eigenvalue the condition estimate is
+`left=True` runs an independent search on the adjoint for the conjugates of
+the converged right Ritz values. It matches the two lists one-to-one and
+continues until the left residuals for these values meet the limit. Matrix-free operators provide `H` or
+`rmatvec`. The driver compares them with the products of `A` on random
+vectors and raises an error on a difference above about `1e-12 ‖A‖`, or above
+`tol / sqrt(n)` for a larger `tol`. For a simple eigenvalue the condition estimate is
 `1 / |yᴴ x|` for unit left and right eigenvectors. This estimate depends
 on the choice of basis in a repeated eigenspace. When it is large, no value
 may meet the limit for both vectors, and the search ends with `left_residual`.
@@ -87,13 +88,16 @@ column norms `info["schur_residuals"]` of `A Q - Q T`.
 
 `maxiter` bounds cycles per side. The `info` fields `right_steps` and
 `left_steps` count Arnoldi products or inverse solves and each obeys
-`arnoldi_budget_per_side = m * maxiter`. `matvecs` includes additional
+`arnoldi_budget_per_side = m * maxiter` with the starting value of `m`. `matvecs` includes additional
 verification products and counts real and imaginary calls separately for
 a real black box.
 
 The default residual limit is `1e-8 |λ|`, or `1e-14 ‖A‖` (`1e-12 ‖A‖`
 with `sigma`) for an eigenvalue
-close to zero, with ‖A‖ estimated from the products of the search. A given
+close to zero, with ‖A‖ estimated from the products of the search. Eigenvalues
+that lie close together far from zero need a smaller limit. There the width of the
+spectrum, or `|λ - sigma|` if that is smaller, replaces `|λ|`, down to a limit of
+`1e-12 |λ|`. Subtract a common offset from `A` if that is still too large. A given
 `tol` is an absolute limit. `info["tol"]` holds the largest limit in use.
 `info["verified_residuals"]` counts pairs with all requested eigenvector
 residuals within it. `nconv` caps that count at the estimated
@@ -111,11 +115,12 @@ with `SM`.
 
 Small residuals do not show that the pairs are the requested ones. After the
 first search the driver keeps the selection and repeats the search in its
-complement from new random directions. It also resolves the next Ritz value
-to 1% of its distance from the selection where `m` has room to keep it.
-`selection_unverified` means that `maxiter` ended this check. The check is
-probabilistic. It can miss an eigenvalue in a dense cluster or when the
-eigenvectors are very ill-conditioned, more often with `m` below its default.
+complement from new random directions. It accepts the selection only when the
+residuals of the other Ritz values rule out that one of them moves into it.
+`selection_unverified` means that the budget ended this check. That is common
+with a small `m` when many eigenvalues are almost equally good, such as
+eigenvalues on a circle with `LM`. The check is probabilistic and can fail when
+the eigenvectors are very ill-conditioned.
 
 The eigenvalues of a real matrix with the smallest absolute imaginary part lie
 inside the spectrum, where a converged pair does not rule out a better one.
@@ -129,7 +134,7 @@ or complex target. Dense and sparse explicit matrices use a reusable LU
 factorization of `A - sigma I`, including its adjoint solve when requested.
 A shift on an eigenvalue can be singular. With `k > 1` keep `sigma` about
 `1e-7 ‖A‖` or more away from any eigenvalue: rounding in the solves otherwise
-hides the other pairs and the search stops unconverged. Matrix-free problems
+hides the other pairs, and for `n > 200` the search stops unconverged. Matrix-free problems
 require `solve_shift(z, b)` solving `(A - zI)x = b`. A requested left search
 with custom solves also needs `solve_adjoint_shift(z, b)` for
 `(Aᴴ - zI)x = b`, called with `z=conj(sigma)`. Both callbacks receive a

@@ -45,6 +45,44 @@ def test_positive_absolute_tolerance_below_machine_epsilon(method):
     assert zero.converged and zero.info["tol"] == np.finfo(float).eps
 
 
+@pytest.mark.parametrize("method", ["trlan", "lobpcg"])
+@pytest.mark.parametrize("which", ["SA", "LA"])
+@pytest.mark.parametrize("offset", [1e4, -1e6, 1e8])
+def test_eigenvalues_close_together_far_from_zero(method, which, offset):
+    # A limit of 1e-8 |lambda| would exceed the gaps, or even the whole spectrum.
+    d = np.linspace(-1., 1., 100)
+    q = np.linalg.qr(np.random.default_rng(0).normal(size=(100, 100)))[0]
+    B = (q * d) @ q.T
+    for A in (sp.diags(offset + d).tocsr(), offset*np.eye(100) + .5*(B + B.T)):
+        r = eigen.extreme(A, 3, which=which, method=method, maxiter=400)
+        assert r.converged
+        np.testing.assert_allclose(r.eigenvalues - offset, d[:3] if which == "SA" else d[:-4:-1],
+                                   rtol=0., atol=1e-6 + 1e-13*abs(offset))
+
+
+@pytest.mark.parametrize("offset", [0., 1e7])
+def test_pencil_with_a_common_offset(offset):
+    rng = np.random.default_rng(2)
+    n = 60
+    root = 10.**rng.uniform(-2., 2., n)
+    T = 2.*np.eye(n) - .5*np.eye(n, k=1) - .5*np.eye(n, k=-1)
+    d = np.linspace(1., 2., n)
+    q = np.linalg.qr(rng.normal(size=(n, n)))[0]
+    C = np.linalg.cholesky(T) @ q
+    M, B = (root[:, None] * X * root for X in (T, (C*d) @ C.T))
+    A = offset*M + .5*(B + B.T)
+    r = eigen.extreme(A, 3, M=M, maxiter=400)
+    assert r.converged
+    np.testing.assert_allclose(r.eigenvalues - offset, d[:3], rtol=0., atol=1e-6)
+
+
+def test_multiples_of_the_identity_converge():
+    for method in ("trlan", "lobpcg"):
+        r = eigen.extreme(1e6*np.eye(50), 4, method=method)
+        assert r.converged
+        np.testing.assert_allclose(r.eigenvalues, 1e6, rtol=1e-13)
+
+
 @pytest.mark.parametrize("scale", [1.e-200, 1.e200])
 def test_trlan_avoids_squaring_extreme_lengths(scale):
     d = np.arange(25.)
