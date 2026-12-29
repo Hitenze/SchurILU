@@ -5,6 +5,7 @@ import numpy as np
 import pytest
 
 from schurilu import eigen
+from schurilu.eigen import _krylov_schur
 
 
 def merit(w, which, real):
@@ -39,17 +40,38 @@ def nonnormal(seed, n, wide):
     return X @ np.diag(d) @ np.linalg.inv(X)
 
 
-@pytest.mark.parametrize("which", ["LM", "LR", "SR", "LI", "SI"])
-def test_nonnormal_matrices_in_a_small_space(which):
+@pytest.mark.parametrize("which, m, least", [("LM", 13, 0), ("LM", 21, 15), ("LR", 13, 15),
+                                             ("SR", 13, 12), ("LI", 13, 15), ("SI", 13, 15)])
+def test_nonnormal_matrices_in_a_small_space(which, m, least):
     # The short cycles of the first search can miss an outer eigenvalue.
     converged = 0
     for seed in range(20):
         A = nonnormal(seed, 40 + 10 * (seed % 3), seed % 2)
-        r = eigen.eigs(A, 3, which=which, m=13, seed=seed)
+        r = eigen.eigs(A, 3, which=which, m=m, seed=seed)
         if r.converged:
             converged += 1
             assert_selected(A, r, which)
-    assert converged >= 15
+    assert converged >= least
+
+
+def test_very_narrow_space_repeats_the_second_search(monkeypatch):
+    converged = 0
+    for seed in range(30, 60):
+        rng = np.random.default_rng(seed)
+        A = rng.standard_normal((50, 50)) + 1j*rng.standard_normal((50, 50))
+        r = eigen.eigs(A, 3, which="LR", m=9, seed=seed)
+        if r.converged:
+            converged += 1
+            assert_selected(A, r, "LR")
+    assert converged
+    A = np.diag(np.r_[np.linspace(0., 1., 48), 2., 3.])
+    steps = []
+    for guard in (1, 16):
+        monkeypatch.setattr(_krylov_schur, "_GUARD", guard)
+        r = eigen.eigs(A, 1, m=7)
+        assert r.converged
+        steps.append(r.info["right_steps"])
+    assert steps[1] > 1.5*steps[0]
 
 
 def test_smallest_imaginary_part_of_a_real_matrix():

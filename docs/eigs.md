@@ -48,11 +48,15 @@ versions including SciPy 1.6 use sorted Schur decompositions of adjacent
 blocks of order at most four. Both paths transform the Schur vectors
 and apply the same checks on the original eigenproblem.
 
-`m` bounds the subspace dimension and must be at least `min(n, k+2)`. The
-search takes `2 n m` vector entries and `O(m²)` small dense workspace. By default
-it starts with `min(n, max(24, 3*k+4))` vectors and doubles that number when it
-makes no progress, up to four times the start, or up to `n` for `n <= 200`.
-`info["m"]` holds the final dimension. Set `m` to limit the memory. The full basis at `m=n`
+`m` sets the subspace dimension and must be at least `min(n, k+2)`. The
+search stores `2 n m` entries for the basis and its products, needs up to about
+`n m / 2` more for a short time and `O(n k + m²)` besides. By default `m` starts at
+`min(n, max(24, 3*k+4))`. It doubles after 10 cycles without a converged
+selection and after every 3 cycles of the second search described below, up to
+`max(4 m, 2²³ / n)` with the starting value of `m`, and never above `n`. That is
+at most 64 MB of real numbers for the basis if four times the start is less.
+`info["m"]` holds the final dimension. A given `m` stays as it is, which limits
+the memory. The full basis at `m=n`
 has quadratic cost and still obtains the operator only through products.
 Requesting `k=n` for `n>1` requires `allow_dense=True`.
 
@@ -88,9 +92,10 @@ column norms `info["schur_residuals"]` of `A Q - Q T`.
 
 `maxiter` bounds cycles per side. The `info` fields `right_steps` and
 `left_steps` count Arnoldi products or inverse solves and each obeys
-`arnoldi_budget_per_side = m * maxiter` with the starting value of `m`. `matvecs` includes additional
-verification products and counts real and imaginary calls separately for
-a real black box.
+`arnoldi_budget_per_side = m * maxiter` with the starting value of `m`. `matvecs` includes
+the products that verify the pairs, at most `3 (k+1)` per cycle and side. With
+`sigma` it also includes one for every solve and up to `k+1` more per cycle.
+Products with the real and imaginary parts count separately for a real matrix.
 
 The default residual limit is `1e-8 |λ|`, or `1e-14 ‖A‖` (`1e-12 ‖A‖`
 with `sigma`) for an eigenvalue
@@ -106,21 +111,42 @@ the driver discards singular values at or below `4 * sqrt(eps)` times
 the largest. `info` reports `eigenvector_rank` and `eigenvector_condition`
 for the right basis and the same fields prefixed by `left_` on request.
 The rank test can flag a very ill-conditioned diagonalizable matrix.
-`ill_conditioned_eigenvectors` means the residuals pass but the vectors
-are nearly dependent. `converged` also requires Schur residuals
+`converged` also requires Schur residuals
 within that limit and `schur_orthogonality_error` at most `1e-8` (largest entry
-of `QᴴQ - I` in magnitude). On an unfinished search inspect `info["reason"]`
-and the true residual arrays. Interior values can be slow to resolve
-with `SM`.
+of `QᴴQ - I` in magnitude). Interior values can be slow to resolve with `SM`.
+
+`info["reason"]` tells how the search ended:
+
+| `reason` | Meaning |
+|---|---|
+| `converged` | All checks passed |
+| `iteration_limit` | The budget ended before the residuals met the limit. Raise `maxiter` or `m` |
+| `selection_unverified` | The pairs are accurate, but the budget ended the check that they are the requested ones. Raise `m` |
+| `start_unverified` | The budget ended the repeated search after a start with `v0` |
+| `shift_residual` | The search did not finish and some solves missed `shift_tol`. Move `sigma` |
+| `residual_check`, `restart_space` | The limit is out of reach with the full space `m=n`, or no room is left in a space of dimension `m` |
+| `subspace_residual` | The eigenvectors meet the limit, but the Schur vectors do not |
+| `schur_orthogonality` | The Schur vectors lost their orthogonality |
+| `ill_conditioned_eigenvectors` | The residuals pass, but the eigenvectors are nearly dependent |
+| `left_…` | The right search converged and the left search ended for this reason |
+
+The residual arrays are valid in every case.
 
 Small residuals do not show that the pairs are the requested ones. After the
 first search the driver keeps the selection and repeats the search in its
 complement from new random directions. It accepts the selection only when the
-residuals of the other Ritz values rule out that one of them moves into it.
-`selection_unverified` means that the budget ended this check. That is common
-with a small `m` when many eigenvalues are almost equally good, such as
-eigenvalues on a circle with `LM`. The check is probabilistic and can fail when
-the eigenvectors are very ill-conditioned.
+residual of every other Ritz value is at most twice its distance to the
+selection. With fewer than 16 vectors besides the selection the limit is that
+distance itself, and the second search repeats until its vectors add up to 16. A
+larger `tol` does not relax these tests, so the search can take many more
+products than the residuals alone need. With a small `m` it often ends with
+`selection_unverified`, above all when many eigenvalues are almost equally good,
+such as eigenvalues on a circle with `LM`.
+
+The check is probabilistic. It can fail when the eigenvectors are very
+ill-conditioned, and in a very small space. With `m = k + 5`, about 1% of
+the converged results on random matrices of order 40 to 110 missed an eigenvalue.
+There were none with `m >= k + 16` or with the default `m`.
 
 The eigenvalues of a real matrix with the smallest absolute imaginary part lie
 inside the spectrum, where a converged pair does not rule out a better one.
@@ -134,15 +160,20 @@ or complex target. Dense and sparse explicit matrices use a reusable LU
 factorization of `A - sigma I`, including its adjoint solve when requested.
 A shift on an eigenvalue can be singular. With `k > 1` keep `sigma` about
 `1e-7 ‖A‖` or more away from any eigenvalue: rounding in the solves otherwise
-hides the other pairs, and for `n > 200` the search stops unconverged. Matrix-free problems
+hides the other pairs, and for large `n` the search ends with `shift_residual`. Matrix-free problems
 require `solve_shift(z, b)` solving `(A - zI)x = b`. A requested left search
 with custom solves also needs `solve_adjoint_shift(z, b)` for
 `(Aᴴ - zI)x = b`, called with `z=conj(sigma)`. Both callbacks receive a
 one-dimensional vector and return a vector of identical shape.
 
 Each shifted solve must meet `shift_tol` on the relative residual of the
-linear system. When the solution is large, next to an eigenvalue, the solve
-may exceed it by the rounding error of a direct method. A callback receives a complex vector when `A`, `sigma` or
+linear system, plus the rounding error of a direct method. That error grows with
+the solution, so next to an eigenvalue, or when `A - sigma I` is close to
+singular for a very nonnormal `A`, it can be far above `shift_tol`. The largest
+relative residual is in `info["shift_max_relative_residual"]`. The computed pairs always
+have to meet the residual limits of `A` itself. The LU factorization of some
+dense matrices loses all accuracy, and the solve then raises an error. A sparse
+matrix is factored in another order and can work. A callback receives a complex vector when `A`, `sigma` or
 `v0` is complex. The driver extracts eigenpairs from the original operator
 on the selected subspace. `info` includes `shift_solves`, `factorizations`
 and `shift_max_relative_residual`. The factorization count covers built-in
