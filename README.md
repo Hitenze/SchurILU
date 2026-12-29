@@ -10,7 +10,7 @@ SchurILU provides classical and multilevel incomplete LU (ILU) preconditioners
 for sparse linear systems in Python. With partial ILU, you can change the
 Schur complement solver while reusing the interior factors and coupling blocks.
 [`schurilu.eigen`](docs/eigen.md) computes extreme, interior and interval
-eigenpairs and handles [general matrices](docs/distributed-eigs.md).
+eigenpairs and handles [general matrices](docs/eigs.md).
 The [kernel and statistics modules](docs/numerics.md) use the same
 matrix-free solvers to fit Gaussian processes on one CPU or across MPI ranks.
 
@@ -159,7 +159,7 @@ preconditioners, stochastic estimates and MPI layouts.
 | [Sparse approximate inverse and SuperLU](https://github.com/Hitenze/SchurILU/blob/main/docs/usage.md#fsai0-and-superlu) | `fsai0`, `superlu` |
 | [Krylov methods](https://github.com/Hitenze/SchurILU/blob/main/docs/usage.md#solvers-and-right-hand-sides), one or [several right-hand sides](https://github.com/Hitenze/SchurILU/blob/main/docs/usage.md#several-right-hand-sides) | `fgmres`, `fgmrez`, `pcg`, `solve`, `planczos`, `arnoldi` |
 | [Symmetric and Hermitian eigenproblems](docs/eigen.md) | `eigen.extreme`, `eigen.near`, `eigen.solve`, `eigen.evsl`, `eigen.schurcheb`, `eigen.trlan` |
-| [General eigenproblems](docs/distributed-eigs.md) | `eigen.eigs`, `eigen.mpi.eigs` |
+| [General eigenproblems](docs/eigs.md) | `eigen.eigs`, `eigen.mpi.eigs` |
 | [Covariances](docs/kernels.md) and [hierarchies](docs/hierarchies.md) | `kernels.matrix`, `kernels.h2`, `kernels.hss` |
 | [Kernel preconditioners](docs/kernel-afn.md) | `kernels.nystrom`, `kernels.fsai`, `kernels.afn` |
 | [MPI rows](docs/distributed.md) | `distributed.RowLayout`, `distributed.RowOperator`, `distributed.pcg`, `eigen.mpi` |

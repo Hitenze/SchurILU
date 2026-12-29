@@ -5,8 +5,8 @@ matrix, or of a pencil `A v = λ M v` with a symmetric positive definite mass
 matrix. The default working precision is float64. Use `hermitian=True` for
 complex Hermitian interval and shift targets. The default installation needs NumPy
 and SciPy. Neither PyTorch nor MPI is required for serial problems.
-For constrained or preconditioned problems use [extreme](distributed-extreme.md).
-For general operators use [eigs](distributed-eigs.md).
+For constrained or preconditioned problems use [extreme](extreme.md).
+For general operators use [eigs](eigs.md).
 
 ```python
 import numpy as np
@@ -29,8 +29,8 @@ linear solvers applies an approximate **inverse**. Keep the two roles separate.
 
 | Goal | Call | Contract |
 |---|---|---|
-| Smallest or largest Hermitian eigenpairs | `si.eigen.extreme(A, k, which="SA", M=M)` | [TRLan or LOBPCG](distributed-extreme.md). Add `preconditioner=P` for an inverse action. Use `constraints=Y` to exclude a subspace. |
-| General real or complex matrix | `si.eigen.eigs(A, k, left=True)` | [Krylov–Schur](distributed-eigs.md), preserving real Schur pairs. For a target use `sigma=`. An adjoint action is required for left vectors. |
+| Smallest or largest Hermitian eigenpairs | `si.eigen.extreme(A, k, which="SA", M=M)` | [TRLan or LOBPCG](extreme.md). Add `preconditioner=P` for an inverse action. Use `constraints=Y` to exclude a subspace. |
+| General real or complex matrix | `si.eigen.eigs(A, k, left=True)` | [Krylov–Schur](eigs.md), preserving real Schur pairs. For a target use `sigma=`. An adjoint action is required for left vectors. |
 | Search an interval, including repeated eigenvalues | `si.eigen.solve(A, (a, b), M=M)` | EVSL-style spectrum slicing. Check warnings and the individual slice records. |
 | Find the low end of a spectrum with a domain decomposition | `si.eigen.solve(A, (a, b), M=M, solver="schurcheb", neig=k)` | Keep the pairs inside the interval among the `k` smallest projected values. A small `k` can omit pairs, which gives a warning. |
 | Extreme eigenpairs of a real symmetric operator | `si.eigen.trlan(matvec, n, nev=k, which="SA")` | Thick-restart Lanczos. `"LA"` selects the largest algebraic values. Inspect the returned `TRLanResult.converged`. |
@@ -47,7 +47,7 @@ interface and `a`, `b` in direct calls. The existing
 
 ## Extreme eigenpairs
 
-The high-level [`extreme` driver](distributed-extreme.md) chooses the method
+The high-level [`extreme` driver](extreme.md) chooses the method
 from the problem. `eigen.mpi.extreme` uses the same options and stores local
 vector rows. The lower-level real `trlan` interface remains available.
 
