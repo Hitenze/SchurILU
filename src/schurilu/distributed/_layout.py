@@ -96,7 +96,10 @@ def _identical(a, b) -> bool:
         return a.keys() == b.keys() and all(_identical(a[k], b[k]) for k in a)
     if isinstance(a, np.ndarray):
         return a.dtype == b.dtype and a.shape == b.shape and _identical(a.tolist(), b.tolist())
-    return bool(a == b or (a != a and b != b))
+    try:
+        return bool(a == b or (a != a and b != b))
+    except Exception:    # objects with arrays inside have no single truth value
+        return False
 
 
 def _same(comm, value: Any, name: str):

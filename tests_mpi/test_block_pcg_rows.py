@@ -10,6 +10,7 @@ from mpi4py import MPI
 
 from schurilu.distributed import RowLayout, RowOperator, pcg
 from schurilu.distributed._pcg import _pcg
+from schurilu.krylov import pcg as serial_pcg
 
 
 def diagonal(n=15):
@@ -238,3 +239,98 @@ def test_negative_block_direction_with_positive_individual_curvatures():
     assert len(history) == 2
     np.testing.assert_allclose(history[-1], rows.column_norms(B - A @ X))
     np.testing.assert_allclose(X[:, -1], .5*B[:, -1])
+
+
+def spd(n, condition, dtype, seed):
+    rng = np.random.default_rng(seed)
+    Q, B = rng.normal(size=(n, n)), rng.normal(size=(n, 6))
+    if np.dtype(dtype).kind == "c":
+        Q, B = Q + 1j*rng.normal(size=(n, n)), B + 1j*rng.normal(size=(n, 6))
+    Q = np.linalg.qr(Q)[0]
+    A = (Q*np.geomspace(1., 1./condition, n)) @ Q.conj().T
+    return ((A + A.conj().T)/2).astype(dtype), B.astype(dtype)
+
+
+@pytest.mark.parametrize("dtype,condition,tol", [
+    (np.float64, 1e4, 1e-10), (np.float64, 1e6, 1e-8), (np.float64, 1e9, 1e-7),
+    (np.complex128, 1e6, 1e-8), (np.float32, 1e4, 1e-4), (np.complex64, 1e3, 1e-4)])
+@pytest.mark.parametrize("preconditioned", [False, True])
+def test_iteration_counts_of_the_serial_solver(dtype, condition, tol, preconditioned):
+    n = 80
+    rows = RowLayout.from_global_size(n)
+    A, B = spd(n, condition, dtype, 5)
+    local = serial = None
+    if preconditioned:
+        s = np.geomspace(1., 10., n)[np.random.default_rng(8).permutation(n)]
+        A = (A*s*s[:, None]).astype(dtype)
+
+        def serial(v):
+            return (v.T/(s*s)).T.astype(dtype)
+
+        def local(v):
+            return (v.T/(s*s)[rows.rows]).T.astype(dtype)
+    counts, history = [], []
+    _, info = serial_pcg(A, B, M=serial, tol=tol, maxiter=900, method="block",
+                         callback=counts.append)
+    np.testing.assert_array_equal(info, 0)
+    op = RowOperator.from_local_matrix(rows, rows.local(A))
+    X, info = pcg(op, rows.local(B), M=local, tol=tol, maxiter=900, method="block",
+                  callback=history.append)
+    np.testing.assert_array_equal(info, 0)
+    assert len(history) <= 1.2*len(counts) + 2
+    R = B - A.astype(complex) @ rows.allgather(X)
+    assert np.all(np.linalg.norm(R, axis=0) <= 1.01*tol*np.linalg.norm(B, axis=0))
+
+
+def test_block_with_a_preconditioner_that_is_not_quite_hermitian():
+    n = 60
+    rows = RowLayout.from_global_size(n)
+    A, B = spd(n, 1e4, float, 2)
+    skew = 1e-6*np.triu(np.random.default_rng(4).normal(size=(n, n)), 1)
+    P = np.eye(n) + skew - skew.T
+    op = RowOperator.from_local_matrix(rows, rows.local(A))
+    M = RowOperator.from_local_matrix(rows, rows.local(P))
+    history = []
+    X, info = pcg(op, rows.local(B), M=M, tol=1e-9, maxiter=200, method="block",
+                  callback=history.append)
+    np.testing.assert_array_equal(info, 0)
+    assert len(history) <= 60
+
+
+def test_limit_and_history_with_a_column_that_misses_the_tolerance():
+    # Products with a relative error of 1e-5 leave a gap to the true residual.
+    n = 40
+    rows = RowLayout.from_global_size(n)
+    d = np.linspace(1., 2., n)[rows.rows]
+    calls = []
+
+    def product(X):
+        calls.append(X.shape)
+        return d[:, None]*X*(1. + 1e-5*(len(calls) < 3))
+    op = RowOperator(rows, lambda x: d*x, matmat=product)
+    B = rows.random(6, 3)
+    tol = [1e-3, 1e-7, 1e-9]
+    history = []
+    X, info = pcg(op, B, tol=tol, maxiter=40, method="block", callback=history.append)
+    np.testing.assert_array_equal(info, 0)
+    assert 5 < len(history) < 25
+    assert np.all(rows.column_norms(B - d[:, None]*X) <= np.array(tol)*rows.column_norms(B))
+    np.testing.assert_allclose(history[-1], rows.column_norms(B - d[:, None]*X), rtol=1e-3)
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64, np.complex128])
+def test_residuals_that_are_only_rounding(dtype):
+    # The block space is exhausted long before the limit. It starts again
+    # from the true residual, so the last iterate stays accurate.
+    n = 12
+    rows = RowLayout.from_global_size(n)
+    A, B = spd(n, 1e2, dtype, 9)
+    for matrix in (A, np.eye(n, dtype=dtype)):
+        op = RowOperator.from_local_matrix(rows, rows.local(matrix))
+        history = []
+        X, info = pcg(op, rows.local(B), tol=0., maxiter=25, method="block",
+                      callback=history.append)
+        assert np.all((info == 25) | (info == 0)) and (len(history) == 25 or not info.any())
+        R = B - matrix.astype(complex) @ rows.allgather(X)
+        limits = 1e3*np.finfo(dtype).eps*np.linalg.norm(B, axis=0)
+        assert np.all(np.linalg.norm(R, axis=0) <= limits)
