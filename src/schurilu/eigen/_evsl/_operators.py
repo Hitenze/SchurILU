@@ -36,7 +36,8 @@ from scipy.sparse.linalg import LinearOperator
 from schurilu import backend as _backend
 from schurilu._operator_checks import real_product
 from schurilu._operators import takes_blocks
-from schurilu.eigen._evsl._mass import PROBE_TOL, check_probe, factor_probe
+from schurilu.eigen._evsl._mass import (PROBE_TOL, check_probe, factor_probe,
+                                        interpolate_power, positive_bounds)
 from schurilu.eigen._evsl._ops import Pencil, _factor_spd
 from schurilu.eigen._hermitian import complex_output
 from schurilu.eigen._params import as_symmetric_csr, check_operator_metadata
@@ -88,7 +89,10 @@ def as_operator(X: Any, n: Optional[int], name: str) -> Any:
     if X is None:
         return None
     if sp.issparse(X) or isinstance(X, (np.ndarray, list, tuple)):
-        return as_symmetric_csr(X, name)
+        X = as_symmetric_csr(X, name)
+        if n is not None and X.shape[0] != n:
+            raise ValueError(f"{name} has shape {X.shape}, expected ({n}, {n})")
+        return X
     if getattr(X, "layout", None) is not None:
         raise TypeError(f"{name} is distributed. Use the MPI solver")
     check_operator_metadata(X, name)
@@ -102,6 +106,8 @@ def as_operator(X: Any, n: Optional[int], name: str) -> Any:
             raise ValueError(f"{name} must be square, got shape {X.shape}")
         if X.shape[0] == 0:
             raise ValueError(f"{name} must be nonempty")
+        if n is not None and X.shape[0] != n:
+            raise ValueError(f"{name} has shape {X.shape}, expected ({n}, {n})")
         return X if isinstance(X, _RealOperator) else _RealOperator(X, name)
     if callable(X):
         if n is None:
@@ -149,10 +155,10 @@ class PolyFunction:
 
     ``f`` is replaced by its Chebyshev interpolant on ``[lmin, lmax]``, the
     spectrum of the SPD matrix ``B`` (estimated by Lanczos when not given).
-    The degree is the smallest one whose largest relative error
-    ``|p(t) - f(t)| / f(t)`` on ``[lmin, lmax]`` is at most ``tol``, capped at
-    ``max_deg`` (EVSL's generalized drivers use ``tol = 1e-6`` and at most
-    degree 200).  ``err`` is the error reached.
+    The degree doubles from 8 until the largest relative error
+    ``|p(t) - f(t)| / f(t)`` is at most ``tol``, and stops at ``max_deg``
+    (EVSL's generalized drivers use ``tol = 1e-6`` and at most degree 200).
+    ``err`` is the error reached.
     """
 
     def __init__(self, B: Any, kind: str = "inv", *, tol: float = 1e-6, max_deg: int = 200,
@@ -172,31 +178,11 @@ class PolyFunction:
                                     maxit=200, tol=1e-10, rng=rng)
         else:
             lo, hi = (float(t) for t in bounds)
-        if kind == "isqrt" and hi > 0 and -1e-3 * hi < lo <= 1e-8 * hi:
-            # The lower bound of an ill-conditioned B is lost in its own error margin.
-            lo = 1e-8 * hi
-        if not hi > 0 or not lo > 0:
-            raise ValueError(f"B must be positive definite; its spectrum estimate is [{lo:g}, {hi:g}]")
-        if hi <= lo:
-            hi = lo * (1.0 + 1e-12) + 1e-300
-        self.lmin, self.lmax = float(lo), float(hi)
-        self.cc, self.dd = 0.5 * (hi + lo), 0.5 * (hi - lo)
-        f = (lambda t: 1.0 / t) if kind == "inv" else (lambda t: t ** -0.5)
-        ts = self.cc + self.dd * np.cos(np.linspace(0.0, np.pi, 2001))
-        fs = f(ts)
-        self.c: Any = None
-        self.err = np.inf
-        for deg in range(1, int(max_deg) + 1):
-            k = np.arange(deg + 1)
-            th = (k + 0.5) * np.pi / (deg + 1)                # Chebyshev points, first kind
-            c = 2.0 / (deg + 1) * np.cos(np.outer(k, th)) @ f(self.cc + self.dd * np.cos(th))
-            c[0] *= 0.5
-            p = np.cos(np.outer(np.arccos(np.clip((ts - self.cc) / self.dd, -1, 1)), k)) @ c
-            err = float(np.max(np.abs(p - fs) / fs))
-            if err < self.err:
-                self.c, self.err = c, err
-            if err <= tol:
-                break
+        exponent = -1. if kind == "inv" else -.5
+        lo, hi = positive_bounds((lo, hi), exponent)
+        self.lmin, self.lmax = lo, hi
+        self.c, self.cc, self.dd, self.err = interpolate_power(lo, hi, exponent, tol, max_deg,
+                                                               strict=False)
         self.deg = int(self.c.size - 1)
         self.applies = 0
 
@@ -228,16 +214,12 @@ class OperatorPencil(Pencil):
                  bsolve: Union[str, Callable, None] = "lu", bsqrt: Union[str, Callable, None] = None,
                  poly_tol: float = 1e-6, poly_deg: int = 200,
                  rng: Optional[np.random.Generator] = None, backend: Optional[str] = None):
-        if n is None:
-            for X in (A, B):
-                if X is not None and hasattr(X, "shape"):
-                    n = int(X.shape[0])
-                    break
+        shape = getattr(B, "shape", None)
+        if n is None and shape is not None and not hasattr(A, "shape"):
+            n = int(shape[0])
         self.A = as_operator(A, n, "A")
         self.n = int(self.A.shape[0])
         self.B = as_operator(B, self.n, "B")
-        if self.B is not None and self.B.shape != self.A.shape:
-            raise ValueError(f"B has shape {self.B.shape}, A has shape {self.A.shape}")
         sparse = sp.issparse(self.A) and (self.B is None or sp.issparse(self.B))
         self.matrix_free = not sparse
         self._kpm_blocks = (not callable(bsolve) and all(

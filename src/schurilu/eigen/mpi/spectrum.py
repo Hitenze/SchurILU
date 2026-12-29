@@ -77,7 +77,11 @@ def spectral_density(A: Any, M: Any = None, *, method: str = "lanczos",
     return density
 
 
-def eigenvalue_count(A: Any, M: Any = None, a: float = 0.0, b: float = 1.0,
-                     **kwargs: Any) -> float:
-    """Estimate the count in [a, b]. Accepts the spectral_density keywords."""
-    return spectral_density(A, M, **kwargs).count(a, b)
+def eigenvalue_count(A: Any, M: Any = None, a: float = 0.0, b: float = 1.0, *,
+                     method: str = "kpm", **kwargs: Any) -> float:
+    """Estimated number of eigenvalues in ``[a, b]`` (keywords of :func:`spectral_density`).
+
+    KPM is the default because the Gaussians of the Lanczos density move many
+    eigenvalues across ``a`` and ``b`` unless ``sigma`` is small.
+    """
+    return spectral_density(A, M, method=method, **kwargs).count(a, b)

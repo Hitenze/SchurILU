@@ -206,6 +206,9 @@ nodes or Chebyshev moments per probe. `count_stderr` estimates the standard
 error from independent probes. It excludes errors in spectral bounds,
 smoothing and polynomial truncation. With one probe it returns NaN.
 
+With the default options the Lanczos density is about five times as wide as that
+of KPM. Use `method="kpm"`, the default of `eigenvalue_count`, for counts and slices.
+
 With `method="kpm"` (or `dos="kpm"` in an interval solve), real matrices
 and operators with block products share a Chebyshev recurrence across
 up to 16 independent probes. This reuses each kernel tile and batches MPI

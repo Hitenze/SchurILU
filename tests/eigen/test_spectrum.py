@@ -3,8 +3,10 @@
 
 import numpy as np
 import pytest
+import scipy.linalg as la
+import scipy.sparse as sp
 from scipy.integrate import trapezoid
-from scipy.sparse.linalg import aslinearoperator
+from scipy.sparse.linalg import LinearOperator, aslinearoperator
 
 import schurilu.eigen as ae
 
@@ -105,3 +107,117 @@ def test_sampling_error_requires_independent_probes():
     assert ae.spectral_density(np.eye(4)).count_stderr(0, 2) == 0
     with pytest.raises(ValueError, match="nvec"):
         ae.spectral_density(A, nvec=0)
+
+
+def neumann(n):
+    d = np.full(n, 2.)
+    d[[0, -1]] = 1.
+    return sp.diags([-np.ones(n - 1), d, -np.ones(n - 1)], [-1, 0, 1])
+
+
+def pencil(n=60, cond=10., complex_=True, seed=3):
+    """Dense pencil with a mass matrix of the given condition number."""
+    rng = np.random.default_rng(seed)
+
+    def matrix(d):
+        Z = rng.standard_normal((n, n)) + (1j*rng.standard_normal((n, n)) if complex_ else 0)
+        Q = la.qr(Z)[0]
+        X = (Q*d) @ Q.conj().T
+        return (X + X.conj().T)/2
+
+    A, M = matrix(rng.normal(size=n)), matrix(np.logspace(-np.log10(cond), 0, n))
+    return A, M, la.eigh(A, M, eigvals_only=True)
+
+
+def test_zero_end_takes_few_products():
+    A = sp.kronsum(neumann(40), neumann(40)).tocsr()
+    calls = []
+
+    def product(x):
+        calls.append(1)
+        return A @ x
+
+    lo, hi = ae.spectrum_bounds(product, n=1600)
+    assert -1e-10 < lo < 1e-12 and hi == pytest.approx(8*np.cos(np.pi/80)**2)
+    assert len(calls) < 1000
+
+
+def test_unconverged_bounds_warn():
+    A = sp.diags(np.linspace(0, 2, 400))
+    with pytest.warns(RuntimeWarning, match="not converged"):
+        ae.spectrum_bounds(A, lanm=2)
+
+
+def test_polynomials_that_miss_the_tolerance():
+    A, M, _ = pencil(cond=1e6, complex_=False)
+    A, M = aslinearoperator(A), aslinearoperator(M)
+    for hermitian in (False, True):
+        with pytest.raises(ValueError, match="mass polynomial error"):
+            ae.spectrum_bounds(A, M, bsolve="poly", hermitian=hermitian)
+    solve = la.cho_factor(pencil(cond=1e8)[1])
+    A, M = (aslinearoperator(X) for X in pencil(cond=1e8)[:2])
+    with pytest.warns(RuntimeWarning, match="density of states is approximate"):
+        ae.spectral_density(A, M, hermitian=True, nvec=2, bsolve=lambda x: la.cho_solve(solve, x))
+
+
+def test_kpm_bounds_must_enclose_the_spectrum():
+    A, M = sp.diags(np.linspace(0, 2, 300)), sp.diags(np.linspace(1, 2, 300))
+    for mass in (None, M):
+        with pytest.raises(ValueError, match="do not enclose"):
+            ae.spectral_density(A if mass is None else A @ M, mass, method="kpm", bounds=(0, 1.8))
+
+
+@pytest.mark.parametrize("hermitian", [False, True])
+def test_operators_are_checked(hermitian):
+    A, M, _ = pencil(complex_=hermitian)
+    name = "Hermitian" if hermitian else "symmetric"
+    skew = np.triu(np.ones_like(A), 1)
+    for bad in (A + skew, aslinearoperator(A + skew)):
+        with pytest.raises(ValueError, match=name):
+            ae.spectrum_bounds(bad, hermitian=hermitian)
+    for bad in (-M, aslinearoperator(-M)):
+        with pytest.raises(ValueError, match="positive definite"):
+            ae.spectrum_bounds(A, bad, bsolve=lambda x: -la.solve(M, x), hermitian=hermitian)
+    nan = LinearOperator(A.shape, matvec=lambda x: np.nan*x, dtype=A.dtype)
+    with pytest.raises(ValueError, match="finite"):
+        ae.spectrum_bounds(nan, hermitian=hermitian)
+    single = LinearOperator(A.shape, matvec=lambda x: x, dtype=np.complex64 if hermitian else np.float32)
+    with pytest.raises(TypeError, match="float64 or complex128"):
+        ae.spectral_density(single, hermitian=hermitian)
+    declared = LinearOperator(A.shape, matvec=lambda x: x, dtype=A.dtype)
+    declared.is_hermitian = declared.is_symmetric = False
+    with pytest.raises(ValueError, match="=False"):
+        ae.spectrum_bounds(declared, hermitian=hermitian)
+
+
+def test_invalid_options():
+    A = np.diag([1., 2., 4.])
+    with pytest.raises(TypeError, match="hermitian=True"):
+        ae.spectrum_bounds(A + 1j*np.eye(3, k=1) - 1j*np.eye(3, k=-1))
+    with pytest.raises(ValueError, match="problem size"):
+        ae.spectrum_bounds(lambda x: x)
+    for options in (dict(method="exact"), dict(interval=(5., 6.)), dict(interval=(2., 1.)),
+                    dict(nvec=0), dict(npts=1), dict(damping=3), dict(sigma=0.)):
+        with pytest.raises(ValueError):
+            ae.spectral_density(A, **options)
+    with pytest.raises(ValueError):
+        ae.exact_density([1., np.nan], (0., 2.))
+    with pytest.raises(ValueError):
+        ae.exact_density([1., 2.], (0., 2.), interval=(3., 4.))
+    d = ae.exact_density([1., 2.], (0., 2.))
+    with pytest.raises(ValueError):
+        ae.slice_spectrum(d, 2., 0., 4)
+    with pytest.raises(TypeError):
+        ae.slice_spectrum(d, 0., 2., 2.5)
+
+
+@pytest.mark.parametrize("scale", [1e-300, 1e-160, 1e160, 1e300])
+def test_extreme_mass_units(scale):
+    A, M = np.diag(np.linspace(-1., 1., 80)), np.diag(np.linspace(1., 2., 80))
+    np.testing.assert_allclose(ae.spectrum_bounds(A*scale, M*scale), [-1., .5], rtol=1e-6)
+    if scale in (1e-300, 1e300):
+        with pytest.raises(ValueError, match="same factor"):
+            ae.spectrum_bounds(A, M*scale)
+    else:
+        np.testing.assert_allclose(np.array(ae.spectrum_bounds(A, M*scale))*scale, [-1., .5],
+                                   rtol=1e-6)
