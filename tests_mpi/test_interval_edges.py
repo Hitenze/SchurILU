@@ -55,4 +55,4 @@ def test_large_entries_do_not_widen_the_interval(local, mass):
         A, M = (None if X is None else RowOperator.from_local_matrix(rows, X[rows.rows])
                 for X in (A, M))
     r = mpi.evsl(A, M, -.01, .5*(first + second), method="RLanR", solve_shift=solve)
-    np.testing.assert_allclose(r.eigenvalues, np.full(5, first), rtol=.05)
+    np.testing.assert_allclose(r.eigenvalues, np.full(5, first), atol=.02, rtol=0.)
