@@ -100,7 +100,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y openmpi-bin libopenmpi-dev
-          python -m pip install ".[dev,mpi]"
+          python -m pip install ".[dev,distributed]"
       - name: Test on 1, 2 and 4 ranks
         run: |
           for ranks in 1 2 4; do
