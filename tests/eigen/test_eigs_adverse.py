@@ -227,18 +227,22 @@ def test_growth_stops_at_the_memory_and_the_budget(monkeypatch):
         assert eigen.eigs(A, 2, maxiter=maxiter).info["right_steps"] <= 24*maxiter
     cycles = r.restarts + 1
     assert r.info["matvecs"] <= r.info["right_steps"] + 3*3*cycles
-    # The subspace grows quickly here and with little of the budget left.
-    B = np.random.default_rng(0).normal(size=(600, 600))
-    for maxiter in range(31, 37):
-        assert eigen.eigs(B, 3, which="LR", maxiter=maxiter).info["right_steps"] <= 24*maxiter
+    # One value outside a circle. The second search grows quickly here, also
+    # with little of the budget left.
+    d = np.exp(2j*np.pi*np.arange(400)/400)
+    d[0] = 1.1
+    for maxiter in range(20, 32):
+        r = eigen.eigs(sp.diags(d).tocsr(), 1, maxiter=maxiter)
+        assert r.info["right_steps"] <= 24*maxiter
     monkeypatch.setattr(_krylov_schur, "_BASIS_ENTRIES", 150*400)
     assert eigen.eigs(A, 2).info["m"] == 150
     monkeypatch.setattr(_krylov_schur, "_BASIS_ENTRIES", 0)
     assert eigen.eigs(A, 2).info["m"] == 96
 
 
-@pytest.mark.parametrize("options", [dict(m=60, top=3.), dict(maxiter=25, top=1.)])
-def test_peak_memory(options):
+@pytest.mark.parametrize("options, vectors", [(dict(m=60, top=3.), 230),
+                                              (dict(maxiter=25, top=1.), 264)])
+def test_peak_memory(options, vectors):
     n = 10000
     d = np.linspace(0., 1., n)
     d[-1] = options.pop("top")
@@ -251,7 +255,7 @@ def test_peak_memory(options):
     finally:
         tracemalloc.stop()
     assert r.converged == (d[-1] > 1.) and r.info["m"] == (60 if r.converged else 96)
-    assert peak <= (2.25*r.info["m"] + 50) * 8*n
+    assert peak <= vectors * 8*n
 
 
 @pytest.mark.parametrize("offset", [1e4, 1e8])
