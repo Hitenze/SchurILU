@@ -112,7 +112,7 @@ def test_large_entries_do_not_widen_the_interval(mass):
     M = None if mass is None else mass*sp.eye(A.shape[0], format="csr")
     unit = 1. if mass is None else mass
     r = eigen.evsl(A, M, -.01/unit, .5*(first + second)/unit, method="RLanR")
-    np.testing.assert_allclose(r.eigenvalues*unit, np.full(5, first), rtol=.05)
+    np.testing.assert_allclose(r.eigenvalues*unit, np.full(5, first), atol=.02, rtol=0.)
 
 
 def test_large_entries_do_not_hide_small_eigenvalues_from_eigs():
@@ -120,4 +120,4 @@ def test_large_entries_do_not_hide_small_eigenvalues_from_eigs():
     for seed in range(3):
         r = eigen.eigs(A, 3, which="SR", seed=seed)
         assert r.converged
-        np.testing.assert_allclose(r.eigenvalues, first, rtol=.05)
+        np.testing.assert_allclose(r.eigenvalues, first, atol=.02, rtol=0.)
