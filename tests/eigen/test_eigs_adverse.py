@@ -368,6 +368,22 @@ def test_unfinished_search_names_inaccurate_solves():
     assert r.info["shift_max_relative_residual"] > r.info["shift_tol"]
 
 
+def test_inaccurate_solves_do_not_hide_another_reason():
+    # Jordan blocks of order 3. The whole space does not use the solves.
+    A = np.kron(np.diag(np.arange(1., 41.)), np.eye(3)) + np.kron(np.eye(40), np.eye(3, k=1))
+    r = eigen.eigs(A, 3, sigma=5.001, m=120)
+    assert r.info["shift_max_relative_residual"] > r.info["shift_tol"]
+    assert r.info["reason"] == "ill_conditioned_eigenvectors"
+
+
+def test_repeated_zero_eigenvalue_has_independent_vectors():
+    d = np.r_[np.ones(7), np.zeros(293)]
+    for seed in range(20):
+        r = eigen.eigs(sp.diags(d).tocsr(), 3, which="SM", left=True, seed=seed)
+        assert r.converged and np.all(np.abs(r.eigenvalues) < 1e-13)
+        assert r.info["eigenvector_rank"] == 3
+
+
 def test_dense_factors_without_accuracy():
     A = np.roll(np.eye(280), 1, axis=0)
     sigma = .6586 + .4713j
