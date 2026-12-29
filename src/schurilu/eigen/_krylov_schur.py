@@ -113,13 +113,18 @@ def _exchange_adjacent(T, Z, j, i):
                 block, U, moved = la.schur(window, sort=select)
             except la.LinAlgError:
                 moved = 0
-            if moved == size and not (size == 2 and block[1, 0] == 0):
+            rounding = 64*_EPS * component_maximum(T)
+            close = abs(first-second) <= max(1e-3 * component_maximum(T[sl, sl]), rounding)
+            split = moved == size == 2 and block[1, 0] == 0
+            # A pair can only split into real values if its imaginary part
+            # is a rounding error.
+            if moved == size and (not split or not close and abs(second.imag) <= rounding):
                 block.flat[::len(block)+1] += center
                 T[:start, sl] = T[:start, sl] @ U
                 T[sl, end:] = U.conj().T @ T[sl, end:]
                 T[sl, sl] = block
                 Z[:, sl] = Z[:, sl] @ U
-            elif abs(first-second) > 1e-3 * component_maximum(T[sl, sl]):
+            elif not close:
                 raise la.LinAlgError("Schur blocks are too close to reorder reliably")
         j = start
 
