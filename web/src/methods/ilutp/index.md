@@ -80,8 +80,9 @@ SchurILU's conventions:
   entry is more than ten times larger than the current pivot. `permtol=0`,
   `mband=0` or `mband=1` disables pivoting, and the default `mband=None`
   searches the whole remaining row.
-- **Zero pivots.** A pivot that is still exactly zero after the search is
-  replaced by $(10^{-4} + \tau_U)\,\mu_i$, or by 1 if that is zero.
+- **Zero pivots.** A pivot that is still zero after the search, or so small
+  that its reciprocal overflows, is replaced by $(10^{-4} + \tau_U)\,\mu_i$
+  with the sign or phase of the old pivot. An empty row gets the pivot 1.
   `M.nzero_pivots` counts these replacements, and the routine warns.
 
 ## From the literature
@@ -190,7 +191,7 @@ True True
 | `perm` | Column permutation: the factors approximate `A[:, perm]` |
 | `iperm` | Inverse of `perm` |
 | `npivots` | Number of column swaps |
-| `nzero_pivots` | Number of exact zero pivots replaced; also in `n_pivot_replaced` |
+| `nzero_pivots` | Number of zero pivots replaced; also in `n_pivot_replaced` |
 
 `M.solve(b)`, `M(b)` and `M.to_linear_operator()` work in the original
 ordering. `M.L`, `M.U` and `M.D` hold the factors of the permuted matrix.
