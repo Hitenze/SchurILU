@@ -332,6 +332,15 @@ def test_sorted_schur_fallback_shift_and_adjoint(without_trexc, sigma):
     np.testing.assert_allclose(r.eigenvalues, expected, atol=1.e-10)
 
 
+def test_sorted_schur_fallback_on_singular_matrices(without_trexc):
+    # Rounding errors form tiny conjugate pairs in the null space.
+    for seed in range(8):
+        rng = np.random.default_rng(seed)
+        A = rng.normal(size=(80, 6)) @ rng.normal(size=(6, 80))
+        r = eigen.eigs(A, 3, which="SM", seed=seed)
+        assert r.converged and np.all(np.abs(r.eigenvalues) < 1e-10)
+
+
 def test_sorted_schur_fallback_rejects_incomplete_exchange(without_trexc, monkeypatch):
     from schurilu.eigen._krylov_schur import _ordered
 
