@@ -249,7 +249,10 @@ def _same(w, previous, limit, spread):
         return False
     distance = np.abs(w[:, None] - previous[None, :])
     slack = max(1e-6 * min(spread, float(np.max(np.abs(w)))), 100. * float(np.max(limit)))
-    return bool(np.all(distance.min(axis=0) <= slack) and np.all(distance.min(axis=1) <= slack))
+    # Two selections can contain the same distinct values with different
+    # multiplicities. Require a one-to-one match within the tolerance.
+    outside = distance > slack
+    return not np.any(outside[linear_sum_assignment(outside)])
 
 
 def _unselected(T, Z, s):
@@ -318,7 +321,7 @@ def search(space, op, inverse, k, which, m, maxiter, seed, start, dtype, tol, ai
     count = random_index = breakdowns = steps = 0
     rechecked = False
     grown = 0
-    passes = 0
+    passes = verification_start = 0
     previous: Optional[np.ndarray] = None
     # A scalar Krylov space can contain at most one direction from an
     # exactly repeated eigenspace. Use independent chains and an extra
@@ -374,11 +377,14 @@ def search(space, op, inverse, k, which, m, maxiter, seed, start, dtype, tol, ai
                 FQ[:, i:i+_COLUMNS] = op(Q[:, i:i+_COLUMNS])
         H = space.dot(Q, FQ)
         size = float(np.max(_norms(space, lambda c: FQ[:, c], m)))
+        # The selection check is in the coordinates of the search operator,
+        # which can be the inverse of a shifted matrix.
+        projected_width = float(np.max(_norms(
+            space, lambda c: FQ[:, c] - Q[:, c]*H.diagonal()[c], m)))
         if inverse is None:
             # Q is orthonormal, so this is a lower bound for the norm.
             scale = max(scale, size)
-            spread = max(spread, float(np.max(_norms(
-                space, lambda c: FQ[:, c] - Q[:, c]*H.diagonal()[c], m))))
+            spread = max(spread, projected_width)
         # The second search also has to retain the next Ritz value.
         low = k if previous is None else min(len(previous)+1, m-1)
         keep = max(low, min(m//2, m-len(pending)-1)) if m < space.n else k
@@ -419,11 +425,10 @@ def search(space, op, inverse, k, which, m, maxiter, seed, start, dtype, tol, ai
             schur_res = space.norms(op(S) - S @ T)
             verified = (np.all(res <= margin * limit)
                         and np.all(schur_res <= margin * np.max(limit)))
-            # An eigenvalue better than the selected ones first shows up in the
-            # other Ritz values. In the second search the residuals of all of
-            # them have to exclude that one moves into the selection, up to a
-            # factor of two: a part of each residual belongs to eigenvalues on
-            # the far side. A narrow space has too few of these values for that.
+            # A short search can have little weight along the wanted direction
+            # even on a normal matrix. Test the other Ritz residuals against
+            # half the gap until the complement has been explored further.
+            # Count consecutive independent checks of the same selection.
             settled = True
             if verified and rest is not None and previous is not None:
                 theta, Y = rest
@@ -432,9 +437,11 @@ def search(space, op, inverse, k, which, m, maxiter, seed, start, dtype, tol, ai
                 error = _norms(space, lambda c: _product(FQ, Y[:, c]) - _product(Q, HY[:, c]),
                                len(theta))
                 lead = np.min(_merit(chosen, which, real)) - _merit(theta, which, real)
-                floor = residual_limits(theta, size, floor=rel)
-                lead *= 2. if m-s >= _GUARD else 1.
-                settled = bool(np.all(error <= np.maximum(lead, floor)))
+                floor = residual_limits(theta, size, floor=rel, spread=projected_width)
+                allowance = 2. if m-s >= _GUARD else 1.
+                if steps - verification_start < min(4*_GUARD, space.n-s):
+                    allowance = .5
+                settled = bool(np.all(error <= np.maximum(allowance * lead, floor)))
             if verified and settled and targets is None and m < space.n:
                 same = previous is not None and _same(w, previous, limit, spread)
                 passes = passes + 1 if same else 0
@@ -445,6 +452,8 @@ def search(space, op, inverse, k, which, m, maxiter, seed, start, dtype, tol, ai
                     # chain. The block above has already looked for repeated
                     # eigenvalues. A narrow space repeats this search.
                     previous = w
+                    if not same:
+                        verification_start = steps
                     grown = iteration
                     _rotate(Q, Z[:, :s])
                     _rotate(FQ, Z[:, :s])
