@@ -48,7 +48,7 @@ template <class T> class IlucEstimator {
 
 template <class T, class I>
 Factor<T> iluc(idx_t n, const I *Ap, const I *Aj, const T *Aa, double droptol,
-               idx_t lfil, int drop = 0) {
+               idx_t lfil, int drop, real_t<T> largest) {
     using R = real_t<T>;
     const idx_t nnz = idx_t(Ap[n]);
 
@@ -82,6 +82,7 @@ Factor<T> iluc(idx_t n, const I *Ap, const I *Aj, const T *Aa, double droptol,
     upat.reserve(n);
     lpat.reserve(n);
     std::vector<KeepEntry<T>> ukeep, lkeep;
+    const R smallest = R(1) / largest;  // smaller pivots have no finite reciprocal
 
     for (idx_t k = 0; k < n; ++k) {
         const idx_t rs = idx_t(Ap[k]), re = idx_t(Ap[k + 1]);
@@ -147,15 +148,15 @@ Factor<T> iluc(idx_t n, const I *Ap, const I *Aj, const T *Aa, double droptol,
         }
 
         T pivot = D[k];
-        if (pivot == T(0)) {
+        if (absval(pivot) <= smallest) {
             R upper = 0, lower = 0;
             for (idx_t p = rs; p < re; ++p)
                 if (idx_t(Aj[p]) > k) upper += absval(Aa[p]);
             for (idx_t p = cs; p < ce; ++p)
                 if (Ci[p] > k) lower += absval(Ca[p]);
             const auto count = upat.size() + lpat.size();
-            if (count) pivot = T(R(1.0e-4 + droptol) * ((upper + lower) / R(count)));
-            if (pivot == T(0)) pivot = T(1);
+            const R size = count ? R(1.0e-4 + droptol) * ((upper + lower) / R(count)) : R(0);
+            pivot = replacement_pivot(pivot, size, largest);
             F.note_pivot(true, k);
         }
         D[k] = reciprocal(pivot);

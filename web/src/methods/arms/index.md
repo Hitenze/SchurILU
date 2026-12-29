@@ -138,9 +138,14 @@ After dropping, each row keeps its `lfil` largest entries. The second,
 fifth and seventh limits (for $U$, the Schur complement and the last $U$)
 count the diagonal, so they must be at least one. With `last_pivot=True`
 the last level swaps the diagonal with the largest remaining entry
-$u_{ij}$ of the row when `permtol` $\cdot |u_{ij}| > |u_{ii}|$. A zero
-pivot in $B$ is replaced by $10^{-4} + \tau_2$; in the last level by
-$(10^{-4} + \tau_7)$ times the row's mean magnitude.
+$u_{ij}$ of the row when `permtol` $\cdot |u_{ij}| > |u_{ii}|$.
+
+A pivot that is zero, or so small that its reciprocal overflows, is replaced
+by $(10^{-4} + \tau_7)$ times the row's mean magnitude in the last level. In
+$B$ the new pivot is $10^{-4} + \tau_2$ when the rows are scaled, and
+$(10^{-4} + \tau_2)$ times the row's mean magnitude with `scale=False`.
+`arms` warns about replaced pivots, and `M.n_pivot_replaced` counts them over
+all levels.
 
 ## From the literature
 
@@ -344,6 +349,15 @@ armsC options:
 | `last` | `"superlu"` | `"superlu"` (incomplete, then complete LU, then ILUT) or `"ilut"`. |
 | `droptol_last` | `1e-3` | Last-level tolerance. `0` starts with complete LU. |
 | `lfil_last` | `100` | Fill limit for last-level ILUT. |
+
+With `last="ilut"`, `drop_fill=True` makes the setup much cheaper, because
+small fill no longer takes part in later updates. Mean setup time in the C++
+backend with one thread, and FGMRES iterations to $10^{-8}$:
+
+| Matrix ($n = 8000$) | `drop_fill=False` | `drop_fill=True` |
+| --- | --- | --- |
+| 3-D Laplacian | 0.130 s, 9 iterations | 0.025 s, 11 iterations |
+| 3-D convection-diffusion | 0.055 s, 7 iterations | 0.010 s, 7 iterations |
 
 armsC works in at least double precision. The ITSOL variant needs every
 row of $A$ to have a nonzero entry and raises `ValueError` otherwise. In

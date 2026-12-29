@@ -45,7 +45,7 @@ class RowFactors:
                 self.replaced += 1
         else:
             self.U.append({})
-            self.S.append({j: row[j] for j in [i, *upper]})
+            self.S.append({j: row[j] for j in sorted([i, *upper])})
 
     def result(self):
         dtype = self.D.dtype

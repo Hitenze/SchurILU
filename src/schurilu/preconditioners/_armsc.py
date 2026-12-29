@@ -54,6 +54,9 @@ class _ArmsCResult(ARMSResult):
             op = ("permute", lv.p, lv.q, block)
         return op
 
+    def _row_order(self, level):
+        return level.p
+
     def _apply(self, x):
         if x.ndim == 1:
             return self._solve(x)
@@ -169,6 +172,7 @@ def _armsc(
     dtype = np.result_type(A.dtype, np.float64)
     S = A.astype(dtype, copy=False)
     levels: list[_Level] = []
+    replaced = []
     while len(levels) < nlev and S.shape[0] > 0:
         m = S.shape[0]
         p, q, nB = ddpq(S, tol=tol_ind, scan=pq_scan)
@@ -184,8 +188,13 @@ def _armsc(
         upper = ILUResult(empty, np.asarray(r.D[:nB]), UB, n=nB, nB=nB)
         assert r.E is not None and r.F is not None and r.S is not None
         levels.append(_Level(p, q, nB, lower, upper, r.E, r.F))
+        replaced.append((r.n_pivot_replaced, r.first_pivot_replaced))
         S = r.S.tocsr()
         S.sum_duplicates()
     factor, solver = _last_level(S, last, droptol_last, lfil_last, drop_fill, check_finite,
                                  check_stability)
-    return _ArmsCResult(n, levels, factor, dtype, params, solver)
+    replaced.append((getattr(factor, "n_pivot_replaced", 0),
+                     getattr(factor, "first_pivot_replaced", -1)))
+    result = _ArmsCResult(n, levels, factor, dtype, params, solver)
+    result._note_replaced(replaced)
+    return result
