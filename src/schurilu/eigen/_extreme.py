@@ -6,7 +6,6 @@ from dataclasses import dataclass
 from typing import Any, Callable, Optional
 
 import numpy as np
-import scipy.linalg as la
 import scipy.sparse as sp
 
 from ._params import as_symmetric_csr, check_int, check_nonneg, check_tol, residual_limits
@@ -82,8 +81,10 @@ def _options(n, k, which, method, tol, m, maxiter, seed, tr_factor,
 
 
 def _check_operator(A):
-    if getattr(A, "is_symmetric", None) is not None and not A.is_symmetric:
-        raise ValueError("an extreme eigenproblem requires a symmetric operator")
+    for flag in ("is_symmetric", "is_hermitian"):
+        value = getattr(A, flag, None)
+        if value is not None and not value:
+            raise ValueError("an extreme eigenproblem requires a symmetric operator")
     dt = np.dtype(A.dtype)
     if dt.kind == "f" and dt.itemsize < 8:
         raise TypeError("rebuild the operator in float64 for symmetric eigenproblems")
@@ -112,7 +113,7 @@ def _serial_operator(A: Any):
 
 def _run(apply: Callable, n: int, opts: _Options, v0, space=None):
     k = opts.k
-    budget = opts.maxiter * opts.m
+    budget = opts.maxiter * opts.m + k
     if n == 1:
         V = np.ones((1 if space is None else space.nloc, 1))
         Av = _vector(apply(V[:, 0].copy()), len(V), "matvec result")
@@ -131,9 +132,7 @@ def _run(apply: Callable, n: int, opts: _Options, v0, space=None):
                    check_multiplicity=opts.check_multiplicity,
                    rng=np.random.default_rng(opts.seed), space=space)
     w, V = result.eigenvalues, result.eigenvectors
-    products = result.matvecs
-    residuals = result.residuals
-    if residuals is not None:
+    if result.converged and result.independent_search:
         multiplicity = "independent_search"
     elif opts.m == n:
         multiplicity = "full_basis"
@@ -141,32 +140,21 @@ def _run(apply: Callable, n: int, opts: _Options, v0, space=None):
         multiplicity = "unverified"
     else:
         multiplicity = "residual_only"
-    if residuals is None and products + len(w) <= budget:
-        norm = la.norm if space is None else space.norm
-        residuals = np.empty(len(w))
-        for j, value in enumerate(w):
-            Av = _vector(apply(V[:, j].copy()), len(V), "matvec result")
-            residuals[j] = norm(Av - value * V[:, j])
-            products += 1
-
-    limit = opts.tol if opts.tol is not None else residual_limits(w, result.size)
-    nconv = int(np.count_nonzero(residuals <= limit)) if residuals is not None else 0
-    converged = result.converged and nconv == k
-    if converged:
+    if result.converged:
         reason = "converged"
-    elif residuals is None:
-        reason = "verification_budget"
-    elif not result.converged:
-        reason = "iteration_limit"
-    else:
+    elif opts.m == n:
         reason = "residual_check"
+    else:
+        reason = "iteration_limit"
     info = dict(method="trlan", which=opts.which, tol=result.tol, dense=opts.m == n,
-                m=opts.m, seed=opts.seed, matvecs=products, budget=budget,
-                restarts=result.restarts, converged=converged, nconv=nconv,
-                ritz_converged=result.nconv, multiplicity=multiplicity, reason=reason)
-    return w, V, residuals, info
+                m=opts.m, seed=opts.seed, matvecs=result.matvecs, budget=budget,
+                restarts=result.restarts, converged=result.converged,
+                nconv=result.nconv, ritz_converged=result.ritz_converged,
+                multiplicity=multiplicity, reason=reason)
+    return w, V, result.residuals, info
 
 
+@np.errstate(under="ignore")
 def extreme(A: Any, k: int, *, which: str = "SA", method: str = "auto",
             M: Any = None, preconditioner: Any = None, constraints: Any = None,
             tol: Optional[float] = None, m: Optional[int] = None, maxiter: int = 100,
@@ -184,9 +172,8 @@ def extreme(A: Any, k: int, *, which: str = "SA", method: str = "auto",
     the products of the search. Positive tol is an absolute residual
     tolerance in the original units. A zero tolerance selects float64 machine
     epsilon. `info["tol"]` holds the largest limit in use.
-    TRLan uses up to `maxiter * m` products including direct residual checks.
-    If no budget remains to check all candidates, `residuals` is None and
-    `converged` is false. Always inspect the result before using the pairs.
+    TRLan uses up to `maxiter * m` products and k more to check the residuals.
+    Always inspect `converged` before using the pairs.
     Asking for the full spectrum or a TRLan cycle spanning all n directions
     requires explicit permission via `allow_dense=True`. LOBPCG uses maxiter
     for the number of subspace updates. It never assembles a matrix-free A.

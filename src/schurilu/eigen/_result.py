@@ -15,8 +15,9 @@ __all__ = ["EigResult"]
 class EigResult:
     """Eigenpairs from a solver.
 
-    ``eigenvalues`` are ascending; column ``j`` of ``eigenvectors`` belongs to
-    ``eigenvalues[j]``. Eigenvectors are in the original ordering and satisfy
+    ``eigenvalues`` are ascending, or descending when the largest ones were
+    requested. Column ``j`` of ``eigenvectors`` belongs to ``eigenvalues[j]``.
+    Eigenvectors are in the original ordering and satisfy
     ``V.T @ M @ V = I`` (2-norm orthonormal for the standard problem).
     ``residuals[j] = ||A v_j - lam_j M v_j||_2``.
 

@@ -33,14 +33,17 @@ A false declaration or a lack of symmetry can invalidate the algorithm.
   `1e-12 ‖A‖ ‖v‖₂` for an eigenvalue close to zero. The search estimates ‖A‖
   from its products. A positive `tol` sets an absolute limit in the
   original units and `info["tol"]` holds the largest limit in use. Both TRLan
-  and LOBPCG use float64 machine epsilon when `tol=0`. `nconv` counts directly verified pairs. `converged` also
-  requires that the requested search has completed. Always inspect
-  `converged` and `info["reason"]`, particularly for a repeated eigenvalue.
+  and LOBPCG use float64 machine epsilon when `tol=0`. `nconv` counts directly
+  verified pairs. `converged` also requires that the requested search has
+  completed. Always inspect `converged` and `info["reason"]`, particularly for
+  a repeated eigenvalue.
+- A small residual bounds the distance to some eigenvalue. With `k=1` and
+  eigenvalues closer than about `1e-6` in relative terms, the result can be a
+  neighbor of the extreme one. Request a few more pairs or a smaller `tol`.
 - The product budget is `m * maxiter`, including independent searches for
-  missed directions and the final direct residuals. If the budget runs
-  out before direct verification, the result holds the current Ritz pairs,
-  `residuals=None` and `converged=False`. `info["ritz_converged"]` records
-  how many leading Ritz pairs passed the inner solver's test.
+  missed directions, plus `k` for the final direct residuals.
+  `info["ritz_converged"]` records how many leading Ritz pairs passed the
+  inner solver's test.
 - A single starting vector may see only one direction of a repeated
   eigenspace. With `check_multiplicity=True` TRLan searches for missed
   directions from a fresh random start when it computes several pairs or
@@ -55,8 +58,9 @@ A false declaration or a lack of symmetry can invalidate the algorithm.
   `allow_dense=True`, because it forms the operator as a dense matrix.
 
 `eigen.trlan(matvec, n, nev)` is the method itself, for a function that
-applies a real symmetric operator. It takes the same options and returns a
-`TRLanResult`.
+applies a real symmetric operator. It takes `rng` instead of `seed` and
+returns a `TRLanResult` with the same checked `residuals`, `nconv` and
+`converged`. For `m >= n` it forms the dense matrix without asking.
 
 ```python
 r = eigen.trlan(lambda x: d*x, len(d), nev=3, which="LA", m=15)
@@ -99,13 +103,20 @@ separately to real and imaginary parts.
 - Select `method="lobpcg"` explicitly for a real standard problem.
   LOBPCG accepts up to `k` initial columns. It scales each column
   independently, drops dependent columns and fills missing directions
-  with seeded random vectors. With
-  `check_multiplicity=True`, a supplied rank-`r` block retains up to
-  `k+r` vectors, including random search directions and one additional
-  convergence check when space permits. This reduces the risk of
-  overlooking wanted directions with an invariant starting block.
+  with seeded random vectors. With `check_multiplicity=True` and a start of
+  rank `r`, the first `k+r` pairs must converge as far as the space permits.
+  The supplied columns can be exact eigenvectors away from the wanted end,
+  and these extra pairs keep the search going.
+- With a mass matrix the default test also needs
+  `|vᴴr| <= max(1e-8 |λ|, 1e-12 θ) ‖v‖_M` for `v = D⁻¹r`, where `r` is the
+  residual, `D` the diagonal of `M` and `θ` the largest Ritz value in magnitude.
+  The 2-norm alone hides errors in the light entries of an `M` with very
+  uneven masses. Without a preconditioner the search directions are `D⁻¹r`.
+  A few products estimate `D` for a matrix-free `M`. An explicit `tol` only
+  tests `‖r‖₂`, so scale such a problem or keep the default.
 - Constraints define an excluded subspace in the `M` inner product.
-  Supply a known invariant subspace for deflation. A general constraint
+  Supply a known invariant subspace for deflation. Dependent columns count
+  once in `info["constraint_rank"]`. A general constraint
   can yield stationary vectors only for the projected problem. In that
   case `info["reason"]` is `"projected_only"`, `converged` is false and
   `info["projected_residuals"]` gives the constrained residuals.
@@ -119,8 +130,9 @@ separately to real and imaginary parts.
   with at most 200 rows a dense Cholesky check runs at setup. On larger
   or matrix-free problems the positivity tests only cover encountered
   directions. The driver rejects non-Hermitian projected operators and
-  checks the returned metric with fresh products. The largest entrywise
-  error in `Xᴴ M X − I` appears in `info["orthogonality_error"]`.
+  checks the returned metric with fresh products. The largest entry of
+  `Xᴴ M X − I` and of the products with the constraints appears in
+  `info["orthogonality_error"]`.
   Matrix-free checks cannot certify the operator on unvisited directions.
   Supply a positive definite metric even when no error is raised.
   A singular preconditioner can stall the search and produce
