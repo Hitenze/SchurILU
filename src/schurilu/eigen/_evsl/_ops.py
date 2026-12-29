@@ -19,6 +19,7 @@ from schurilu.eigen._params import component_maximum
 EPS = np.finfo(np.float64).eps
 # ``x^T B x`` below ``-NEG_TOL * |x| |Bx|`` is not rounding: B is not positive definite.
 NEG_TOL = 1e-10
+REORTH_TOL = 1. / np.sqrt(2.)
 SQUARES = 1e-200, 1e250  # range of a squared norm without lost digits
 
 
@@ -112,17 +113,19 @@ class Pencil:
         """A Gaussian vector."""
         return rng.standard_normal(self.n)
 
-    def dense_bounds(self) -> Tuple[float, float]:
-        """Smallest and largest eigenvalue of an explicit pencil by a dense solve."""
-        w = sla.eigh(self.A.toarray(), None if self.B is None else self.B.toarray(),
-                     eigvals_only=True)
-        return float(w[0]), float(w[-1])
+    def dense_ends(self) -> Tuple[Tuple[float, float], np.ndarray]:
+        """Both extreme eigenpairs of an explicit pencil by a dense solve."""
+        w, X = sla.eigh(self.A.toarray(), None if self.B is None else self.B.toarray())
+        return (float(w[0]), float(w[-1])), X[:, [0, -1]]
 
 
 def borth(Q: np.ndarray, BQ: np.ndarray, x: np.ndarray, pencil: Pencil,
-          reorth_tol: float = 1.0 / np.sqrt(2.0), scaled: bool = False
-          ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, float, float]:
-    """Two-pass Gram-Schmidt of ``x`` against B-orthonormal ``Q`` (``BQ = B Q``).
+          scaled: bool = False) -> Tuple[np.ndarray, np.ndarray, np.ndarray, float, float]:
+    """Gram-Schmidt of ``x`` against B-orthonormal ``Q`` (``BQ = B Q``).
+
+    Repeats a pass that removes more than about a third of the vector. The norm
+    is 0 if every pass does, so ``x`` depends on ``Q``. Whether the remainder is
+    small compared with ``x`` does not matter.
 
     Returns ``(x, Bx, coefficients, norm_before, norm_after)`` (B norms).
     """
@@ -134,23 +137,22 @@ def borth(Q: np.ndarray, BQ: np.ndarray, x: np.ndarray, pencil: Pencil,
         peak = float(component_maximum(x))
         if 0. < peak < np.inf:
             e = int(np.frexp(peak)[1])
-            x, Bx, h, before, after = borth(Q, BQ, scale_power2(x, -e), pencil, reorth_tol, True)
+            x, Bx, h, before, after = borth(Q, BQ, scale_power2(x, -e), pencil, True)
             return (scale_power2(x, e), scale_power2(Bx, e), scale_power2(h, e),
                     float(np.ldexp(before, e)), float(np.ldexp(after, e)))
-    nrm0 = pencil.sqrt_bnorm(q, x, Bx)
-    if Q.shape[1] == 0:
-        return x, Bx, np.zeros(0), nrm0, nrm0
-    h = np.atleast_1d(pencil.dot(BQ, x))
-    x = x - Q @ h
-    Bx = pencil.bmul(x)
-    nrm = pencil.sqrt_bnorm(pencil.dot(x, Bx), x, Bx)
-    if nrm < reorth_tol * nrm0:
-        h2 = np.atleast_1d(pencil.dot(BQ, x))
-        x = x - Q @ h2
-        h = h + h2
+    nrm0 = nrm = pencil.sqrt_bnorm(q, x, Bx)
+    h = np.zeros(Q.shape[1], dtype=pencil.dtype)
+    if not h.size:
+        return x, Bx, h, nrm0, nrm
+    for _ in range(5):
+        c = np.atleast_1d(pencil.dot(BQ, x))
+        x = x - Q @ c
+        h += c
         Bx = pencil.bmul(x)
-        nrm = pencil.sqrt_bnorm(pencil.dot(x, Bx), x, Bx)
-    return x, Bx, h, nrm0, nrm
+        last, nrm = nrm, pencil.sqrt_bnorm(pencil.dot(x, Bx), x, Bx)
+        if nrm > REORTH_TOL * last:
+            return x, Bx, h, nrm0, nrm
+    return x, Bx, h, nrm0, 0.
 
 
 def random_bunit(pencil: Pencil, rng: np.random.Generator) -> Tuple[np.ndarray, np.ndarray]:

@@ -46,25 +46,30 @@ by entry and operators with two random vectors.
 
 Thick-restart Lanczos computes both ends and moves each one outwards by its
 residual norm. `tol=1e-8` limits the residual relative to the eigenvalue, or to
-`1e-4` times the spectral radius for an end closer to zero. Use
+`1e-4` times the spectral radius for an end closer to zero, and always to the
+width `lmax - lmin`. Rounding errors and the error of `bsolve` can leave a larger
+residual. The bounds then move out by that much. Use
 [`eigen.extreme`](extreme.md) if you need the eigenvalue itself. A warning
 reports ends that are still inaccurate after `maxit` restarts.
 
 ## Density and counts
 
 `method="lanczos"` runs `msteps` Lanczos steps from each of `nvec` random
-vectors and replaces every quadrature node by a Gaussian of width `sigma`. For a
-pencil the start vectors are `W g` with `W Wᴴ = M⁻¹`. `bsqrt` can supply
-`x -> W x`. The default is a polynomial for `M^(-1/2)` or the factors of `M`.
+vectors and replaces every quadrature node by a Gaussian of width `sigma`.
 Each probe stores `2 n msteps` numbers while it runs.
 
 `method="kpm"` averages Chebyshev moments up to degree `deg` and damps them. It
-stores a few vectors. The given `bounds` must enclose the spectrum. The
-default is `spectrum_bounds`. A real operator with a block product receives up to
+stores a few vectors. The given `bounds` must enclose the spectrum, or it raises
+`ValueError`. The default is `spectrum_bounds`. A real operator with a block product receives up to
 16 vectors at a time.
 
-The density integrates to one over the spectrum. `count(a, b)` multiplies its
-integral by `n`. `count_stderr(a, b)` is the standard error over the random
+For a pencil the random vectors are `W g` with `W Wᴴ = M⁻¹` and Gaussian `g`.
+`bsqrt` can supply `x -> W x`. The default is a polynomial for `M^(-1/2)` or the
+factors of `M`.
+
+The density integrates to one over `[lmin, lmax]`: Gaussians are cut at these
+ends and rescaled, and the KPM curve is reflected there. `count(a, b)` multiplies
+its integral by `n`. `count_stderr(a, b)` is the standard error over the random
 vectors. It leaves out the smoothing, which counts eigenvalues within about
 `sigma` (or `(lmax - lmin)/deg` for KPM) of `a` or `b` only in part.
 

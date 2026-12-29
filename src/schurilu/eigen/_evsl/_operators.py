@@ -205,7 +205,7 @@ class OperatorPencil(Pencil):
 
     @property
     def inv_sqrt(self) -> Optional[Callable]:
-        """``W`` with ``W W^T = B^{-1}``, for Lanczos DOS start vectors (``None`` if ``B = I``)."""
+        """``W`` with ``W W^T = B^{-1}``, for the density probes (``None`` if ``B = I``)."""
         if self.B is None:
             return None
         if self._inv_sqrt is None:
