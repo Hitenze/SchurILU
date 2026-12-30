@@ -1,0 +1,140 @@
+# Kernel matrices
+
+New after version 0.3.0. `kernels.matrix` turns a point array `X` of shape
+`(n, d)` into a SciPy `LinearOperator` for its covariance matrix. Products
+evaluate the matrix block by block and do not store it.
+
+```python
+import numpy as np
+import schurilu as si
+
+rng = np.random.default_rng(17)
+X = rng.random((257, 2))
+B = rng.standard_normal((257, 3))
+K = si.kernels.matrix(X, length_scale=.23, noise=.2)
+U, info = si.pcg(K, B, tol=1e-9)
+assert np.all(info == 0)
+np.testing.assert_allclose(K @ U, B, atol=1e-7)
+```
+
+The matrix is `K = f² k(X, X) + s I`, where `f` is `amplitude` and `s` is
+`noise`, a variance. `r` is the Euclidean distance divided by `length_scale`.
+
+| `kind` | `k` |
+|---|---|
+| `"gaussian"` | `exp(-r²/2)` |
+| `"matern32"` | `(1 + t) exp(-t)`, `t = √3 r` |
+| `"matern52"` | `(1 + t + t²/3) exp(-t)`, `t = √5 r` |
+| `"matern"` with `nu` | `2^(1-ν) z^ν K_ν(z) / Γ(ν)`, `z = √(2ν) r` |
+
+A vector of `d` length scales divides each coordinate by its own scale.
+`kernels.matrix(X, Y, ...)` gives the cross-covariance of two point sets. It
+has no noise, also when `Y` is `X`.
+
+The precision is float32 when all points are float32, and float64 otherwise.
+`dtype` sets it explicitly.
+
+## Blocks
+
+| Method | Result |
+|---|---|
+| `K @ B`, `K.T @ B` | Products with a vector or several columns |
+| `K.diag()` | Main diagonal |
+| `K.block(rows, cols)` | Submatrix for integers, slices, masks or repeated indices |
+| `K.local_blocks(ids)` | One `(k, k)` matrix per row of `ids`, without noise by default |
+| `K.block_with_derivative(rows, cols, name)` | A submatrix and one of its derivatives |
+| `K.with_params(length_scale=.5)` | A new matrix with other parameters |
+| `K.cached(max_bytes=...)` | The same matrix, stored once |
+
+Noise belongs to the sample index. Two samples at the same coordinates do not
+share it. `include_noise=False` leaves it out of a block.
+
+A product evaluates tiles of `block_size` by `block_size` entries, 512 by
+default, and uses each off-diagonal tile of a symmetric matrix twice.
+`cached` allocates `n * m` entries and raises `MemoryError` above `max_bytes`.
+Several products with the same parameters are much faster from the cache.
+
+## Derivatives
+
+`K.derivative(name)` is the matrix of partial derivatives, with the same
+methods as `K`.
+
+```python
+X = np.array([[0., 1.], [1., 1.], [1., 2.]])
+Y = np.array([[.2, 1.], [.3, 4.]])
+K = si.kernels.matrix(X, Y, kind="matern52", length_scale=[.7, 1.3])
+B = np.ones((2, 2))
+dlength = K.derivative("length_scale", axis=1) @ B
+dx = K.derivative("x", axis=0) @ B
+dxy = K.derivative("xy", axis=(0, 1)) @ B
+```
+
+| `name` | `axis` | Derivative with respect to |
+|---|---|---|
+| `"amplitude"`, `"noise"` | none | `f`, `s` |
+| `"length_scale"` | none, or `i` for a vector | the length scale |
+| `"x"`, `"y"` | `i` | coordinate `i` of the first or second argument |
+| `"xy"` | `(i, j)` | `x_i` and `y_j` |
+
+For `kind="matern"`, `"x"` and `"y"` need `nu > 1/2` and `"xy"` needs `nu > 1`.
+`K.derivative_names` lists what a matrix supports. The derivatives with respect
+to a coordinate are not symmetric in general, which `is_symmetric` tells.
+
+## Your own kernel
+
+A `CustomKernel` holds a function that evaluates a block:
+
+```python
+def linear(X, Y, *, length_scale):
+    return X @ Y.T / length_scale**2
+
+def dlength(X, Y, *, length_scale):
+    return -2. * (X @ Y.T) / length_scale**3
+
+kind = si.kernels.CustomKernel(linear, name="linear", symmetric=True,
+                               derivatives={"length_scale": dlength})
+X = rng.normal(size=(257, 2))
+K = si.kernels.matrix(X, kind=kind, noise=.2, length_scale=2.)
+b = np.ones(257)
+np.testing.assert_allclose(K @ b, X @ (X.T @ b) / 4. + .2*b)
+np.testing.assert_allclose(K.derivative("length_scale") @ b, -X @ (X.T @ b) / 4.)
+```
+
+The function returns finite values of shape `(len(X), len(Y))` in the precision
+of its inputs. Amplitude and noise are applied afterwards. Set `symmetric=True`
+only if exchanging the arguments transposes the block, because products then
+evaluate half of the tiles.
+
+- `dtypes=(np.float32, np.float64)` declares both precisions. The default is
+  float64 alone.
+- Derivatives with respect to `"x"`, `"y"`, `"xy"` and one of several length
+  scales also receive `axis`. Declare `smoothness=1` for `"x"` and `"y"`, and
+  `smoothness=2` for `"xy"`.
+- With `engine="torch"`, here and in `matrix`, the function receives and
+  returns CPU tensors.
+
+## Several threads
+
+`engine="torch"` evaluates tiles and products in the thread pool of PyTorch.
+Install it with `schurilu[parallel]`.
+
+```python
+import torch
+
+torch.set_num_threads(4)
+X = rng.normal(size=(2048, 2))
+K = si.kernels.matrix(X, kind="matern32", noise=.1, engine="torch")
+Y = K @ rng.normal(size=(2048, 3))
+```
+
+Inputs can be NumPy arrays or detached CPU tensors. Results are NumPy arrays.
+
+`compile=True` compiles complete tiles with `torch.compile`. The first product
+takes several seconds, so this pays off for many products. Each block size,
+dimension, kernel and derivative needs its own compilation. On Python 3.10 and
+3.11 the compiler needs `setuptools`.
+
+With more than three coordinates Torch computes squared distances by a matrix
+product of centered points where the estimated cancellation is small.
+`direct=True` always subtracts the coordinates, and `K.direct` tells which way
+is in use. `kind="matern"` runs only with the default engine.
