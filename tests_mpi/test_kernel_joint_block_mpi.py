@@ -19,9 +19,9 @@ def test_joint_block_fetches_once_per_point_set(monkeypatch, cross, cached, engi
     cols = RowLayout.from_global_size(7) if cross else rows
     X = np.array([[0., 1.], [0., 1.], [1., 2.]])
     Y = np.arange(14.).reshape(7, 2) if cross else None
-    layout = (rows, cols) if cross else rows
     options = dict(kind="matern52", length_scale=.9, noise=0. if cross else .2, block_size=2)
-    K = kernels.matrix(X[rows.rows], Y[cols.rows] if Y is not None else None, layout=layout,
+    K = kernels.matrix(X[rows.rows], Y[cols.rows] if Y is not None else None, layout=rows,
+                       column_layout=cols if cross else None,
                        engine=engine, **options)
     reference = kernels.matrix(X, Y, **options)
     if cached:

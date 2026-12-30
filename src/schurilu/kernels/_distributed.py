@@ -7,29 +7,53 @@ import numpy as np
 
 from schurilu._params import check_int
 from schurilu.distributed import RowLayout, RowOperator, _messages
+from schurilu.distributed._halo import private_comm
 from ._custom import CustomKernel
 from ._matrix import KernelOperator, _indices, _ParameterSnapshot
 
 
+def _starts(counts):
+    return np.concatenate(([0], np.cumsum(counts)[:-1]))
+
+
 def _fetch(layout, points, idx):
     """Fetch just the requested global points. Lists can differ on each rank."""
+    comm, me = layout.comm, layout.rank
+
+    # Allocate before each exchange. A rank that ran out of memory inside one
+    # would leave the others waiting.
     def requests():
         owner = np.searchsorted(layout.offsets, idx, side="right") - 1
-        where = [np.flatnonzero(owner == i) for i in range(layout.size)]
-        # Keep locally owned coordinates out of both serialized exchanges.
-        return where, [None if i == layout.rank or not w.size else idx[w] - layout.offsets[i]
-                       for i, w in enumerate(where)]
-    where, ids = layout.checked("point requests", requests)
-    incoming = _messages.alltoall(layout.comm, ids)
-    outgoing = layout.checked("point replies", lambda: [
-        None if v is None else points[v] for v in incoming])
-    replies = _messages.alltoall(layout.comm, outgoing)
+        order = np.argsort(owner, kind="stable")
+        ids = (idx - np.asarray(layout.offsets, dtype=np.intp)[owner])[order]
+        need = np.bincount(owner, minlength=layout.size)
+        return order, ids, need, np.empty_like(need)
+    order, ids, need, give = layout.checked("point requests", requests)
+    comm.Alltoall(need, give)
+
+    def buffers():
+        # Local points stay out of the exchange.
+        first = _starts(need)[me]
+        mine = slice(first, first + need[me])
+        ask = np.delete(ids, mine)
+        need[me] = give[me] = 0
+        tail = points.shape[1:]
+        return (mine, ask, np.empty(give.sum(), ids.dtype),
+                np.empty((give.sum(), *tail), points.dtype),
+                np.empty((len(ask), *tail), points.dtype),
+                np.empty((len(idx), *tail), points.dtype),
+                (need, _starts(need)), (give, _starts(give)))
+    mine, ask, asked, send, received, out, needs, gives = layout.checked("point buffers", buffers)
+    # Counts are in rows, so that they stay below 2**31.
+    with _messages.row_type(1, ids.itemsize) as kind:
+        comm.Alltoallv([ask, needs, kind], [asked, gives, kind])
+    layout.checked("point replies", lambda: np.take(points, asked, axis=0, out=send, mode="clip"))
+    with _messages.row_type(points.shape[1], points.itemsize) as kind:
+        comm.Alltoallv([send, gives, kind], [received, needs, kind])
 
     def unpack():
-        out = np.empty((idx.size, points.shape[1]), dtype=points.dtype)
-        for i, (w, v) in enumerate(zip(where, replies)):
-            if w.size:
-                out[w] = points[idx[w] - layout.start] if i == layout.rank else v
+        out[order[mine]] = points[ids[mine]]
+        out[np.delete(order, mine)] = received
         return out
     return layout.checked("unpack points", unpack)
 
@@ -41,6 +65,7 @@ def _ring(source, packet, visit):
                                                     np.empty(shape, packet.dtype)))
     a[:len(packet)] = packet
     rank, p = source.rank, source.size
+    comm = private_comm(source.comm)
     error = None
     with _messages.row_type(shape[1], packet.itemsize) as kind:
         for step in range(p):
@@ -53,9 +78,9 @@ def _ring(source, packet, visit):
                     error = exc
             if step + 1 < p:
                 m = source.counts[(owner - 1) % p]
-                source.comm.Sendrecv([a[:n], n, kind], dest=(rank + 1) % p,
-                                     sendtag=_messages.TAG, recvbuf=[b[:m], m, kind],
-                                     source=(rank - 1) % p, recvtag=_messages.TAG)
+                comm.Sendrecv([a[:n], n, kind], dest=(rank + 1) % p,
+                              sendtag=_messages.TAG, recvbuf=[b[:m], m, kind],
+                              source=(rank - 1) % p, recvtag=_messages.TAG)
                 a, b = b, a
     source.agree(error, "kernel ring")
 
@@ -68,21 +93,20 @@ class DistributedKernel(_ParameterSnapshot, RowOperator):
     matrix cache, or replication in the allgather mode, is opt-in.
     """
 
-    def __init__(self, X, Y=None, *, layout, exchange="ring", _max_bytes=None,
-                 _derivative=None, _axis=None, **options):
-        rows = layout[0] if isinstance(layout, tuple) and layout else layout
+    def __init__(self, X, Y=None, *, layout, column_layout=None, exchange="ring",
+                 _max_bytes=None, _derivative=None, _axis=None, **options):
+        rows = layout
         if not isinstance(rows, RowLayout):
-            raise TypeError("layout must be a RowLayout or a pair of RowLayouts")
+            raise TypeError("layout must be a RowLayout")
 
         def setup():
-            if isinstance(layout, tuple):
-                if len(layout) != 2 or Y is None:
-                    raise ValueError("a layout pair requires X and Y")
-                cols = layout[1]
-            else:
-                cols = rows
-            if not isinstance(cols, RowLayout) or cols.comm != rows.comm:
-                raise ValueError("layout pair must use the same communicator")
+            cols = rows if column_layout is None else column_layout
+            if column_layout is not None and Y is None:
+                raise ValueError("column_layout describes the points Y, which are missing")
+            if not isinstance(cols, RowLayout):
+                raise TypeError("column_layout must be a RowLayout")
+            if cols.comm != rows.comm:
+                raise ValueError("row and column layouts must use the same communicator")
             if exchange not in ("ring", "allgather"):
                 raise ValueError("exchange must be 'ring' or 'allgather'")
             local = KernelOperator(X, Y, **options)
@@ -116,11 +140,17 @@ class DistributedKernel(_ParameterSnapshot, RowOperator):
             k = self.kind
             spec["kind"] = (k.name, k.engine, k.symmetric, k.smoothness,
                             k.dtypes, tuple(sorted(k.derivatives)))
-        rows.require_same((spec, self.X.shape[1], self.is_self, cols.counts, self.storage,
+        # The usual causes are a rank without points or without Y.
+        rows.require_same((self.X.shape[1], local.dtype.str, self.is_self),
+                          "coordinates per point, dtype and presence of Y")
+        rows.require_same((spec, cols.counts, self.storage,
                            exchange, self.derivative_name, self.derivative_axis),
                           "distributed kernel parameters")
         super().__init__(rows, self._forward, matmat=self._forward, rmatvec=self._reverse,
                          rmatmat=self._reverse, column_layout=cols, dtype=local.dtype)
+        # Bound methods stored in the object would keep it, and its cache,
+        # alive after its last reference.
+        del self._mv, self._mm, self._rmv, self._rmm
         if self.storage == "cached":
             self._cache = self._build_cache()
 
@@ -152,7 +182,8 @@ class DistributedKernel(_ParameterSnapshot, RowOperator):
             return dict(params, _derivative=name, _axis=axis, _max_bytes=max_bytes)
 
         params = rows.checked("kernel parameters", parameters)
-        return type(self)(X, Y, layout=rows if self.is_self else (rows, cols), **params)
+        return type(self)(X, Y, layout=rows, column_layout=None if self.is_self else cols,
+                          **params)
 
     def derivative(self, name: str, *, axis=None):
         """Collectively build a derivative operator without retaining a matrix cache."""
@@ -207,7 +238,8 @@ class DistributedKernel(_ParameterSnapshot, RowOperator):
         if self.is_self:
             return self.layout.checked("kernel diagonal", self._local.diag)
         end = min(self.layout.stop, self.column_layout.n)
-        idx = np.arange(self.layout.start, end, dtype=np.intp)
+        idx = self.layout.checked("cross diagonal", np.arange, self.layout.start, end,
+                                  dtype=np.intp)
         if self.derivative_name == "noise":
             return self.layout.checked("cross noise diagonal", np.zeros, idx.size, self.dtype)
         y = _fetch(self.column_layout, self.Y, idx)
@@ -323,9 +355,11 @@ class DistributedKernel(_ParameterSnapshot, RowOperator):
                 if pair.is_symmetric and i != j:
                     block[j, i] = tile.T
         if self.derivative_name == "noise":
-            out.fill(0.)
-            if self.is_self:
-                np.fill_diagonal(out[:, cols.rows], 1.)
+            def identity():
+                out.fill(0.)
+                if self.is_self:
+                    np.fill_diagonal(out[:, cols.rows], 1.)
+            self.layout.checked("kernel cache", identity)
         else:
             _ring(cols, self.Y, fill)
         out.setflags(write=False)
@@ -336,6 +370,9 @@ class DistributedKernel(_ParameterSnapshot, RowOperator):
 
     def _reverse(self, rhs):
         return self._product(rhs, not self.is_symmetric)
+
+    _mv = _mm = _forward
+    _rmv = _rmm = _reverse
 
     def _cached_transpose(self, rhs):
         """Reduce to each column owner without keeping a complete result on any rank."""

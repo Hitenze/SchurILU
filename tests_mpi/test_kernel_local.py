@@ -46,8 +46,8 @@ def test_noise_action_avoids_packets(monkeypatch, exchange, cross):
     rows = RowLayout.from_global_size(2)
     cols = RowLayout.from_global_size(7) if cross else rows
     x, y = rows.random(5, 2), cols.random(6, 2) if cross else None
-    layout = (rows, cols) if cross else rows
-    noise = kernels.matrix(x, y, layout=layout, exchange=exchange).derivative("noise")
+    noise = kernels.matrix(x, y, layout=rows, column_layout=cols if cross else None,
+                           exchange=exchange).derivative("noise")
     monkeypatch.setattr(_distributed, "_ring", reject)
     monkeypatch.setattr(_distributed, "_fetch", reject)
     monkeypatch.setattr(RowLayout, "allgather", reject)

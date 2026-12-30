@@ -1,4 +1,7 @@
 """Row-distributed covariance, cross-covariance and derivative actions."""
+import gc
+import weakref
+
 import numpy as np
 import pytest
 
@@ -7,6 +10,7 @@ from mpi4py import MPI
 
 from schurilu import kernels
 from schurilu.distributed import RowLayout
+from schurilu.kernels import _distributed
 
 COMM = MPI.COMM_WORLD
 
@@ -25,7 +29,8 @@ def test_row_products(n, m, exchange, dtype):
                 noise=.13 if Y is None else 0., block_size=3)
     ref = kernels.matrix(X, Y, **args)
     A = kernels.matrix(X[rows.rows], None if Y is None else Y[cols.rows], **args,
-                       layout=rows if m is None else (rows, cols), exchange=exchange)
+                       layout=rows, column_layout=None if m is None else cols,
+                       exchange=exchange)
     assert A.shape == ref.shape and A.dtype == ref.dtype and A.cache_bytes == 0
     assert A.X.shape[0] == rows.nloc and A.Y.shape[0] == cols.nloc
     b = rng.normal(size=(cols.n, 3)) + 1j*rng.normal(size=(cols.n, 3))
@@ -125,3 +130,97 @@ def test_tile_failure_and_recovery(monkeypatch, exchange, remote):
         with pytest.raises(ValueError, match="tile failure"):
             A @ b
     np.testing.assert_array_equal(A @ b, expected)
+
+
+def test_memory_is_freed_with_the_last_reference():
+    rows = RowLayout.from_global_size(12)
+    K = kernels.matrix(rows.random(1, 2), layout=rows)
+    gc.disable()
+    try:
+        C = K.with_params(noise=.2).cached(max_bytes=10**6)
+        C @ np.ones(rows.nloc)
+        dead = weakref.ref(C)
+        del C
+        assert dead() is None
+    finally:
+        gc.enable()
+
+
+def test_messages_do_not_meet_those_of_the_caller():
+    rows = RowLayout.from_global_size(4*COMM.size)
+    X = np.random.default_rng(3).random((rows.n, 2))
+    K = kernels.matrix(X[rows.rows], layout=rows)
+    A = kernels.matrix(X).block(slice(None), slice(None))
+    buf = np.zeros(300)
+    posted = COMM.Irecv(buf, source=MPI.ANY_SOURCE, tag=MPI.ANY_TAG)
+    np.testing.assert_allclose(K @ np.ones(rows.nloc), A.sum(axis=1)[rows.rows])
+    np.testing.assert_allclose(K.block([-1, 0], slice(None)), A[[-1, 0]])
+    COMM.Send(np.full(300, COMM.rank + 1.), dest=(COMM.rank + 1) % COMM.size, tag=0)
+    posted.Wait()
+    assert np.all(buf == (COMM.rank - 1) % COMM.size + 1)
+
+
+@pytest.mark.parametrize("method", ["block", "diag", "local_blocks", "redistribute"])
+def test_allocation_failures_reach_all_ranks(monkeypatch, method):
+    rows = RowLayout.from_global_size(6)
+    cols = RowLayout.from_global_size(5)
+    K = kernels.matrix(rows.random(1, 2), layout=rows)
+    Z = kernels.matrix(rows.random(1, 2), cols.random(2, 2), layout=rows, column_layout=cols)
+    alone = RowLayout.from_global_size(6, comm=MPI.COMM_SELF)
+    call = {"block": lambda: K.block(np.arange(6)[::-1], [0, 5]), "diag": Z.diag,
+            "local_blocks": lambda: K.local_blocks(np.arange(6)[::-1].reshape(3, 2)),
+            "redistribute": lambda: K.redistribute(alone)}[method]
+
+    def values(result):
+        return result.X if method == "redistribute" else result
+    expected = values(call())
+
+    class Failing:
+        """NumPy whose n-th call runs out of memory."""
+        def __init__(self, n):
+            self.left = n if COMM.rank == 0 else -1
+
+        def __getattr__(self, name):
+            value = getattr(np, name)
+            if isinstance(value, type) or not callable(value):
+                return value
+
+            def call(*args, **kwargs):
+                self.left -= 1
+                if self.left == -1 and COMM.rank == 0:
+                    raise MemoryError("injected")
+                return value(*args, **kwargs)
+            return call
+
+    for n in range(100):
+        with monkeypatch.context() as m:
+            fake = Failing(n)
+            m.setattr(_distributed, "np", fake)
+            failed = False
+            try:
+                result = call()
+            except MemoryError:
+                failed = True
+        assert COMM.allgather(failed) == [failed]*COMM.size
+        if not failed:
+            break
+        np.testing.assert_array_equal(values(call()), expected)
+    assert 0 < n < 99
+    np.testing.assert_array_equal(values(result), expected)
+
+
+def test_column_layout():
+    rows, cols = RowLayout.from_global_size(6), RowLayout.from_global_size(5)
+    x, y = rows.random(1, 2), cols.random(2, 2)
+    with pytest.raises(ValueError, match="missing"):
+        kernels.matrix(x, layout=rows, column_layout=cols)
+    with pytest.raises(TypeError, match="column_layout"):
+        kernels.matrix(x, y, layout=rows, column_layout=5)
+    with pytest.raises(ValueError, match="layout"):
+        kernels.matrix(x, y, column_layout=cols)
+    if COMM.size > 1:
+        with pytest.raises(ValueError, match="dtype"):
+            kernels.matrix(x.astype(np.float32 if COMM.rank else np.float64), layout=rows)
+        alone = RowLayout.from_global_size(5, comm=MPI.COMM_SELF)
+        with pytest.raises(ValueError, match="communicator"):
+            kernels.matrix(x, y, layout=rows, column_layout=alone)
