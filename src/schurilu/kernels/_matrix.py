@@ -35,6 +35,8 @@ def _snapshot(a, dtype):
 
 
 def _length(value, d, dtype):
+    if getattr(value, "requires_grad", False):
+        raise ValueError("length_scale must be detached from autograd")
     a = np.asarray(value)
     if a.ndim == 0:
         length = check_real(a.item(), "length_scale")
@@ -98,14 +100,13 @@ class KernelOperator(_ParameterSnapshot, LinearOperator):
 
     The default precision is float32 for float32 point sets and float64
     otherwise. The block size bounds both dimensions of each evaluated tile.
-    A cached operator requires an explicit limit in bytes on the stored matrix.
+    cached() stores the matrix, up to an explicit limit in bytes.
     """
 
     def __init__(self, X, Y=None, *, kind: Union[str, CustomKernel] = "gaussian",
                  length_scale: Any = 1.,
                  amplitude: float = 1., noise: float = 0., dtype=None,
                  block_size: int = 512, engine: str = "scipy", compile: bool = False,
-                 storage: str = "blocked", max_bytes: Optional[int] = None,
                  direct: Optional[bool] = None, nu: Optional[float] = None):
         x = _points(X, "X")
         y = x if Y is None else _points(Y, "Y")
@@ -140,10 +141,6 @@ class KernelOperator(_ParameterSnapshot, LinearOperator):
             raise TypeError("compile and direct must be booleans")
         if engine == "scipy" and (compile or direct is not None):
             raise ValueError("compile and direct apply only to the torch engine")
-        if storage not in ("blocked", "cached"):
-            raise ValueError("storage must be 'blocked' or 'cached'")
-        if (storage == "cached") != (max_bytes is not None):
-            raise ValueError("specify max_bytes exactly when storage='cached'")
         self.kind = kind
         self.block_size = check_int(block_size, "block_size", 1)
         self.length_scale = _length(length_scale, x.shape[1], dtype)
@@ -173,8 +170,17 @@ class KernelOperator(_ParameterSnapshot, LinearOperator):
                 raise ImportError("Install schurilu[parallel] to use the torch engine") from exc
             if not isinstance(kind, CustomKernel):
                 self._torch = TorchEvaluator(self, direct)
-        if max_bytes is not None:
-            self._cache = self._build_cache(max_bytes)
+
+    def __setstate__(self, state):
+        # Newer SciPy versions define it too.
+        getattr(super(), "__setstate__", self.__dict__.update)(state)
+        # Unpickled arrays are writable.
+        if self.X.flags.writeable:
+            same = self.X is self.Y
+            X = _snapshot(self.X, self.dtype)
+            self.__dict__.update(X=X, Y=X if same else _snapshot(self.Y, self.dtype))
+            if self._cache is not None and self.engine != "torch":
+                self._cache.setflags(write=False)
 
     @property
     def direct(self) -> bool:
@@ -193,6 +199,9 @@ class KernelOperator(_ParameterSnapshot, LinearOperator):
                 return False
             if self._derivative == "xy":
                 return self.is_self and self._axis[0] == self._axis[1]
+            # Nothing is known about a derivative with a name of the user's own.
+            if self._derivative not in (None, "amplitude", "length_scale"):
+                return False
         return self.is_self and self._derivative not in ("x", "y")
 
     @property
@@ -224,17 +233,6 @@ class KernelOperator(_ParameterSnapshot, LinearOperator):
         if self.nu is None or self.nu > 1.:
             names.append("xy")
         return tuple(names)
-
-    @property
-    def capabilities(self):
-        ops = {"matvec", "matmat", "rmatvec", "rmatmat", "diag", "block", "cached"}
-        if self.derivative_names:
-            ops.update(("derivative", "block_with_derivative"))
-        if self.is_symmetric:
-            ops.add("symmetric")
-        if self.is_self:
-            ops.add("local_blocks")
-        return frozenset(ops)
 
     def _validate_derivative(self, name, axis):
         if name not in self.derivative_names:
@@ -272,21 +270,17 @@ class KernelOperator(_ParameterSnapshot, LinearOperator):
                     direct=self._direct, nu=self.nu)
 
     def with_params(self, **changes) -> KernelOperator:
-        """Return an updated operator. Caches are only built on explicit request."""
+        """Return an updated operator without a cache."""
         options = self._options()
         if changes.get("engine") == "scipy":
             options.update(compile=False, direct=None)
         if changes.get("kind", self.kind) != "matern":
             options.update(nu=None)
         options.update(changes)
-        storage = options.pop("storage", "blocked")
-        limit = options.pop("max_bytes", None)
-        if storage not in ("cached", "blocked") or (storage == "cached") != (limit is not None):
-            raise ValueError("use storage='blocked' or storage='cached' with max_bytes")
         updated = KernelOperator(self.X, None if self.is_self else self.Y, **options)
         if self._derivative is not None:
             updated = updated.derivative(self._derivative, axis=self._axis)
-        return updated if limit is None else updated.cached(max_bytes=limit)
+        return updated
 
     @property
     def _diagonal_shift(self):
@@ -378,7 +372,15 @@ class KernelOperator(_ParameterSnapshot, LinearOperator):
         if self._cache is not None and (include_noise or self._diagonal_shift == 0.):
             return self._cache[ids[:, :, None], ids[:, None, :]]
         if self._torch is not None:
-            out = self._torch.local_blocks(ids, self._derivative, self._axis)
+            # Large batches go in parts of 16 tiles to bound the workspace.
+            step = max(1, 16 * self.block_size**2 // ids.shape[1]**2)
+            out = self._torch.local_blocks(ids[:step], self._derivative, self._axis)
+            if step < len(ids):
+                first, out = out, np.empty(shape, dtype=self.dtype)
+                out[:step] = first
+                for i in range(step, len(ids), step):
+                    out[i:i + step] = self._torch.local_blocks(ids[i:i + step], self._derivative,
+                                                               self._axis)
             if include_noise and self._diagonal_shift:
                 out[ids[:, :, None] == ids[:, None, :]] += self._diagonal_shift
             return out
@@ -497,10 +499,15 @@ class KernelOperator(_ParameterSnapshot, LinearOperator):
     _rmatmat = _rmatvec
 
 
-def matrix(X, Y=None, **options: Any) -> KernelOperator:
+def matrix(X, Y=None, *, kind: Union[str, CustomKernel] = "gaussian", length_scale: Any = 1.,
+           amplitude: float = 1., noise: float = 0., nu: Optional[float] = None, dtype=None,
+           block_size: int = 512, engine: str = "scipy", compile: bool = False,
+           direct: Optional[bool] = None) -> KernelOperator:
     """Kernel matrix of the points X, or cross-covariance of X and Y.
 
     X and Y have shape (points, coordinates). The options are those of
-    KernelOperator, such as kind, length_scale, amplitude and noise.
+    KernelOperator.
     """
-    return KernelOperator(X, Y, **options)
+    return KernelOperator(X, Y, kind=kind, length_scale=length_scale, amplitude=amplitude,
+                          noise=noise, nu=nu, dtype=dtype, block_size=block_size,
+                          engine=engine, compile=compile, direct=direct)

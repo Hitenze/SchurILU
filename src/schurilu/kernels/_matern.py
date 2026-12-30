@@ -50,7 +50,8 @@ def _normalized(v, t):
     z = t[nz]
     bessel = kve(v, z)
     log_scale = (1. - v) * math.log(2.) - gammaln(v)
-    f = np.exp(log_scale + v*np.log(z) - z + np.log(bessel))
+    with np.errstate(invalid="ignore"):
+        f = np.exp(log_scale + v*np.log(z) - z + np.log(bessel))
     # A high power of a very small z can cancel overflow of K_v(z).
     # For the orders handled here that occurs deep in the small-z regime.
     small = ~np.isfinite(f)
@@ -63,7 +64,8 @@ def _normalized(v, t):
             f[small] = 1.
         else:
             f[small] = 1. - a*a / (4.*(v-1.))
-    out[nz] = f
+    # Rounding can exceed the limit at zero.
+    out[nz] = np.minimum(f, 1.)
     return out
 
 
@@ -93,6 +95,9 @@ def matern(r, nu, mode):
     """Value, minus the first radial derivative, or the two Hessian factors."""
     scale = math.sqrt(nu) * math.sqrt(2.)
     t = scale * r
+    if nu == .5:
+        k = np.exp(-t)
+        return k if mode == "value" else t * k if mode == "length" else k
     if mode == "value":
         return _normalized(nu, t)
     if nu <= 1.:

@@ -12,6 +12,9 @@ import torch
 
 from ._radial import _derivative_scale, _tiny_coordinates, signal
 
+# Largest error in r² from the dot-product identity, unless direct is given.
+GRAM_ERROR = 128 * float(np.finfo(float).eps)
+
 
 def _scaled_delta(x, y, length, axis, extreme):
     a, b = x[..., axis, :, None], y[..., axis, None, :]
@@ -55,7 +58,7 @@ def _distance2(x, y, length, direct, extreme):
                 d2.addmm_(x.mT, y, alpha=-2.)
             else:
                 d2.baddbmm_(x.mT, y, alpha=-2.)
-        d2.clamp_min_(0)
+        d2 = d2.clamp_min_(0).to(length.dtype)
     elif d > 3 and not (compiled_tile and d <= 16):
         # Limit unrolling to avoid large graphs for long coordinate vectors.
         d2 = torch.cdist(x.mT, y.mT, compute_mode="donot_use_mm_for_euclid_dist").square_()
@@ -156,7 +159,13 @@ def _evaluator(kind, direct, extreme, derivative, axis, batch, signature):
 
 
 def _coordinates(X, Y, length, direct, extreme):
-    """Use a common center for the dot-product identity, or take direct differences."""
+    """Center the points for the dot-product identity, or take direct differences.
+
+    The identity subtracts large numbers. For points within a distance R of
+    the center, r² is wrong by up to about 8 eps (R / length)². The product of
+    float32 points is formed in float64, where this does not show. Points in
+    float64 take the identity as long as the bound is below GRAM_ERROR.
+    """
     d = X.shape[1]
     if direct or d <= 3 or extreme or not len(X) or not len(Y):
         return X, Y, True
@@ -164,63 +173,24 @@ def _coordinates(X, Y, length, direct, extreme):
     high = np.maximum(X.max(axis=0), Y.max(axis=0)).astype(float)
     origin = low * .5 + high * .5
     with np.errstate(over="ignore", invalid="ignore"):
-        x = (X - origin).astype(X.dtype, copy=False)
-        y = x if X is Y else (Y - origin).astype(Y.dtype, copy=False)
-        # Bound the squared-distance cancellation error relative to length².
-        radius2 = np.dot(high - origin, high - origin)
-        eps = np.finfo(X.dtype).eps
+        x = X - origin
+        y = x if X is Y else Y - origin
+        radius2 = np.max(np.einsum("ij,ij->i", x, x))
+        if y is not x:
+            radius2 = max(radius2, np.max(np.einsum("ij,ij->i", y, y)))
         # ARD divides each coordinate by its length before the Gram product.
         # Its squared norm must fit even for direct=False.
-        limit = float(np.finfo(X.dtype).max) / 8 * min(1., length)**2
-        if not np.isfinite(radius2) or d * radius2 >= limit:
+        info = np.finfo(float)
+        if not radius2 < float(info.max) / 8 * min(1., length)**2:
             return X, Y, True
-        if direct is None and math.sqrt(eps) * d * radius2 > length * length:
+        error = 8 * float(info.eps) * radius2 / length**2
+        if direct is None and error > max(GRAM_ERROR, np.finfo(X.dtype).eps / 4):
             return X, Y, True
     return x, y, False
 
 
 def _contiguous(a, dtype):
     return torch.from_numpy(np.require(a, dtype=dtype, requirements=("C", "W")))
-
-
-def _coincident(X, Y):
-    """Label exact ties before rounding to centered coordinates, without a pair table."""
-    same = X is Y
-    first = X[:, 0] if same else np.concatenate((X[:, 0], Y[:, 0]))
-    if len(np.unique(first)) == len(first):
-        return None
-    # Packed keys avoid one structured field per coordinate. Canonicalize
-    # signed zeros so a byte comparison agrees with real equality.
-    points = X.copy() if same else np.concatenate((X, Y))
-    points[points == 0.] = 0.
-    keys = points.view(np.dtype((np.void, points.dtype.itemsize * points.shape[1])))
-    distinct, inverse = np.unique(keys, return_inverse=True)
-    if len(distinct) == len(points):
-        return None
-    labels = inverse.reshape(-1)
-    return labels[:len(X)], labels if same else labels[len(X):]
-
-
-def _sparse_pairs(labels, same):
-    """A row-sorted list for sparse ties. Dense clusters use tile-local masks."""
-    if labels is None:
-        return None
-    left, right = labels
-    order = np.argsort(right)
-    keys = right[order]
-    start = np.searchsorted(keys, left)
-    counts = np.searchsorted(keys, left, side="right") - start
-    ends = counts.cumsum()
-    if ends[-1] > 4 * (len(left) + len(right)):
-        return None
-    # Expand each matching interval without iterating over samples.
-    i = np.repeat(np.arange(len(left)), counts)
-    j = order[np.arange(len(i)) + (start + counts - ends)[i]]
-    if same:
-        # The evaluator already restores the diagonal of square tiles.
-        keep = i != j
-        i, j = i[keep], j[keep]
-    return i, j
 
 
 class TorchEvaluator:
@@ -235,13 +205,12 @@ class TorchEvaluator:
         self.extreme = (1 if np.max(length) > math.sqrt(precision.max) / 1.e4
                         else -1 if smallest < math.sqrt(precision.eps) else 0)
         x, y, self.direct = _coordinates(op.X, op.Y, smallest, direct, self.extreme)
-        self._labels = None if self.direct else _coincident(op.X, op.Y)
-        self._pairs = _sparse_pairs(self._labels, op.X is op.Y)
-        self.x = _contiguous(x.T, op.dtype)
-        self.y = self.x if y is x else _contiguous(y.T, op.dtype)
-        self.length = self.x.new_tensor(length)
-        self.scale = self.x.new_tensor(op.amplitude ** 2)
-        self.d_amplitude = self.x.new_tensor(2. * op.amplitude)
+        self.x = _contiguous(x.T, x.dtype)
+        self.y = self.x if y is x else _contiguous(y.T, y.dtype)
+        # The parameters carry the working precision of the kernel values.
+        self.length = torch.from_numpy(np.array(length, dtype=op.dtype))
+        self.scale = self.length.new_tensor(op.amplitude ** 2)
+        self.d_amplitude = self.length.new_tensor(2. * op.amplitude)
         self._parameters = op.amplitude, length, op.dtype
         self._partials: dict[Any, Any] = {}
         self._small_limit: Optional[float] = None
@@ -279,7 +248,7 @@ class TorchEvaluator:
         factor = self.d_amplitude if derivative == "amplitude" else self.scale
         if derivative == "noise":
             shape = x.shape[:-2] + (x.size(-1), y.size(-1))
-            return x.new_zeros(shape)
+            return self.length.new_zeros(shape)
         if (derivative in ("length_scale", "xy", "value_and_length")
                 and self._small_separations(x, y)):
             # Keep the product in Torch, but use the exponent-aware CPU
@@ -296,7 +265,7 @@ class TorchEvaluator:
             if axis not in self._partials:
                 amplitude, length, dtype = self._parameters
                 coefficient, exponent = _derivative_scale(amplitude, length, axis, dtype)
-                self._partials[axis] = self.x.new_tensor(coefficient), exponent
+                self._partials[axis] = self.length.new_tensor(coefficient), exponent
             factor, power = self._partials[axis]
         # Incomplete boundary tiles stay eager to avoid compiling each tail.
         same = x is y
@@ -344,33 +313,7 @@ class TorchEvaluator:
             # and resolved any negative indices. Gather along one axis.
             x = self.x.index_select(1, torch.from_numpy(rows))
             y = self.y.index_select(1, torch.from_numpy(cols))
-        out = self._evaluate(x, y, derivative, axis).numpy()
-        if not self.direct and derivative in (None, "amplitude"):
-            # Gram subtraction can leave a positive distance even at
-            # identical points, including duplicates in different tiles.
-            if self._pairs is not None and isinstance(rows, slice) and isinstance(cols, slice):
-                # The product loop uses contiguous, aligned tiles. Search
-                # in the row list before touching the output.
-                r, stop, _ = rows.indices(self.x.size(-1))
-                c = cols.indices(self.y.size(-1))[0]
-                i, j = self._pairs
-                lo, hi = np.searchsorted(i, (r, stop))
-                if hi != lo:
-                    ii, jj = i[lo:hi] - r, j[lo:hi] - c
-                    keep = (jj >= 0) & (jj < out.shape[1])
-                    out[ii[keep], jj[keep]] = self._coincident_value(derivative)
-            elif self._labels is not None:
-                self._set_coincident(out, self._labels[0][rows], self._labels[1][cols], derivative)
-            elif self.x is self.y and not isinstance(rows, slice):
-                self._set_coincident(out, rows, cols, derivative)
-        return out
-
-    def _coincident_value(self, derivative):
-        amplitude = self._parameters[0]
-        return 2. * amplitude if derivative == "amplitude" else amplitude ** 2
-
-    def _set_coincident(self, out, rows, cols, derivative):
-        out[rows[..., :, None] == cols[..., None, :]] = self._coincident_value(derivative)
+        return self._evaluate(x, y, derivative, axis).numpy()
 
     def local_blocks(self, indices, derivative, axis):
         # Index before compilation, so that the number of points does not
@@ -378,11 +321,7 @@ class TorchEvaluator:
         idx = torch.from_numpy(indices).reshape(-1)
         gathered = self.x.index_select(1, idx).view(self.x.size(0), *indices.shape)
         x = gathered.transpose(0, 1).contiguous()
-        out = self._evaluate(x, x, derivative, axis, batch=True).numpy()
-        if not self.direct and derivative in (None, "amplitude"):
-            ids = indices if self._labels is None else self._labels[0][indices]
-            self._set_coincident(out, ids, ids, derivative)
-        return out
+        return self._evaluate(x, x, derivative, axis, batch=True).numpy()
 
     @staticmethod
     def product(op, b, dtype, transpose):

@@ -1,5 +1,8 @@
 """CPU Torch covariance evaluation and interchange with the solver API."""
 
+import sys
+from typing import Any
+
 import numpy as np
 import pytest
 import torch
@@ -25,7 +28,7 @@ def test_torch_tiles_and_neighborhoods(dtype, kind, d):
     before = torch.get_num_threads()
     op = a.with_params(engine="torch")
     assert op.engine == "torch"
-    assert op.is_symmetric and "local_blocks" in op.capabilities
+    assert op.is_symmetric
     for k0, k in [(a, op)] + [(a.derivative(p), op.derivative(p))
                               for p in ("length_scale", "amplitude", "noise")]:
         np.testing.assert_allclose(k.local_blocks(ids), k0.local_blocks(ids), rtol=tol, atol=tol)
@@ -70,7 +73,6 @@ def test_large_offsets_and_extreme_scales():
     x: np.ndarray = rng.uniform(size=(9, 16)).astype(np.float32)
     x[1] = x[0] + 1.e-4
     k = kernels.matrix(x, engine="torch", length_scale=4.e-4)
-    assert k.direct
     np.testing.assert_allclose(k @ np.eye(9), k.with_params(engine="scipy") @ np.eye(9),
                                atol=1.e-6)
     for scale in [1.e-260, 1.e260, 1.e308]:
@@ -116,14 +118,14 @@ def test_inference_and_engine_validation():
     with pytest.raises(ValueError, match="engine"):
         kernels.matrix([[0.]], engine="unavailable")
     with pytest.raises(TypeError):
-        kernels.matrix([[0.]], engine="torch", direct="yes")
+        kernels.matrix([[0.]], engine="torch", direct="yes")  # type: ignore[arg-type]
     with pytest.raises(ValueError):
         kernels.matrix([[0.]], engine="scipy", direct=True)
 
 
 def test_compile_only_full_tiles_and_reuse_scalar_inputs(monkeypatch):
     # A portable test for the compilation boundary, independent of installed
-    # compiler and CPU. benchmarks/kernels.py exercises the real compiler.
+    # compiler and CPU. test_real_compiler uses the real one.
     from schurilu.kernels import _torch
     calls = []
 
@@ -241,10 +243,11 @@ def test_compiled_graphs_ignore_source_partition_sizes(monkeypatch, dim):
             x, y = rng.normal(size=(n, dim)), rng.normal(size=(n + 3, dim))
             values = rng.normal(size=(n, 2))
             ids = rng.integers(0, n, size=(5, 4))
-            params = dict(engine="torch", compile=True, block_size=8,
-                          kind="matern52", length_scale=scales, noise=.2)
+            params: Any = dict(engine="torch", compile=True, block_size=8,
+                               kind="matern52", length_scale=scales, noise=.2)
             k = kernels.matrix(x, **params)
-            cross = kernels.matrix(y, x, **dict(params, noise=0.))
+            params["noise"] = 0.
+            cross = kernels.matrix(y, x, **params)
             for op in (k, cross):
                 np.testing.assert_allclose(op @ values, op.with_params(engine="scipy") @ values,
                                            atol=3.e-12)
@@ -296,7 +299,7 @@ def test_torch_large_partial_scale_preserves_exact_zeros():
 def test_partials_preserve_nearby_points_before_centering(dtype, delta, kind, ard):
     x = np.zeros((3, 4), dtype=dtype)
     x[1, :2] = delta
-    x[2, :2] = 100.
+    x[2, :2] = 10.
     # Shifting these samples by the middle of the bounding box maps
     # the first two points to exactly the same stored coordinates.
     kw = dict(kind=kind, length_scale=[10.]*4 if ard else 10., amplitude=10./np.sqrt(delta))
@@ -321,11 +324,12 @@ def test_partials_preserve_nearby_points_before_centering(dtype, delta, kind, ar
         assert not parent.direct
 
 
-@pytest.mark.parametrize("dtype,scale", [(np.float32, 5.), (np.float64, 500.)])
+@pytest.mark.parametrize("dtype,scale", [(np.float32, 500.), (np.float64, 1.)])
 @pytest.mark.parametrize("kind", ["gaussian", "matern32", "matern52"])
-def test_gram_covariance_retains_exact_ties_across_tiles(dtype, scale, kind):
+def test_gram_covariance_at_repeated_points(dtype, scale, kind):
     x = (scale * np.random.default_rng(8102).normal(size=(64, 4))).astype(dtype)
     copies = np.concatenate((x, x))
+    rtol = 128 * float(np.finfo(float).eps)
     args = dict(kind=kind, amplitude=1.5, engine="torch", block_size=32)
     for op in (kernels.matrix(x, noise=.5, **args),
                kernels.matrix(copies, noise=.5, **args),
@@ -337,12 +341,14 @@ def test_gram_covariance_retains_exact_ties_across_tiles(dtype, scale, kind):
         for k, value, noise in [(op, 2.25, .5), (op.derivative("amplitude"), 3., 0.),
                                 (op.derivative("noise"), 0., 1.)]:
             expected = value + (noise if diagonal else 0.)
-            np.testing.assert_array_equal(k.block(i, j).diagonal(), expected)
-            np.testing.assert_array_equal((k @ np.eye(k.shape[1], dtype=dtype))[i, j], expected)
+            np.testing.assert_allclose(k.block(i, j).diagonal(), expected, rtol=rtol)
+            np.testing.assert_allclose((k @ np.eye(k.shape[1], dtype=dtype))[i, j], expected,
+                                       rtol=rtol)
             if k.is_self:
                 batches = k.local_blocks(np.column_stack((i, j, i)))
-                np.testing.assert_array_equal(batches[:, 0, :], value)
-                np.testing.assert_array_equal(k.block(i, j, include_noise=False).diagonal(), value)
+                np.testing.assert_allclose(batches[:, 0, :], value, rtol=rtol)
+                np.testing.assert_allclose(k.block(i, j, include_noise=False).diagonal(), value,
+                                           rtol=rtol)
 
 
 @pytest.mark.parametrize("dense", [True, False])
@@ -365,7 +371,70 @@ def test_gram_ties_with_signed_zeros_and_partial_tiles(dense, rectangular):
     expected = k.with_params(engine="scipy") @ np.eye(k.shape[1])
     for a in (k, k.cached(max_bytes=k.shape[0]*k.shape[1]*4)):
         out = a @ np.eye(a.shape[1])
-        np.testing.assert_array_equal(out[ties], 2.25)
+        np.testing.assert_allclose(out[ties], 2.25, rtol=1e-6)
         np.testing.assert_allclose(out, expected, atol=3.e-6)
         adjoint = a.T @ np.eye(a.shape[0])
-        np.testing.assert_array_equal(adjoint[ties.T], 2.25)
+        np.testing.assert_allclose(adjoint[ties.T], 2.25, rtol=1e-6)
+
+
+@pytest.mark.parametrize("kind", ["gaussian", "matern32", "matern52"])
+@pytest.mark.parametrize("ard", [False, True])
+def test_gram_product_loses_no_digits(kind, ard):
+    # Clusters of close points in domains of growing width. The default has to
+    # leave the dot products before their cancellation shows.
+    rng = np.random.default_rng(5)
+    used = set()
+    for dtype, tol in ((np.float32, 4e-7), (np.float64, 4e-14)):
+        for width in (1., 3., 5., 8., 20., 2e3):
+            centers = rng.uniform(-width, width, size=(12, 1, 5))
+            x: Any = (centers + rng.normal(size=(12, 5, 5))).reshape(60, 5).astype(dtype)
+            K: Any = kernels.matrix(x, kind=kind, length_scale=np.full(5, 1.5) if ard else 1.5,
+                                    engine="torch", block_size=16)
+            used.add((dtype, K.direct))
+            exact: Any = K.with_params(engine="scipy").block(slice(None), slice(None))
+            np.testing.assert_allclose(K @ np.eye(60).astype(dtype), exact, atol=tol, rtol=0)
+            np.testing.assert_allclose(K.local_blocks([np.arange(60)])[0], exact, atol=tol, rtol=0)
+    assert used == {(np.float32, False), (np.float64, False), (np.float64, True)}
+
+
+def test_wide_domain_keeps_float32_matrices_definite():
+    rng = np.random.default_rng(1)
+    points = rng.uniform(-10, 10, size=(20, 1, 5)) + .3 * rng.normal(size=(20, 15, 5))
+    x = points.reshape(300, 5).astype(np.float32)
+    K = kernels.matrix(x, noise=3e-4, engine="torch")
+    w = np.linalg.eigvalsh(K.block(slice(None), slice(None)).astype(float))
+    assert w[0] > 2.9e-4
+    b = rng.normal(size=300).astype(np.float32)
+    y, info = si.pcg(K, b, tol=1e-2, maxiter=3000)
+    exact = kernels.matrix(x.astype(float), noise=3e-4)
+    assert info == 0 and np.linalg.norm(exact @ y - b) < 2e-2 * np.linalg.norm(b)
+
+
+@pytest.mark.skipif(sys.platform != "linux" or not torch._dynamo.is_dynamo_supported(),
+                    reason="needs torch.compile and a C++ compiler")
+@pytest.mark.filterwarnings("ignore")
+def test_real_compiler():
+    x = np.random.default_rng(3).normal(size=(40, 5))
+    for dtype in (np.float32, np.float64):
+        K: Any = kernels.matrix(x.astype(dtype), kind="matern52", length_scale=2.,
+                                engine="torch", compile=True, block_size=16)
+        assert not K.direct
+        for op in (K, K.with_params(length_scale=3.)):
+            eye = np.eye(40).astype(dtype)
+            np.testing.assert_allclose(op @ eye, op.with_params(engine="scipy") @ eye,
+                                       atol=20 * np.finfo(dtype).eps)
+
+
+def test_length_scale_with_gradient():
+    with pytest.raises(ValueError, match="length_scale must be detached"):
+        kernels.matrix(np.ones((2, 2)), length_scale=torch.ones(2, requires_grad=True))
+
+
+def test_large_batches_go_in_parts():
+    x = np.random.default_rng(8).normal(size=(50, 6))
+    ids = np.random.default_rng(9).integers(0, 50, size=(37, 9))
+    K = kernels.matrix(x, noise=.1, engine="torch", block_size=6)    # 7 rows at a time
+    for op in (K, K.derivative("x", axis=2)):
+        np.testing.assert_allclose(op.local_blocks(ids, include_noise=True),
+                                   op.with_params(engine="scipy").local_blocks(
+                                       ids, include_noise=True), atol=1e-13)

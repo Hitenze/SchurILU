@@ -38,8 +38,8 @@ def test_compiled_distances_preserve_ties_and_original_partials(monkeypatch, kin
                 j = idx if y is None else len(x)-1-idx
                 assert a.direct == direct
                 signal = a.block(idx, j, include_noise=False)
-                np.testing.assert_array_equal(signal.diagonal(), 2.25)
-                assert signal[0, 1] == 2.25
+                np.testing.assert_allclose(signal.diagonal(), 2.25, rtol=tol)
+                np.testing.assert_allclose(signal[0, 1], 2.25, rtol=tol)
                 g = a.derivative("length_scale", axis=0 if np.ndim(scale) else None)
                 # Partial evaluation must still use uncentered point differences.
                 assert g.direct

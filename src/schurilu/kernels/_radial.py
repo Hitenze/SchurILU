@@ -205,6 +205,8 @@ def signal_with_length(X, Y, kind, length, amplitude, dtype):
 def signal(X, Y, kind, length, amplitude, derivative, dtype, *, paired=False,
            axis=None, nu=None):
     """Signal and physical partials for scalar or per-coordinate length scales."""
+    if kind == "matern" and nu in (1.5, 2.5):
+        kind, nu = "matern32" if nu == 1.5 else "matern52", None
     shape = (len(X),) if paired else X.shape[:-1] + (Y.shape[-2],)
     if derivative == "noise" or amplitude == 0.:
         return np.zeros(shape, dtype=dtype)
@@ -212,8 +214,9 @@ def signal(X, Y, kind, length, amplitude, derivative, dtype, *, paired=False,
     y = x if X is Y else np.asarray(Y, dtype=np.float64)
     scales = np.broadcast_to(np.asarray(length, dtype=np.float64), (x.shape[-1],))
     with np.errstate(under="ignore", over="ignore"):
-        robust = kind == "matern"
-        if not robust and derivative not in (None, "amplitude"):
+        robust = False
+        # Values of low order are not flat at zero distance.
+        if kind == "matern" or derivative not in (None, "amplitude"):
             largest = scales.max() if np.ndim(length) else length
             robust = _tiny_coordinates(x, y, 1.e-130 * max(1., largest))
         squared = kind == "gaussian" and axis is None and not robust

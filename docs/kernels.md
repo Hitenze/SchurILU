@@ -27,12 +27,19 @@ The matrix is `K = f² k(X, X) + s I`, where `f` is `amplitude` and `s` is
 | `"matern52"` | `(1 + t + t²/3) exp(-t)`, `t = √5 r` |
 | `"matern"` with `nu` | `2^(1-ν) z^ν K_ν(z) / Γ(ν)`, `z = √(2ν) r` |
 
+`nu` = 1/2, 3/2 and 5/2 have closed forms, and `nu=.5` is the exponential
+kernel `exp(-r)`. Other orders evaluate a Bessel function for every entry, which
+takes over ten times as long.
+
 A vector of `d` length scales divides each coordinate by its own scale.
 `kernels.matrix(X, Y, ...)` gives the cross-covariance of two point sets. It
 has no noise, also when `Y` is `X`.
 
 The precision is float32 when all points are float32, and float64 otherwise.
-`dtype` sets it explicitly.
+`dtype` sets it explicitly and rounds the points to that precision. Subtract a
+common offset first if float32 cannot tell your points apart. In float32 a noise
+below about `3e-8 f²` does not change the diagonal. `with_params(dtype=...)`
+starts from the points that the matrix stores.
 
 ## Blocks
 
@@ -56,8 +63,8 @@ Several products with the same parameters are much faster from the cache.
 
 ## Derivatives
 
-`K.derivative(name)` is the matrix of partial derivatives, with the same
-methods as `K`.
+`K.derivative(name)` is the matrix of partial derivatives. It has the methods of
+`K` apart from `derivative` and `block_with_derivative`.
 
 ```python
 X = np.array([[0., 1.], [1., 1.], [1., 2.]])
@@ -110,6 +117,9 @@ evaluate half of the tiles.
 - Derivatives with respect to `"x"`, `"y"`, `"xy"` and one of several length
   scales also receive `axis`. Declare `smoothness=1` for `"x"` and `"y"`, and
   `smoothness=2` for `"xy"`.
+- `derivatives` can have other names too, for parameters that your function
+  keeps itself. Their products evaluate every tile, as nothing is known about
+  their symmetry.
 - With `engine="torch"`, here and in `matrix`, the function receives and
   returns CPU tensors.
 
@@ -134,7 +144,11 @@ takes several seconds, so this pays off for many products. Each block size,
 dimension, kernel and derivative needs its own compilation. On Python 3.10 and
 3.11 the compiler needs `setuptools`.
 
-With more than three coordinates Torch computes squared distances by a matrix
-product of centered points where the estimated cancellation is small.
-`direct=True` always subtracts the coordinates, and `K.direct` tells which way
-is in use. `kind="matern"` runs only with the default engine.
+With more than three coordinates Torch can compute squared distances by a matrix
+product of centered points, which is faster and loses some digits by
+cancellation. For float32 the product is formed in float64 and the entries keep
+float32 accuracy. In float64 the default uses it while the error of `r²` stays
+below `3e-14`, that is for points within four length scales of their center.
+`direct=True` always subtracts the coordinates, `direct=False` takes the product
+wherever it does not overflow, and `K.direct` tells which way is in use.
+`kind="matern"` runs only with the default engine.

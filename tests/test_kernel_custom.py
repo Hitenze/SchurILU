@@ -91,3 +91,21 @@ def test_custom_callback_checked():
         desc = kernels.CustomKernel(lambda *a, **kw: value, symmetric=True)
         with pytest.raises(error):
             kernels.matrix(x, kind=desc) @ np.ones(len(x))
+
+
+def test_a_derivative_with_its_own_name_uses_every_tile():
+    def value(X, Y, *, length_scale):
+        return np.exp(-(X[:, :1] - Y[:, 0])**2)
+
+    def slope(X, Y, *, length_scale):
+        delta = X[:, :1] - Y[:, 0]
+        return -2 * delta * np.exp(-delta**2)
+
+    spec = kernels.CustomKernel(value, symmetric=True, derivatives={"dx0": slope})
+    x = np.random.default_rng(1).normal(size=(30, 2))
+    D = kernels.matrix(x, kind=spec, block_size=8).derivative("dx0")
+    expected = slope(x, x, length_scale=1.)
+    assert not D.is_symmetric
+    for op in (D, D.cached(max_bytes=7200)):
+        np.testing.assert_allclose(op @ np.eye(30), expected)
+        np.testing.assert_allclose(op.T @ np.eye(30), expected.T)

@@ -1,5 +1,8 @@
 """Independent covariance references and the public solver boundary."""
 
+import pickle
+from copy import deepcopy
+
 import numpy as np
 import pytest
 from scipy.sparse.linalg import LinearOperator
@@ -41,7 +44,6 @@ def test_kernel_operator_and_partials(kind, cross, dtype):
     op = kernels.matrix(x, y, block_size=4, **values)
     assert isinstance(op, LinearOperator) and isinstance(op, kernels.KernelOperator)
     assert op.dtype == dtype and op.is_self == op.is_symmetric == (not cross)
-    assert ("symmetric" in op.capabilities) == (not cross)
     assert op.engine == "scipy" and op.storage == "blocked" and op.cache_bytes == 0
     b = rng.normal(size=(op.shape[1], 3)).astype(dtype)
     c = rng.normal(size=(op.shape[0], 3)).astype(dtype)
@@ -100,7 +102,7 @@ def test_sample_ids_control_observation_noise():
 
 def test_bounded_cache_and_snapshot():
     x = np.arange(14.).reshape(7, 2)
-    k = kernels.matrix(x, amplitude=2., storage="cached", max_bytes=392, block_size=3)
+    k = kernels.matrix(x, amplitude=2., block_size=3).cached(max_bytes=392)
     expected = dense(x, length_scale=1., amplitude=2.)
     assert k.cache_bytes == 392 and k.cached(max_bytes=392) is k
     x[1] = 0.
@@ -110,10 +112,6 @@ def test_bounded_cache_and_snapshot():
     for limit in (0, 391):
         with pytest.raises(MemoryError, match="392"):
             k.cached(max_bytes=limit)
-    with pytest.raises(ValueError, match="max_bytes"):
-        kernels.matrix(x, storage="cached")
-    with pytest.raises(ValueError, match="max_bytes"):
-        kernels.matrix(x, max_bytes=392)
     with pytest.raises(ValueError):
         k.X.setflags(write=True)
     with pytest.raises(AttributeError):
@@ -121,11 +119,17 @@ def test_bounded_cache_and_snapshot():
     p = k.with_params(amplitude=3., noise=.3)
     assert p.cache_bytes == 0 and p.storage == "blocked"
     np.testing.assert_allclose(p @ np.eye(7), 2.25 * expected + .3 * np.eye(7))
-    q = k.derivative("amplitude").with_params(amplitude=3., storage="cached", max_bytes=392)
+    q = k.derivative("amplitude").with_params(amplitude=3.).cached(max_bytes=392)
     np.testing.assert_allclose(q @ np.eye(7), 1.5 * expected)
     np.testing.assert_allclose(k @ np.eye(7), expected)
-    with pytest.raises(ValueError):
+    with pytest.raises(TypeError):
         p.with_params(max_bytes=392)
+    for other in (pickle.loads(pickle.dumps(k)), deepcopy(k)):
+        assert other.is_self
+        for a in (other.X, other._cache):
+            with pytest.raises(ValueError):
+                a[0] = 0.
+        np.testing.assert_array_equal(other @ np.eye(7), k @ np.eye(7))
 
 
 @pytest.mark.parametrize("engine", ["scipy", "torch"])
@@ -223,7 +227,7 @@ def test_distance_extremes_and_zero_amplitude(kind):
     dict(length_scale=0.), dict(length_scale=np.inf), dict(length_scale=1e-60, dtype="f"),
     dict(noise=-1.), dict(amplitude=np.nan), dict(amplitude=-1.), dict(kind="foo"),
     dict(amplitude=1e30, dtype="f"), dict(block_size=0), dict(block_size=True),
-    dict(compile=True), dict(dtype=np.int32), dict(storage="bad"),
+    dict(compile=True), dict(dtype=np.int32),
 ])
 def test_reject_invalid_options(opts):
     with pytest.raises((ValueError, TypeError)):

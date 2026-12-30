@@ -10,8 +10,6 @@ from schurilu.kernels import _radial
 def check_pair(K, i, j, name="length_scale", axis=None, noise=True):
     value, partial = K.block_with_derivative(i, j, name, axis=axis, include_noise=noise)
     D = K.derivative(name, axis=axis)
-    assert "block_with_derivative" in K.capabilities
-    assert "block_with_derivative" not in D.capabilities
     assert not np.shares_memory(value, partial)
     for block, op in [(value, K), (partial, D)]:
         assert block.dtype == K.dtype and block.flags.writeable
