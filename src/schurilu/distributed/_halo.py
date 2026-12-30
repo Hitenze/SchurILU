@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import suppress
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
@@ -71,10 +72,12 @@ class Halo:
         wanted, given = layout.checked("ghost rows", requests)
         comm.Alltoall([wanted, MPI.INT64_T], [given, MPI.INT64_T])
         ranks = range(comm.size)
-        self.receives: List[Tuple[int, int, int]] = _routes(ranks, wanted)
-        self.sends: List[Tuple[int, int, int]] = _routes(ranks, given)
-        self.positions: np.ndarray = layout.checked(
-            "exchange plan", lambda: np.empty(int(given.sum()), dtype=np.int64))
+        self.receives: List[Tuple[int, int, int]]
+        self.sends: List[Tuple[int, int, int]]
+        self.positions: np.ndarray
+        self.receives, self.sends, self.positions = layout.checked("exchange plan", lambda: (
+            _routes(ranks, wanted), _routes(ranks, given),
+            np.empty(int(given.sum()), dtype=np.int64)))
         pending = [comm.Irecv([self.positions[a:b], MPI.INT64_T], r, TAG)
                    for r, a, b in self.sends]
         pending += [comm.Isend([ghosts[a:b], MPI.INT64_T], r, TAG) for r, a, b in self.receives]
@@ -83,6 +86,7 @@ class Halo:
         self._width = 0
         self._ghost: Any = None
         self._send: Any = None
+        self._memory: Any = None    # the same two buffers, as MPI takes them
         self.index: Any = None
         if device is not None:
             self.index = layout.checked("exchange plan", self._to_device, self.positions)
@@ -94,18 +98,22 @@ class Halo:
     def reserve(self, width: int) -> None:
         """Make room for rows of `width` bytes. Collective when the width grows."""
         if width > self._width:
-            self._ghost, self._send = self.layout.checked("exchange buffers", self._allocate, width)
+            (self._ghost, self._send), self._memory = self.layout.checked(
+                "exchange buffers", self._allocate, width)
             self._width = width
 
     def _allocate(self, width):
         sizes = self.nghost * width, len(self.positions) * width
         if self.device is None:
-            return tuple(np.empty(n, dtype=np.uint8) for n in sizes)
+            arrays = tuple(np.empty(n, dtype=np.uint8) for n in sizes)
+            return arrays, arrays
         import torch
-        if self.direct:
-            return tuple(torch.empty(n, dtype=torch.uint8, device=self.device) for n in sizes)
-        pin = self.device.type == "cuda"
-        return tuple(torch.empty(n, dtype=torch.uint8, pin_memory=pin) for n in sizes)
+        # Name the device, since torch.set_default_device can choose another.
+        where = self.device if self.direct else torch.device("cpu")
+        pin = self.device.type == "cuda" and not self.direct
+        tensors = tuple(torch.empty(n, dtype=torch.uint8, device=where, pin_memory=pin)
+                        for n in sizes)
+        return tensors, tensors if self.direct else tuple(t.numpy() for t in tensors)
 
     def view(self, x: Any, ghost: bool) -> Any:
         """The ghost or the send buffer as rows like those of x."""
@@ -118,15 +126,23 @@ class Halo:
 
     def pack(self, x: Any) -> None:
         """Copy the rows of x that other ranks read to the send buffer."""
-        if x is not None and len(self.positions):
-            out = self.view(x, ghost=False)
-            if self.index is not None:
-                out.copy_(x.index_select(0, self.index).resolve_conj())
-            elif x.flags.c_contiguous:
-                np.take(x, self.positions, axis=0, out=out, mode="clip")
-            else:    # np.take would first copy all rows
-                out[...] = x[self.positions]
-        self.finish_kernels()
+        try:
+            if x is not None and len(self.positions):
+                out = self.view(x, ghost=False)
+                if self.index is not None:
+                    out.copy_(x.index_select(0, self.index).resolve_conj())
+                elif x.flags.c_contiguous:
+                    np.take(x, self.positions, axis=0, out=out, mode="clip")
+                else:    # np.take would first copy all rows
+                    out[...] = x[self.positions]
+        finally:
+            self.finish_kernels()
+
+    def _clear(self):
+        # Old values could be NaN, and the neighbours would report an error of their own.
+        with suppress(Exception):
+            self._send[:] = 0
+            self.finish_kernels()
 
     def finish_kernels(self) -> None:
         """Wait until no kernel uses the buffers of a GPU-aware MPI. Raises earlier GPU errors."""
@@ -138,13 +154,15 @@ class Halo:
         """Pack and post. Return the messages and a failure, to raise once they are complete.
 
         The neighbours wait for the messages also if this rank fails, or has
-        no x to send and passes None.
+        no x to send and passes None. They then receive zeros.
         """
         failure = None
         try:
             self.pack(x)
         except Exception as exc:
             failure = exc
+        if x is None or failure is not None:
+            self._clear()
         return self.start(width), failure
 
     def start(self, width: int, reverse: bool = False) -> List[Any]:
@@ -155,26 +173,19 @@ class Halo:
         MPI = _mpi()
         if not self.sends and not self.receives:
             return []
-        source, target = (self._send, self.sends), (self._ghost, self.receives)
+        ghost, send = self._memory
+        source, target = (send, self.sends), (ghost, self.receives)
         if reverse:
             source, target = target, source
         kind = MPI.BYTE.Create_contiguous(width).Commit()
         buf, routes = target
-        pending = [self.comm.Irecv([_bytes(buf, a*width, b*width), b - a, kind], r, TAG)
+        pending = [self.comm.Irecv([buf[a*width:b*width], b - a, kind], r, TAG)
                    for r, a, b in routes]
         buf, routes = source
-        pending += [self.comm.Isend([_bytes(buf, a*width, b*width), b - a, kind], r, TAG)
+        pending += [self.comm.Isend([buf[a*width:b*width], b - a, kind], r, TAG)
                     for r, a, b in routes]
         kind.Free()    # MPI keeps the type until the messages are complete
         return pending
-
-
-def _bytes(buffer, a, b):
-    part = buffer[a:b]
-    # A host tensor shares its memory with the array.
-    if isinstance(part, np.ndarray) or part.device.type != "cpu":
-        return part
-    return part.numpy()
 
 
 def row_items(x: Any) -> int:

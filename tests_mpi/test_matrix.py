@@ -271,7 +271,7 @@ def test_one_rank_with_bad_input(rank):
     if SIZE > 1:
         with pytest.raises(ValueError, match="same on all ranks"):
             dist.matrix(A, gpu_aware=failing(rank, True, False))
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match="dtype must be the same"):
             dist.matrix(failing(rank, A.astype(complex), A))
     D = dist.matrix(A)
     x = np.ones(rows.nloc)
@@ -467,6 +467,111 @@ def test_transpose_of_callbacks():
     np.testing.assert_array_equal((A.T @ torch.from_numpy(x * 1j)).numpy(), d * 1j)
 
 
+@pytest.mark.parametrize("rank", [0, 1])
+def test_failed_conjugate_is_raised_everywhere(monkeypatch, rank):
+    rows = RowLayout.from_global_size(12)
+    A = random_csr(12, 12, .5, complex, 1)
+    for part, vector in kinds(A[rows.rows]):
+        D = dist.matrix(part, layout=rows)
+        x = vector(rows.local(random_block(12, 1, complex, 2))[:, 0])
+        for op in (D.T, D.H.T):
+            good = host(op @ x)
+            with monkeypatch.context() as patch:
+                if failing(rank, True, False):
+                    owner = np if isinstance(x, np.ndarray) else type(x)
+                    patch.setattr(owner, "conj", no_room)
+                assert raises_no_room(lambda: op @ x)
+            np.testing.assert_array_equal(host(op @ x), good)
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_exchange_keeps_the_dtype(dtype):
+    n = 3 * SIZE
+    rows = RowLayout.from_global_size(n)
+    integers = np.arange(n) + 2**53 + 1
+    for A, vector in kinds(fd3d(n).astype(dtype)[rows.rows]):
+        D = dist.matrix(A, layout=rows)
+        for x in (integers, integers[:, None] % 251, integers % 2 == 0,
+                  (np.arange(n) + 2**24 + 1).astype(np.int32), np.arange(n, dtype=np.float32) / 3,
+                  np.arange(n) / 3, np.arange(n) * 1j / 3):
+            ghosts = host(D.exchange(vector(rows.local(x))))
+            assert ghosts.dtype == x.dtype
+            np.testing.assert_array_equal(ghosts, x[D.ghosts])
+
+
+def test_default_device_of_torch():
+    torch = pytest.importorskip("torch")
+    rows = RowLayout.from_global_size(12)
+    x = rows.random(1)
+    torch.set_default_device("meta")
+    try:
+        D = dist.matrix(TensorCSR(fd3d(12)[rows.rows]), layout=rows)
+        results = [f(torch.from_numpy(x)).numpy() for f in (D.matvec, D.rmatvec, D.exchange)]
+    finally:
+        torch.set_default_device(None)
+    E = dist.matrix(fd3d(12)[rows.rows], layout=rows)
+    for y, f in zip(results, (E.matvec, E.rmatvec, E.exchange)):
+        close(y, f(x), float)
+
+
+def test_communicator_of_the_column_layout():
+    half = COMM.Split(RANK % 2, RANK)
+    try:
+        if RANK % 2 == 0:    # the others build nothing
+            cols = RowLayout.from_global_size(7, half)
+            rows = RowLayout.from_global_size(5, half)
+            A = random_csr(5, 7, .6, float, 1)
+            D = dist.matrix(A[rows.rows], column_layout=cols)
+            assert D.layout.comm == half
+            x = random_block(7, 2, float, 3)
+            close(D @ cols.local(x), (A @ x)[rows.rows], float)
+            with pytest.raises(ValueError, match="comm"):
+                dist.matrix(A[rows.rows], MPI.COMM_SELF, column_layout=cols)
+    finally:
+        half.Free()
+
+
+@pytest.mark.parametrize("scale", [1., 1e-200, 1e303])
+def test_pcg_keeps_the_products_of_a_subclass(scale):
+    class Shifted(dist.DistributedMatrix):
+        def matvec(self, x):
+            return super().matvec(x) + 5 * scale * x
+
+        def matmat(self, x):
+            return super().matmat(x) + 5 * scale * x
+
+    A = fd3d(8, 8)
+    rows = RowLayout.from_global_size(64)
+    D = Shifted.from_local_matrix(rows, A[rows.rows] * scale)
+    b = rows.random(1) * scale
+    x, info = dist.pcg(D, b, tol=1e-10)
+    assert info == 0
+    np.testing.assert_allclose(D.matvec(x) / scale, b / scale, atol=1e-9)
+
+
+def test_neighbours_get_zeros_after_failed_packing(monkeypatch):
+    rows = RowLayout.from_global_size(3 * SIZE)
+    for A, vector in kinds(fd3d(3 * SIZE)[rows.rows]):
+        D = dist.matrix(A, layout=rows)
+        x = vector(rows.random(1))
+        D @ x
+        D._halo._send[:] = 255    # NaN
+        with monkeypatch.context() as patch:
+            if RANK == SIZE - 1:
+                patch.setattr(D._halo, "pack", no_room)
+            assert raises_no_room(lambda: D @ x)
+
+
+def test_kernels_finish_after_failed_packing(monkeypatch):
+    rows = RowLayout.from_global_size(3 * SIZE)
+    D = dist.matrix(fd3d(3 * SIZE)[rows.rows], layout=rows)
+    calls = []
+    monkeypatch.setattr(D._halo, "finish_kernels", lambda: calls.append(1))
+    monkeypatch.setattr(D._halo, "view", no_room)
+    assert raises_no_room(lambda: D._halo.pack(rows.random(1))) == (SIZE > 1)
+    assert calls == [1]
+
+
 def test_messages_do_not_meet_those_of_the_caller():
     n = 4 * SIZE
     rows = RowLayout.from_global_size(n)
@@ -512,6 +617,7 @@ def test_device_takes_turns(monkeypatch, cards):
     torch = pytest.importorskip("torch")
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "device_count", lambda: cards)
-    names = COMM.allgather(dist.device(COMM))
-    if MPI.Get_processor_name() and COMM.allreduce(1) == SIZE:
-        assert names == [f"cuda:{r % cards}" for r in range(SIZE)]
+    machine = COMM.Split_type(MPI.COMM_TYPE_SHARED)
+    names = machine.allgather(dist.device(COMM))
+    machine.Free()
+    assert names == [f"cuda:{r % cards}" for r in range(len(names))]
