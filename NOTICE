@@ -38,6 +38,12 @@ src/schurilu/eigen/_krylov_schur.py implements the Krylov-Schur method of
 G. W. Stewart.
 https://doi.org/10.1137/S0895479800371529
 
+src/schurilu/eigen/spectrum.py implements the spectral density estimates
+described by Lin Lin, Yousef Saad and Chao Yang. Its options follow EVSL by
+Ruipeng Li, Yuanzhe Xi, Lucas Erlandson and Yousef Saad.
+https://doi.org/10.1137/130934283
+https://doi.org/10.1137/18M1170935
+
 Reference software distributed separately
   ITSOL 2.0 (LGPL-2.1-only)
   https://www-users.cse.umn.edu/~saad/software/ITSOL/COPYRIGHT.html
