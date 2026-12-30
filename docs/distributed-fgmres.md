@@ -1,7 +1,7 @@
 # FGMRES over distributed rows
 
-`si.fgmres`, `si.fgmrez` and `si.solve` take a [`RowOperator`](distributed.md)
-with the same call as a matrix on one process. Every rank passes its rows of `b`
+`si.fgmres`, `si.fgmrez` and `si.solve` take a [distributed matrix](distributed.md)
+or another `RowOperator` with the same call as a matrix on one process. Every rank passes its rows of `b`
 and `x0` and gets its rows of `x`. `info` is the same on all ranks.
 
 ```python
@@ -12,14 +12,14 @@ from schurilu.utils import fd3d
 
 A = fd3d(16, 16, 16)
 rows = dist.RowLayout.from_global_size(A.shape[0])
-op = dist.RowOperator.from_local_matrix(rows, A[rows.rows])
-M = si.ilut(A[rows.rows][:, rows.rows], droptol=1e-2, lfil=10)
+op = dist.matrix(A[rows.rows])
+M = si.ilut(op.diag, droptol=1e-2, lfil=10)
 b = rows.random(seed=0)
 x, info = si.fgmres(op, b, M=M, tol=1e-8, restart=30)
 assert info == 0 and rows.norm(b - op @ x) <= 1e-8 * rows.norm(b)
 ```
 
-`M` above factors the diagonal block of each rank, which gives block Jacobi. Any
+`M` above factors `diag`, the diagonal block of each rank, which gives block Jacobi. Any
 function or `solve` method that maps local rows to local rows can be `M`. One
 with a `layout` may communicate, and must then do so on all ranks.
 

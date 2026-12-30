@@ -173,7 +173,7 @@ def _iteration_operator(op, dtype):
         return op, 0
     with np.errstate(all="ignore"):
         scaled = rows.checked("matrix scale", _scaled_matrix, X, dtype, shift)
-    return RowOperator.from_local_matrix(rows, scaled), shift
+    return op._with_rows(scaled), shift
 
 
 def _group(v, product, X, ids, R, powers, limit, precondition, finish, fresh):

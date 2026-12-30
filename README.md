@@ -29,20 +29,33 @@ Tools with `xcode-select --install`. Pip installs the build dependencies,
 including nanobind. To build without a compiler on Linux or macOS, use
 `SCHURILU_PURE_PYTHON=1 python -m pip install .`.
 
-For optional CPU parallelism on Python 3.10+, install PyTorch first, then
-the extra. If you don't need a GPU, use the CPU build:
+Two extras add parallelism on Python 3.10+.
+
+| Extra | Runs on | Adds |
+|---|---|---|
+| `parallel` | CPU threads of one process | PyTorch |
+| `distributed` | MPI processes, each with its own threads | PyTorch and mpi4py |
+
+First install the PyTorch build you need, then the extra. If you don't need
+a GPU, use the CPU build:
 
 ```bash
 python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
-python -m pip install "schurilu[parallel]"
+python -m pip install "schurilu[distributed]"    # or schurilu[parallel]
 ```
 
-From this checkout, use `".[parallel]"` in the second line. For a GPU or
+From this checkout, use `".[distributed]"` in the second line. For a GPU or
 another build, install PyTorch from pytorch.org first. On Linux x86-64, the
-second line alone would pull the CUDA build from PyPI, about 5 GB. Then use
-`import schurilu.parallel as sip`. The [parallel interface](https://github.com/Hitenze/SchurILU/blob/main/docs/usage.md#parallel-cpu-preconditioners) uses
-PyTorch's CPU threads for sparse products, Krylov solvers, ILU, FSAI,
-ARMS and GeMSLR. The base install keeps its NumPy and SciPy dependencies.
+second line alone would pull the CUDA build from PyPI, about 5 GB.
+`distributed` also needs an MPI library such as Open MPI or MPICH. On a
+cluster, load the installed one before you install mpi4py.
+
+The [parallel interface](https://github.com/Hitenze/SchurILU/blob/main/docs/usage.md#parallel-cpu-preconditioners),
+`import schurilu.parallel as sip`, uses PyTorch's CPU threads for sparse
+products, Krylov solvers, ILU, FSAI, ARMS and GeMSLR. The
+[distributed interface](https://github.com/Hitenze/SchurILU/blob/main/docs/distributed.md),
+`from schurilu import distributed as dist`, spreads the rows of a matrix over
+MPI processes. The base install keeps its NumPy and SciPy dependencies.
 
 ## Usage
 
@@ -111,7 +124,7 @@ With sparse LU it converges in **29 iterations**, before the first restart.
 | [Smallest or largest eigenpairs](https://github.com/Hitenze/SchurILU/blob/main/docs/extreme.md) of a symmetric or Hermitian operator or pencil | `eigen.extreme`, `eigen.trlan` |
 | [Selected eigenpairs](https://github.com/Hitenze/SchurILU/blob/main/docs/eigs.md) of a general matrix or operator | `eigen.eigs` |
 | [Lanczos quadrature](https://github.com/Hitenze/SchurILU/blob/main/docs/lanczos.md) and [selected PCG iterates](https://github.com/Hitenze/SchurILU/blob/main/docs/pcg-snapshots.md) | `lanczos_tridiagonal`, `pcg_snapshots` |
-| [MPI row distributions](https://github.com/Hitenze/SchurILU/blob/main/docs/distributed.md), with [FGMRES](https://github.com/Hitenze/SchurILU/blob/main/docs/distributed-fgmres.md) and [PCG](https://github.com/Hitenze/SchurILU/blob/main/docs/distributed-pcg.md) | `distributed.RowLayout`, `distributed.RowOperator`, `fgmres`, `pcg` |
+| [Matrices and vectors spread over MPI processes](https://github.com/Hitenze/SchurILU/blob/main/docs/distributed.md), with [FGMRES](https://github.com/Hitenze/SchurILU/blob/main/docs/distributed-fgmres.md) and [PCG](https://github.com/Hitenze/SchurILU/blob/main/docs/distributed-pcg.md) | `distributed.matrix`, `distributed.RowLayout`, `distributed.RowOperator`, `fgmres`, `pcg` |
 | [Reordering](https://github.com/Hitenze/SchurILU/blob/main/docs/usage.md#reordering-utilities) | `ddpq`, `rcm`, `amd`, `nested_dissection`, `permute` |
 
 ## Examples and tests

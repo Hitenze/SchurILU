@@ -1,7 +1,7 @@
 # Using SchurILU
 
-For rows spread over MPI ranks see [distributed rows](distributed.md),
-[PCG](distributed-pcg.md) and [FGMRES](distributed-fgmres.md). For the smallest or largest
+For matrices spread over MPI processes see [distributed matrices](distributed.md), with
+[FGMRES](distributed-fgmres.md) and [PCG](distributed-pcg.md). For the smallest or largest
 eigenpairs of a symmetric or Hermitian operator see [extreme eigenpairs](extreme.md), and for
 a general matrix see [Krylov–Schur](eigs.md).
 
