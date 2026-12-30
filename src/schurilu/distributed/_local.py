@@ -16,6 +16,7 @@ class Host:
     """NumPy vectors and SciPy matrices."""
 
     device: Any = None
+    gpu_aware = False
 
     def zeros(self, shape, dtype):
         return np.zeros(tuple(shape), dtype)
@@ -50,6 +51,18 @@ class Host:
     def finite(self, x):
         return bool(np.isfinite(x).all())
 
+    def ghosts(self, halo, x, width):
+        """A copy of the rows like those of x that halo received."""
+        if not width:
+            return np.empty((halo.nghost, *x.shape[1:]), x.dtype)
+        return halo.view(x, ghost=True).copy()
+
+    def scaled(self, X, factors, keep):
+        """The rows of X times real factors. The others become zero, even if not finite."""
+        Y = X * self.like(factors)[:, None]
+        Y[self.like(~keep)] = 0
+        return Y
+
     def peak(self, x):
         """Largest real or imaginary part of each row."""
         return np.max(np.maximum(np.abs(x.real), np.abs(x.imag)), axis=1, initial=0.)
@@ -66,12 +79,13 @@ class Host:
 class Device(Host):
     """PyTorch vectors on the device of the matrix. Only small arrays and ghosts visit the CPU."""
 
-    def __init__(self, local: Any, device: Any):
+    def __init__(self, A: Any):
         import torch
 
         self.torch = torch
-        self.kind = type(local)
-        self.device = torch.empty(0, device=device).device
+        self.kind = type(A.local)
+        self.device = torch.empty(0, device=A.device).device
+        self.gpu_aware = getattr(A, "gpu_aware", False)
 
     def _type(self, dtype):
         return self.torch.from_numpy(np.empty(0, dtype)).dtype
@@ -109,6 +123,11 @@ class Device(Host):
     def finite(self, x):
         return bool(self.torch.isfinite(x).all())
 
+    def ghosts(self, halo, x, width):
+        if not width:
+            return x.new_empty((halo.nghost, *x.shape[1:]))
+        return halo.view(x, ghost=True).to(self.device, copy=True)
+
     def peak(self, x):
         if not x.shape[1]:
             return np.zeros(x.shape[0])
@@ -124,7 +143,7 @@ class Device(Host):
             raise ValueError(f"expected {n} local rows, got shape {tuple(b.shape)}")
         if not self.finite(b):
             raise ValueError("local rows must be finite")
-        return b
+        return b.resolve_conj()
 
     def wrap(self, x, b):
         return x
@@ -132,8 +151,12 @@ class Device(Host):
 
 def arrays_of(A: Any) -> Host:
     """The array functions for the vectors of a distributed matrix."""
-    device = getattr(A, "device", None)
-    return Host() if device is None else Device(A.local, device)
+    return Host() if getattr(A, "device", None) is None else Device(A)
+
+
+def row_bytes(x: Any, dtype: Any) -> int:
+    """Size of a row of x in this dtype."""
+    return int(np.prod(x.shape[1:], dtype=np.int64)) * np.dtype(dtype).itemsize
 
 
 class Local:

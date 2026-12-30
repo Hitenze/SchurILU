@@ -144,15 +144,18 @@ class _Implicit:
         return x if self.off is None else x - self._coupled(ghosts, dtype)
 
 
-class _Reduction:
-    """Sums and maxima that also carry a failure of any process."""
+class _Agreement:
+    """Local work whose failure every process sees in the next reduction.
+
+    Between two reductions a process only calls `attempt`, `reduce` and the
+    exchange, so none can leave while the others wait.
+    """
 
     def __init__(self, layout: RowLayout):
         self.layout = layout
         self.error: Optional[Exception] = None
 
     def attempt(self, func, *args):
-        """Run local work. The next reduction raises its failure on all processes."""
         if self.error is None:
             try:
                 return func(*args)
@@ -160,82 +163,124 @@ class _Reduction:
                 self.error = exc
         return None
 
-    def __call__(self, x, maximum=False):
-        buf = np.empty(x.size + 1, x.dtype)
-        buf[0], buf[1:] = self.error is not None, x.ravel()
+    def reduce(self, shape, dtype, func, *args, maximum=False):
+        """Combine the host arrays func(*args) of all processes."""
+        x = self.attempt(func, *args)
+        buf = np.zeros(int(np.prod(shape)) + 1, dtype)
+        if x is not None:
+            buf[1:] = np.asarray(x).ravel()
+        buf[0] = self.error is not None
         if self.layout.size > 1:
             mpi = _mpi()
             self.layout.comm.Allreduce(mpi.IN_PLACE, buf, op=mpi.MAX if maximum else mpi.SUM)
         if buf[0]:
             self.layout.agree(self.error, "Schur complement solve")
-        return buf[1:].reshape(x.shape)
+        return buf[1:].reshape(shape)
 
 
-def _interface_gmres(rows, exchange, r, dtype, steps, tol):
-    """Flexible GMRES on the interface unknowns, one Krylov space per column.
+class _Krylov:
+    """The vectors of one process in the interface GMRES. Every method is local.
 
-    Every reduction serves all columns. Return the state of `start`, the
-    interface solution and its ghost values.
+    A block of k vectors is stored by column, as (k, m). Inner products are
+    host arrays.
     """
-    arrays, m = rows.arrays, rows.m
-    reduce = _Reduction(exchange.layout)
-    state, g = reduce.attempt(rows.start, r) or (None, arrays.zeros((m, *r.shape[1:]), dtype))
-    shape = tuple(g.shape)
-    k = 1 if len(shape) == 1 else shape[1]
-    wide = np.result_type(dtype, np.float64)
 
-    # Vectors of the block are stored by column: (k, m). Small arrays stay on the host.
-    def load(x):
-        return arrays.cast(x.reshape(m, k).T, wide)
+    def __init__(self, rows, k, dtype, steps):
+        self.rows, self.arrays, self.m, self.k = rows, rows.arrays, rows.m, k
+        self.dtype, self.wide, self.steps = dtype, np.result_type(dtype, np.float64), steps
 
-    def unload(X):
-        return arrays.cast(X.T, dtype).reshape(shape)
+    def begin(self, rhs):
+        self.state, g = self.rows.start(rhs())
+        self.shape = tuple(g.shape)
+        self.W = self._load(g)
+        return self.arrays.peak(self.W)
 
-    def scale(X, power):
+    def _load(self, x):
+        return self.arrays.cast(x.reshape(self.m, self.k).T, self.wide)
+
+    def _unload(self, X):
+        return self.arrays.cast(X.T, self.dtype).reshape(self.shape)
+
+    def _power2(self, X, power):
         # Two factors, because 2**power itself can overflow.
         for e in (power // 2, power - power // 2):
-            X = X * arrays.like(np.ldexp(1., e))[:, None]
+            X = X * self.arrays.like(np.ldexp(1., e))[:, None]
         return X
 
-    def dot(U, W):
-        return reduce(arrays.host((U @ W.conj()[:, :, None])[:, :, 0].conj()))
+    def scale(self, power):
+        self.W = self._power2(self.W, -power)
+        self.V = self.arrays.zeros((self.k, self.steps + 1, self.m), self.wide)
+        self.Z = self.arrays.zeros((self.k, self.steps, self.m), self.wide)
+        return self.squares()
 
-    def norm(W):
-        return np.sqrt(reduce(arrays.host((abs(W)**2).sum(1))))
+    def squares(self):
+        return self.arrays.host((abs(self.W)**2).sum(1))
 
-    G = load(g)
-    power = np.frexp(reduce(arrays.peak(G), maximum=True))[1]
-    G = scale(G, -power)
-    beta = norm(G)
+    def direction(self, j, norms, active):
+        """Append the normalized W to the basis and precondition it."""
+        self.V[:, j] = self.arrays.scaled(self.W, 1 / np.where(active, norms, 1), active)
+        z = self.rows.precondition(self._unload(self.V[:, j]), self.dtype)
+        self.Z[:, j] = self._load(z)
+        return z
+
+    def expand(self, j, z, ghosts, active):
+        w = self._load(self.rows.product(z, ghosts, self.dtype))
+        self.W = self.arrays.scaled(w, np.ones(self.k), active)
+        return self.products(j)
+
+    def products(self, j):
+        # Conjugate W rather than the whole basis.
+        return self.arrays.host((self.V[:, :j + 1] @ self.W.conj()[:, :, None])[:, :, 0].conj())
+
+    def orthogonalize(self, h, j=None):
+        """Subtract the combination h of the basis. Return the new products or squares."""
+        self.W = self.W - (self.arrays.like(h)[:, None] @ self.V[:, :h.shape[1]])[:, 0]
+        return self.squares() if j is None else self.products(j)
+
+    def combine(self, t, power):
+        return self._unload(self._power2((self.arrays.like(t)[:, None] @ self.Z)[:, 0], power))
+
+
+def _interface_gmres(rows, exchange, layout, rhs_rows, k, dtype, steps, tol):
+    """Flexible GMRES on the interface unknowns, one Krylov space per column.
+
+    Every reduction serves all columns. Return the function that completes
+    the solution of this process. It raises an error of the last local work.
+    """
+    local = _Krylov(rows, k, dtype, steps)
+    agreement = _Agreement(layout)
+    reduce, width = agreement.reduce, k * dtype.itemsize
+
+    def swap(x):
+        # Take part in the messages even after a local failure.
+        try:
+            return exchange(x, width)
+        except Exception as exc:
+            agreement.error = agreement.error or exc
+        return None
+
+    peak = reduce(k, np.float64, local.begin, rhs_rows, maximum=True)
+    power = np.frexp(peak)[1]
+    beta = np.sqrt(reduce(k, np.float64, local.scale, power))
     active = beta > 0
-    V = arrays.zeros((k, steps + 1, m), wide)
-    Z = arrays.zeros((k, steps, m), wide)
-    V[:, 0] = G * arrays.like(1 / np.where(active, beta, 1))[:, None]
-    H = np.zeros((k, steps + 1, steps), wide)
-    rhs = np.zeros((k, steps + 1), wide)
-    rhs[:, 0] = beta
-    cs, sn = np.zeros((k, steps)), np.zeros((k, steps), wide)
+    H = np.zeros((k, steps + 1, steps), local.wide)
+    rhs = np.zeros((k, steps + 1), local.wide)
+    rhs[:, 0] = rest = beta
+    cs, sn = np.zeros((k, steps)), np.zeros((k, steps), local.wide)
     used = np.zeros(k, np.int64)
     eps = np.finfo(dtype).eps
 
     for j in range(steps):
         if not active.any():
             break
-        v = unload(V[:, j])
-        z = reduce.attempt(rows.precondition, v, dtype)
-        z = v * 0 if z is None else z
-        ghosts = exchange(z)
-        w = reduce.attempt(rows.product, z, ghosts, dtype)
-        Z[:, j] = load(z)
-        W = load(v if w is None else w) * arrays.like(active * 1.)[:, None]
-        h = dot(V[:, :j + 1], W)
+        z = agreement.attempt(local.direction, j, rest, active)
+        ghosts = swap(z)
+        h = reduce((k, j + 1), local.wide, local.expand, j, z, ghosts, active)
         size = np.sqrt(np.sum(np.abs(h)**2, axis=1))
-        for again in (True, False):
-            W = W - (arrays.like(h)[:, None] @ V[:, :j + 1])[:, 0]
-            H[:, :j + 1, j] += h
-            if again:
-                h = dot(V[:, :j + 1], W)
-        rest = norm(W)
+        H[:, :j + 1, j] = h
+        h = reduce((k, j + 1), local.wide, local.orthogonalize, h, j)
+        H[:, :j + 1, j] += h
+        rest = np.sqrt(reduce(k, np.float64, local.orthogonalize, h))
         size = np.hypot(size, rest)
         rest = np.where(rest > 10 * eps * size, rest, 0.)
 
@@ -257,15 +302,21 @@ def _interface_gmres(rows, exchange, r, dtype, steps, tol):
         rhs[:, j], rhs[:, j + 1] = cs[:, j] * t, -sn[:, j].conj() * t
         used[active] = j + 1
         active &= (np.abs(rhs[:, j + 1]) > tol * beta) & (rest > 0)
-        V[:, j + 1] = W * arrays.like(np.where(active, 1 / np.where(active, rest, 1), 0))[:, None]
 
-    t = np.zeros((k, steps), wide)
+    t = np.zeros((k, steps), local.wide)
     for c in range(k):
         for i in range(used[c] - 1, -1, -1):
             u = slice(i + 1, used[c])
             t[c, i] = (rhs[c, i] - H[c, i, u] @ t[c, u]) / H[c, i, i]
-    y = unload(scale((arrays.like(t)[:, None] @ Z)[:, 0], power))
-    return state, y, exchange(y)
+    y = agreement.attempt(local.combine, t, power)
+    ghosts = swap(y)
+
+    def finish():
+        if agreement.error is not None:
+            raise agreement.error
+        return rows.finish(local.state, y, ghosts, dtype)
+
+    return finish
 
 
 class Schur(_Preconditioner):
@@ -276,7 +327,7 @@ class Schur(_Preconditioner):
     def __init__(self, layout, rows, dtype, arrays, p, exchange, inner, inner_tol):
         super().__init__(layout, rows, dtype, arrays)
         self.inner, self.inner_tol = inner, inner_tol
-        self._p, self._exchange = arrays.like(p), exchange
+        self._p, self._exchange = p, exchange
         self.n_interface = int(layout.sum(rows.m))
 
     @property
@@ -290,23 +341,24 @@ class Schur(_Preconditioner):
         a, dtype = _checked_same(layout.comm, "Schur input", self._input, b)
         if not all(a.shape[1:]):
             return arrays.copy(a)
-        r = a[self._p]
-        if a.ndim == 2 and a.shape[1] == 1:
-            r = r[:, 0]
+        k = 1 if a.ndim == 1 else a.shape[1]
+
+        def rhs():
+            return (a if a.ndim == 1 or k > 1 else a[:, 0])[self._p]
+
+        def result(finish):
+            x = arrays.zeros(a.shape, dtype)
+            x[self._p] = arrays.cast(finish(), dtype).reshape(a.shape)
+            return x
+
         with np.errstate(all="ignore"):
             if self.n_interface:
-                state, y, ghosts = _interface_gmres(rows, self._exchange, r, dtype,
-                                                    self.inner, self.inner_tol)
+                finish = _interface_gmres(rows, self._exchange, layout, rhs, k, dtype,
+                                          self.inner, self.inner_tol)
             else:
-                state, y = layout.checked("Schur local solve", rows.start, r)
-                ghosts = y[:0]
-
-            def finish():
-                x = arrays.zeros(a.shape, dtype)
-                x[self._p] = arrays.cast(rows.finish(state, y, ghosts, dtype), dtype).reshape(a.shape)
-                return x
-
-            return layout.checked("Schur local solve", finish)
+                def finish():
+                    return rows.start(rhs())[0]
+            return layout.checked("Schur local solve", result, finish)
 
 
 def _takes_nB(method):
@@ -374,17 +426,16 @@ def schur(A: Any, method: Callable, *, inner: int = 5, inner_tol: float = 1e-2,
 
     def factorize():
         coupled = np.diff(off.indptr) > 0
-        for _, ids in exchange.send:
-            coupled[ids] = True
+        coupled[exchange.halo.positions] = True
         p = np.concatenate((np.flatnonzero(~coupled), np.flatnonzero(coupled)))
         nB = int(layout.nloc - coupled.sum())
         position = np.empty(layout.nloc, np.int64)
         position[p] = np.arange(layout.nloc) - nB
         # Ghosts are interface unknowns of their owners, so only the numbers sent change.
-        exchange.send = [(q, position[ids]) for q, ids in exchange.send]
+        exchange.renumber(position)
         block = D[p][:, p].tocsr()
         block.sort_indices()
-        return _local_rows(method, schur_method, options, block, off[p[nB:]], nB, arrays), p
+        return _local_rows(method, schur_method, options, block, off[p[nB:]], nB, arrays), arrays.like(p)
 
     rows, p = layout.checked("local factorization", factorize)
     return Schur(layout, rows, a.dtype, arrays, p, exchange, *limits)

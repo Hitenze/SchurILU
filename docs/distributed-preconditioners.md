@@ -2,7 +2,7 @@
 
 New after version 0.3.0. Each process factors a local matrix with any SchurILU
 factorization. Three ways to combine the local factors are available for a
-matrix given by its [local rows](distributed.md).
+[distributed matrix](distributed.md).
 
 ```python
 import schurilu as si
@@ -11,7 +11,7 @@ from schurilu.utils import fd3d
 
 full = fd3d(20, 20, 20)
 rows = dist.RowLayout.from_global_size(full.shape[0])
-A = dist.RowOperator.from_local_matrix(rows, full[rows.rows])
+A = dist.matrix(full[rows.rows], layout=rows)
 b = rows.random(seed=1)
 
 J = dist.block_jacobi(A, si.fsai0)
@@ -33,6 +33,8 @@ z = S.solve(b)
 which uses the threads of each process. Any other keyword goes to `method`.
 A function of your own receives the local CSR matrix and returns an object
 with a `solve` method. On one process all three equal `method(A)`.
+If `A` is on a GPU, the function receives the local matrix there and the
+vectors are tensors on that device.
 
 The results have `solve(b)`, which takes the local rows of a vector or a block
 and is collective, and `local`, the factors of the process. `shape` is global

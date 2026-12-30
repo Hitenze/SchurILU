@@ -308,7 +308,15 @@ def test_pcg():
         X, info = dist.pcg(D, B, M=M, tol=1e-9)
         assert not info.any()
         assert rows.norm(D @ X - B) <= 1e-8 * rows.norm(B)
-    for M in (dist.ras(D, si.ilu0), dist.schur(D, si.ilu0)):
+    assert not dist.pcg(D, B, M=dist.ras(D, si.ilu0, overlap=0))[1].any()
+
+    class Nonsymmetric:
+        is_symmetric = is_hermitian = False
+
+        def __init__(self, a):
+            self.solve = si.ilu0(a).solve
+
+    for M in (dist.ras(D, si.ilu0), dist.schur(D, si.ilu0), dist.block_jacobi(D, Nonsymmetric)):
         with pytest.raises(ValueError, match="Hermitian positive definite preconditioner"):
             dist.pcg(D, B, M=M)
 
@@ -357,6 +365,82 @@ def test_schur_solver_failure_reaches_all(call):
         for _ in range(2):
             M.solve(rows.random(3))
     assert rows.sum(1) == SIZE
+
+
+@several
+@pytest.mark.parametrize("step", ["begin", "scale", "direction", "expand", "products", "orthogonalize",
+                                  "combine", "exchange"])
+def test_memory_error_in_the_interface_solve(step, monkeypatch):
+    from schurilu.distributed import _halo, _schur
+    rows = layout(60)
+    M = dist.schur(distribute(matrix(), rows), si.ilut)
+    b = rows.random(3)
+    x = M.solve(b)
+    where, name = (_halo.Halo, "pack") if step == "exchange" else (_schur._Krylov, step)
+    original = getattr(where, name)
+
+    def full(*args):
+        if RANK == SIZE - 1:
+            raise MemoryError("full")
+        return original(*args)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(where, name, full)
+        with pytest.raises(MemoryError, match=f"failed on rank {SIZE - 1}.*full"):
+            M.solve(b)
+    np.testing.assert_array_equal(M.solve(b), x)
+
+
+@several
+def test_memory_error_while_ras_packs(monkeypatch):
+    from schurilu.distributed import _halo
+    rows = layout(60)
+    M = dist.ras(distribute(matrix(), rows), si.ilut)
+
+    def full(*args):
+        raise MemoryError("full")
+
+    if RANK == 0:
+        monkeypatch.setattr(_halo.Halo, "pack", full)
+    with pytest.raises(MemoryError, match="RAS solve failed on rank 0.*full"):
+        M.solve(rows.random(3))
+
+
+@several
+def test_overflow_in_one_column():
+    # The product of the first column overflows and leaves infinities behind.
+    rows = layout(60)
+    M = dist.schur(distribute(matrix(), rows), si.ilut)
+    B = rows.random(3, columns=3)
+    expected = M.solve(B)
+    product, calls = M._local.product, []
+
+    def overflow(y, ghosts, dtype):
+        w = product(y, ghosts, dtype)
+        calls.append(1)
+        if len(calls) == 2:
+            w[:, 0] = np.inf
+        return w
+
+    M._local.product = overflow
+    X = M.solve(B)
+    np.testing.assert_allclose(X[:, 1:], expected[:, 1:], rtol=1e-12)
+    assert np.isfinite(X[:, 0]).all()
+
+
+@several
+@pytest.mark.parametrize("kind", KINDS)
+def test_messages_of_the_caller_stay_apart(kind):
+    rows = layout(60)
+    M = KINDS[kind](distribute(matrix(), rows), si.ilut)
+    b = rows.random(3)
+    x = M.solve(b)
+    received = np.zeros(1000)
+    pending = COMM.Irecv(received, MPI.ANY_SOURCE, MPI.ANY_TAG)
+    np.testing.assert_array_equal(M.solve(b), x)
+    COMM.Send(np.array([RANK + 1.]), (RANK + 1) % SIZE, 5)
+    pending.Wait()
+    assert received[0] == (RANK - 1) % SIZE + 1
 
 
 @pytest.mark.parametrize("kind", KINDS)

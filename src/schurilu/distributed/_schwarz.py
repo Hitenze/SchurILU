@@ -9,38 +9,47 @@ import scipy.sparse as sp
 
 from schurilu._params import check_int
 
-from ._layout import RowLayout, _checked_same
-from ._local import Host, arrays_of, factor
+from ._halo import Halo
+from ._layout import RowLayout, _checked_same, _mpi
+from ._local import Host, arrays_of, factor, row_bytes
 from ._messages import alltoall
 from ._operator import as_row_operator
 
-_TAG = 7302
-
 
 class _Exchange:
-    """Copy selected rows of other ranks with one message per neighbour."""
+    """Copy selected rows of other ranks, on the private communicator of the library."""
 
     def __init__(self, layout: RowLayout, wanted: np.ndarray, arrays: Host = Host()):
         # wanted holds sorted global row numbers, none of them local.
-        self.layout, self.size, self.arrays = layout, len(wanted), arrays
-        cuts = np.searchsorted(wanted, layout.offsets)
-        requests = [wanted[a:b] for a, b in zip(cuts[:-1], cuts[1:])]
-        self.recv = [(q, a, b) for q, (a, b) in enumerate(zip(cuts[:-1], cuts[1:])) if b > a]
-        self.send = [(q, ids - layout.start) for q, ids in enumerate(alltoall(layout.comm, requests))
-                     if len(ids)]
+        self.arrays = arrays
+        self.halo = Halo(layout, wanted, arrays.device, arrays.gpu_aware)
 
-    def __call__(self, x: Any) -> Any:
-        """Rows `wanted` of x. The dtype and the columns must agree across ranks."""
-        out = np.empty((self.size,) + tuple(x.shape[1:]), self.arrays.dtype(x))
-        if not all(x.shape[1:]):
-            return self.arrays.like(out)
-        comm = self.layout.comm
-        requests = [comm.Irecv(out[a:b], q, _TAG) for q, a, b in self.recv]
-        packed = [np.ascontiguousarray(self.arrays.host(x[self.arrays.like(ids)])) for _, ids in self.send]
-        requests += [comm.Isend(p, q, _TAG) for p, (q, _) in zip(packed, self.send)]
-        for r in requests:
-            r.Wait()
-        return self.arrays.like(out)
+    def renumber(self, position: np.ndarray) -> None:
+        """Send row position[i] in place of the local row i."""
+        halo = self.halo
+        halo.positions = position[halo.positions]
+        if halo.index is not None:
+            halo.index = halo._to_device(halo.positions)
+
+    def __call__(self, x: Any, width: int) -> Any:
+        """The wanted rows of x, whose rows have `width` bytes on every process.
+
+        A process that failed to compute x passes None and completes the
+        messages of the others. An error raised here is agreed or arises after
+        the messages, so the caller has to agree on it.
+        """
+        halo, error = self.halo, None
+        if width:
+            halo.reserve(width)
+            if x is not None:
+                try:
+                    halo.pack(x)
+                except Exception as exc:
+                    error = exc
+            _mpi().Request.Waitall(halo.start(width))
+        if error is not None:
+            raise error
+        return None if x is None else self.arrays.ghosts(halo, x, width)
 
 
 def _local_csr(A) -> Tuple[RowLayout, sp.csr_matrix, Host]:
@@ -61,19 +70,19 @@ def _local_csr(A) -> Tuple[RowLayout, sp.csr_matrix, Host]:
 
 def _fetch(layout: RowLayout, A: sp.csr_matrix, wanted: np.ndarray) -> sp.csr_matrix:
     """Rows `wanted` of the distributed matrix, sent by their owners."""
-    exchange = _Exchange(layout, wanted)
+    halo = Halo(layout, wanted)
 
     def pack():
         parts: List[Any] = [None] * layout.size
-        for q, ids in exchange.send:
-            a = A[ids]
+        for q, start, stop in halo.sends:
+            a = A[halo.positions[start:stop]]
             parts[q] = np.diff(a.indptr), a.indices, a.data
         return parts
 
     parts = alltoall(layout.comm, layout.checked("overlap rows", pack))
 
     def unpack():
-        found = [parts[q] for q, _, _ in exchange.recv]
+        found = [parts[q] for q, _, _ in halo.receives]
         if not found:
             return sp.csr_matrix((0, layout.n), dtype=A.dtype)
         count, cols, values = map(np.concatenate, zip(*found))
@@ -156,6 +165,12 @@ class _Preconditioner:
 class BlockJacobi(_Preconditioner):
     """Solve with the factors of the diagonal block of each process."""
 
+    def __init__(self, layout: RowLayout, local: Any, dtype: Any, arrays: Host):
+        super().__init__(layout, local, dtype, arrays)
+        for name in ("is_symmetric", "is_hermitian"):
+            if hasattr(self.local, name):
+                setattr(self, name, getattr(self.local, name))
+
     def _apply(self, b):
         def work():
             (a, dtype), metadata = self._input(b)
@@ -167,21 +182,28 @@ class BlockJacobi(_Preconditioner):
 class RAS(_Preconditioner):
     """Solve on overlapping blocks and keep the rows that each process owns."""
 
-    is_symmetric = is_hermitian = False    # rejected by PCG
-
     def __init__(self, layout: RowLayout, local: Any, dtype: Any, arrays: Host,
                  ghosts: np.ndarray, overlap: int):
         super().__init__(layout, local, dtype, arrays)
         self.overlap = overlap
+        # PCG rejects a preconditioner that is declared nonsymmetric.
+        self.is_symmetric = self.is_hermitian = None if overlap == 0 else False
         self._low = int(np.searchsorted(ghosts, layout.start))
         self._exchange = _Exchange(layout, ghosts, arrays)
 
     def _apply(self, b):
         rows, low = self.layout, self._low
         a, dtype = _checked_same(rows.comm, "RAS input", self._input, b)
-        g = self._exchange(a)
+        g: Any = None
+        error = None
+        try:
+            g = self._exchange(a, row_bytes(a, dtype))
+        except Exception as exc:
+            error = exc
 
         def work():
+            if error is not None:
+                raise error
             if self._local is None:
                 return a
             x = self._local(self._arrays.concatenate((g[:low], a, g[low:])), dtype)
