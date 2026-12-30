@@ -66,3 +66,16 @@ def test_explicit_stabilization_and_bad_options():
         kernels.fsai(K.derivative("length_scale"))
     with pytest.raises(ValueError):
         P.solve(np.full(8, np.nan))
+
+
+@pytest.mark.parametrize("x", [.1, .3, .5, .77, .8, 1.])
+def test_singular_neighborhoods(x):
+    # Rounding can leave a tiny positive pivot.
+    k = kernels.matrix(np.array([[0.], [x], [x]]))
+    with pytest.raises(np.linalg.LinAlgError):
+        kernels.fsai(k, 2)
+    with pytest.raises(np.linalg.LinAlgError):
+        kernels.AFN(k, landmarks=[0, 1, 2])
+    p = kernels.fsai(k.with_params(noise=1e-13), 2)
+    b = np.ones(3)
+    np.testing.assert_allclose(p @ p.solve(b), b, atol=1e-2)

@@ -88,12 +88,22 @@ def _complete(blocks, mask, *, derivative=False):
     return _symmetric(blocks)
 
 
+def _cholesky(blocks):
+    """Lower factors. A pivot of the size of its rounding errors counts as zero."""
+    L = np.linalg.cholesky(blocks)
+    pivots = np.diagonal(L, axis1=-2, axis2=-1)**2
+    size = np.diagonal(blocks, axis1=-2, axis2=-1)
+    if (pivots <= L.shape[-1] * np.finfo(float).eps * size).any():
+        raise np.linalg.LinAlgError("matrix is singular up to rounding errors")
+    return L
+
+
 def _normalize(blocks):
     # g = L^-T e_last. Use a final singleton axis for NumPy 1.x and 2.x.
     rhs = np.zeros(blocks.shape[:2] + (1,))
     rhs[:, -1] = 1.
     try:
-        L = np.linalg.cholesky(blocks)
+        L = _cholesky(blocks)
         G = np.linalg.solve(L.swapaxes(1, 2), rhs)[:, :, 0]
     except np.linalg.LinAlgError as exc:
         raise np.linalg.LinAlgError(

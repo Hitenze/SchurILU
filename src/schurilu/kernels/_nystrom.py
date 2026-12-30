@@ -224,9 +224,13 @@ class Nystrom(_Preconditioner):
             return W
         W = _checked(layout, "landmark covariance", landmark_block)
         values, V = _eigh(layout, W)
-        self._cutoff, self._error = _cutoff(K, W, values, self.rtol)
-        keep = values > self._cutoff
-        self.effective_rank = int(keep.sum())
+
+        def truncate():
+            cutoff, error = _cutoff(K, W, values, self.rtol)
+            keep = values > cutoff
+            return cutoff, error, keep, int(keep.sum())
+        self._cutoff, self._error, keep, self.effective_rank = _checked(
+            layout, "Nyström truncation", truncate)
         self._eigenvalues, self._vectors = values, V
         C = K.block(self._rows, ids, include_noise=False)
 

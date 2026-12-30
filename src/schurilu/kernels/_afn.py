@@ -7,7 +7,7 @@ import numpy as np
 from scipy.linalg import solve_triangular
 
 from schurilu._params import check_int, check_real
-from ._fsai import KernelFSAI, _block_shift, _blocks, _build_pattern
+from ._fsai import KernelFSAI, _block_shift, _blocks, _build_pattern, _cholesky
 from ._neighbors import NeighborPattern, _options
 from ._nystrom import Nystrom, _checked, _cutoff, _same, _sum, _symmetric
 
@@ -77,7 +77,7 @@ class AFN(KernelFSAI):
             D = block.astype(float)
             D.flat[::len(ids)+1] += shift
             try:
-                return np.linalg.cholesky(_symmetric(D))
+                return _cholesky(_symmetric(D))
             except np.linalg.LinAlgError as exc:
                 raise np.linalg.LinAlgError(
                     "AFN landmark block is not positive definite, "

@@ -77,8 +77,9 @@ the length scales, a new search gives better ones. `kernels.neighbor_pattern`
 runs the search alone, and `workers` sets its number of threads.
 
 `P.solve` needs two sparse products. `P @ B` and `P.factor` need triangular
-solves. `P.G_local` is a copy of `G`. A singular neighborhood raises a
-`LinAlgError`, and a positive `jitter` on the diagonal avoids it.
+solves. `P.G_local` is a copy of `G`. A neighborhood that is singular up to
+rounding errors raises a `LinAlgError`, and a positive `jitter` on the diagonal
+avoids it.
 
 ## AFN
 
@@ -120,6 +121,11 @@ The Nyström derivative divides by the eigenvalues that remain. Landmarks that
 almost coincide give small ones with few correct digits. The default cutoff drops
 most of these. A `RuntimeWarning` appears when the estimated error of the
 derivative is large, and a larger `rtol` then helps.
+
+For FSAI and AFN `D @ B` loses digits with the square of the condition number of
+the neighborhoods. With 16 points on a line and a condition number of `1e7` it is
+accurate to four digits, from `1e10` on to none. `D.logdet_derivative()` keeps its
+accuracy, and so does training by the log determinant.
 
 ## MPI
 

@@ -101,3 +101,18 @@ def test_collective_gradient_trace(rtol):
         D, E = P.derivative(name, axis=axis), Q.derivative(name, axis=axis)
         np.testing.assert_allclose(D @ B[r.rows], (E @ B)[r.rows], atol=1e-11)
         np.testing.assert_allclose(D.logdet_derivative(), E.logdet_derivative(), atol=1e-11)
+
+
+def test_failed_truncation_reaches_all_ranks(monkeypatch):
+    from schurilu.kernels import _nystrom
+    rows = RowLayout.from_global_size(12)
+    k = kernels.matrix(rows.random(1, 2), layout=rows, noise=.1)
+    cutoff = _nystrom._cutoff
+
+    def fail(*args):
+        if rows.rank == rows.size - 1:
+            raise MemoryError("injected")
+        return cutoff(*args)
+    monkeypatch.setattr(_nystrom, "_cutoff", fail)
+    with pytest.raises(MemoryError, match="injected"):
+        kernels.nystrom(k, 4)
