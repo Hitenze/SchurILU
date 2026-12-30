@@ -237,8 +237,9 @@ and the results have the same shape and device. A NumPy array or a tensor on
 another device raises an error instead of being copied. The dtype follows the
 promotion rules of the CPU version, so a `float32` factor applied to a
 `float64` vector computes in double precision. Products and solves don't look
-for NaN or Inf, because that would wait for the GPU. The first use of a wider
-dtype keeps a copy of the values in it on the GPU, also for factors.
+for NaN or Inf, because that would wait for the GPU. Subnormal numbers can become
+zero in both, so `float32` vectors below about `1e-35` lose digits. The first use
+of a wider dtype keeps a copy of the values in it on the GPU, also for factors.
 `torch.autocast` changes no result. If you solve on several CUDA streams, keep
 the matrix and the factors until all of them have finished.
 
@@ -259,11 +260,13 @@ three to four times its size.
 also those of `iluc`, `ilutp` and `GeMSLR`.
 
 ILU(0) keeps the order of the matrix, so the factors and the iterations are those
-of the CPU. The rows of one level are eliminated together. With fewer than 32
-rows per level on average, the factors are computed on the CPU and moved. The
-solves still run on the GPU level by level, which is slow for band matrices and
-1D problems: a tridiagonal matrix of order 100,000 needs 6250 steps for each of L
-and U (`M.levels`). Take `"nd"` or `"multicolor"` there, or solve on the CPU.
+of the CPU. The rows of one level are eliminated together. With fewer than 10,000
+entries of the matrix per level on average, the factors are computed on the CPU
+and moved, which is faster there: a 64³ grid is factored on the CPU, a 96³ grid
+on the GPU. The solves still run on the GPU level by level, which is slow for
+band matrices and 1D problems: a tridiagonal matrix of order 100,000 needs 6250
+steps for each of L and U (`M.levels`). Take `"nd"` or `"multicolor"` there, or
+solve on the CPU.
 `sip.ilu0(A, ordering="multicolor")` gives a few wide levels, and with them the
 fastest setup and solves, but often needs many more iterations. Take it for
 matrices from regular grids and compare the total time. `"nd"` often lies in
@@ -283,10 +286,11 @@ direction.
 
 A triangular solve takes one sparse product per level. Consecutive small levels
 are merged into dense blocks of up to 256 rows, whose inverses are computed at
-setup. They take memory, most where the levels are narrow: a factor in double
-precision keeps 1.2 times its own size for a 64³ grid and 9 times for a chain. A
-factor in single precision applied to vectors in double precision needs a second
-set of inverses, 3.4 and 25 times its size in all.
+setup. They take memory, most where the levels are narrow. Compared with the
+arrays of the ILU(0) factors on the CPU, those on the GPU take 1.7 times as much
+for a 64³ grid in double precision and 8 times for a chain. Factors in single
+precision applied to vectors in double precision need a second set of inverses
+and take 5 and 18 to 23 times as much.
 
 A block whose inverse has large entries gets a refinement step, or goes back to
 levels, so the solves are nearly as accurate as on the CPU. For very

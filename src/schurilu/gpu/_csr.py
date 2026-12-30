@@ -59,13 +59,17 @@ def tensor(x, device, dtype=None) -> torch.Tensor:
 
 
 def distinct(A) -> csr_matrix:
-    """The matrix in CSR format with sorted, distinct entries. The input stays as it is."""
+    """The matrix in CSR format with sorted, distinct entries. The input stays as it is.
+
+    Sums of duplicates stay in double precision, since a solve in it would not round them.
+    """
     A = A.tocsr()
     A = csr_matrix((A.data, A.indices, A.indptr), shape=A.shape)    # without cached flags
-    if not A.has_canonical_format:
-        A = A.copy()
-        A.sum_duplicates()
-    return A
+    if A.has_canonical_format:
+        return A
+    B = A.astype(np.result_type(A.dtype, np.float64), copy=True)
+    B.sum_duplicates()
+    return B.astype(A.dtype) if B.nnz == A.nnz else B
 
 
 def rows_of(ptr: torch.Tensor, nnz: int) -> torch.Tensor:

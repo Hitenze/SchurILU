@@ -161,6 +161,19 @@ def _every_component(G: GpuMatrix, marked: torch.Tensor) -> bool:
     return np.unique(labels[marked.cpu().numpy()]).size == count
 
 
+def _dominance(rows, size, diag, count):
+    """How far each diagonal entry exceeds the sum of `size` over its row, all in double precision.
+
+    The numbers are split so that their high parts add up exactly, in any order.
+    """
+    zeros = torch.zeros_like(diag)
+    exponent = torch.frexp(zeros.scatter_reduce(0, rows, size, "amax"))[1]
+    exponent += torch.frexp((count + 2).to(diag.dtype))[1]
+    unit = torch.ldexp(torch.ones_like(diag), exponent)[rows]
+    high = (size + unit) - unit
+    return diag - zeros.index_add(0, rows, high) - zeros.index_add(0, rows, size - high)
+
+
 def _is_definite(G: GpuMatrix):
     """Whether checks on the device alone show that A is Hermitian positive definite.
 
@@ -184,16 +197,20 @@ def _is_definite(G: GpuMatrix):
     eps = torch.finfo(A.val.dtype).eps
     # In single precision, small terms would vanish from the sums.
     wide = torch.promote_types(A.val.dtype, torch.float64)
-    size = A.val.to(wide).abs().masked_fill(on_diagonal, 0)
-    radii = size.new_zeros(n).index_add_(0, rows, size)
     diag = diag.real.to(torch.float64)
-    hermitian, positive, strict, weak = torch.stack([
+    count = A.ptr.diff()
+    gap = _dominance(rows, A.val.to(wide).abs().masked_fill(on_diagonal, 0), diag, count)
+    # The diagonal of a singular matrix can be a rounded sum of its row.
+    strict = gap > count * eps * diag
+    hermitian, positive, dominant, weak, width = torch.stack([
         (delta <= 64 * eps * scale[rows] * scale[cols]).all(), (diag > 0).all(),
-        (diag > radii).all(), (diag >= radii).all()]).tolist()
+        strict.all(), (gap >= 0).all(), (rows - cols).max()]).tolist()
     if not (hermitian and positive):
         return False
-    if strict or (weak and _every_component(G, diag > radii)):
+    if dominant or (weak and _every_component(G, strict)):
         return True
+    if width <= 16:
+        return False    # the CPU factors a narrow band, which is more reliable than CG
     d = diag.rsqrt()
     B = A.val.to(wide) * d[rows] * d[cols]
     B[on_diagonal] -= 64 * torch.finfo(torch.float64).eps

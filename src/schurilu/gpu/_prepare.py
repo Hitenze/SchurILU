@@ -6,6 +6,7 @@ from typing import Any, Optional
 import numpy as np
 from scipy.sparse import csr_matrix
 
+from schurilu._operators import describe_python
 from schurilu.preconditioners._base import ILUResult
 from schurilu.preconditioners._storage import factor_nnz
 from schurilu.preconditioners.arms import ARMSResult
@@ -48,14 +49,17 @@ def lu_from_host(L, U, D, device, E=None, F=None, S=None, p=None, cls=LU) -> LU:
         E = Csr.from_entries(i, place_l[j], v, E.shape)
         i, j, v = _entries(F, device)
         F = Csr.from_entries(place_u[i], j, v, F.shape)
-    S = None if S is None else Csr.from_scipy(S, device)
+    if S is not None:
+        dtype = S.dtype
+        S = Csr.from_scipy(S, device)
+        S.val = S.val.to(TORCH_DTYPES.get(dtype, S.val.dtype))
     first, last = row_l, row_u
     if p is not None:
         q = tensor(p, device)
         first, last = q[row_l], q[row_u]
     scale = D.abs().rsqrt()
-    return cls(n, nB, Triangle(lower, level_l, scale[row_l]),
-              Triangle(upper, level_u, scale[row_u], D[row_u]), D[row_u], first, last,
+    return cls(n, nB, Triangle(lower, level_l, scale[row_l], dtype=D.dtype),
+              Triangle(upper, level_u, scale[row_u], D[row_u], D.dtype), D[row_u], first, last,
               place_l[row_u], E, F, S)
 
 
@@ -269,6 +273,15 @@ def from_factor(F: ILUResult, device, p=None, cls=LU) -> Any:
     return M
 
 
+def _description(factor, dtype):
+    """The descriptor for the C++ solves, also of factors that solve in Python."""
+    token = describe_python.set(True)
+    try:
+        return factor._native(dtype)
+    finally:
+        describe_python.reset(token)
+
+
 def prepare(factor, device="cuda") -> GpuFactor:
     """Copy factors from the CPU to the device and build the schedule of their solves."""
     device = torch_device(device)
@@ -284,7 +297,7 @@ def prepare(factor, device="cuda") -> GpuFactor:
     dtype = np.dtype(host.dtype)
     if isinstance(host, ARMSResult):
         dtype = np.result_type(dtype, np.float64)
-    M = HostFactor(host._native(dtype) if op is None else op, host.n, dtype, device, host)
+    M = HostFactor(_description(host, dtype) if op is None else op, host.n, dtype, device, host)
     for name in ("n_pivot_replaced", "first_pivot_replaced"):
         if hasattr(host, name):
             setattr(M, name, getattr(host, name))

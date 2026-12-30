@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextvars import ContextVar
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -13,6 +14,10 @@ from schurilu.utils._helpers import _canonical_csr
 
 if TYPE_CHECKING:
     from schurilu._core import _Executor
+
+
+# Whether native() describes factors with backend="python" too, instead of calling them.
+describe_python: ContextVar[bool] = ContextVar("describe_python", default=False)
 
 
 class _ParallelPlan:
@@ -197,7 +202,8 @@ def native(op, n, dtype, inverse=True, *, compact=False):
     check_shape(op, n)
     if np.iscomplexobj(op) and np.dtype(dtype).kind != "c":
         raise TypeError("complex operator in a real solve; use fgmrez")
-    if inverse and getattr(op, "backend", None) in ("cpp", "parallel") and hasattr(op, "_native"):
+    backends = ("cpp", "parallel", "python") if describe_python.get() else ("cpp", "parallel")
+    if inverse and getattr(op, "backend", None) in backends and hasattr(op, "_native"):
         return op._native(dtype)
     if issparse(op):
         return ("csr", csr(op, dtype, compact=compact))

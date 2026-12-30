@@ -140,26 +140,42 @@ class _Plan:
         inside, starts = _inside(rows, cols, blocks)
         rows, cols, val = rows[inside], cols[inside], A.val[inside]
         ends = torch.searchsorted(rows, starts).tolist()
+        tiny = torch.finfo(val.dtype).tiny
+        entry = _magnitude(val)
+        entry = torch.where(entry > 0, entry, 1).clamp(max=1)
+        smallest = torch.stack([entry[e0:e1].min() if e1 > e0 else entry.new_ones(())
+                                for e0, e1 in zip(ends, ends[1:])]).tolist()
         inverses, sizes = {}, []
-        for (a, b, dense), e0, e1 in zip(blocks, ends, ends[1:]):
+        for (a, b, dense), e0, e1, least in zip(blocks, ends, ends[1:], smallest):
             if dense:
                 one = torch.eye(b - a, dtype=val.dtype, device=val.device)
                 T = one.clone()
-                T[rows[e0:e1] - a, cols[e0:e1] - a] = val[e0:e1]
+                i, j = rows[e0:e1] - a, cols[e0:e1] - a
+                T[i, j] = val[e0:e1]
                 V = torch.linalg.solve_triangular(T, one, upper=False, unitriangular=True)
                 inverses[a] = (T, V)
                 size, s = V.abs().double(), scale[a:b]
+                lost = size.new_zeros(())
+                steps = bisect_left(level_ptr, b) - bisect_left(level_ptr, a) - 1
+                if not least**steps >= tiny:
+                    # A product of small entries can underflow. The solution can still depend on it.
+                    paths = torch.eye(b - a, dtype=torch.float64, device=val.device)
+                    paths[i, j] = -(val[e0:e1] != 0).double()
+                    paths = torch.linalg.solve_triangular(paths, one.real.double(), upper=False,
+                                                          unitriangular=True)
+                    lost = ((paths > 0) & (size < tiny)).any().double()
                 largest = size.max()
                 if C is not None:    # the inverse for the unknowns x
                     c = C[a:b].double()
                     largest = torch.maximum(largest, (size * c[:, None] / c).max())
                 # Badly scaled unknowns alone do no harm.
-                sizes.append(torch.stack((largest, (size / s[:, None] * s).max())))
-        # Refinement makes up for the rounding of an inverse unless that is too inaccurate.
+                sizes.append(torch.stack((largest, (size / s[:, None] * s).max(), lost)))
+        # Refinement makes up for the rounding of an inverse unless that is too inaccurate, and
+        # for entries that underflow.
         limit = torch.finfo(val.dtype).eps ** -.5
         kept: dict[int, tuple] = {}
-        for (first, (T, V)), (largest, scaled) in zip(inverses.items(), torch.stack(sizes).tolist()):
-            if largest <= _LARGE_INVERSE:
+        for (first, (T, V)), (largest, scaled, lost) in zip(inverses.items(), torch.stack(sizes).tolist()):
+            if largest <= _LARGE_INVERSE and not lost:
                 kept[first] = (None, V)
             elif scaled <= limit:
                 kept[first] = (T, V)
@@ -178,19 +194,21 @@ class Triangle:
     """The factor I + A or, with reciprocal pivots D, inv(D) + A, for a strictly lower triangular A.
 
     The levels are contiguous ranges of rows. `scale` estimates the sizes of the right-hand
-    side for D, or of the unknowns without, up to a common factor.
+    side for D, or of the unknowns without, up to a common factor. `dtype` is that of the
+    factors if A holds its values in a wider one.
     """
 
     def __init__(self, A: Csr, level_ptr, scale: Optional[torch.Tensor] = None,
-                 D: Optional[torch.Tensor] = None) -> None:
+                 D: Optional[torch.Tensor] = None, dtype: Optional[torch.dtype] = None) -> None:
         self.n = A.shape[0]
         self.nnz = A.nnz
         self.largest = _magnitude(A.val).max() if A.nnz else A.val.real.new_zeros(())
         self._level_ptr = [int(v) for v in level_ptr]
         self._factors: Optional[tuple] = (A, D, scale)
         self._plans: dict[torch.dtype, _Plan] = {}
-        self.blocks = self._plan(A.val.dtype).blocks
-        if A.val.dtype in (torch.float64, torch.complex128):
+        dtype = dtype or A.val.dtype
+        self.blocks = self._plan(dtype).blocks
+        if dtype in (torch.float64, torch.complex128):
             self._factors = None    # there is no wider dtype
 
     def _plan(self, dtype) -> _Plan:

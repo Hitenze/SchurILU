@@ -7,15 +7,17 @@ from typing import Any, Optional
 import numpy as np
 
 from schurilu._params import check_int, check_nB
-from schurilu.preconditioners._base import _factor_input
+from schurilu.backend import _core, _csr_args
+from schurilu.preconditioners._base import _factor_input, _result_from_arrays
 from schurilu.preconditioners.ilu0 import _factor as _host_factor
 
 from ._csr import TORCH_DTYPES, Csr, as_gpu_matrix, pointers, rows_of, settle, tensor, torch
 from ._prepare import from_factor
 from ._trisolve import LU, Triangle, by_level, levels
 
-# With fewer rows per level on average, the factorization runs on the CPU.
-_NARROW = 32
+# With fewer entries of A per level on average, the factorization runs on the CPU. The setup
+# times on an RTX 3070 Ti cross here for most matrices.
+_NARROW = 10_000
 # Updates that are looked up in one batch.
 _BATCH_UPDATES = 2**24
 # A pivot row is long if it has this many times the entries that it can update.
@@ -273,11 +275,13 @@ def _factor_on_host(A, nB: int, order, reorder: bool, modified: bool, dtype, dev
     from schurilu.parallel import _permute
 
     p = np.concatenate((order, np.arange(nB, A.shape[0], dtype=np.int64)))
-    F = _host_factor(_permute(A, p) if reorder else A, nB, modified, dtype)
+    if reorder:    # with p, first_pivot_replaced is a row of A
+        n = A.shape[0]
+        F = _result_from_arrays(_core.ilu0(*_csr_args(_permute(A, p)), n, nB, modified, p), n, nB, dtype)
+    else:
+        F = _host_factor(A, nB, modified, dtype)
     M: Any = from_factor(F, device, order if reorder else None, ILU0)
     M.p = tensor(p, device)
-    if reorder and F.n_pivot_replaced:
-        M.first_pivot_replaced = int(p[F.first_pivot_replaced])
     settle(device)
     return M
 
@@ -297,7 +301,7 @@ def ilu0(A, nB: Optional[int] = None, modified: bool = False, dtype=None, *,
     order, level_ptr = order_rows(host, nB, ordering, leaf_size)
     if dtype not in TORCH_DTYPES:
         raise TypeError(f"unsupported dtype {dtype} on a GPU")
-    if _NARROW * (len(level_ptr) - 1) > nB:
+    if _NARROW * (len(level_ptr) - 1) > host.nnz:
         M = _factor_on_host(host, nB, order, ordering != "wavefront", bool(modified), dtype, G.device)
         M._warn_nonfinite(stacklevel=3)
         return M

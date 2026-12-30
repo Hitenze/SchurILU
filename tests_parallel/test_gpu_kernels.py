@@ -297,6 +297,24 @@ def test_fsai0_sums_small_terms(device):
             si.fsai0(matrix)
 
 
+@pytest.mark.parametrize("leaves, weight", [(64, .13), (90, .7), (150, 1 / 3)])
+def test_fsai0_rejects_laplacians(device, leaves, weight):
+    """A rounded sum of a row must not make a singular matrix diagonally dominant."""
+    n = leaves + 1
+    row = sparse.coo_matrix((np.full(leaves, -weight), (np.zeros(leaves, int), np.arange(1, n))), shape=(n, n))
+    for total in (leaves * weight, np.cumsum(np.full(leaves, weight))[-1]):
+        A = sparse.csr_matrix(row + row.T + sparse.diags(np.r_[total, np.full(leaves, weight)]))
+        assert not _fsai._is_definite(GpuMatrix(A, device=device))
+
+
+def test_dominance_is_exact(device):
+    values = np.array([.13] * 64 + [1., 2.**-60, 2.**-60])
+    rows = np.repeat([0, 1], [64, 3])
+    arrays = (rows, values, np.array([8.32, 1.]), np.array([64, 3]))
+    gap = _fsai._dominance(*(torch.from_numpy(v).to(device) for v in arrays))
+    np.testing.assert_array_equal(gap.cpu().numpy(), [0, -2.**-59])
+
+
 def test_fsai0_marked_rows_far_away(device, monkeypatch):
     """A weakly dominant chain with one strict row needs no CG test, whatever its length."""
     monkeypatch.setattr(_fsai, "_positive_curvature", None)
@@ -656,12 +674,12 @@ def test_solves_near_the_ends_of_the_range(device, dense_rows, dtype):
 
 
 def test_columns_of_different_sizes(device, dense_rows):
-    """A huge column takes no digits from a tiny one."""
+    """A huge column takes no digits from a tiny one. CUDA products drop subnormal numbers."""
     A = fd3d(50).astype(np.float32)
     r = rhs(50)
-    b = np.stack((r * 1e37, r * 1e-36), 1).astype(np.float32)
+    b = np.stack((r * 1e37, r * 1e-35), 1).astype(np.float32)
     x = build(sip.ilu0, A, device).solve(torch.from_numpy(b).to(device)).cpu().numpy()
-    np.testing.assert_allclose(x, si.ilu0(A).solve(b), rtol=1e-4)
+    np.testing.assert_allclose(x, si.ilu0(A).solve(b), rtol=1e-5)
 
 
 def test_duplicate_entries_in_factors(device, dense_rows):
@@ -671,6 +689,51 @@ def test_duplicate_entries_in_factors(device, dense_rows):
     x = M.solve(torch.ones(2, dtype=torch.float64, device=M.device))
     np.testing.assert_array_equal(x.cpu().numpy(), [1, .5])
     assert L.nnz == 2
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.complex64])
+def test_duplicates_in_single_factors(device, dense_rows, dtype):
+    """The sum of the duplicates is not rounded before a solve in double precision."""
+    L = sparse.csr_matrix((np.array([1e8, 1, -1e8, 1e8, 1], dtype), [0, 0, 0, 1, 1], [0, 0, 3, 5]), shape=(3, 3))
+    F = si.ILUResult(L, np.ones(3, dtype), sparse.csr_matrix((3, 3), dtype=dtype))
+    M = _prepare.prepare(F, device)
+    assert M.dtype == dtype
+    b = np.array([1., 3., 0.])
+    np.testing.assert_array_equal(M.solve(torch.from_numpy(b).to(device)).cpu().numpy(), F.solve(b))
+    single = torch.ones(3, dtype=torch.float32, device=device)
+    assert M.solve(single).dtype == _csr.TORCH_DTYPES[np.dtype(dtype)]
+
+
+def test_inverse_that_underflows(device, both_setups):
+    """The inverse of a block has entries below the range, but the solution needs them."""
+    h = 1e24
+    A = sparse.csr_matrix(np.array([[h, 0, 0], [1, 1, 0], [0, 1 / h, 1 / h]], np.float32))
+    b = np.array([h, 0, 0], np.float32)
+    expected = si.ilu0(A).solve(b)
+    np.testing.assert_allclose(expected, [1, -1, 1], rtol=1e-6)
+    for M in (build(si.ilu0, A, device), _prepare.prepare(si.ilu0(A), device)):
+        x = M.solve(torch.from_numpy(b).to(device)).cpu().numpy()
+        np.testing.assert_allclose(x, expected, rtol=1e-6)
+
+
+@pytest.mark.parametrize("backend", ["cpp", "python"])
+def test_factors_of_both_backends_move(device, backend):
+    A = fd3d(8, 8)
+    schur = si.ilut(A, nB=40, backend=backend)
+    factors: list[Any] = [
+        si.GeMSLR(A, backend=backend), si.GeMSLR(A, backend=backend, rank_k=0),
+        si.arms(A, 2, variant="armsc", backend=backend, last="ilut"),
+        si.arms(A, 2, variant="armsc", backend=backend),
+        schur.with_schur_solver(si.ilut(schur.S, backend=backend)),
+        schur.with_schur_solver(si.GeMSLR(schur.S, backend=backend).solve),
+    ]
+    b = rhs(64, 2)
+    for F in factors:
+        x = _prepare.prepare(F, device).solve(torch.from_numpy(b).to(device)).cpu().numpy()
+        np.testing.assert_allclose(x, F.solve(b), rtol=0, atol=1e-13 * np.abs(x).max())
+    own = schur.with_schur_solver(lambda x: x)
+    with pytest.raises(TypeError, match="Python function"):
+        _prepare.prepare(own, device)
 
 
 @pytest.mark.parametrize("dtype", [np.float32, np.complex64])
@@ -694,7 +757,18 @@ def test_ilu0_narrow_levels(device, monkeypatch):
     x = M.solve(b).cpu().numpy()
     np.testing.assert_allclose((fd3d(n) + sparse.eye(n)) @ x, 1, rtol=1e-10)
     with pytest.raises(TypeError, match="not callable"):
-        si.ilu0(GpuMatrix(fd3d(50, 50, 4), device=device))
+        sip.ilu0(GpuMatrix(fd3d(50, 50, 4), device=device), ordering="multicolor")
+
+
+@pytest.mark.parametrize("ordering", ["wavefront", "nd", "multicolor"])
+@pytest.mark.parametrize("nB", [None, 7])
+def test_first_replaced_row_of_any_order(device, both_setups, ordering, nB):
+    d = np.ones(8)
+    d[[1, 4]] = 0
+    A = sparse.csr_matrix(sparse.diags([d, np.full(7, .5)], [0, 1]))
+    with pytest.warns(RuntimeWarning, match="replaced 2 .* first in row 1"):
+        M = sip.ilu0(GpuMatrix(A, device=device), nB, ordering=ordering)
+    assert (M.n_pivot_replaced, M.first_pivot_replaced) == (2, 1)
 
 
 @pytest.mark.parametrize("ordering", ["wavefront", "nd"])
@@ -820,7 +894,7 @@ def test_factor_on_the_cpu(device, dtype):
     np.testing.assert_allclose(M.back_substitute(w, y).cpu().numpy(), expected, atol=1e4 * eps(dtype))
     with pytest.raises(TypeError, match="parallel.prepare"):
         si.iluc(G)
-    with pytest.raises(TypeError, match="CPU only"):
+    with pytest.raises(TypeError, match="superlu: expected a matrix on the CPU, got one on"):
         si.superlu(G)
     with pytest.raises(TypeError, match="backend="):
         si.ilut(G, backend="cpp")
