@@ -75,9 +75,9 @@ another choice. It needs a `method` with an `nB` argument:
 S = dist.schur(A, si.ilut, droptol=1e-3, schur_method=lambda C: si.iluk(C, 1))
 ```
 
-The other methods factor all of `A_i`. The interface part of a solve with
-these factors is a solve with `S_i`, so the inner steps need one such solve
-each.
+The other methods factor both `B_i` and `A_i`. An inner step multiplies by `S_i`
+with one solve with `B_i`. The interface part of a solve with `A_i` is a solve
+with `S_i` and preconditions the step.
 
 A method with an `nB` argument can also return its own partial factorization,
 for example from a direct solver. It is called as `method(A_i, nB=nB, **options)`

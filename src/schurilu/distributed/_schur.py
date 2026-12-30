@@ -61,12 +61,51 @@ class _PartialILU:
         return out
 
 
+class _TwoFactors:
+    """The same for a method that only factors whole matrices: the factors of B, and S as an operator."""
+
+    def __init__(self, A: Any, nB: int, method: Callable, options: dict, arrays: Host):
+        blocks = A[:nB, :nB], A[:nB, nB:], A[nB:, :nB], A[nB:, nB:]
+        B, self.F, self.E, self.C = (arrays.matrix(a.tocsr()) for a in blocks)
+        self.arrays, self.shape = arrays, blocks[3].shape
+        solver = factor(method, B, options, arrays)
+        assert solver is not None    # nB > 0
+        self.B = solver
+        self.dtype = self.B.dtype
+        self.S: Any = self
+
+    def __matmul__(self, y):
+        dtype = self.arrays.dtype(y)
+        return self.C @ y - self.E @ self.B(self.F @ y, dtype)
+
+    def eliminate(self, b):
+        k = self.B.n
+        w = self.B(b[:k], self.arrays.dtype(b))
+        return w, b[k:] - self.E @ w
+
+    def back_substitute(self, w, y):
+        return self.arrays.concatenate((w - self.B(self.F @ y, self.arrays.dtype(y)), y))
+
+
+class _Tail:
+    """Solves with S = C - E inv(B) F by factors of [B F; E C]: the last entries of a solve with [0; v]."""
+
+    def __init__(self, whole: Local, m: int):
+        self.whole, self.m, self.dtype = whole, m, whole.dtype
+        self.solver = whole.solver
+
+    def __call__(self, v, dtype):
+        k = self.whole.n - self.m
+        b = self.whole.arrays.zeros((self.whole.n, *v.shape[1:]), dtype)
+        b[k:] = v
+        return self.whole(b, dtype)[k:]
+
+
 class _NoInterior:
     """A process whose unknowns are all coupled to other processes."""
 
-    def __init__(self, A):
-        self.S: Any = A
-        self.dtype: Any = None    # of the factors of S
+    def __init__(self, A: Any, dtype: Any):
+        self.S, self.dtype = A, dtype
 
     def eliminate(self, b):
         return None, b
@@ -75,21 +114,48 @@ class _NoInterior:
         return y
 
 
-class _Explicit:
-    """The interface rows S_i y + E_off y_ghost = g with S_i formed by a partial factorization.
+class _NoInterface:
+    """A process that only needs its own factors, or none without rows."""
+
+    m = 0
+
+    def __init__(self, solver: Optional[Local], arrays: Host):
+        self.solver, self.arrays = solver, arrays
+        self.local = None if solver is None else solver.solver
+        self.dtype = None if solver is None else solver.dtype
+
+    def start(self, r):
+        x = r if self.solver is None else self.solver(r, self.arrays.dtype(r))
+        return x, x[len(x):]
+
+    def precondition(self, v, dtype):
+        return v
+
+    def product(self, y, ghosts, dtype):
+        return y
+
+    def finish(self, x, y, ghosts, dtype):
+        return x
+
+
+class _Interface:
+    """The interface rows S_i y + E_off y_ghost = g of a process.
 
     `partial` holds `S` and `dtype`, and splits a solve with [B F; E C] in two:
     `eliminate(b)` returns (w, g) with g = b_C - E inv(B) b_B, and
     `back_substitute(w, y)` returns [inv(B) (b_B - F y); y]. Only w links the two.
     """
 
-    def __init__(self, partial: Any, solver: Any, off: Any, m: int, arrays: Host):
+    def __init__(self, partial: Any, solver: Any, off: Any, m: int, arrays: Host, local: Any,
+                 complex_rows: bool):
         if tuple(partial.S.shape) != (m, m):
             raise ValueError(f"the Schur complement must have shape {(m, m)}, got {tuple(partial.S.shape)}")
         self.partial, self.solver, self.S, self.off, self.m = partial, solver, partial.S, off, m
-        self.arrays = arrays
+        self.arrays, self.local = arrays, local
         self._promoted: Any = (None, None)
         self.dtype = np.result_type(arrays.dtype(partial), solver.dtype)
+        if complex_rows:    # also for real factors
+            self.dtype = np.result_type(self.dtype, np.complex64)
 
     def _finite(self, x):
         if not self.arrays.finite(x):
@@ -115,45 +181,16 @@ class _Explicit:
         return self._finite(self.partial.back_substitute(w, y))
 
 
-class _Implicit:
-    """The same rows multiplied by inv(S_i), using only solves with all of A_i.
-
-    The interface part of inv(A_i) [0; v] is inv(S_i) v.
-    """
-
-    def __init__(self, solver: Optional[Local], n: int, off: Any, m: int, arrays: Host):
-        self.solver, self.n, self.off, self.m, self.arrays = solver, n, off, m, arrays
-        self.dtype = None if solver is None else solver.dtype
-
-    def _coupled(self, ghosts, dtype):
-        assert self.solver is not None
-        rhs = self.arrays.zeros((self.n, *ghosts.shape[1:]), dtype)
-        rhs[self.n - self.m:] = self.off @ ghosts
-        return self.solver(rhs, dtype)
-
-    def start(self, r):
-        x = r if self.solver is None else self.solver(r, self.arrays.dtype(r))
-        return x, x[self.n - self.m:]
-
-    def precondition(self, v, dtype):
-        return v
-
-    def product(self, y, ghosts, dtype):
-        return y if self.off is None else y + self._coupled(ghosts, dtype)[self.n - self.m:]
-
-    def finish(self, x, y, ghosts, dtype):
-        return x if self.off is None else x - self._coupled(ghosts, dtype)
-
-
 class _Agreement:
     """Local work whose failure every process sees in the next reduction.
 
     Between two reductions a process only calls `attempt`, `reduce` and the
-    exchange, so none can leave while the others wait.
+    exchange, so none can leave while the others wait. The reductions share
+    one buffer of bytes. Its caller allocates it.
     """
 
-    def __init__(self, layout: RowLayout):
-        self.layout = layout
+    def __init__(self, layout: RowLayout, buffer: np.ndarray):
+        self.layout, self.buffer = layout, buffer
         self.error: Optional[Exception] = None
 
     def attempt(self, func, *args):
@@ -165,16 +202,21 @@ class _Agreement:
         return None
 
     def reduce(self, shape, dtype, func, *args, maximum=False):
-        """Combine the host arrays func(*args) of all processes."""
-        x = self.attempt(func, *args)
-        buf = np.zeros(int(np.prod(shape)) + 1, dtype)
-        if x is not None:
-            buf[1:] = np.asarray(x).ravel()
-        buf[0] = self.error is not None
+        """Combine the host arrays func(*args) of all processes. The next call overwrites the result."""
+        buf = self.buffer[:(int(np.prod(shape)) + 1) * np.dtype(dtype).itemsize].view(dtype)
+
+        def fill():
+            buf[1:] = func(*args).ravel()
+
+        self.attempt(fill)
+        if self.error is not None:
+            buf[:] = 1
+        else:
+            buf[0] = 0
         if self.layout.size > 1:
             mpi = _mpi()
             self.layout.comm.Allreduce(mpi.IN_PLACE, buf, op=mpi.MAX if maximum else mpi.SUM)
-        if buf[0]:
+        if buf[0] != 0:
             self.layout.agree(self.error, "Schur complement solve")
         return buf[1:].reshape(shape)
 
@@ -218,6 +260,7 @@ class _Krylov:
         self.cs = np.zeros((self.k, self.steps))
         self.sn = np.zeros((self.k, self.steps), self.wide)
         self.t = np.zeros((self.k, self.steps), self.wide)
+        self.used = np.zeros(self.k, np.int64)
         return self.squares()
 
     def squares(self):
@@ -248,14 +291,14 @@ class _Krylov:
         return self._unload(self._power2((self.arrays.like(t)[:, None] @ self.Z)[:, 0], power))
 
 
-def _interface_gmres(rows, exchange, layout, rhs_rows, k, dtype, steps, tol):
+def _interface_gmres(rows, exchange, layout, rhs_rows, k, dtype, steps, tol, buffer):
     """Flexible GMRES on the interface unknowns, one Krylov space per column.
 
     Every reduction serves all columns. Return the function that completes
     the solution of this process. It raises an error of the last local work.
     """
     local = _Krylov(rows, k, dtype, steps)
-    agreement = _Agreement(layout)
+    agreement = _Agreement(layout, buffer)
     reduce, width = agreement.reduce, k * dtype.itemsize
 
     def swap(x):
@@ -270,9 +313,8 @@ def _interface_gmres(rows, exchange, layout, rhs_rows, k, dtype, steps, tol):
     power = np.frexp(peak)[1]
     beta = np.sqrt(reduce(k, np.float64, local.scale, power))
     active = beta > 0
-    H, rhs, cs, sn, t = local.H, local.rhs, local.cs, local.sn, local.t
+    H, rhs, cs, sn, t, used = local.H, local.rhs, local.cs, local.sn, local.t, local.used
     rhs[:, 0] = rest = beta
-    used = np.zeros(k, np.int64)
     eps = np.finfo(dtype).eps
 
     for j in range(steps):
@@ -337,15 +379,21 @@ class Schur(_Preconditioner):
     @property
     def local(self) -> Any:
         """Factors of this process, or None without local rows."""
-        rows = self._local
-        return rows.partial if isinstance(rows, _Explicit) else rows.solver and rows.solver.solver
+        return self._local.local
 
     def _apply(self, b):
         layout, rows, arrays = self.layout, self._local, self._arrays
-        a, dtype = _checked_same(layout.comm, "Schur input", self._input, b)
-        if not all(a.shape[1:]):
+        # The Krylov space cannot grow beyond the interface.
+        steps = min(self.inner, self.n_interface)
+
+        def prepare():
+            (a, dtype), metadata = self._input(b)
+            k = 1 if a.ndim == 1 else a.shape[1]
+            return (a, dtype, k, np.empty((k * steps + 1) * 16, np.uint8)), metadata
+
+        a, dtype, k, buffer = _checked_same(layout.comm, "Schur input", prepare)
+        if not k:
             return arrays.copy(a)
-        k = 1 if a.ndim == 1 else a.shape[1]
 
         def rhs():
             return (a if a.ndim == 1 or k > 1 else a[:, 0])[self._p]
@@ -357,10 +405,8 @@ class Schur(_Preconditioner):
 
         with np.errstate(all="ignore"):
             if self.n_interface:
-                # The Krylov space cannot grow beyond the interface.
-                steps = min(self.inner, self.n_interface)
                 finish = _interface_gmres(rows, self._exchange, layout, rhs, k, dtype,
-                                          steps, self.inner_tol)
+                                          steps, self.inner_tol, buffer)
             else:
                 def finish():
                     return rows.start(rhs())[0]
@@ -379,26 +425,33 @@ def _local_rows(method, schur_method, options, D, off, nB, arrays):
     n, m = D.shape[0], D.shape[0] - nB
     if not callable(method) or not (schur_method is None or callable(schur_method)):
         raise TypeError("method and schur_method must be factorizations such as schurilu.ilut")
-    block = arrays.matrix(D) if n else D
-    couplings = arrays.matrix(off) if off.nnz else None
     if schur_method is not None and not _takes_nB(method):
         raise TypeError("schur_method needs a method with an nB argument, such as schurilu.ilut")
-    partial: Any = None
-    if m and _takes_nB(method) and "nB" not in options:
-        partial = method(block, nB=nB, **options) if nB else _NoInterior(block)
-        if not hasattr(partial, "eliminate"):
-            # Factors on a device split their solves only if they say how.
-            partial = _PartialILU(partial) if arrays.device is None else None
-            if partial is None and schur_method is not None:
-                raise TypeError("schur_method needs factors with eliminate and back_substitute")
-    if partial is None:
-        return _Implicit(factor(method, block, options, arrays), n, couplings, m, arrays)
-    S = arrays.matrix(partial.S)
-    last = (factor(method, S, options, arrays) if schur_method is None
-            else factor(schur_method, S, {}, arrays))
+    last_method, last_options = (method, options) if schur_method is None else (schur_method, {})
+    block = arrays.matrix(D) if n else D
+    if not m:
+        return _NoInterface(factor(method, block, options, arrays), arrays)
+    off, is_complex = arrays.matrix(off) if off.nnz else None, D.dtype.kind == "c"
     if not nB:
-        partial.dtype = last.dtype    # type: ignore[union-attr]
-    return _Explicit(partial, last, couplings, m, arrays)
+        last = factor(last_method, block, last_options, arrays)
+        assert last is not None
+        return _Interface(_NoInterior(block, last.dtype), last, off, m, arrays, last.solver, is_complex)
+    if _takes_nB(method) and "nB" not in options:
+        partial = method(block, nB=nB, **options)
+        if not hasattr(partial, "eliminate") and arrays.device is None:
+            partial = _PartialILU(partial)
+        # Factors on a device split their solves only if they say how.
+        if hasattr(partial, "eliminate"):
+            S = arrays.matrix(partial.S)
+            last = factor(last_method, S, last_options, arrays)
+            assert last is not None
+            return _Interface(partial, last, off, m, arrays, partial, is_complex)
+        if schur_method is not None:
+            raise TypeError("schur_method needs factors with eliminate and back_substitute")
+    whole = factor(method, block, options, arrays)
+    assert whole is not None
+    return _Interface(_TwoFactors(D, nB, method, options, arrays), _Tail(whole, m), off, m, arrays,
+                      whole.solver, is_complex)
 
 
 def schur(A: Any, method: Callable, *, inner: int = 5, inner_tol: float = 1e-2,
@@ -413,7 +466,8 @@ def schur(A: Any, method: Callable, *, inner: int = 5, inner_tol: float = 1e-2,
     If `method` has an `nB` argument, `method(block, nB=nB, **options)` forms the
     local Schur complement, which `schur_method(S)` or else
     `method(S, **options)` factors. Any other method factors the whole
-    diagonal block, and the interface equations use solves with it.
+    diagonal block and its interior part, and the interface equations use
+    solves with both.
     """
     layout, a, arrays = _local_csr(A)
 

@@ -261,12 +261,59 @@ def test_schur_methods():
 
     other = dist.schur(D, si.ilut, schur_method=last)
     np.testing.assert_array_equal(base.solve(b), other.solve(b))
-    assert [s[0] for s in seen] == [other.local.S.shape[0]]
+    assert len(seen) == 1
     assert rows.sum(seen[0][0]) == other.n_interface <= 60
     for options, error in ((dict(inner=0), ValueError), (dict(inner_tol=-1), ValueError),
                            (dict(inner=RANK + 1), ValueError), (dict(nB=3), TypeError)):
         with pytest.raises(error):
             dist.schur(D, si.ilut, **options)
+
+
+@several
+@pytest.mark.parametrize("method", [si.superlu, si.ilut], ids=["whole", "partial"])
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_schur_with_nearly_singular_diagonal_blocks(method, dtype):
+    options = dict(droptol=0.) if method is si.superlu else dict(droptol=0., lfil=100)
+    eps = np.finfo(dtype).eps
+    # Only interface unknowns.
+    A = sp.diags([1., 1e-10, 1.], [-1, 0, 1], (2 * SIZE, 2 * SIZE)).tolil()
+    A[::2, 1::2] = 0
+    for i in range(1, 2 * SIZE - 1, 2):
+        A[i, i + 1] = A[i + 1, i] = 1
+    for i in (0, 2 * SIZE - 1):
+        A[i, i] = 1
+    for i in range(0, 2 * SIZE, 2):
+        A[i, i + 1] = A[i + 1, i] = 0
+    # Interior unknowns too. The first block has an eigenvalue of 8e-5.
+    m = 10
+    T = sp.diags([-1., 2., -1.], [-1, 0, 1], (m * SIZE, m * SIZE)).tolil()
+    low = 2 - 2 * np.cos(np.pi / (m + 1))
+    for i in range(m):
+        T[i, i] -= low * (1 - 1e-3)
+    for A in (A, T):
+        A = sp.csr_matrix(A, dtype=dtype)
+        rows = layout(A.shape[0])
+        M = dist.schur(distribute(A, rows), method, inner=100, inner_tol=0, **options)
+        b = np.random.default_rng(0).random(A.shape[0]).astype(dtype)
+        x = rows.allgather(M.solve(rows.local(b)))
+        r = A.toarray().astype(float) @ x - b
+        assert np.linalg.norm(r) <= 50 * eps * max(np.linalg.norm(b), np.linalg.norm(x))
+
+
+@several
+def test_real_factors_of_complex_rows():
+    # The factors drop the imaginary part, the couplings of Schur must not.
+    n = 2 * SIZE
+    A = sp.csr_matrix(sp.eye(n) + 1j * sp.diags([.3, .3], [-1, 1], (n, n)))
+    A[0, 0] = 2
+    rows = layout(n)
+    for real in (np.float32, np.float64):
+        M = dist.schur(distribute(A, rows), lambda a: si.superlu(a.real.astype(real), droptol=0),
+                       inner=60, inner_tol=0)
+        x = M.solve(np.ones(rows.nloc, np.float32))
+        assert M.dtype == x.dtype == np.result_type(real, np.complex64)
+        y = np.linalg.solve(A.toarray(), np.ones(n))
+        assert rows.norm(x - y[rows.rows]) <= 100 * np.finfo(real).eps * np.linalg.norm(y)
 
 
 class DirectPartial:
@@ -348,10 +395,9 @@ def test_local_failure_reaches_all(kind, nan, call):
     D = distribute(A, rows)
     M = KINDS[kind](D, lambda a: Fragile(si.ilut(a), call, nan))
     b = rows.random(3)
-    calls = {"schur": 1 if SIZE == 1 else 1 + 5 + 1}.get(kind, 1)
     with pytest.raises(ValueError if nan else FloatingPointError,
                        match=f"failed on rank {SIZE - 1}.*({'NaN' if nan else 'broken'})"):
-        for _ in range(1 + call // calls):
+        for _ in range(1 + call):
             M.solve(b)
     # All processes left at the same point.
     assert rows.sum(1) == SIZE
@@ -427,13 +473,32 @@ class FailingNumPy:
 
 
 @several
-def test_memory_error_for_the_hessenberg_matrix(monkeypatch):
+@pytest.mark.parametrize("name", ["zeros", "empty"])
+@pytest.mark.parametrize("call", range(8))
+def test_memory_error_for_the_small_arrays(monkeypatch, name, call):
+    # The Hessenberg matrix and the reduction buffer among them.
     from schurilu.distributed import _schur
     rows = layout(60)
     M = dist.schur(distribute(matrix(), rows), si.ilut)
-    monkeypatch.setattr(_schur, "np", FailingNumPy("zeros", lambda shape, *_: np.ndim(shape) and len(shape) == 3))
-    with pytest.raises(MemoryError, match=f"failed on rank {SIZE - 1}.*full"):
-        M.solve(rows.random(3))
+    b = rows.random(3)
+    x = M.solve(b)
+    left = [call]
+
+    def when(*args):
+        left[0] -= 1
+        return left[0] == -1
+
+    with monkeypatch.context() as patch:
+        patch.setattr(_schur, "np", FailingNumPy(name, when))
+        try:
+            np.testing.assert_array_equal(M.solve(b), x)
+            failed = 0
+        except MemoryError as exc:
+            assert f"failed on rank {SIZE - 1}" in str(exc) and "full" in str(exc)
+            failed = 1
+        assert rows.sum(failed) in (0, SIZE)
+        assert call or failed    # the first allocation happens
+    np.testing.assert_array_equal(M.solve(b), x)
 
 
 @several
@@ -687,9 +752,30 @@ def test_dense_rows_and_duplicates():
 
 
 @pytest.mark.parametrize("kind", KINDS)
+def test_duplicates_are_summed_in_double_precision(kind):
+    rows = layout(3 * SIZE)
+    i = np.arange(rows.start, rows.stop)
+    twice = sp.csr_matrix((np.tile(np.array([1e8, 2, -1e8], np.float32), rows.nloc), np.repeat(i, 3),
+                           3 * np.arange(rows.nloc + 1)), shape=(rows.nloc, rows.n))
+    M = KINDS[kind](dist.RowOperator.from_local_matrix(rows, twice), si.ilut)
+    np.testing.assert_array_equal(M.solve(np.ones(rows.nloc, np.float32)), .5)
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_nonfinite_rows(kind):
+    A = matrix().tolil()
+    A[59, 0] = np.nan    # couples the last process to the first
+    with pytest.raises(ValueError, match="failed on rank.*finite"):
+        KINDS[kind](distribute(A.tocsr(), layout(60)), si.ilut)
+
+
+@pytest.mark.parametrize("kind", KINDS)
 def test_parallel_factors(kind):
     torch = pytest.importorskip("torch")
-    from schurilu import parallel as sip
+    try:
+        from schurilu import parallel as sip
+    except ImportError as exc:    # pure Python wheel
+        pytest.skip(str(exc))
     A = fd3d(8, 8, 8)
     rows = layout(A.shape[0])
     D = distribute(A, rows)
@@ -779,6 +865,25 @@ def test_tensors(kind, counts, dtype):
         M.solve(B)
     with pytest.raises(ValueError, match="finite"):
         M.solve(torch.from_numpy(B * (np.nan if RANK == SIZE - 1 else 1)))
+
+
+@pytest.mark.parametrize("kind", list(KINDS) + ["implicit schur"])
+def test_tensors_with_another_default_device(kind):
+    torch = pytest.importorskip("torch")
+    rows = layout(60)
+    D, method = device_operator(matrix(), rows)
+    if kind == "implicit schur":
+        make, method = dist.schur, lambda a, Factors=method: Factors(a)
+    else:
+        make = KINDS[kind]
+    B = torch.from_numpy(rows.random(3, columns=2))
+    expected = make(D, method).solve(B)
+    torch.set_default_device("meta")
+    try:
+        x = make(D, method).solve(B)
+    finally:
+        torch.set_default_device(None)
+    assert torch.equal(x, expected)
 
 
 @pytest.mark.parametrize("dtype", [np.float32, np.float64, np.complex64])

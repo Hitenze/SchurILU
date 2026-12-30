@@ -92,6 +92,7 @@ class Device(Host):
         self.kind = type(A.local)
         self.device = torch.empty(0, device=A.device).device
         self.gpu_aware = getattr(A, "gpu_aware", False)
+        self._dtypes = {self._type(t): np.dtype(t) for t in "?bBhiqefdFD"}
 
     def _type(self, dtype):
         return self.torch.from_numpy(np.empty(0, dtype)).dtype
@@ -126,7 +127,9 @@ class Device(Host):
 
     def dtype(self, x):
         if isinstance(x.dtype, self.torch.dtype):
-            return self.torch.empty(0, dtype=x.dtype).numpy().dtype
+            if x.dtype not in self._dtypes:
+                raise TypeError(f"unsupported dtype {x.dtype}")
+            return self._dtypes[x.dtype]
         return np.dtype(x.dtype)
 
     def copy(self, x):

@@ -8,6 +8,7 @@ import numpy as np
 import scipy.sparse as sp
 
 from schurilu._params import check_int
+from schurilu.utils._helpers import ensure_csr
 
 from ._halo import Halo, private_comm
 from ._layout import RowLayout, _checked_same, _mpi
@@ -56,9 +57,7 @@ def _local_csr(A) -> Tuple[RowLayout, sp.csr_matrix, Host]:
     def convert():
         if rows is None:
             raise TypeError("A must hold its local rows, as schurilu.distributed.matrix does")
-        a = sp.csr_matrix(rows, copy=True)
-        a.sum_duplicates()
-        return a, arrays_of(op)
+        return sp.csr_matrix(ensure_csr(rows, finite=True), copy=True), arrays_of(op)
 
     a, arrays = op.layout.checked("local rows", convert)
     return op.layout, a, arrays
