@@ -105,7 +105,8 @@ class RowOperator:
             return dt, _torch_device(device)
 
         self.dtype, self.device = layout.checked("operator setup", validate)
-        layout.require_same((layout.counts, source.counts, self.dtype.str, matmat is not None,
+        layout.require_same(self.dtype.str, "operator dtype")
+        layout.require_same((layout.counts, source.counts, matmat is not None,
                              rmatvec is not None, rmatmat is not None,
                              None if self.device is None else self.device.type),
                             "operator metadata")
@@ -116,17 +117,20 @@ class RowOperator:
         # Sparse or dense local rows, when they are the whole product.
         self._local_rows: Any = None
 
-    def _input(self, x, src, ndim, reverse=False):
+    def _input(self, x, src, ndim, reverse=False, convert=True):
         """Validate local rows of x and convert them to the dtype of the product."""
         def prepare():
             if self.device is None:
                 a = _numeric(x, src.nloc, ndim)
-                dtype = np.result_type(a.dtype, self.dtype)
+                dtype = a.dtype.newbyteorder("=")
+                if convert:
+                    dtype = np.result_type(dtype, self.dtype)
                 return np.asarray(a, dtype), (reverse, a.shape[1:], dtype.str)
             import torch
             a = _tensor_rows(x, src.nloc, ndim, self.device)
-            own = torch.from_numpy(np.empty(0, self.dtype)).dtype
-            a = a.to(torch.promote_types(a.dtype, own))
+            if convert:
+                own = torch.from_numpy(np.empty(0, self.dtype)).dtype
+                a = a.to(torch.promote_types(a.dtype, own))
             return a, (reverse, tuple(a.shape[1:]), str(a.dtype))
 
         return _checked_same(src.comm, "operator input", prepare)
@@ -191,9 +195,13 @@ class RowOperator:
         def conjugate(fn):
             if fn is None:
                 return None
-            if self.device is None:
-                return lambda x: np.conj(fn(np.conj(x)))
-            return lambda x: fn(x.conj().resolve_conj()).conj()
+
+            # fn can communicate, so agree on a failed copy before the call.
+            def product(x):
+                if self.device is None:
+                    return np.conj(fn(self.layout.checked("conjugate", np.conj, x)))
+                return fn(self.layout.checked("conjugate", lambda: x.conj().resolve_conj())).conj()
+            return product
 
         return RowOperator(self.column_layout, conjugate(self._rmv), matmat=conjugate(self._rmm),
                            rmatvec=conjugate(self._mv), rmatmat=conjugate(self._mm),
