@@ -393,8 +393,9 @@ def _local_rows(method, schur_method, options, D, off, nB, arrays):
                 raise TypeError("schur_method needs factors with eliminate and back_substitute")
     if partial is None:
         return _Implicit(factor(method, block, options, arrays), n, couplings, m, arrays)
-    last = (factor(method, partial.S, options, arrays) if schur_method is None
-            else factor(schur_method, partial.S, {}, arrays))
+    S = arrays.matrix(partial.S)
+    last = (factor(method, S, options, arrays) if schur_method is None
+            else factor(schur_method, S, {}, arrays))
     if not nB:
         partial.dtype = last.dtype    # type: ignore[union-attr]
     return _Explicit(partial, last, couplings, m, arrays)

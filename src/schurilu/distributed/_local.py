@@ -6,6 +6,7 @@ import sys
 from typing import Any, Callable, Optional
 
 import numpy as np
+import scipy.sparse as sp
 
 from schurilu._operators import action, check_shape, checked, takes_blocks
 
@@ -28,7 +29,7 @@ class Host:
         return np.concatenate(parts)
 
     def matrix(self, a):
-        """What a factorization or a product receives for the CSR matrix a."""
+        """What a factorization or a product receives for the matrix a."""
         return a
 
     def like(self, x):
@@ -96,7 +97,11 @@ class Device(Host):
         return self.torch.from_numpy(np.empty(0, dtype)).dtype
 
     def matrix(self, a):
-        return self.kind(a, device=self.device)
+        if isinstance(a, self.torch.Tensor):    # a Schur complement
+            a = a.to_sparse_csr()
+            ptr, col, val = (self.host(x) for x in (a.crow_indices(), a.col_indices(), a.values()))
+            a = sp.csr_matrix((val, col, ptr), shape=tuple(a.shape))
+        return self.kind(a, device=self.device) if sp.issparse(a) else a
 
     def like(self, x):
         return self.torch.from_numpy(np.ascontiguousarray(x)).to(self.device)

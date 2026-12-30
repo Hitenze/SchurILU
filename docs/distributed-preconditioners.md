@@ -35,7 +35,8 @@ which uses the threads of each process. Any other keyword goes to `method`.
 A function of your own receives the local CSR matrix and returns an object
 with a `solve` method. On one process all three equal `method(A)`.
 If `A` is on a GPU, the function receives the local matrix there and the
-vectors are tensors on that device.
+vectors are tensors on that device. A Schur complement `S_i` arrives in the same
+form.
 
 The results have `solve(b)`, which takes the local rows of a vector or a block
 and is collective, and `local`, the factors of the process. `shape` is global

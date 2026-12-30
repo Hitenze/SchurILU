@@ -726,7 +726,8 @@ def device_operator(A, rows):
 
     class Factors:
         def __init__(self, A, nB=None):
-            a = A.to_dense() if isinstance(A, torch.Tensor) else A._dense
+            assert type(A) is Matrix    # S as well
+            a = A._dense
             n = self.n = a.shape[0]
             self.shape, self.dtype, self.nB = (n, n), a.dtype, nB
             k = n if nB is None else nB
