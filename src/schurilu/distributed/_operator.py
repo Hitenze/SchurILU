@@ -124,9 +124,7 @@ class RowOperator:
         def prepare():
             if self.device is None:
                 a = _numeric(x, src.nloc, ndim)
-                dtype = a.dtype.newbyteorder("=")
-                if convert:
-                    dtype = np.result_type(dtype, self.dtype)
+                dtype = np.result_type(a.dtype, self.dtype) if convert else a.dtype
                 return np.asarray(a, dtype), (reverse, a.shape[1:], dtype.str)
             import torch
             a = _tensor_rows(x, src.nloc, ndim, self.device)
