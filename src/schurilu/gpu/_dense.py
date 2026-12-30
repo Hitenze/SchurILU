@@ -16,6 +16,9 @@ class DenseLU(DirectSolver):
     def nnz(self) -> int:
         return self.n * self.n
 
+    def _tensors(self):
+        return self._lu, self._pivots
+
     def _solve(self, B):
         return torch.linalg.lu_solve(self._lu, self._pivots, B.T).T.contiguous()
 

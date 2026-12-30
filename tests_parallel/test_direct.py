@@ -18,6 +18,7 @@ import schurilu.parallel as sip
 from schurilu import _core
 from schurilu import backend as _backend
 from schurilu.gpu import _cudss, _dense, _direct, _gemslr
+from schurilu.preconditioners._storage import factor_nnz
 from schurilu.utils import fd3d
 
 CPU = torch.device("cpu")
@@ -326,8 +327,8 @@ def test_solve_on_another_stream(monkeypatch):
     log: list = []
     first, second = Stream(1, log), Stream(2, log)
     current = first
-    monkeypatch.setattr(_cudss, "_current_stream", lambda device: current)
-    monkeypatch.setattr(_cudss, "_record", lambda stream, *v: log.append((stream.cuda_stream, len(v))))
+    monkeypatch.setattr(_cudss, "current_stream", lambda device: current)
+    monkeypatch.setattr(_cudss, "record", lambda stream, *v: log.append((stream.cuda_stream, len(v))))
     A = matrix(20)
     whole, partial = fake(A), fake(A, 12)
     b = rhs(20)
@@ -342,6 +343,44 @@ def test_solve_on_another_stream(monkeypatch):
     assert log == 3 * visit and set(fake_cudss.used_streams) == {1}
     fake(A)
     assert fake_cudss.used_streams[-1] == 2
+
+
+def test_factors_outlive_a_solve_on_another_stream(cpu_as_gpu, monkeypatch):
+    """PyTorch can reuse the memory of deleted factors while another stream still reads them."""
+    log: list = []
+    first, second = Stream(1, log), Stream(2, log)
+    current = first
+    recorded = []
+    monkeypatch.setattr(_direct, "current_stream", lambda device: current)
+    monkeypatch.setattr(_direct, "record", lambda stream, *v: recorded.extend(v))
+    A = fd3d(8, 8)
+    partial = fake(A, 40)
+    matched = fake(sparse.csr_matrix(np.roll(A.toarray(), 1, axis=0)), 63)
+    assert matched._order is not None
+    dense = _dense.dense_lu(A)
+    M = si.GeMSLR(A, device="cuda", block_method=_dense.dense_lu)
+    b = torch.ones(64, dtype=torch.float64)
+    for solve in (partial.solve, dense.solve, M.solve):
+        solve(b)
+    assert not log and not recorded
+    current = second
+
+    def held(solve):
+        log.clear()
+        recorded.clear()
+        solve(b)
+        assert set(log) == {(2, "waits for", 1)}
+        return {id(v) for v in recorded}
+
+    assert held(dense.solve) == {id(dense._lu), id(dense._pivots)}
+    scales = {id(v) for v in partial._scales}
+    assert held(partial.solve) == held(partial.eliminate) == scales
+    assert held(matched.solve) == {id(v) for v in (*matched._scales, matched._order)}
+    kept = held(M.solve)
+    assert M._hierarchy is not None
+    level = M._hierarchy._levels[0]
+    assert {id(M._hierarchy._p), *(id(level[name]) for name in "EFZG")} <= kept
+    assert {id(M.levels[0]["ilu_B"]._lu), id(M.levels[1]["ilu_C"]._pivots)} <= kept
 
 
 def test_out_of_memory():
@@ -367,6 +406,33 @@ def test_out_of_memory():
     assert set(fake_cudss.objects) == before
 
 
+@pytest.mark.parametrize("name", ["create", "config_create", "data_create", "set_stream",
+                                  "config_set", "matrix_create_csr", "matrix_create_dn"])
+def test_out_of_memory_while_creating_objects(monkeypatch, name):
+    gc.collect()
+    before = set(fake_cudss.objects)
+    original = getattr(fake_cudss, name)
+    left = 1
+
+    def fails(*args):
+        nonlocal left
+        left -= 1
+        if left >= 0:
+            raise fake_cudss.cuDSSError("ALLOC_FAILED (2)")
+        return original(*args)
+
+    monkeypatch.setattr(fake_cudss, name, fails)
+    A = matrix(20)
+    M = fake(A, 12)  # the second try works
+    np.testing.assert_allclose(A @ M.with_schur_solver(_dense.dense_lu(M.S)).solve(np.ones(20)), 1)
+    del M
+    left = 2
+    with pytest.raises(torch.cuda.OutOfMemoryError, match="to set up the matrix|in phase 3"):
+        fake(A, 12)
+    gc.collect()
+    assert set(fake_cudss.objects) == before
+
+
 def test_cudss_objects_are_destroyed():
     gc.collect()
     before = set(fake_cudss.objects)
@@ -376,6 +442,98 @@ def test_cudss_objects_are_destroyed():
     del M
     gc.collect()
     assert set(fake_cudss.objects) == before
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.complex64])
+def test_wide_right_hand_sides_stay_in_range(dtype):
+    """Single precision factors solve for double precision vectors of any size."""
+    A = matrix(30, dtype)
+    b = rhs(30, 3, np.complex128 if np.dtype(dtype).kind == "c" else np.float64)
+    size = np.array([1e200, 1e-200, 1])
+    partial = fake(A, 18)
+    for M in (_dense.dense_lu(A), fake(A), partial.with_schur_solver(_dense.dense_lu(partial.S))):
+        x = M.solve(b)
+        assert x.dtype == b.dtype
+        # Powers of two leave the digits alone.
+        np.testing.assert_allclose(M.solve(b * size), x * size, rtol=1e-4)
+        np.testing.assert_array_equal(M.solve(np.ldexp(b.real, 500)), np.ldexp(M.solve(b.real).real, 500)
+                                      + (1j * np.ldexp(M.solve(b.real).imag, 500)
+                                         if np.iscomplexobj(x) else 0))
+        np.testing.assert_allclose(A @ M.solve(b * 1e-310) * 1e200, b * 1e-310 * 1e200, rtol=1e-3)
+        assert not M.solve(np.zeros(30)).any()
+    z = b * (1e200 + 1e200j)
+    np.testing.assert_allclose(fake(A).solve(z) / 1e200, fake(A).solve(b * (1 + 1j)), rtol=1e-4)
+    lazy = torch.from_numpy(z).conj()
+    np.testing.assert_allclose(fake(A).solve(lazy).numpy() / 1e200,
+                               fake(A).solve((b * (1 + 1j)).conj()), rtol=1e-4)
+
+
+def test_tensors_with_strides_and_duplicates():
+    A = matrix(20)
+    twice = torch.from_numpy(np.repeat(A.data, 2))
+    ptr, col = torch.from_numpy(A.indptr), torch.from_numpy(A.indices)
+    row = torch.from_numpy(np.repeat(np.arange(20), np.diff(A.indptr)))
+    strided = (torch.sparse_csr_tensor(ptr, col, twice[::2], size=(20, 20), check_invariants=True),
+               torch.sparse_coo_tensor(torch.stack((row, col)), twice[::2], size=(20, 20),
+                                       check_invariants=True).coalesce())
+    x = fake(A).solve(np.ones(20))
+    for T in strided:
+        np.testing.assert_allclose(fake(T).solve(np.ones(20)), x, rtol=1e-12)
+        np.testing.assert_allclose(_dense.dense_lu(T).solve(np.ones(20)), x, rtol=1e-12)
+
+    index = torch.tensor([[0, 0, 0, 1], [0, 0, 0, 1]])
+    values = torch.tensor([1e8, 2, -1e8, 1], dtype=torch.float32)
+    T = torch.sparse_coo_tensor(index, values, (2, 2), check_invariants=True)  # 1e8 + 2 is not a single precision number
+    for solver in (fake, _dense.dense_lu):
+        M = solver(T)
+        assert M.dtype == np.float32
+        np.testing.assert_array_equal(M.solve(np.ones(2)), [0.5, 1])
+
+
+@pytest.mark.filterwarnings("ignore:ComplexHalf")
+def test_half_precision_matrices():
+    values = torch.tensor([[2, 1j], [0, 4]], dtype=torch.complex64)
+    for T in (values.to(torch.complex32), values.to(torch.complex32).to_sparse_coo()):
+        M = _dense.dense_lu(T)
+        assert M.dtype == np.complex128
+        np.testing.assert_allclose(values.numpy() @ M.solve(np.ones(2)), 1)
+    assert _dense.dense_lu(torch.eye(2, dtype=torch.float16)).dtype == np.float64
+
+
+def test_a_default_device_does_not_matter():
+    A = matrix(20)
+    torch.set_default_device("meta")
+    try:
+        M = fake(A, 12)
+        x = M.with_schur_solver(_dense.dense_lu(M.S)).solve(np.ones(20))
+        T = fake(torch.from_numpy(A.toarray())).solve(np.ones(20))
+    finally:
+        torch.set_default_device(None)
+    np.testing.assert_allclose(A @ x, 1)
+    np.testing.assert_allclose(T, x)
+
+
+def test_eliminate_and_back_substitute_belong_together():
+    A = matrix(20)
+    M, other = fake(A, 12), fake(2 * A, 12)
+    w, g = M.eliminate(np.ones(20))
+    assert M.back_substitute(w, g).shape == (20,)
+    wrong: Any
+    for wrong in (other.eliminate(np.ones(20))[0], (w.rows, w.like), None):
+        with pytest.raises(ValueError, match="w must come from eliminate of the same"):
+            M.back_substitute(wrong, g)
+
+
+def test_stored_entries():
+    A = matrix(30)
+    whole, partial, none = fake(A), fake(A, 18), fake(A, 0)
+    S = partial.S.values().numel()
+    assert partial.nnz == partial._handle.lu_nnz + S
+    assert whole.nnz == whole._handle.lu_nnz and none.nnz == A.nnz
+    dense = _dense.dense_lu(partial.S)
+    assert factor_nnz(partial.with_schur_solver(dense)) == partial.nnz - S + 12 * 12
+    with pytest.raises(TypeError, match="storage is unknown"):
+        factor_nnz(partial.with_schur_solver(lambda g: g))
 
 
 def test_inputs():
@@ -451,7 +609,7 @@ def test_device_errors(monkeypatch):
 
 def test_installed_cudss_bindings():
     """The names and settings that SchurILU uses exist in the real library. No GPU is needed."""
-    pytest.importorskip("nvmath.bindings.cudss", exc_type=ImportError)
+    pytest.importorskip("nvmath")
     try:
         lib = _cudss._load()
     except ImportError:
@@ -573,6 +731,61 @@ def test_gemslr_with_empty_levels(cpu_as_gpu):
             repr(M)
 
 
+def test_gemslr_takes_tensors(cpu_as_gpu):
+    A = fd3d(8, 8)
+    b = np.ones(64)
+    T = torch.from_numpy(A.toarray())
+    options: Any
+    for options in (dict(), dict(device="cuda")):
+        expected = si.GeMSLR(A, **options).solve(b)
+        for tensor in (T, T.to_sparse_csr(), T.to_sparse_coo()):
+            M = si.GeMSLR(tensor, **options)
+            assert sparse.issparse(M.A_orig) and (M.device is None) == (not options)
+            np.testing.assert_array_equal(M.solve(b), expected)
+    with pytest.raises(TypeError, match="takes tensors only"):
+        si.GeMSLR(A, device="cuda").to_linear_operator()
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.complex128])
+def test_gemslr_with_a_users_solver_on_the_device(cpu_as_gpu, dtype):
+    """It can overwrite its input, return the same storage again and compute in another type."""
+    A = sparse.csr_matrix(fd3d(8, 8), dtype=dtype)
+
+    class Solver:
+        device = "cuda"
+
+        def __init__(self, block):
+            assert block.shape == block.tensor.shape and block.tensor.layout == torch.sparse_csr
+            self.inverse = torch.linalg.inv(block.tensor.to_dense().to(torch.complex128))
+            if not block.tensor.is_complex():
+                self.inverse = self.inverse.real
+            self.out = None
+
+        def solve(self, b):
+            x = self.inverse @ b.to(self.inverse.dtype)
+            b.zero_()
+            if self.out is None or self.out.shape != x.shape:
+                self.out = torch.empty_like(x)
+            return self.out.copy_(x)
+
+    options: Any = dict(device="cuda", nlev=3, rank_k=64)
+    M = si.GeMSLR(A, block_method=Solver, last_method=Solver, **options)
+    b = rhs(64, 2, dtype)
+    for x in (M.solve(b), M.solve(torch.from_numpy(b)).numpy()):
+        assert x.dtype == dtype
+        np.testing.assert_allclose(A @ x, b, atol=100 * tolerance(dtype))
+    bad: Any
+    for bad, message in ((lambda b: b.numpy(), "must return a tensor"),
+                         (lambda b: b[:, :0], "must return a tensor"),
+                         (lambda b: b * 1j, "returned complex values")):
+        if message.endswith("complex values") and np.dtype(dtype).kind == "c":
+            continue
+        with pytest.raises(TypeError, match=message):
+            class Bad(Solver):
+                solve = staticmethod(bad)
+            si.GeMSLR(A, last_method=Bad, **options)
+
+
 def test_gemslr_checks_the_methods(cpu_as_gpu):
     A = fd3d(8, 8)
     name: Any = "superlu"
@@ -582,7 +795,12 @@ def test_gemslr_checks_the_methods(cpu_as_gpu):
         si.GeMSLR(A, last_method=lambda C: C)
     with pytest.raises(ValueError, match="block_method must return a solver of shape"):
         si.GeMSLR(A, block_method=lambda B: exact_lu(sparse.identity(3, format="csr")))
-    with pytest.raises(ValueError, match="last_method must return a solver on cpu"):
+    with pytest.raises(ValueError, match="last_method must return a solver whose device is cpu"):
         si.GeMSLR(A, device="cuda", last_method=lambda C: exact_lu(C._matrix))
+    with pytest.raises(TypeError, match="superlu factors and solves on the CPU only"):
+        si.GeMSLR(A, device="cuda", last_method=exact_lu)
+    with pytest.raises(TypeError) as caught:
+        si.GeMSLR(A, device="cuda", block_method=np.asarray)
+    assert "Factor it with a method for the GPU" in str(caught.value)
     M = si.GeMSLR(A, device="cuda", block_method=_dense.dense_lu, last_method=fake)
     assert isinstance(M.levels[0]["ilu_B"], _dense.DenseLU)
