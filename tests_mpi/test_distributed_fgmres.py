@@ -298,6 +298,52 @@ def test_failure_of_packing_is_raised_on_all(solver, columns, monkeypatch):
     assert not np.any(si.solve(op, b, solver=solver, **options)[1])
 
 
+@pytest.mark.parametrize("columns", [None, 2])
+@pytest.mark.parametrize("solver", ["fgmres", "pcg"])
+def test_failure_of_any_vector_operation(solver, columns, monkeypatch):
+    """One rank runs out of memory in one operation. All ranks still make the same calls."""
+    from schurilu.krylov._vectors import Vectors
+    A = fd3d(4, 4, 3)
+    rows = RowLayout.from_global_size(A.shape[0])
+    op = dist.matrix(A[rows.rows])
+    b, x0 = rows.random(1, columns), rows.random(2, columns)
+    M = SimpleNamespace(layout=rows, solve=lambda x: x / 6 + 0 * rows.max(1))
+    calls, fail = [], [0]
+
+    def counted(plain):
+        def operation(*args):
+            calls.append(1)
+            if len(calls) == fail[0]:
+                raise MemoryError("on purpose")
+            return plain(*args)
+        return staticmethod(operation)
+
+    for name in ("add_scaled", "assign", "cast", "columns", "combine", "copy", "dots", "factors",
+                 "finite", "host", "largest", "products", "put", "scale", "square", "squares",
+                 "stack", "take", "zeros_like"):
+        monkeypatch.setattr(Vectors, name, counted(getattr(Vectors, name)))
+
+    def solve():
+        calls.clear()
+        return si.solve(op, b, x0, M=M, solver=solver, method="pseudo", tol=1e-3, maxiter=3)[0]
+
+    x = solve()
+    total = rows.max(len(calls))
+    assert total > 50
+    raised = 0
+    for number in range(1, total + 1):
+        fail[0] = number if rows.rank == rows.size - 1 else 0
+        try:
+            y = solve()
+        except MemoryError as error:
+            assert "on purpose" in str(error)
+            raised += 1
+        else:    # after the last reduction
+            np.testing.assert_array_equal(x, y)
+        assert rows.max(raised) == raised
+    assert raised > total - 5
+
+
 def test_attribute_of_a_subclass_named_product():
     class Named(RowOperator):
         product = "of another kind"

@@ -1,4 +1,4 @@
-"""FGMRES and PCG on tensors. CPU tensors stand in for those of a GPU."""
+"""FGMRES and PCG on tensors. CPU tensors under the rules of a card stand in for a GPU."""
 import numpy as np
 import pytest
 import scipy.sparse as sp
@@ -6,9 +6,26 @@ import torch
 
 import schurilu as si
 import schurilu.parallel as sip
+from card import Card, check
 from schurilu.utils import fd3d
 
 DEVICES = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+
+
+@pytest.fixture(autouse=True)
+def as_on_a_card(monkeypatch):
+    """Every solve on tensors keeps to one device and reads numbers through `.cpu()` only."""
+    for name in ("fgmres", "fgmrez", "pcg", "solve"):
+        def solve(*args, plain=getattr(si, name), **options):
+            if not isinstance(args[1], torch.Tensor):
+                return plain(*args, **options)
+            with Card():
+                return plain(*args, **options)
+        monkeypatch.setattr(si, name, solve)
+
+
+def test_rules_of_a_card():
+    check()
 
 
 class Matrix:
@@ -116,8 +133,9 @@ def test_blocks_share_products():
             solver(G, torch.from_numpy(B), method="block")
 
 
-def test_host_matrices_keep_the_serial_solvers():
+def test_host_matrices_keep_the_serial_solvers(monkeypatch):
     """An imported PyTorch, CPU tensors for b and the `device` of NumPy arrays change nothing."""
+    monkeypatch.undo()    # also tensors in host memory
     A, B = system(np.float64, True)
     for matrix in (A, A.toarray(), sip.SpMV(A), lambda v: A @ v):
         for solver in (si.fgmres, si.pcg):
@@ -127,7 +145,8 @@ def test_host_matrices_keep_the_serial_solvers():
             np.testing.assert_array_equal(x, y)
 
 
-def test_input_errors():
+def test_input_errors(monkeypatch):
+    monkeypatch.undo()    # also tensors in host memory
     A, B = system(np.float64)
     G = Matrix(A)
     b = torch.from_numpy(B[:, 0])

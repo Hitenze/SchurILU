@@ -20,42 +20,53 @@ from .fgmres import _coefficients, _rotate
 
 def apply(v, A, B):
     # A row callback may use its input as scratch.
-    return A.matvec(v.copy(B[:, 0]))[:, None] if B.shape[1] == 1 else A.matmat(v.copy(B))
+    x = B[:, 0] if B.shape[1] == 1 else B
+    x = v.attempt(v.copy, x, default=x)
+    return A.matvec(x)[:, None] if B.shape[1] == 1 else A.matmat(x)
 
 
 def precondition(v, solve, blocks, R, grouped=False):
+    def solved(x):
+        # M may communicate. Every rank calls it, also after a failure.
+        return v.checked("PCG preconditioner", solve, v.attempt(v.copy, x, default=x))
+
     if solve is None:
-        return v.copy(R)
+        return v.attempt(v.copy, R, default=R)
     if blocks and (grouped or R.shape[1] > 1):
-        return v.cast(v.copy(v.rows.checked("PCG preconditioner", solve, v.copy(R))),
-                      v.dtype_of(R))
-    Z = v.zeros_like(R)
+        Z = solved(R)
+        return v.attempt(lambda: v.cast(v.copy(Z), v.dtype_of(R)), default=R)
+    Z = v.attempt(v.zeros_like, R, default=R)
     for j in range(R.shape[1]):
-        Z[:, j] = v.rows.checked("PCG preconditioner", solve, v.copy(R[:, j]))
+        v.attempt(v.assign, Z, j, solved(R[:, j]))
     return Z
 
 
 def true_residual(v, op, B, X, zero_guess=False, width=0):
     """Return scaled residual columns and binary exponents in original units."""
     wide = np.result_type(v.dtype_of(B), np.float64)
-    right = R = v.cast(B, wide)
+
+    def widened(Y):
+        return v.attempt(v.cast, Y, wide, default=Y)
+
+    right = R = widened(B)
     shift = np.zeros(B.shape[1], dtype=np.int32)
     if not zero_guess:
         if getattr(op, "_local_rows", None) is not None:
-            X = v.cast(X, wide)
+            X = v.checked("residual", v.cast, X, wide)    # A needs one dtype on all ranks
         if width and X.shape[1] > width:
-            AX = v.cast(np.column_stack([apply(v, op, X[:, i:i+width])
-                                         for i in range(0, X.shape[1], width)]), wide)
+            AX = widened(np.column_stack([apply(v, op, X[:, i:i+width])
+                                          for i in range(0, X.shape[1], width)]))
         else:
-            AX = v.cast(apply(v, op, X), wide)
+            AX = widened(apply(v, op, X))
         with np.errstate(all="ignore"):
-            R = R - AX
-            overflow = v.reduce(~v.finite(R), maximum=True) > 0.
+            R = v.attempt(lambda: right - AX, default=right)
+            overflow = v.sums("residual", B.shape[1], lambda: ~v.finite(R), maximum=True) > 0.
             if np.any(overflow):
-                v.put(R, overflow, 0.5*v.take(right, overflow) - 0.5*v.take(AX, overflow))
+                v.attempt(lambda: v.put(R, overflow, 0.5*v.take(right, overflow)
+                                        - 0.5*v.take(AX, overflow)))
                 shift[overflow] = 1
     power = v.powers(R)
-    return v.scale(R, -power), power + shift
+    return v.attempt(v.scale, R, -power, default=R), power + shift
 
 
 def verify_block(v, op, B, X, selected, width):
@@ -67,10 +78,10 @@ def verify_block(v, op, B, X, selected, width):
     """
     # Pseudo-CG has no block_size cap. Verify against the full input block.
     if width == 1:
-        return true_residual(v, op, v.take(B, selected), v.take(X, selected))
+        return true_residual(v, op, v.pick(B, selected), v.pick(X, selected))
     if not width or width >= X.shape[1]:
         R, exp = true_residual(v, op, B, X)
-        return v.take(R, selected), exp[selected]
+        return v.pick(R, selected), exp[selected]
     pieces, powers = [], []
     # Column ids stay sorted as converged columns are removed. Only visit
     # the original contiguous blocks containing a candidate for verification.
@@ -93,7 +104,7 @@ class Goal:
 
     def __init__(self, v, B, tol, atol):
         power = v.powers(B)
-        norms = np.sqrt(v.square_norms(v.scale(B, -power)))
+        norms = np.sqrt(v.square_norms(v.attempt(v.scale, B, -power, default=B)))
         fraction, tol_power = np.frexp(tol)
         self.exponent = power + tol_power
         self.relative = norms * fraction
@@ -126,7 +137,7 @@ def pcg(v, op, B, X, tol, atol, scalar, limit, solve, blocks, callback, zero_gue
         if observe is not None:
             view = X.view()
             view.setflags(write=False)
-            rows.checked("PCG observation", observe, step, view, ids.copy())
+            v.checked("PCG observation", observe, step, view, ids.copy())
 
     record(0, ids)
     if not k:
@@ -149,11 +160,11 @@ def pcg(v, op, B, X, tol, atol, scalar, limit, solve, blocks, callback, zero_gue
         """Return A P divided by powers of two, one per column or a common one."""
         with np.errstate(**settings):
             AP = apply(v, work, P)
-        AP = v.cast(AP, out or v.dtype_of(P))
+        AP = v.attempt(v.cast, AP, out or v.dtype_of(P), default=AP)
         shift = v.powers(AP)
         if common:
             shift = np.full_like(shift, shift.max())
-        return v.scale(AP, -shift), shift + matrix_shift
+        return v.attempt(v.scale, AP, -shift, default=AP), shift + matrix_shift
 
     settings = np.geterr()
 
@@ -161,9 +172,12 @@ def pcg(v, op, B, X, tol, atol, scalar, limit, solve, blocks, callback, zero_gue
         with np.errstate(**settings):
             return precondition(v, solve, blocks, V, bool(width))
 
-    def working_residual(indices):
+    def narrowed(Y):
         with np.errstate(all="ignore"):
-            return v.cast(v.take(R, indices), dtype)
+            return v.attempt(v.cast, Y, dtype, default=Y)
+
+    def working_residual(indices):
+        return narrowed(v.pick(R, indices))
 
     def finish(step, ids, R, powers, positive, norms, pending=None):
         # Confirm each apparent convergence, every breakdown and the final
@@ -177,7 +191,7 @@ def pcg(v, op, B, X, tol, atol, scalar, limit, solve, blocks, callback, zero_gue
             selected = ids[check]
             exact, shift = verify_block(v, op, B, X, selected, width)
             with np.errstate(all="ignore"):
-                v.put(R, check, v.cast(exact, v.dtype_of(R)))
+                v.attempt(lambda: v.put(R, check, v.cast(exact, v.dtype_of(R))))
             powers[check] = shift
             norms[check] = np.sqrt(v.square_norms(exact))
             done[check] = goal.met(selected, norms[check], shift)
@@ -187,7 +201,7 @@ def pcg(v, op, B, X, tol, atol, scalar, limit, solve, blocks, callback, zero_gue
         if callback is not None:
             with np.errstate(all="ignore"):
                 report[ids] = np.ldexp(norms, powers)
-            rows.checked("PCG callback", callback, float(report[0]) if scalar else report.copy())
+            v.checked("PCG callback", callback, float(report[0]) if scalar else report.copy())
         keep = positive & ~done
         return keep, check
 
@@ -196,8 +210,7 @@ def pcg(v, op, B, X, tol, atol, scalar, limit, solve, blocks, callback, zero_gue
         R, shift = verify_block(v, op, B, X, columns, width)
         done = goal.met(columns, np.sqrt(v.square_norms(R)), shift)
         info[columns[done]] = 0
-        with np.errstate(all="ignore"):
-            return columns[~done], v.cast(v.take(R, ~done), dtype), shift[~done]
+        return columns[~done], narrowed(v.pick(R, ~done)), shift[~done]
 
     if width and group is not None:
         for part in np.array_split(ids, -(-len(ids) // width)):
@@ -210,7 +223,15 @@ def pcg(v, op, B, X, tol, atol, scalar, limit, solve, blocks, callback, zero_gue
 
 
 def pseudo_pcg(v, product, X, ids, R, powers, start, limit, psolve, finish):
-    P = v.zeros_like(R)
+    def next_directions(Z, P, beta):
+        return Z + P * v.factors(beta, Z)
+
+    def advance(candidate, R, P, AP, columns, valid, alpha, shifts):
+        alpha = v.factors(alpha, R)
+        v.update(candidate, columns, P, alpha, shifts)
+        v.put(R, columns, v.take(R, columns) - v.take(AP, valid) * alpha)
+
+    P = v.attempt(v.zeros_like, R, default=R)
     first = np.ones(len(ids), dtype=bool)
     previous = np.ones(len(ids))
     z_shift = np.zeros(len(ids), dtype=np.int32)
@@ -218,17 +239,18 @@ def pseudo_pcg(v, product, X, ids, R, powers, start, limit, psolve, finish):
         Z = psolve(R)
         # Keep a fixed scale for M until the next true-residual restart.
         if first.any():
-            z_shift[first] = v.powers(v.take(Z, first))
-        Z = v.scale(Z, -z_shift)
+            z_shift[first] = v.powers(v.pick(Z, first))
+        Z = v.attempt(v.scale, Z, -z_shift, default=Z)
         rho, positive = v.energy(R, Z)
         with np.errstate(all="ignore"):
             beta = np.divide(rho, previous, where=~first, out=np.zeros_like(rho))
-            P = Z + P * v.factors(beta, R)
-        candidate = v.take(X, ids)
+            P = v.attempt(next_directions, Z, P, beta, default=P)
+        candidate = v.pick(X, ids)
         good = np.flatnonzero(positive)
         if good.size:
-            AP, a_shift = product(v.take(P, good))
-            energy, valid = v.energy(v.take(P, good), AP)
+            directions = v.pick(P, good)
+            AP, a_shift = product(directions)
+            energy, valid = v.energy(directions, AP)
             positive[good] = valid
             update = good[valid]
             if update.size:
@@ -236,19 +258,18 @@ def pseudo_pcg(v, product, X, ids, R, powers, start, limit, psolve, finish):
                 # representable. The scalar-exponent fallback works per RHS.
                 shifts = powers[update] - a_shift[valid]
                 with np.errstate(all="ignore"):
-                    alpha = v.factors(rho[update] / energy[valid], R)
-                    v.update(candidate, update, P, alpha, shifts)
-                    v.put(R, update, v.take(R, update) - v.take(AP, valid) * alpha)
+                    v.attempt(advance, candidate, R, P, AP, update, valid,
+                              rho[update] / energy[valid], shifts)
         norms = np.sqrt(v.square_norms(R, candidate))
         positive &= np.isfinite(norms)
-        v.put(X, ids[positive], v.take(candidate, positive))
+        v.attempt(lambda: v.put(X, ids[positive], v.take(candidate, positive)))
         keep, check = finish(step, ids, R, powers, positive, norms)
         if not keep.any() or step == limit:
             break
         ids, powers, first = ids[keep], powers[keep], check[keep]
         previous, z_shift = rho[keep], z_shift[keep]
-        R, P = v.take(R, keep), v.take(P, keep)
-        v.put(P, first, 0.)
+        R, P = v.pick(R, keep), v.pick(P, keep)
+        v.attempt(v.put, P, first, 0.)
 
 
 def _length(*parts):
@@ -367,8 +388,8 @@ def _orthogonalize(v, cycles, W):
     shift = np.zeros(len(W), dtype=np.int32)
     if not (squares > 1e-200).all() or not (squares < 1e200).all():
         # The squares left the range of double precision, or a vector is zero.
-        shift = v.powers(v.stack(W))
-        W = [v.scale(w, -e) for w, e in zip(W, shift)]
+        shift = v.exponents(len(W), lambda: v.largest(v.stack(W)))
+        W = [v.attempt(v.scale, w, -e, default=w) for w, e in zip(W, shift)]
         first, squares = reduced(project)
         if not np.isfinite(squares).all():
             raise ValueError(f"operator returned NaN, Inf or values beyond {v.dtype_of(W[0])}")
@@ -420,11 +441,15 @@ def _fgmres(v, op, B, X, tol, atol, scalar, limit, restart, solve, blocks, callb
     work, matrix_shift = scaled(op, dtype)
     size = min(restart, limit, rows.n)
     ids = ids[~done]
-    cycles = rows.checked("FGMRES storage", lambda: [_Cycle(v, size, dtype, solve is not None)
-                                                     for _ in ids])
+    cycles = v.checked("FGMRES storage", lambda: [_Cycle(v, size, dtype, solve is not None)
+                                                  for _ in ids])
     for c, j in zip(cycles, ids):
         c.start(R[:, j], norms[j], size)
     powers = powers[ids]
+
+    def spare(count):
+        """Finite vectors for a rank that goes on after an error."""
+        return B[:, :count]
 
     def directions():
         return [c.direction() for c in cycles]
@@ -432,10 +457,10 @@ def _fgmres(v, op, B, X, tol, atol, scalar, limit, restart, solve, blocks, callb
     def preconditioned(V):
         """M applied to the columns V. M may communicate, so every rank makes every call."""
         if blocks and len(V) > 1:
-            Z = v.attempt(user, solve, v.stack(V))
-            return None if Z is None else [Z[:, i] for i in range(len(V))]
-        Z = [v.attempt(user, solve, v.copy(x)) for x in V]
-        return None if any(z is None for z in Z) else Z
+            Y = v.attempt(v.stack, V, default=spare(len(V)))
+            Z = v.attempt(user, solve, Y, default=Y)
+            return [Z[:, i] for i in range(len(V))]
+        return [v.attempt(user, solve, v.attempt(v.copy, x, default=x), default=x) for x in V]
 
     def store(Z):
         if solve is not None:
@@ -456,14 +481,11 @@ def _fgmres(v, op, B, X, tol, atol, scalar, limit, restart, solve, blocks, callb
     own = type(work).__module__.startswith("schurilu.")
     unchecked = getattr(work, "product", None) if own else None
     for step in range(1, limit + 1):
-        # After an error a rank goes on with zeros until the next reduction reports it.
-        Z = v.attempt(directions) or v.columns(v.zeros_like(v.take(B, ids)))
+        # After an error a rank goes on until the next reduction reports it.
+        Z = v.attempt(directions, default=[spare(k)[:, i] for i in range(len(ids))])
         if solve is not None:
             Z = preconditioned(Z)
-        if Z is not None:
-            Z = v.attempt(store, Z)
-        if Z is None:
-            Z = v.zeros_like(v.take(B, ids))
+        Z = v.attempt(store, Z, default=spare(len(ids)))
         if unchecked is not None:
             W = v.attempt(user, unchecked, Z[:, 0] if len(ids) == 1 else Z)
         else:
@@ -474,19 +496,20 @@ def _fgmres(v, op, B, X, tol, atol, scalar, limit, restart, solve, blocks, callb
         ended = np.array([c.ended for c in cycles]) | goal.met(ids, norms, powers)
         done = np.zeros_like(ended)
         if ended.any():
-            rows.checked("FGMRES update", update)
+            v.checked("FGMRES update", update)
             chosen = ids[ended]
-            R, powers[ended] = user(true_residual, v, op, v.take(B, chosen),
-                                     v.take(X, chosen))
+            R, powers[ended] = user(true_residual, v, op, v.pick(B, chosen),
+                                     v.pick(X, chosen))
             norms[ended] = np.sqrt(v.square_norms(R))
             done[ended] = goal.met(chosen, norms[ended], powers[ended])
             info[chosen] = np.where(done[ended], 0, step)
-            for i, r in zip(np.flatnonzero(ended), v.columns(R)):
+            for i, r in zip(np.flatnonzero(ended), v.attempt(
+                    v.columns, R, default=[R[:, i] for i in range(len(chosen))])):
                 cycles[i].start(r, norms[i], min(restart, limit - step, rows.n))
         if callback is not None:
             report[ids] = np.ldexp(norms, powers)
-            rows.checked("FGMRES callback", user, callback,
-                         float(report[0]) if scalar else report.copy())
+            v.checked("FGMRES callback", user, callback,
+                      float(report[0]) if scalar else report.copy())
         if done.any():
             ids, powers = ids[~done], powers[~done]
             cycles = [c for c, stop in zip(cycles, done) if not stop]

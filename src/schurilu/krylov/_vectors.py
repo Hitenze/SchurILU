@@ -78,6 +78,7 @@ class _Sums:
     """Reductions of the local numbers that a kind of vector supplies."""
 
     device: Any = None
+    take: Any
     largest: Any
     squares: Any
     products: Any
@@ -90,19 +91,20 @@ class _Sums:
 
     # Collectives
 
-    def reduce(self, values, maximum=False):
+    def reduce(self, buf, maximum=False):
         # The drivers derive all shapes from global numbers. These buffers always match.
-        buf = np.ascontiguousarray(values, dtype=np.float64)
         if self.rows.size > 1:
             from mpi4py import MPI
 
             self.rows.comm.Allreduce(MPI.IN_PLACE, buf, op=MPI.MAX if maximum else MPI.SUM)
         return buf
 
-    def attempt(self, func, *args):
-        """Do work that can fail on some ranks. The next call of sums raises the first exception.
+    def attempt(self, func, *args, default=None):
+        """Do work that can fail on some ranks. After a failure return default and go on.
 
-        After a failure this still calls func, which may communicate, so give it valid arguments.
+        The next collective call of this object raises the first exception on all ranks. Until
+        then the numbers do not matter, but the shapes do: a function that communicates still
+        has to be called. A default must not need new memory, so it is a view of other data.
         """
         if self.rows.comm is None:
             return func(*args)
@@ -111,9 +113,18 @@ class _Sums:
         except Exception as exc:
             if self.error is None:
                 self.error = exc
-        return None
+        return default
 
-    def sums(self, stage, size, func, *args):
+    def checked(self, stage, func, *args):
+        """Like RowLayout.checked, and raise earlier failures too."""
+        if self.rows.comm is None:
+            return func(*args)
+        value = self.attempt(func, *args)
+        error, self.error = self.error, None
+        self.rows.agree(error, stage)
+        return value
+
+    def sums(self, stage, size, func, *args, maximum=False):
         """Add up the numbers that func returns on each rank, after a check for errors.
 
         One reduction carries the numbers and the count of ranks where this or earlier
@@ -125,41 +136,64 @@ class _Sums:
             buf[-1] = 1.
         else:
             buf[:-1] = values
-        buf = self.reduce(buf)
+        buf = self.reduce(buf, maximum)
         if buf[-1]:
             error, self.error = self.error, None
             self.rows.agree(error, stage)
         return buf[:-1]
 
+    @staticmethod
+    def assign(B, column, values):
+        B[:, column] = values
+
+    def pick(self, B, columns):
+        """Copy of some columns, after a failure a view of as many others."""
+        columns = np.asarray(columns)
+        number = np.count_nonzero(columns) if columns.dtype == bool else len(columns)
+        return self.attempt(self.take, B, columns, default=B[:, :number])
+
+    def exponents(self, size, largest):
+        """Binary exponents of the global maxima of the numbers that largest returns."""
+        def local():
+            values = largest()
+            return np.where(np.isnan(values), np.inf, values)    # MPI.MAX can drop NaN
+
+        return np.frexp(self.sums("vector scale", size, local, maximum=True))[1]
+
     @quiet
     def powers(self, B):
         """Exponents e with largest components in [2**(e-1), 2**e), per column."""
-        largest = self.largest(B)
-        largest = np.where(np.isnan(largest), np.inf, largest)    # MPI.MAX can drop NaN
-        return np.frexp(self.reduce(largest, maximum=True))[1]
+        return self.exponents(B.shape[1], lambda: self.largest(B))
 
     @quiet
     def square_norms(self, B, candidate=None):
-        squares = self.squares(B)
-        if candidate is not None:
-            # Share the validity decision with the residual reduction. No
-            # process commits a trial solution that overflowed on another rank.
-            squares[~np.isfinite(squares) | ~self.finite(candidate)] = np.inf
-        return self.reduce(squares)
+        def local():
+            squares = self.squares(B)
+            if candidate is not None:
+                # Share the validity decision with the residual reduction. No
+                # process commits a trial solution that overflowed on another rank.
+                squares[~np.isfinite(squares) | ~self.finite(candidate)] = np.inf
+            return squares
+
+        return self.sums("norms", B.shape[1], local)
 
     @quiet
     def energy(self, U, V):
         """Return the positive Hermitian column products and a validity mask."""
-        dot, scale = self.products(U, V)
-        if np.iscomplexobj(dot):
-            real, imag, scale = self.reduce(np.stack([dot.real, dot.imag, scale]))
+        k = U.shape[1]
+        if np.dtype(self.dtype_of(U)).kind == "c":
+            def local():
+                dot, scale = self.products(U, V)
+                return np.concatenate([dot.real, dot.imag, scale])
+
+            real, imag, scale = self.sums("inner products", 3 * k, local).reshape(3, k)
             # The rounding of A p has a complex part that can exceed any small
             # multiple of p* A p for an ill-conditioned A.
             eps = np.finfo(self.dtype_of(U)).eps
             valid = np.abs(imag) <= np.maximum(.5 * real, 256 * eps * scale)
         else:
-            real = self.reduce(dot)
-            valid = np.ones(real.shape, dtype=bool)
+            real = self.sums("inner products", k, lambda: self.products(U, V)[0])
+            valid = np.ones(k, dtype=bool)
         return real, valid & np.isfinite(real) & (real > 0.)
 
 
@@ -214,7 +248,7 @@ class Vectors(_Sums):
 
     @staticmethod
     def update(X, columns, P, alpha, exponents):
-        """X[:, columns] += P[:, columns] * alpha * 2**exponents."""
+        """X[:, columns] += P[:, columns] * alpha * 2**exponents, with alpha from factors."""
         for j, col in enumerate(columns):
             X[:, col] = add_scaled(X[:, col], P[:, col] * alpha[j], exponents[j])
 
@@ -386,7 +420,7 @@ class TorchVectors(_Sums):
         return out.to(B.dtype)
 
     def update(self, X, columns, P, alpha, exponents):
-        step = self.take(P, columns) * self.factors(alpha, P)
+        step = self.take(P, columns) * alpha
         self.put(X, columns, self.add_scaled(self.take(X, columns), step, exponents))
 
     def add_scaled(self, x, step, exponent):
@@ -476,8 +510,11 @@ class TorchVectors(_Sums):
             both = op.matmat
         blocks = own or both is not apply or takes_blocks(op, inverse)
         call = self._checked(lambda x: (apply if x.ndim == 1 else both)(x), name)
-        # A function may overwrite its argument or return the same buffer each time.
-        return (call if own else lambda x: call(x.clone()).clone()), blocks
+        # A function may overwrite its argument or return the same buffer each time. The solvers
+        # hand M a copy, because a copy that fails here would keep a rank out of M.
+        if own:
+            return call, blocks
+        return (lambda x: call(x if inverse else x.clone()).clone()), blocks
 
     def _checked(self, apply, name):
         torch = self.torch
