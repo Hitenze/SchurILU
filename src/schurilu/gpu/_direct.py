@@ -61,7 +61,15 @@ def unwrap(A, device) -> Tuple[Any, Any]:
     return A, own if device is None else device
 
 
-def _csr_from_tensor(A, device, check_finite) -> torch.Tensor:
+def _increasing(ptr, col) -> bool:
+    """Whether the columns of each row increase. Takes one byte per entry."""
+    ordered = col[1:] > col[:-1]
+    first = ptr[1:-1].to(torch.int64)
+    ordered[first[(first > 0) & (first < len(col))] - 1] = True
+    return bool(ordered.all())
+
+
+def _csr_from_tensor(A, device, check_finite, copy=True) -> torch.Tensor:
     if A.requires_grad:
         raise ValueError("autograd is unsupported; pass a detached tensor")
     if A.ndim != 2 or (A.layout != torch.strided and A.dense_dim()):
@@ -69,20 +77,21 @@ def _csr_from_tensor(A, device, check_finite) -> torch.Tensor:
     wide = torch.complex128 if A.is_complex() else torch.float64
     dtype = A.dtype if A.dtype in DTYPES else wide
     if A.layout == torch.strided:
-        A = A.to(device, dtype).resolve_conj().resolve_neg().to_sparse_coo().coalesce()
-    else:
-        # Sum duplicates in double precision, as for SciPy matrices. A CSR tensor can hold them too.
+        A = A.to(device, dtype).resolve_conj().resolve_neg().to_sparse_csr()
+    if A.layout != torch.sparse_csr or not _increasing(A.crow_indices(), A.col_indices()):
+        # Sort, and sum duplicates in double precision, as for SciPy matrices.
         A = A.to_sparse_coo()
         values = A._values().to(device, wide).resolve_conj().resolve_neg()
         A = torch.sparse_coo_tensor(A._indices().to(device), values, size=A.shape, device=device,
-                                    check_invariants=False).coalesce()
-    values = A.values().to(dtype).contiguous()
+                                    check_invariants=False).coalesce().to_sparse_csr()
+    # The solvers keep the entries, which can be views with a stride, and cuDSS reads the memory.
+    layout = dict(copy=copy, memory_format=torch.contiguous_format)
+    ptr, col = (v.to(device, **layout) for v in (A.crow_indices(), A.col_indices()))
+    values = A.values().resolve_conj().resolve_neg().to(device, dtype, **layout)
     if check_finite and not bool(torch.isfinite(values).all()):
         raise ValueError(_NONFINITE)
-    A = A.to_sparse_csr()
-    # The entries can be views with a stride, and cuDSS reads the memory.
-    return torch.sparse_csr_tensor(A.crow_indices().contiguous(), A.col_indices().contiguous(),
-                                   values, size=A.shape, device=device, check_invariants=False)
+    return torch.sparse_csr_tensor(ptr, col, values, size=A.shape, device=device,
+                                   check_invariants=False)
 
 
 def host_csr(A: torch.Tensor, check_finite=True) -> csr_matrix:
@@ -92,10 +101,13 @@ def host_csr(A: torch.Tensor, check_finite=True) -> csr_matrix:
                       shape=tuple(A.shape))
 
 
-def csr_tensor(A, device, check_finite=True) -> torch.Tensor:
-    """A as a CSR tensor on device, with sorted columns and no duplicates."""
+def csr_tensor(A, device, check_finite=True, copy=True) -> torch.Tensor:
+    """A as a CSR tensor on device, with sorted columns and no duplicates.
+
+    Without copy, the result can share the entries of a tensor.
+    """
     if isinstance(A, torch.Tensor):
-        return _csr_from_tensor(A, device, check_finite)
+        return _csr_from_tensor(A, device, check_finite, copy)
     A = ensure_csr(A, finite=check_finite)
     if A.ndim != 2:
         raise ValueError("expected a 2-D matrix")

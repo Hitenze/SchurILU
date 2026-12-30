@@ -32,6 +32,8 @@ def ensure_csr(A: Union[spmatrix, npt.ArrayLike], finite: bool = False) -> csr_m
 def _canonical_csr(A, dtype=None, check_finite=False) -> csr_matrix:
     """Canonical CSR storage; with check_finite, raise on NaN or Inf in A or after narrowing."""
     if not sparse.issparse(A):
+        if getattr(A, "tensors", False) is True:
+            raise TypeError(f"expected a matrix on the CPU, got one on {A.device}")
         matrix = csr_matrix(A)
         if check_finite:
             _check_finite(matrix.data)
