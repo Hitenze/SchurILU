@@ -87,6 +87,7 @@ class _Explicit:
             raise ValueError(f"the Schur complement must have shape {(m, m)}, got {tuple(partial.S.shape)}")
         self.partial, self.solver, self.S, self.off, self.m = partial, solver, partial.S, off, m
         self.arrays = arrays
+        self._promoted: Any = (None, None)
         self.dtype = np.result_type(arrays.dtype(partial), solver.dtype)
 
     def _finite(self, x):
@@ -102,7 +103,11 @@ class _Explicit:
         return self.solver(v, dtype)
 
     def product(self, y, ghosts, dtype):
-        x = self.S @ y
+        known, S = self._promoted
+        if known is None or known != dtype:    # np.dtype("d") == None is True
+            S = self.arrays.promote(self.S, dtype)
+            self._promoted = dtype, S
+        x = S @ y
         return x if self.off is None else x + self.off @ ghosts
 
     def finish(self, w, y, ghosts, dtype):

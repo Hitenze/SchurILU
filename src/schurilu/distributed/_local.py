@@ -37,6 +37,10 @@ class Host:
     def cast(self, x, dtype):
         return np.asarray(x, dtype)
 
+    def promote(self, a, dtype):
+        """The matrix a, ready for vectors of this dtype."""
+        return a
+
     def dtype(self, x):
         return np.dtype(x.dtype)
 
@@ -89,6 +93,10 @@ class Device(Host):
 
     def cast(self, x, dtype):
         return x.to(self._type(dtype))
+
+    def promote(self, a, dtype):
+        # A product with a sparse tensor needs equal dtypes.
+        return a.to(self._type(dtype)) if isinstance(a, self.torch.Tensor) else a
 
     def dtype(self, x):
         if isinstance(x.dtype, self.torch.dtype):

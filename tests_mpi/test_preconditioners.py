@@ -479,19 +479,21 @@ def device_operator(A, rows):
             self.dtype = a.dtype
 
         def __matmul__(self, x):
-            return self._dense @ x
+            dtype = torch.promote_types(self._dense.dtype, x.dtype)
+            return self._dense.to(dtype) @ x.to(dtype)
 
     class Factors:
         def __init__(self, A, nB=None):
-            a = A if isinstance(A, torch.Tensor) else A._dense
+            a = A.to_dense() if isinstance(A, torch.Tensor) else A._dense
             n = self.n = a.shape[0]
             self.shape, self.dtype, self.nB = (n, n), a.dtype, nB
             k = n if nB is None else nB
             self.B, self.E, self.F = a[:k, :k], a[k:, :k], a[:k, k:]
-            self.S = a[k:, k:] - self.E @ torch.linalg.solve(self.B, self.F)
+            # A sparse tensor does not promote its dtype in a product.
+            self.S = (a[k:, k:] - self.E @ torch.linalg.solve(self.B, self.F)).to_sparse_csr()
 
         def _solve(self, b):
-            return torch.linalg.solve(self.B, b)
+            return torch.linalg.solve(self.B.to(b.dtype), b)
 
         def solve(self, b):
             assert isinstance(b, torch.Tensor)
@@ -499,10 +501,10 @@ def device_operator(A, rows):
 
         def eliminate(self, b):
             w = self._solve(b[:self.nB])
-            return w, b[self.nB:] - self.E @ w
+            return w, b[self.nB:] - self.E.to(w.dtype) @ w
 
         def back_substitute(self, w, y):
-            return torch.cat((w - self._solve(self.F @ y), y))
+            return torch.cat((w - self._solve(self.F.to(y.dtype) @ y), y))
 
     D = distribute(A, rows)
     D.device, D.local = "cpu", Matrix(A[rows.rows][:, rows.rows], "cpu")
@@ -534,3 +536,23 @@ def test_tensors(kind, counts, dtype):
         M.solve(B)
     with pytest.raises(ValueError, match="finite"):
         M.solve(torch.from_numpy(B * (np.nan if RANK == SIZE - 1 else 1)))
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64, np.complex64])
+@pytest.mark.parametrize("kind", KINDS)
+def test_tensors_wider_than_the_factors(kind, dtype):
+    torch = pytest.importorskip("torch")
+    A = matrix(dtype=dtype)
+    rows = layout(60)
+    D, method = device_operator(A, rows)
+    M = KINDS[kind](D, method)
+    exact = KINDS[kind](distribute(A, rows), si.ilut, droptol=0., lfil=60)
+    B = rows.random(3, columns=3) + 1j * rows.random(4, columns=3)
+    # Return to the dtype of the factors in between.
+    for wide in (np.complex128, dtype, np.float64, np.complex128):
+        dt = np.result_type(wide, dtype)
+        b = (B if np.dtype(wide).kind == "c" else B.real).astype(wide)
+        for x in (b, b[:, 0]):
+            y = M.solve(torch.from_numpy(x.copy())).numpy()
+            assert y.dtype == dt
+            np.testing.assert_allclose(y, exact.solve(x), rtol=1e-3, atol=1e-3)
