@@ -16,6 +16,9 @@ KINDS = ("gaussian", "matern32", "matern52", "matern")
 # time in Python. The standardized Euclidean metric has a compiled loop there.
 _WEIGHTED = np.lib.NumpyVersion(_scipy_version) >= "1.8.0"
 
+# Coefficients above this power of two get the tail correction of `signal`.
+_TAIL = 64
+
 
 def _derivative_scale(amplitude, length, axis, dtype):
     """Combine f² with the one or two inverse lengths of a physical partial.
@@ -34,13 +37,23 @@ def _derivative_scale(amplitude, length, axis, dtype):
     return m, e
 
 
-def _finish(value, factor, power, dtype):
+def _coefficient(amplitude, length, derivative, axis, dtype):
+    if derivative in (None, "amplitude"):
+        return (2. * amplitude if derivative else amplitude * amplitude), 0
+    return _derivative_scale(amplitude, length, axis, dtype)
+
+
+def _log2(factor, power):
+    return math.frexp(factor)[1] + power
+
+
+def _finish(value, factor, power, dtype, check=True):
     if factor != 1.:
         value *= factor
     if power:
         np.ldexp(value, power, out=value)
     result = value.astype(dtype, copy=False)
-    if power and not np.isfinite(result).all():
+    if check and not np.isfinite(result).all():
         raise FloatingPointError("kernel derivative exceeds the working precision")
     return result
 
@@ -110,12 +123,12 @@ def _radius(x, y, scales, paired, scalar, robust, squared):
     return np.square(r, out=r) if squared else r
 
 
-def _profile(r, kind, nu, mode):
-    """k, -k' or the regularized mixed partial factors h and -r h'."""
+def _profile(r, kind, nu, mode, shift=0.):
+    """k, -k' or the regularized mixed partial factors h and -r h', times exp(shift)."""
     if kind == "matern":
-        return matern(r, nu, mode)
+        return matern(r, nu, mode, shift)
     if kind == "gaussian":
-        value = np.exp(-.5 * r * r)
+        value = np.exp(shift - .5 * r * r)
         if mode == "value":
             return value
         if mode == "slope":
@@ -126,6 +139,8 @@ def _profile(r, kind, nu, mode):
         # This branch owns its radius buffer. Reuse it for the polynomial.
         r *= scale
         e = np.negative(r)
+        if shift:
+            e += shift
         np.exp(e, out=e)
         if kind == "matern52":
             r *= 1. + r / 3.
@@ -133,7 +148,7 @@ def _profile(r, kind, nu, mode):
         r *= e
         return r
     t = r * scale
-    e = np.exp(-t)
+    e = np.exp(shift - t)
     if kind == "matern32":
         h = 3. * e
         return r * h if mode == "slope" else (h, h * t)
@@ -165,7 +180,9 @@ def signal_with_length(X, Y, kind, length, amplitude, dtype):
         shape = (len(X), len(Y))
         return np.zeros(shape, dtype=dtype), np.zeros(shape, dtype=dtype)
     x, y = np.asarray(X, dtype=float), np.asarray(Y, dtype=float)
-    if _tiny_coordinates(x, y, 1.e-130 * max(1., length)):
+    factor, power = _derivative_scale(amplitude, length, None, dtype)
+    if (_tiny_coordinates(x, y, 1.e-130 * max(1., length))
+            or max(_log2(factor, power), _log2(amplitude * amplitude, 0)) > _TAIL):
         # The separate calls may use different distance algorithms here.
         return (signal(x, y, kind, length, amplitude, None, dtype),
                 signal(x, y, kind, length, amplitude, "length_scale", dtype))
@@ -197,7 +214,6 @@ def signal_with_length(X, Y, kind, length, amplitude, dtype):
                 t *= r
             t += 1.
             value = np.multiply(t, e, out=t)
-        factor, power = _derivative_scale(amplitude, length, None, dtype)
         return (_finish(value, amplitude * amplitude, 0, dtype),
                 _finish(partial, factor, power, dtype))
 
@@ -205,6 +221,29 @@ def signal_with_length(X, Y, kind, length, amplitude, dtype):
 def signal(X, Y, kind, length, amplitude, derivative, dtype, *, paired=False,
            axis=None, nu=None):
     """Signal and physical partials for scalar or per-coordinate length scales."""
+    args = X, Y, kind, length, amplitude, derivative, dtype, paired, axis, nu
+    result = _signal(*args)
+    if derivative == "noise" or not amplitude:
+        return result
+    factor, power = _coefficient(amplitude, length, derivative, axis, dtype)
+    # Far from the diagonal the profile can underflow while its product with
+    # a large coefficient does not. Move the coefficient into the exponent there.
+    size = _log2(factor, power)
+    if size > (_TAIL if dtype == np.float64 else 850):
+        lost = np.abs(result) <= math.ldexp(1.e-270, min(size, 1000))
+        if lost.any():
+            tail = _signal(*args, moved=min(size, 1000))
+            np.copyto(result, tail, where=lost & ~np.isnan(tail))
+            if not np.isfinite(result).all():
+                raise FloatingPointError("kernel derivative exceeds the working precision")
+    return result
+
+
+def _signal(X, Y, kind, length, amplitude, derivative, dtype, paired, axis, nu, moved=0):
+    """With `moved`, that power of two of the coefficient goes into the exponent.
+
+    The closed forms then hold beyond one length scale only and give NaN before.
+    """
     if kind == "matern" and nu in (1.5, 2.5):
         kind, nu = "matern32" if nu == 1.5 else "matern52", None
     shape = (len(X),) if paired else X.shape[:-1] + (Y.shape[-2],)
@@ -221,21 +260,32 @@ def signal(X, Y, kind, length, amplitude, derivative, dtype, *, paired=False,
             robust = _tiny_coordinates(x, y, 1.e-130 * max(1., largest))
         squared = kind == "gaussian" and axis is None and not robust
         r = _radius(x, y, scales, paired, np.ndim(length) == 0, robust, squared)
-        power = 0
-        if derivative is None or derivative == "amplitude":
-            factor = 2. * amplitude if derivative == "amplitude" else amplitude * amplitude
-        else:
-            factor, power = _derivative_scale(amplitude, length, axis, dtype)
+        factor, power = _coefficient(amplitude, length, derivative, axis, dtype)
+        shift, near = 0., None
+        if moved:
+            factor, exponent = math.frexp(factor)
+            power += exponent - moved
+            shift = moved * math.log(2.)
+            near = r <= 1. if kind != "matern" else None
+
+        def finish(value):
+            if near is not None:
+                value[near] = np.nan
+            return _finish(value, factor, power, dtype, check=not moved and derivative not in
+                           (None, "amplitude"))
+
         if squared:
             # The Gaussian value needs neither a square root nor a temporary.
             if derivative == "length_scale":
                 np.minimum(r, 1.e8, out=r)
-                value = np.exp(-.5 * r)
+                value = np.exp(shift - .5 * r)
                 value *= r
             else:
                 r *= -.5
+                if shift:
+                    r += shift
                 value = np.exp(r, out=r)
-            return _finish(value, factor, power, dtype)
+            return finish(value)
 
         def direction(j):
             delta = _difference(x, y, scales, j, paired)
@@ -246,7 +296,7 @@ def signal(X, Y, kind, length, amplitude, derivative, dtype, *, paired=False,
         cut = 1.e4 if nu is None or nu >= .5 else 1.e4 / math.sqrt(2. * nu)
         radius = np.minimum(r, cut, out=r if axis is None else None)
         cross_axes = derivative == "xy" and axis[0] != axis[1]
-        if robust and kind != "matern" and (derivative == "length_scale" or cross_axes):
+        if robust and not moved and kind != "matern" and (derivative == "length_scale" or cross_axes):
             # The normalized radius can be representable while its square
             # rounds to zero. Keep the two components separate in that case.
             def component(j):
@@ -263,19 +313,19 @@ def signal(X, Y, kind, length, amplitude, derivative, dtype, *, paired=False,
             return _scaled_product(-cross, component(i), component(j), factor, power, dtype)
         if derivative == "xy":
             i, j = axis
-            h, q = _profile(radius, kind, nu, "mixed")
+            h, q = _profile(radius, kind, nu, "mixed", shift)
             u = direction(i)
             v = u if i == j else direction(j)
             value = (h if i == j else 0.) - q * u * v
         elif derivative in ("x", "y", "length_scale"):
             if derivative == "length_scale":
-                value = (matern(radius, nu, "length") if kind == "matern"
-                         else _profile(radius, kind, nu, "slope") * radius)
+                value = (matern(radius, nu, "length", shift) if kind == "matern"
+                         else _profile(radius, kind, nu, "slope", shift) * radius)
                 if axis is not None:
                     value *= direction(axis) ** 2
             else:
-                g = _profile(radius, kind, nu, "slope")
+                g = _profile(radius, kind, nu, "slope", shift)
                 value = (-g if derivative == "x" else g) * direction(axis)
         else:
-            value = _profile(radius, kind, nu, "value")
-        return _finish(value, factor, power, dtype)
+            value = _profile(radius, kind, nu, "value", shift)
+        return finish(value)
