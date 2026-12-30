@@ -11,12 +11,15 @@
 namespace schurilu {
 
 /// Maximize the product of the diagonal of a matrix with the magnitudes mag. Row result[j] goes to
-/// position j. The result is empty if every order leaves a zero on the diagonal.
+/// position j. exp(u[i]) |a_ij| exp(v[j]) is 1 on this diagonal and at most 1 elsewhere. The result
+/// is empty if every order leaves a zero on the diagonal.
 template <class I>
-std::vector<idx_t> match_rows(idx_t n, const I *ptr, const I *col, const double *mag) {
+std::vector<idx_t> match_rows(idx_t n, const I *ptr, const I *col, const double *mag,
+                              std::vector<double> &u, std::vector<double> &v) {
     const double inf = std::numeric_limits<double>::infinity();
     // Costs log(max_i |a_ij|) - log|a_ij| >= 0, and duals u, v with cost - u - v >= 0, 0 if matched.
-    std::vector<double> cost(ptr[n]), top(n, -inf), u(n, inf), v(n, 0.0);
+    std::vector<double> cost(ptr[n]), top(n, -inf);
+    u.assign(n, inf), v.assign(n, 0.0);
     for (idx_t k = 0; k < idx_t(ptr[n]); ++k) {
         cost[k] = mag[k] > 0 ? std::log(mag[k]) : -inf;
         top[col[k]] = std::max(top[col[k]], cost[k]);
@@ -103,6 +106,7 @@ std::vector<idx_t> match_rows(idx_t n, const I *ptr, const I *col, const double 
             j = previous;
         }
     }
+    for (idx_t j = 0; j < n; ++j) v[j] -= top[j];
     return row_of;
 }
 

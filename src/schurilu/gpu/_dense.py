@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from schurilu.utils._helpers import _NONFINITE
 
-from ._direct import DirectSolver, csr_tensor, torch, torch_device, unwrap
+from ._direct import DirectSolver, csr_tensor, dense_tensor, torch, torch_device, unwrap
 
 # Entries copied at once, with 16 bytes each for their positions.
 _CHUNK = 2**20
@@ -59,7 +59,11 @@ def dense_lu(A, *, device=None, check_finite: bool = True) -> DenseLU:
     """
     A, device = unwrap(A, device)
     device = torch_device("cpu" if device is None else device)
-    A = csr_tensor(A, device, False, copy=False)
+    dense = isinstance(A, torch.Tensor) and A.layout == torch.strided
+    if dense:
+        A = dense_tensor(A, device, check_finite)
+    else:
+        A = csr_tensor(A, device, False, copy=False)
     if A.shape[0] != A.shape[1]:
         raise ValueError(f"matrix must be square, got shape {tuple(A.shape)}")
-    return DenseLU(_to_dense(A, check_finite))
+    return DenseLU(A if dense else _to_dense(A, check_finite))

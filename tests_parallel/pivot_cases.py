@@ -3,6 +3,10 @@ import numpy as np
 from scipy import sparse
 
 NAMES = ("cyclic", "saddle point", "diagonal 1e-3", "diagonal 1e-20")
+# Blocks B that also need the row and column scales of the matching.
+SCALED = ((np.float32, "saddle point", 1e-6), (np.complex64, "saddle point", 1e-12),
+          (np.float64, "saddle point", 1e-14), (np.float64, "bidiagonal", 1e10),
+          (np.float32, "units", 1e8), (np.float64, "units", 1e12))
 
 
 def leading_block(name):
@@ -31,6 +35,32 @@ def pivot_case(name, dtype, m=50):
     A = sparse.csr_matrix(A, dtype=dtype)
     A.sum_duplicates()
     return A, B.shape[0]
+
+
+def scaled_case(name, dtype, scale):
+    """The same with entries of very different sizes in B."""
+    if name == "saddle point":
+        A, nB = pivot_case(name, dtype)
+        A = A.tolil()
+        A[:100, :100] *= scale
+        return sparse.csr_matrix(A, dtype=dtype), nB
+    rng = np.random.default_rng(3)
+    n = 60
+    if name == "bidiagonal":  # the order of the rows is the best already
+        above = np.where(np.arange(1, n) % 6, scale, 0)  # inv(B) stays in range
+        B = sparse.diags([np.ones(n), above], [0, 1], format="csr")
+    else:
+        rows, cols = (sparse.diags(scale**rng.uniform(-0.5, 0.5, n)) for _ in range(2))
+        B = sparse.csr_matrix(sparse.random(n, n, 0.04, random_state=rng) + 3 * sparse.eye(n))
+        B = sparse.csr_matrix(rows @ B[rng.permutation(n)] @ cols)
+    F = sparse.diags(abs(B).max(axis=1).toarray().ravel()) @ sparse.random(n, 10, 0.1, random_state=rng)
+    E = sparse.random(10, n, 0.1, random_state=rng)
+    return sparse.csr_matrix(sparse.bmat([[B, F], [E, 4 * sparse.eye(10)]]), dtype=dtype), n
+
+
+def componentwise_error(A, x, b):
+    A = A.astype(np.result_type(A.dtype, np.float64))
+    return (abs(A @ x - b) / (abs(A) @ abs(x) + abs(b))).max()
 
 
 def backward_error(A, x, b):

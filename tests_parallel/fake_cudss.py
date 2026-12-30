@@ -8,6 +8,7 @@ after an error. The Schur flags and S have the integer type of the matrix.
 """
 import ctypes
 import enum
+import functools
 
 import numpy as np
 import scipy.linalg as la
@@ -42,6 +43,7 @@ TYPES = {0: np.float32, 1: np.float64, 4: np.complex64, 5: np.complex128, 10: np
 objects: dict = {}
 fail_next: list = []  # error texts for the next calls of execute
 used_streams: list = []  # the stream of each phase that ran
+_triangular = functools.partial(la.solve_triangular, check_finite=False)
 BLOCK = 8  # without matching, pivots come from the diagonal block only
 _next = iter(range(1, 10**9))
 
@@ -213,13 +215,14 @@ def _factor(data, config, A):
     E, C = D[np.ix_(outer, inner)], D[np.ix_(outer, outer)]
     limit = 1e-5 if np.finfo(D.dtype).bits == 32 else 1e-13
     lu, order, npivots = _lu(BB, limit, len(BB) if matching else BLOCK)
-    Fw = la.solve_triangular(lu, F[order], lower=True, unit_diagonal=True) if F.size else F
-    Ew = la.solve_triangular(lu.T, E.T, lower=True).T if E.size else E
+    Fw = _triangular(lu, F[order], lower=True, unit_diagonal=True) if F.size else F
+    Ew = _triangular(lu.T, E.T, lower=True).T if E.size else E
     data.update(lu=lu, order=order, inner=inner, outer=outer, r=r, c=c, Fw=Fw, Ew=Ew, info=0,
                 npivots=npivots, nnz=np.count_nonzero(lu), index=A["start"].dtype,
                 S=sparse.csr_matrix(C - Ew @ Fw))
 
 
+@np.errstate(all="ignore")  # the library returns inf and nan without a warning
 def execute(handle, phase, config, data, matrix, solution, rhs):
     stream = _get(handle, "handle")["stream"]
     assert stream is not None and not _get(data, "data").get("failed")
@@ -244,13 +247,13 @@ def execute(handle, phase, config, data, matrix, solution, rhs):
     m = len(inner)
 
     def forward(v):
-        w = la.solve_triangular(lu, (data["r"][:, None] * v)[inner][data["order"]], lower=True,
+        w = _triangular(lu, (data["r"][:, None] * v)[inner][data["order"]], lower=True,
                                 unit_diagonal=True)
         return np.concatenate((w, v[outer] - data["Ew"] @ w))
 
     def backward(w):
         out = np.empty_like(w)
-        out[inner] = la.solve_triangular(lu, w[:m] - data["Fw"] @ w[m:])
+        out[inner] = _triangular(lu, w[:m] - data["Fw"] @ w[m:])
         out[outer] = w[m:]
         return data["c"][:, None] * out
 

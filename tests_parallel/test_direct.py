@@ -10,7 +10,8 @@ import fake_cudss
 import numpy as np
 import pytest
 import torch
-from pivot_cases import NAMES, backward_error, pivot_case
+from pivot_cases import (NAMES, SCALED, backward_error, componentwise_error, pivot_case,
+                         scaled_case)
 from scipy import sparse
 from scipy.optimize import linear_sum_assignment
 
@@ -152,7 +153,15 @@ def test_partial_factorization_ignores_the_scale(scale):
 def test_match_rows(index):
     def match(A):
         A = sparse.csr_matrix(A)
-        return _core.match_rows(A.indptr.astype(index), A.indices.astype(index), abs(A.data), A.shape[0])
+        ptr, col = A.indptr.astype(index), A.indices.astype(index)
+        rows, u, v = _core.match_rows(ptr, col, abs(A.data), A.shape[0])
+        if len(rows):
+            row = np.repeat(np.arange(A.shape[0]), np.diff(ptr))
+            with np.errstate(divide="ignore"):
+                scaled = sparse.csr_matrix((np.exp(np.log(abs(A.data)) + u[row] + v[col]), col, ptr))
+            assert scaled.data.max() < 1 + 1e-9
+            np.testing.assert_allclose(scaled[rows].diagonal(), 1, rtol=1e-9)
+        return rows
 
     rng = np.random.default_rng(0)
     singular = 0
@@ -221,6 +230,54 @@ def test_rows_of_the_leading_block_are_matched(monkeypatch, name, dtype):
     assert len(fake_cudss.objects) == before
 
 
+@pytest.mark.parametrize("dtype, name, scale", SCALED)
+def test_scales_of_the_matching(dtype, name, scale):
+    """Row and column maxima leave small pivots here, the scales of the matching do not."""
+    A, nB = scaled_case(name, dtype, scale)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        M = fake(A, nB)
+    assert (M._order is None) == (name == "bidiagonal")
+    b = rhs(A.shape[0], 2, dtype)
+    x = M.solve(b)[:nB]
+    assert componentwise_error(A[:nB, :nB], x, b[:nB]) < 1e4 * np.finfo(dtype).eps
+
+
+@pytest.mark.parametrize("check_stability", [True, False])
+@pytest.mark.parametrize("fault", ["worse", "memory"])
+def test_matched_factors_that_are_worse(monkeypatch, fault, check_stability):
+    """The factors in the given order come back when the second factorization does not help."""
+    rng = np.random.default_rng(0)
+    B = sparse.random(60, 60, 0.05, random_state=rng) + 3 * sparse.eye(60, format="csr")
+    B = sparse.block_diag((B, [[0, 1], [1, 1]]))
+    A = sparse.csr_matrix(sparse.block_diag((B, 4 * sparse.eye(10))) + 0.1 * sparse.random(
+        72, 72, 0.05, random_state=rng))
+    monkeypatch.setattr(fake_cudss, "BLOCK", 1)
+    factor, match, calls = _cudss._factor, _cudss._match_rows, []
+    monkeypatch.setattr(_cudss, "_match_rows", lambda A, nB: None)
+    with pytest.warns(RuntimeWarning, match="cudss"):
+        first = fake(A, 62)
+
+    def second(lib, A, *args, **options):
+        calls.append(sum(o["kind"] == "data" for o in fake_cudss.objects.values()))
+        if len(calls) == 2 and fault == "memory":
+            raise torch.cuda.OutOfMemoryError("cuDSS failed in phase 3: ALLOC_FAILED (2)")
+        if len(calls) == 2:
+            A = torch.sparse_csr_tensor(A.crow_indices(), A.col_indices(), 2 * A.values() ** 3, A.shape,
+                                        check_invariants=False)
+        return factor(lib, A, *args, **options)
+
+    gc.collect()
+    monkeypatch.setattr(_cudss, "_match_rows", match)
+    monkeypatch.setattr(_cudss, "_factor", second)
+    with pytest.warns(RuntimeWarning, match="cudss"):
+        M = fake(A, 62, check_stability=check_stability)
+    assert len(calls) == 3 and len(set(calls)) == 1  # one set of factors at a time
+    assert M._order is None and M.n_pivot_replaced == first.n_pivot_replaced
+    np.testing.assert_array_equal(M.S.to_dense(), first.S.to_dense())
+    np.testing.assert_array_equal(M.solve(np.ones(72)), first.solve(np.ones(72)))
+
+
 def test_when_rows_are_matched(monkeypatch):
     calls = []
 
@@ -248,8 +305,8 @@ def test_rows_that_cannot_be_matched(monkeypatch):
         return match(_direct.csr_tensor(A, CPU), nB)
 
     A, nB = pivot_case("cyclic", np.float64)
-    assert order(matrix(40), 25) is None  # the diagonal is the best already
-    np.testing.assert_array_equal(order(A, nB)[nB:], np.arange(nB, A.shape[0]))
+    assert order(matrix(40), 25)[0] is None  # the diagonal is the best already
+    np.testing.assert_array_equal(order(A, nB)[0][nB:], np.arange(nB, A.shape[0]))
     empty = sparse.lil_matrix(A)
     empty[3, :nB] = 0
     assert order(empty.tocsr(), nB) is None
@@ -531,6 +588,22 @@ def test_dense_matrix_in_parts(monkeypatch, dtype):
             _dense.dense_lu(value)
         with contextlib.suppress(RuntimeError):
             _dense.dense_lu(value, check_finite=False)
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_dense_tensors_stay_dense(monkeypatch, dtype):
+    A = matrix(30, dtype).toarray()
+    T = torch.from_numpy(A.copy())
+    monkeypatch.setattr(torch.Tensor, "to_sparse_csr", None)
+    b = rhs(30, 2, dtype)
+    for value, D in ((T, A), (T.T, A.T), (T.conj().T, A.conj().T)):
+        np.testing.assert_allclose(D @ _dense.dense_lu(value).solve(b), b, atol=tolerance(dtype))
+    np.testing.assert_array_equal(T, A)
+    assert _dense.dense_lu(torch.eye(3, dtype=torch.int32)).dtype == np.float64
+    for wrong, text in ((T[:, :20], "square"), (T[0], "2-D"), (T / 0, "infs or NaNs"),
+                        (T.clone().requires_grad_(), "autograd")):
+        with pytest.raises(ValueError, match=text):
+            _dense.dense_lu(wrong)
 
 
 def test_csr_tensors_in_any_order():

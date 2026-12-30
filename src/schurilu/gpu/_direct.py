@@ -69,15 +69,29 @@ def _increasing(ptr, col) -> bool:
     return bool(ordered.all())
 
 
-def _csr_from_tensor(A, device, check_finite, copy=True) -> torch.Tensor:
+def _check_tensor(A):
     if A.requires_grad:
         raise ValueError("autograd is unsupported; pass a detached tensor")
     if A.ndim != 2 or (A.layout != torch.strided and A.dense_dim()):
         raise ValueError("expected a 2-D matrix")
+
+
+def dense_tensor(A, device, check_finite) -> torch.Tensor:
+    """A strided tensor in a type that the solvers take, on device. It can share the entries of A."""
+    _check_tensor(A)
+    wide = torch.complex128 if A.is_complex() else torch.float64
+    A = A.to(device, A.dtype if A.dtype in DTYPES else wide).resolve_conj().resolve_neg()
+    if check_finite and not bool(torch.isfinite(A).all()):
+        raise ValueError(_NONFINITE)
+    return A
+
+
+def _csr_from_tensor(A, device, check_finite, copy=True) -> torch.Tensor:
+    _check_tensor(A)
     wide = torch.complex128 if A.is_complex() else torch.float64
     dtype = A.dtype if A.dtype in DTYPES else wide
     if A.layout == torch.strided:
-        A = A.to(device, dtype).resolve_conj().resolve_neg().to_sparse_csr()
+        A = dense_tensor(A, device, False).to_sparse_csr()
     if A.layout != torch.sparse_csr or not _increasing(A.crow_indices(), A.col_indices()):
         # Sort, and sum duplicates in double precision, as for SciPy matrices.
         A = A.to_sparse_coo()

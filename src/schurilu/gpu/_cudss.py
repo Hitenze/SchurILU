@@ -231,25 +231,38 @@ def _powers(A, rows, n):
     return torch.where(largest > 0, torch.ldexp(torch.ones_like(largest), shift), 1)
 
 
-def _match_rows(A, nB) -> Optional[torch.Tensor]:
-    """Order the leading nB rows so that the product of the diagonal of B is largest.
+def _match_rows(A, nB) -> Optional[Tuple[Optional[torch.Tensor], Tuple[torch.Tensor, ...]]]:
+    """An order of the leading nB rows with the largest product on the diagonal of B, and scales.
 
-    None if every order leaves a zero on the diagonal, if B has the largest product already, or
-    without the compiled kernels.
+    The scales of the rows and columns of B bring this diagonal to about 1 and the other entries to
+    about 1 at most. The order is None if B has the largest product already. The result is None if
+    every order leaves a zero on the diagonal, or without the compiled kernels.
     """
     if _backend._core is None:
         return None
+    end = int(A.crow_indices()[nB])
     ptr, col, val = (v.cpu().numpy() for v in (
-        A.crow_indices()[:nB + 1], A.col_indices(), A.values().abs().to(torch.float64)))
-    B = csr_matrix((val[:ptr[-1]], col[:ptr[-1]], ptr), shape=(nB, A.shape[0]))[:, :nB]
-    rows = _backend._core.match_rows(B.indptr, B.indices, B.data, nB)
+        A.crow_indices()[:nB + 1], A.col_indices()[:end], A.values()[:end]))
+    val = abs(val.astype(np.result_type(val.dtype, np.float64)))
+    B = csr_matrix((val, col, ptr), shape=(nB, A.shape[0]))[:, :nB]
+    rows, u, v = _backend._core.match_rows(B.indptr, B.indices, B.data, nB)
     if len(rows) == 0:
         return None
+    order = None
     old, new = B.diagonal(), B[rows].diagonal()
     if old.all() and np.log(old).sum() >= np.log(new).sum() - 1e-8 * nB:
-        return None
-    order = np.concatenate((rows, np.arange(nB, A.shape[0])))
-    return torch.from_numpy(order).to(A.device)
+        rows = np.arange(nB)
+    else:
+        order = torch.from_numpy(np.concatenate((rows, np.arange(nB, A.shape[0])))).to(A.device)
+    # Powers of two. A factor can move from the rows to the columns, so center both in the range.
+    u, v = u[rows] / np.log(2), v / np.log(2)
+    middle = (np.median(u) - np.median(v)) / 2
+    real = torch.finfo(A.dtype)
+    limit = int(np.frexp(real.max)[1]) - 2
+    scales = (np.ldexp(1.0, np.clip(np.rint(e), -limit, limit).astype(np.int32))
+              for e in (u - middle, v + middle))
+    dtype = torch.float32 if real.bits == 32 else torch.float64
+    return order, tuple(torch.from_numpy(e).to(A.device, dtype) for e in scales)
 
 
 def _permute_rows(A, order):
@@ -291,11 +304,16 @@ class CuDSSResult(DirectSolver):
         error = self._trial_error(A) if check_stability else 0.0
         if nB < self.n and (self.n_pivot_replaced or not error <= tolerance):
             # In Schur mode cuDSS pivots only within diagonal blocks and cannot match rows itself.
-            self._order = _match_rows(A, nB)
-            if self._order is not None:
-                self._release()
-                self._factor(_permute_rows(A, self._order))
-                error = self._trial_error(A) if check_stability else 0.0
+            matching = _match_rows(A, nB)
+            if matching is not None:
+                first = error if check_stability else self._trial_error(A)
+                error = self._factor_matched(A, *matching)
+                if not (error <= tolerance or error < first):
+                    self._release()
+                    self._order, error = None, first
+                    self._factor(A)
+                if not check_stability:
+                    error = 0.0
         if self.n_pivot_replaced:
             warnings.warn(f"cudss: replaced {self.n_pivot_replaced} zero or tiny pivot(s)",
                           RuntimeWarning, stacklevel=3)
@@ -303,12 +321,22 @@ class CuDSSResult(DirectSolver):
             warnings.warn(f"cudss: the factors are inaccurate, a trial solve has relative "
                           f"backward error {error:.1e}", RuntimeWarning, stacklevel=3)
 
-    def _factor(self, A):
+    def _factor_matched(self, A, order, scales) -> float:
+        """Factor again with matched rows. Returns the trial error, infinite if this fails."""
+        self._release()
+        self._order = order
+        try:
+            self._factor(A if order is None else _permute_rows(A, order), scales)
+            return self._trial_error(A)
+        except RuntimeError:  # the new order can have more fill than the card can hold
+            return float("inf")
+
+    def _factor(self, A, scales=None):
         lib = self._lib
         if self.nB == self.n:
             self._handle = handle = _factor(lib, A)
         else:
-            scaled = self._equilibrate(A)
+            scaled = self._equilibrate(A, scales)
             schur = np.arange(self.n) >= self.nB
             self._handle = handle = _factor(lib, scaled, schur)
             if handle.schur_shape()[1] > _INT32_MAX and handle._index == torch.int32:
@@ -319,8 +347,8 @@ class CuDSSResult(DirectSolver):
 
     def _release(self):
         """Free the factors on the card before the next factorization."""
-        assert self._handle is not None
-        self._handle.release()
+        if self._handle is not None:
+            self._handle.release()
         self._handle = self.S = self._scales = None
 
     def _trial_error(self, A) -> float:
@@ -354,18 +382,22 @@ class CuDSSResult(DirectSolver):
             target = torch.cat((b[:nB], S @ y + b[nB:] - g))
             scale = torch.cat((b[:nB].abs(), grown @ y.abs() + b[nB:].abs() + g.abs()))
         scale = scale + magnitudes @ x.abs()
-        return float(((A @ x - target).abs() / scale).max())
+        error = float(((A @ x - target).abs() / scale).max())
+        return error if error == error else float("inf")
 
-    def _equilibrate(self, A):
+    def _equilibrate(self, A, scales=None):
         # cuDSS replaces pivots below an absolute threshold. Without matching it does not scale A,
         # so scale B. S does not depend on the scaling of the rows and columns of B.
         ptr, col, val = A.crow_indices(), A.col_indices(), A.values()
         n, nB = self.n, self.nB
         row = torch.repeat_interleave(torch.arange(n, device=A.device), ptr.diff())
         col = col.to(torch.int64)
-        leading = (row < nB) & (col < nB)
-        r = _powers(val * leading, row, n)
-        c = _powers(val * r[row] * leading, col, n)
+        if scales is None:
+            leading = (row < nB) & (col < nB)
+            r = _powers(val * leading, row, n)
+            c = _powers(val * r[row] * leading, col, n)
+        else:
+            r, c = (torch.cat((s, s.new_ones(n - nB))) for s in scales)
         self._scales = r[:nB], c[:nB]
         return torch.sparse_csr_tensor(ptr, A.col_indices(), val * r[row] * c[col], size=A.shape,
                                        device=self.device, check_invariants=False)

@@ -6,7 +6,8 @@ from typing import Any
 import numpy as np
 import pytest
 import torch
-from pivot_cases import NAMES, backward_error, pivot_case
+from pivot_cases import (NAMES, SCALED, backward_error, componentwise_error, pivot_case,
+                         scaled_case)
 from scipy import sparse
 
 import schurilu as si
@@ -142,6 +143,18 @@ def test_rows_of_the_leading_block_are_matched(name, dtype):
     print(f"{name}: rows matched {M._order is not None}, {M.n_pivot_replaced} pivots replaced, "
           f"backward error {error:.1e}")
     assert error < (1e-11 if double else 1e-3)
+
+
+@pytest.mark.parametrize("dtype, name, scale", SCALED)
+def test_scales_of_the_rows_of_the_leading_block(dtype, name, scale):
+    A, nB = scaled_case(name, dtype, scale)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        M = cudss(A, nB=nB)
+    b = rhs(A.shape[0], 2, dtype)
+    error = componentwise_error(A[:nB, :nB], M.solve(b)[:nB].cpu().numpy(), b[:nB].cpu().numpy())
+    print(f"{name} {scale:.0e}: rows matched {M._order is not None}, error {error:.1e}")
+    assert error < 1e4 * np.finfo(dtype).eps
 
 
 def test_weak_diagonal():
