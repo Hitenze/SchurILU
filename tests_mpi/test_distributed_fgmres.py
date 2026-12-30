@@ -274,6 +274,30 @@ def test_failure_around_a_collective_preconditioner(where, columns, monkeypatch)
     assert rows.max(len(calls)) == len(calls)
 
 
+@pytest.mark.parametrize("columns", [None, 3])
+@pytest.mark.parametrize("solver", ["fgmres", "pcg"])
+def test_failure_of_packing_is_raised_on_all(solver, columns, monkeypatch):
+    A = fd3d(6, 5, 4)
+    rows = RowLayout.from_global_size(A.shape[0])
+    op = dist.matrix(A[rows.rows])
+    b = rows.random(1, columns)
+    pack, calls = op._halo.pack, []
+
+    def full(x):
+        calls.append(1)
+        if rows.rank == rows.size - 1 and len(calls) == 4:
+            raise MemoryError("on purpose")
+        pack(x)
+
+    monkeypatch.setattr(op._halo, "pack", full)
+    options = {"method": "pseudo"} if columns else {}
+    with pytest.raises(MemoryError, match="on purpose"):
+        si.solve(op, b, solver=solver, **options)
+    assert rows.max(len(calls)) == len(calls)
+    calls.extend([1] * 4)
+    assert not np.any(si.solve(op, b, solver=solver, **options)[1])
+
+
 def test_attribute_of_a_subclass_named_product():
     class Named(RowOperator):
         product = "of another kind"
