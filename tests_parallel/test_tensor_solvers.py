@@ -288,15 +288,16 @@ def test_operators_without_block_products(solver):
     def refuse(X):
         raise AssertionError("not for blocks")
 
-    for matmat, signs in ((None, {}), (refuse, {"accepts_blocks": False}),
-                          (lambda X: G @ X, {})):
-        G = Matrix(A)
+    G = Matrix(A)
+    for matmat, signs, blocks in ((None, {}, False), (refuse, {"accepts_blocks": False}, False),
+                                  (lambda X: G @ X, {}, True)):
+        G.widths.clear()
         op = SimpleNamespace(tensors=True, device=G.device, shape=G.shape, dtype=G.dtype,
                              matvec=lambda x: G @ x, matmat=matmat, **signs)
         X, same = getattr(si, solver)(op, torch.from_numpy(B))
         np.testing.assert_array_equal(info, same)
         np.testing.assert_allclose(np.asarray(X), np.asarray(one), rtol=1e-9)
-        assert (max(G.widths) == 1) == (not signs and matmat is None or bool(signs))
+        assert (max(G.widths) > 1) == blocks
 
 
 def test_another_default_device(monkeypatch):
@@ -313,7 +314,7 @@ def test_another_default_device(monkeypatch):
                 torch.set_default_device(None)
             for X, info in results:
                 np.testing.assert_array_equal(info, 0)
-                np.testing.assert_allclose(A @ X.numpy(), B, atol=1e-6)
+                np.testing.assert_allclose(A @ np.asarray(X), B, atol=1e-6)
 
 
 def test_modules_with_parameters():
