@@ -418,4 +418,4 @@ def slice_spectrum(dos: SpectralDensity, a: float, b: float, nslices: int,
     a, b = check_interval((a, b))
     nslices = check_int(nslices, "nslices", 1)
     npts = 100 * nslices if npts is None else check_int(npts, "npts", 2)
-    return slice_interval(dos, a, b, nslices, npts)
+    return slice_interval(dos, a, b, nslices, npts, bisect=True)

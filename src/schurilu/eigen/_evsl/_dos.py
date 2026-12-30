@@ -498,10 +498,14 @@ def lanczos_dos(pencil: Pencil, lmin: float, lmax: float, *, msteps: int = 80, n
     return DOS(n, lmin, lmax, curves[1])
 
 
-def slice_interval(dos: Any, a: float, b: float, nslices: int, npts: int) -> np.ndarray:
+def slice_interval(dos: Any, a: float, b: float, nslices: int, npts: int,
+                   bisect: bool = False) -> np.ndarray:
     """Break points ``a = s_0 < ... < s_nslices = b`` with equal estimated counts.
 
-    ``dos`` is anything with a ``cumulative(x)`` method (a :class:`DOS`).
+    ``dos`` is anything with a ``cumulative(x)`` method (a :class:`DOS`). The
+    count is interpolated between ``npts`` points. That keeps the slices of an
+    eigenvalue solver from getting much narrower than the grid inside a cluster,
+    where they need expensive filters. ``bisect`` finds the exact points.
     """
     if nslices == 1:
         return np.array([a, b])
@@ -510,13 +514,16 @@ def slice_interval(dos: Any, a: float, b: float, nslices: int, npts: int) -> np.
     target = np.linspace(F[0], np.max(F), nslices + 1)[1:-1]
     if not F[0] < target[0]:
         return np.linspace(a, b, nslices + 1)
-    # Bisect between the first grid point that reaches a target and the one before.
+    # Look between the first grid point that reaches a target and the one before.
     i = np.argmax(F >= target[:, None], axis=1)
     lo, hi = x[i - 1], x[i]
-    for _ in range(60):
-        mid = 0.5 * lo + 0.5 * hi
-        below = dos.cumulative(mid) < target
-        lo, hi = np.where(below, mid, lo), np.where(below, hi, mid)
+    if bisect:
+        for _ in range(60):
+            mid = 0.5 * lo + 0.5 * hi
+            below = dos.cumulative(mid) < target
+            lo, hi = np.where(below, mid, lo), np.where(below, hi, mid)
+    else:
+        hi = lo + (target - F[i - 1]) / (F[i] - F[i - 1]) * (hi - lo)
     s = np.r_[a, hi, b]
     for k in range(1, nslices):              # keep the slices strictly increasing
         s[k] = max(s[k], s[k - 1] + (b - a) * 1e-12, np.nextafter(s[k - 1], np.inf))
