@@ -13,7 +13,7 @@ from scipy.sparse.linalg import LinearOperator, splu
 
 from schurilu import backend as _backend
 from schurilu._operators import apply_native, csr, solve_columns, vectors
-from schurilu.preconditioners._base import _factor_csr, _magnitudes
+from schurilu.preconditioners._base import _factor_csr, _magnitudes, _on_gpu
 from schurilu.reordering.ordering import nested_dissection
 from schurilu.utils._helpers import ensure_csr, get_dtype
 
@@ -144,7 +144,8 @@ def _has_positive_pivots(B, permc_spec="MMD_AT_PLUS_A"):
     return np.array_equal(lu.perm_r, lu.perm_c) and bool(np.all(lu.U.diagonal().real > 0))
 
 
-def _is_positive_definite(A, diag, off, radii):
+def _is_positive_definite(A, diag, off, radii, curvature_test=None):
+    curvature_test = curvature_test or _curvature_test
     if np.any(diag <= 0):
         return False
     strict = diag > radii
@@ -176,7 +177,7 @@ def _is_positive_definite(A, diag, off, radii):
             return False
         return True
     small = _envelope(rows, cols, n) <= _MAX_ENVELOPE
-    definite = _curvature_test(B, 500 if small else 20000)
+    definite = curvature_test(B, 500 if small else 20000)
     if definite is None and small:
         definite = _has_positive_pivots(B)
     if definite is None:
@@ -185,7 +186,7 @@ def _is_positive_definite(A, diag, off, radii):
         if _fits_after_elimination(P, _MAX_ENVELOPE):
             definite = _has_positive_pivots(P, "NATURAL")
         else:
-            definite = _curvature_test(B, 20000, _factor(B).L)
+            definite = curvature_test(B, 20000, _factor(B).L)
     if definite is None:
         raise LinAlgError("fsai0 could not verify positive definiteness")
     return definite
@@ -234,10 +235,22 @@ def _factor(A, backend=None):
 
 def fsai0(A: Union[spmatrix, npt.ArrayLike], *, repair: bool = False,
           backend: Optional[str] = None, check_finite: bool = True) -> FSAI0Result:
-    """Build an FSAI(0) inverse for a Hermitian positive definite matrix."""
+    """Build an FSAI(0) inverse for a Hermitian positive definite matrix.
+
+    For a matrix on a GPU, made by sip.SpMV(A, device="cuda"), setup and solve run there.
+    """
     if not isinstance(repair, (bool, np.bool_)):
         raise TypeError("repair must be a boolean")
+    if _on_gpu(A, backend):
+        from schurilu.gpu._fsai import fsai0 as build
+
+        return build(A, repair, check_finite)  # type: ignore[return-value]
     A = ensure_csr(A, finite=check_finite)
+    return _checked_factor(A, repair, lambda A: _factor(A, backend))
+
+
+def _checked_factor(A, repair, factor, curvature_test=None, stacklevel=3):
+    """Check that A is Hermitian positive definite, or make it so if repair is set, and factor it."""
     if A.ndim != 2 or A.shape[0] != A.shape[1]:
         raise ValueError(f"Matrix A must be square, got shape {A.shape}")
     A = A.astype(get_dtype(A), copy=False)
@@ -248,7 +261,8 @@ def fsai0(A: Union[spmatrix, npt.ArrayLike], *, repair: bool = False,
     if np.any(_magnitudes(delta.data) > 64 * eps * scale[delta.row] * scale[delta.col]):
         if not repair:
             raise LinAlgError("fsai0 requires a Hermitian matrix")
-        warnings.warn("fsai0 is using the Hermitian part of A", RuntimeWarning, stacklevel=2)
+        warnings.warn("fsai0 is using the Hermitian part of A", RuntimeWarning,
+                      stacklevel=stacklevel)
         A = (0.5 * A + 0.5 * adjoint).tocsr()
         A.sort_indices()
 
@@ -258,10 +272,10 @@ def fsai0(A: Union[spmatrix, npt.ArrayLike], *, repair: bool = False,
     off.eliminate_zeros()
     radii = np.asarray(off.sum(axis=1)).ravel()
     try:
-        if not _is_positive_definite(A, diag, off, radii):
+        if not _is_positive_definite(A, diag, off, radii, curvature_test):
             kind = "Hermitian" if np.iscomplexobj(A) else "symmetric"
             raise LinAlgError(f"fsai0 needs a {kind} positive definite matrix")
-        return _factor(A, backend)
+        return factor(A)
     except LinAlgError:
         if not repair:
             raise
@@ -271,7 +285,7 @@ def fsai0(A: Union[spmatrix, npt.ArrayLike], *, repair: bool = False,
     shift = (radii - diag).max(initial=0) + margin
     warnings.warn(
         f"fsai0: positive definiteness unverified, shifting the diagonal by {shift:g}",
-        RuntimeWarning, stacklevel=2,
+        RuntimeWarning, stacklevel=stacklevel,
     )
     A = A.copy()
     A.setdiag(diag + shift)
@@ -279,6 +293,6 @@ def fsai0(A: Union[spmatrix, npt.ArrayLike], *, repair: bool = False,
     if not np.isfinite(A.data).all():
         raise LinAlgError("fsai0 diagonal shift overflowed")
     try:
-        return _factor(A, backend)
+        return factor(A)
     except LinAlgError as exc:
         raise LinAlgError(f"fsai0 failed after diagonal shift of {shift:g}: {exc}") from None

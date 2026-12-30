@@ -1,0 +1,207 @@
+"""FSAI(0) with checks, setup and solve on a torch device."""
+from __future__ import annotations
+
+import zlib
+
+import numpy as np
+from scipy.linalg import LinAlgError
+
+from schurilu.preconditioners import fsai as _host
+
+from ._csr import (
+    TORCH_DTYPES, Csr, GpuFactor, GpuMatrix, as_gpu_matrix, pointers, rows_of, torch,
+)
+
+# Entries of the local blocks that are factored in one batch.
+_BATCH_ENTRIES = 2**24
+# Iterations between two reads of numbers from the device.
+_CHECK_EVERY = 10
+
+
+class FSAI0(GpuFactor):
+    """The factor L with L^H L close to inv(A), and its adjoint, on one device."""
+
+    def __init__(self, L: Csr, device) -> None:
+        super().__init__(L.shape[0], L.val.dtype, device)
+        self._L = L
+        self._LH = L.adjoint()
+
+    @property
+    def L(self) -> torch.Tensor:
+        """The factor as a CSR tensor."""
+        return self._L.handle(self._L.val.dtype)
+
+    @property
+    def nnz(self) -> int:
+        return self._L.nnz
+
+    _stored = nnz
+
+    def _solve(self, x):
+        return self._LH @ (self._L @ x)
+
+    def __repr__(self) -> str:
+        return f"FSAI0(n={self.n}, nnz(L)={self.nnz}, dtype={self.dtype}, device={self.device})"
+
+
+def _bucket(size: torch.Tensor) -> torch.Tensor:
+    """Round block orders up to at most four values per power of two."""
+    step = torch.where(size > 8, 2 ** (torch.log2((size - 1).clamp(min=1)).floor() - 2), 1).to(size)
+    return (size + step - 1) // step * step
+
+
+def factor(A: Csr, device) -> FSAI0:
+    n = A.shape[0]
+    rows, cols = rows_of(A.ptr, A.nnz), A.col.to(torch.int64)
+    lower = cols <= rows
+    rows_l, cols_l = rows[lower], cols[lower]
+    ptr = pointers(rows_l, n)
+    size = ptr.diff()
+    if n and not bool((cols_l[(ptr[1:] - 1).clamp(min=0)] == torch.arange(n, device=device)).all()):
+        raise LinAlgError("fsai0 missing diagonal")
+    keys = rows * n + cols
+    values = A.val.new_zeros(len(rows_l))
+    # Pad each block with leading rows of the identity to one of a few orders.
+    # The factor of the block itself and the last row of its inverse stay the same.
+    order = _bucket(size)
+    failed = torch.full((), n, dtype=torch.int64, device=device)
+    for m in torch.unique(order).tolist():
+        i, j = torch.tril_indices(m, m, device=device)
+        members = torch.nonzero(order == m)[:, 0]
+        for part in members.split(max(1, _BATCH_ENTRIES // (m * m))):
+            position = ptr[part + 1][:, None] - m + torch.arange(m, device=device)
+            inside = position >= ptr[part][:, None]
+            P = cols_l[position.clamp(min=0)]
+            wanted = torch.where(inside[:, j], P[:, i] * n + P[:, j], -1)
+            found = torch.searchsorted(keys, wanted).clamp_(max=len(keys) - 1)
+            entries = torch.where(keys[found] == wanted, A.val[found], 0)
+            K = entries.new_zeros((len(part), m, m))
+            K[:, i, j] = torch.where(~inside[:, j] & (i == j), 1, entries)
+            C, info = torch.linalg.cholesky_ex(K)
+            failed = torch.minimum(failed, torch.where(info > 0, part, n).min())
+            e = K.new_zeros((len(part), m, 1))
+            e[:, -1] = 1
+            y = torch.linalg.solve_triangular(C.mH, e, upper=True)[:, :, 0]
+            values[position[inside]] = y.conj()[inside]
+    if n:
+        row = int(failed)
+        if row < n:
+            raise LinAlgError(f"fsai0 failed to factor the local block for row {row}")
+        if not bool(torch.isfinite(values).all()):
+            raise LinAlgError("fsai0 obtained a non-finite factor")
+    return FSAI0(Csr(ptr, cols_l, values, A.shape), device)
+
+
+def _products(B: Csr, G, p):
+    if G is None:
+        return B @ p
+    L, LH = G
+    return L @ (B @ (LH @ p))
+
+
+def _positive_curvature(B: Csr, maxiter: int, seed: int, device, G=None):
+    """The test of preconditioners.fsai._curvature_test, with products on the device."""
+    rng = torch.Generator(device).manual_seed(seed)
+    r = torch.randn(B.shape[0], generator=rng, device=device, dtype=B.val.dtype)
+    p = r.clone()
+    rho = torch.vdot(r, r).real
+    history = []
+    for step in range(1, maxiter + 1):
+        q = _products(B, G, p)
+        curvature = torch.vdot(p, q).real
+        r = r - (rho / curvature) * q
+        previous, rho = rho, torch.vdot(r, r).real
+        p = r + (rho / previous) * p
+        history += [curvature, rho]
+        if step % _CHECK_EVERY == 0 or step == maxiter:
+            # Later steps of a batch can divide by zero, so go by the first event.
+            for c, s in torch.stack(history).reshape(-1, 2).tolist():
+                if not c > 0:
+                    return False
+                if s <= 1e-12:
+                    return True
+            history = []
+    return None
+
+
+def _seed(B) -> int:
+    return zlib.crc32(np.ascontiguousarray(B.indices), zlib.crc32(np.ascontiguousarray(B.data)))
+
+
+def _every_component(A: Csr, marked: torch.Tensor):
+    """Whether every connected component of a symmetric pattern has a marked row, or None."""
+    links = Csr(A.ptr, A.col, (A.val != 0).to(torch.float32), A.shape)
+    seen = marked.to(torch.float32)
+    for _ in range(8):
+        before = seen
+        for _ in range(16):
+            seen = ((links @ seen) + seen > 0).to(torch.float32)
+        reached, changed = torch.stack([seen.min(), (seen != before).max().to(seen.dtype)]).tolist()
+        if reached:
+            return True
+        if not changed:
+            return False
+    return None
+
+
+def _is_definite(G: GpuMatrix) -> bool:
+    """Whether checks on the device alone show that A is Hermitian positive definite.
+
+    False means only that they did not. The checks for the CPU then decide.
+    """
+    A = G._csr
+    n = A.shape[0]
+    if n <= 64:
+        return False
+    rows, cols = rows_of(A.ptr, A.nnz), A.col.to(torch.int64)
+    order = torch.argsort(cols, stable=True)   # the entries of the transpose, row by row
+    on_diagonal = rows == cols
+    entries = torch.stack([(rows == cols[order]).all() & (cols == rows[order]).all(),
+                           on_diagonal.sum() == n])
+    if not bool(entries.all()):
+        return False
+    diag = A.val[on_diagonal]
+    scale = diag.abs().sqrt()
+    delta = (A.val - A.val[order].conj()).abs()
+    eps = torch.finfo(A.val.dtype).eps
+    size = A.val.abs().masked_fill(on_diagonal, 0)
+    radii = torch.zeros_like(diag.real).index_add_(0, rows, size)
+    diag = diag.real
+    hermitian, positive, strict, weak = torch.stack([
+        (delta <= 64 * eps * scale[rows] * scale[cols]).all(), (diag > 0).all(),
+        (diag > radii).all(), (diag >= radii).all()]).tolist()
+    if not (hermitian and positive):
+        return False
+    if strict or (weak and _every_component(A, diag > radii)):
+        return True
+    wide = torch.promote_types(A.val.dtype, torch.float64)
+    d = diag.to(torch.float64).rsqrt()
+    B = A.val.to(wide) * d[rows] * d[cols]
+    B[on_diagonal] -= 64 * torch.finfo(torch.float64).eps
+    if not bool(torch.isfinite(B).all()):
+        return False
+    return _positive_curvature(Csr(A.ptr, A.col, B, A.shape), 500, _seed(G._matrix), G.device) is True
+
+
+def fsai0(A, repair: bool = False, check_finite: bool = True) -> FSAI0:
+    """Build an FSAI(0) inverse on the GPU that holds A."""
+    G = as_gpu_matrix(A, check_finite)
+    if G.shape[0] != G.shape[1]:
+        raise ValueError(f"Matrix A must be square, got shape {G.shape}")
+    if _is_definite(G):
+        try:
+            return factor(G._csr, G.device)
+        except LinAlgError:
+            if not repair:
+                raise
+
+    def build(M):
+        same = M is G._matrix
+        return factor(G._csr if same else Csr.from_scipy(M, G.device), G.device)
+
+    def curvature_test(B, maxiter, L=None):
+        L = None if L is None else Csr.from_scipy(L, G.device)
+        pair = None if L is None else (L, L.adjoint())
+        return _positive_curvature(Csr.from_scipy(B, G.device), maxiter, _seed(B), G.device, pair)
+
+    return _host._checked_factor(G._matrix, repair, build, curvature_test, stacklevel=4)

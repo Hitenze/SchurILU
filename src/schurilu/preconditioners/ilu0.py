@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Optional, Union
+from typing import Any, Optional, Union
 
 import numpy.typing as npt
 from scipy.sparse import spmatrix
@@ -10,6 +10,7 @@ from schurilu._params import check_nB
 from schurilu.preconditioners._base import (
     ILUResult,
     _factor_input,
+    _on_gpu,
     _result_from_arrays,
     _warn_replaced_pivots,
     _warn_unstable_solve,
@@ -27,16 +28,25 @@ def ilu0(
     check_finite: bool = True,
     check_stability: bool = True,
 ) -> ILUResult:
-    """Compute a full or partial ILU(0) factorization."""
-    A, dtype = _factor_input(A, dtype, check_finite=check_finite)
-    n = A.shape[0]
-    nB = check_nB(nB, n)
+    """Compute a full or partial ILU(0) factorization.
 
-    if _backend._use_compiled(dtype, backend):
-        arrays = _backend._factorize("ilu0", A, nB, bool(modified))
-        result = _result_from_arrays(arrays, n, nB, dtype)
+    For a matrix on a GPU, made by sip.SpMV(A, device="cuda"), setup and solve run there,
+    in multicolor order.
+    """
+    if _on_gpu(A, backend):
+        from schurilu.gpu._ilu0 import ilu0 as build
+
+        result: Any = build(A, nB, modified, dtype, check_finite=check_finite)
     else:
-        result = fixed_pattern(A, nB, modified)
+        A, dtype = _factor_input(A, dtype, check_finite=check_finite)
+        n = A.shape[0]
+        nB = check_nB(nB, n)
+
+        if _backend._use_compiled(dtype, backend):
+            arrays = _backend._factorize("ilu0", A, nB, bool(modified))
+            result = _result_from_arrays(arrays, n, nB, dtype)
+        else:
+            result = fixed_pattern(A, nB, modified)
     _warn_replaced_pivots(result.n_pivot_replaced, result.first_pivot_replaced, "ilu0")
     if check_stability:
         _warn_unstable_solve(result, "ilu0")

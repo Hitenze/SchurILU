@@ -35,6 +35,15 @@ def _factor_input(A, dtype, *, double_work=False,
     return A, dtype
 
 
+def _on_gpu(A, backend=None) -> bool:
+    """Whether A is a matrix on a GPU, whose vectors are tensors."""
+    if getattr(A, "tensors", False) is not True:
+        return False
+    if backend is not None:
+        raise TypeError("backend= selects CPU kernels; remove it for a matrix on a GPU")
+    return True
+
+
 def _magnitudes(entries):
     if np.iscomplexobj(entries):
         return np.hypot(entries.real, entries.imag)
@@ -166,17 +175,25 @@ def _warn_replaced_pivots(count: int, first: int, name: str) -> None:
 
 
 def _warn_unstable_solve(result, name: str) -> None:
-    """Warn when finite factors still overflow in the triangular solves (pivot growth).
+    """Warn when finite factors still overflow in the triangular solves (pivot growth)."""
+    if result._overflows():
+        warnings.warn(
+            f"{name}: the factors are finite but the triangular solves overflow "
+            "(unstable factorization: pivot growth)",
+            RuntimeWarning,
+            stacklevel=3,
+        )
 
-    The right-hand side has the size of the pivots, so that the scaling of A cancels.
-    """
+
+def _overflows(result) -> bool:
+    """Solve for a right-hand side of the size of the pivots, so that the scaling of A cancels."""
     n = result.nB
     if n == 0:
-        return
+        return False
     D = result._diagonal()
     if not (np.isfinite(D).all() and np.isfinite(result.L.data).all()
             and np.isfinite(result.U.data).all()):
-        return
+        return False
     dtype = result.dtype
     precision = np.finfo(dtype)
 
@@ -201,17 +218,9 @@ def _warn_unstable_solve(result, name: str) -> None:
             # No common scale leaves room for sums of large pivots and keeps
             # the small ones normal. Probe the two groups separately.
             small = pivots < np.ldexp(precision.tiny, shift)
-            bad = (unstable(np.where(small, 0, pivots), shift)
-                   or unstable(np.where(small, pivots, 0), 0))
-        else:
-            bad = unstable(pivots, shift)
-    if bad:
-        warnings.warn(
-            f"{name}: the factors are finite but the triangular solves overflow "
-            "(unstable factorization: pivot growth)",
-            RuntimeWarning,
-            stacklevel=3,
-        )
+            return (unstable(np.where(small, 0, pivots), shift)
+                    or unstable(np.where(small, pivots, 0), 0))
+        return unstable(pivots, shift)
 
 
 _INT32_MAX = np.iinfo(np.int32).max
@@ -251,6 +260,7 @@ class ILUResult:
     """Unit lower L, reciprocal pivots D, strict upper U and optional Schur blocks."""
 
     _nonfinite_message = "ILU factors contain NaN or Inf"
+    _overflows = _overflows
 
     def __init__(
         self,

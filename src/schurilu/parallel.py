@@ -1,4 +1,4 @@
-"""CPU sparse operators using PyTorch's intra-op threads."""
+"""Sparse operators on PyTorch's CPU threads, and matrices on a GPU."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ import copy
 import functools
 import sys
 from pathlib import Path
-from typing import Any, Sequence, Union, overload
+from typing import TYPE_CHECKING, Any, Sequence, Union, overload
 
 import numpy as np
 import numpy.typing as npt
@@ -18,6 +18,7 @@ import schurilu as si
 from schurilu import backend as _backend
 from schurilu._operators import _ParallelPlan, checked, csr, permutation
 from schurilu._params import check_int, check_nB
+from schurilu.preconditioners._base import _on_gpu, _warn_replaced_pivots, _warn_unstable_solve
 from schurilu.utils._helpers import _canonical_csr, ensure_csr, get_dtype
 
 if not _backend.compiled_available():
@@ -30,9 +31,12 @@ except ModuleNotFoundError as exc:
         raise
     raise ImportError("Install schurilu[parallel] to use the parallel backend") from exc
 
+if TYPE_CHECKING:
+    from schurilu.gpu import GpuMatrix
+
 __all__ = ["GeMSLR", "Prepared", "SpMV", "arms", "fsai0", "ilu0", "iluk", "ilut", "prepare"]
 
-_Matrix = Union[spmatrix, npt.ArrayLike, torch.Tensor]
+_Matrix = Union[spmatrix, npt.ArrayLike, torch.Tensor, "GpuMatrix"]
 _DType = Union[npt.DTypeLike, torch.dtype, None]
 
 _library = {"darwin": "libtorch_cpu.dylib", "win32": "torch_cpu.dll"}.get(sys.platform, "libtorch_cpu.so")
@@ -251,10 +255,26 @@ class _Plan(_ParallelPlan):
 
 
 class SpMV(_Plan):
-    """Reusable CSR matrix product, including rectangular matrices."""
+    """Reusable CSR matrix product, including rectangular matrices.
+
+    With device="cuda" the matrix goes to the GPU, and the result is a GpuMatrix. Its products
+    and the preconditioners built from it take and return tensors on that device.
+    """
 
     @_no_backend
-    def __init__(self, A: _Matrix) -> None:
+    def __new__(cls, A: Any = None, *, device: Any = None) -> Any:
+        if device is None:
+            device = A.device if _on_gpu(A) else "cpu"
+        if torch.device(device).type == "cpu":
+            return super().__new__(cls)
+        from schurilu.gpu import GpuMatrix
+
+        return GpuMatrix(A, device=device)
+
+    @_no_backend
+    def __init__(self, A: _Matrix, *, device: Any = None) -> None:
+        if _on_gpu(A):
+            A = getattr(A, "_matrix")
         matrix = ensure_csr(_array(A, matrix=True), finite=True)
         if matrix.ndim != 2:
             raise ValueError("expected a 2-D matrix")
@@ -379,6 +399,17 @@ def _permute(A, p):
     return B
 
 
+def _ilu0_on_gpu(A, nB, ordering, leaf_size, check_finite, check_stability, modified, dtype) -> Any:
+    from schurilu.gpu import _ilu0
+
+    M = _ilu0.ilu0(A, nB, modified, _dtype(dtype), ordering=ordering, leaf_size=leaf_size,
+                   check_finite=check_finite)
+    _warn_replaced_pivots(M.n_pivot_replaced, M.first_pivot_replaced, "ilu0")
+    if check_stability:
+        _warn_unstable_solve(M, "ilu0")
+    return M
+
+
 def _ilu(method, A, nB, ordering, leaf_size, readonly, check_finite, **options):
     A = _array(A, matrix=True)
     dtype = options["dtype"] = get_dtype(A, _dtype(options.get("dtype")))
@@ -413,10 +444,14 @@ def _ilu(method, A, nB, ordering, leaf_size, readonly, check_finite, **options):
 
 @_no_backend
 def ilu0(A: _Matrix, nB: int | None = None, modified: bool = False, dtype: _DType = None,
-         *, ordering: str = "wavefront", leaf_size: int = 64, readonly: bool = True,
+         *, ordering: str | None = None, leaf_size: int = 64, readonly: bool = True,
          check_finite: bool = True, check_stability: bool = True) -> _PreparedILU:
-    return _ilu(si.ilu0, A, nB, ordering, leaf_size, readonly, check_finite, modified=modified,
-                dtype=dtype, check_stability=check_stability)
+    """ILU(0). The ordering defaults to "wavefront" on the CPU and "multicolor" on a GPU."""
+    if _on_gpu(A):
+        return _ilu0_on_gpu(A, nB, ordering or "multicolor", leaf_size, check_finite,
+                            check_stability, modified, dtype)
+    return _ilu(si.ilu0, A, nB, ordering or "wavefront", leaf_size, readonly, check_finite,
+                modified=modified, dtype=dtype, check_stability=check_stability)
 
 
 @_no_backend
@@ -444,6 +479,9 @@ def ilut(A: _Matrix, droptol: float | Sequence[float] = 1e-2, lfil: int | Sequen
 @_no_backend
 def fsai0(A: _Matrix, *, repair: bool = False, readonly: bool = True,
           check_finite: bool = True) -> Prepared:
+    if _on_gpu(A):
+        M: Any = si.fsai0(A, repair=repair, check_finite=check_finite)
+        return M
     factor = _Setup().build(si.fsai0, _array(A, matrix=True), repair=repair,
                             check_finite=check_finite)
     return Prepared(factor, readonly=readonly)
