@@ -21,7 +21,8 @@ import scipy.sparse as sp
 from scipy.sparse.linalg import LinearOperator, aslinearoperator
 
 from schurilu import backend as _backend
-from schurilu.eigen._evsl._dos import BoundsError, bounds_or_point, lanczos_bounds, slice_interval
+from schurilu.eigen._evsl._dos import (BoundsError, bounds_or_point, lanczos_bounds, slice_interval,
+                                         solve_error)
 from schurilu.eigen._evsl._filter import ChebFilter, find_pol
 from schurilu.eigen._evsl._operators import as_operator
 from schurilu.eigen._evsl._ops import EPS, Pencil, column_norms, norm_estimate, random_bunit
@@ -410,6 +411,7 @@ def evsl(A: Any, M: Any = None, a: float = 0.0, b: float = 1.0, method: str = "P
     else:
         pencil.residual_scale = 1.0 / dscale
     pencil.backend = _backend._resolve(backend)
+    rounding = 0.    # relative error of the solves with a factorization
     # A polynomial for the inverse reports a large condition number by itself.
     if (sp.issparse(pencil.B) and not (isinstance(bsolve, str) and bsolve == "poly")
             and np.all(pencil.B.diagonal().real > 0.)):
@@ -418,10 +420,18 @@ def evsl(A: Any, M: Any = None, a: float = 0.0, b: float = 1.0, method: str = "P
             warnings.warn(f"eigen.evsl: M has a condition number of about {condition:.0e} after "
                           "scaling its diagonal to 1, eigenvalues can be missing",
                           RuntimeWarning, stacklevel=2)
+        if not pencil.solve_error and not condition * EPS < 1e-9:
+            # It moves the eigenvalues that the filter sees, like that of a given bsolve.
+            rounding = min(solve_error(pencil, np.random.default_rng([seed, 8])), .5)
+            pencil.solve_error = rounding
 
     times: Dict[str, float] = {}
     start = time.perf_counter()
     lmin, lmax = lanczos_bounds(pencil, rng=rng) if bounds is None else bounds
+    if bounds is None and rounding:
+        # Without symmetry the errors are not relative to each eigenvalue.
+        shift = 2. * rounding * max(abs(lmin), abs(lmax))
+        lmin, lmax = lmin - shift, lmax + shift
     times["bounds"] = time.perf_counter() - start
     limit, mass = opts["absolute"], 0.
     if limit is None:
@@ -436,9 +446,16 @@ def evsl(A: Any, M: Any = None, a: float = 0.0, b: float = 1.0, method: str = "P
     slack = 1e3 * EPS * max(abs(lmin), abs(lmax))
     if b >= lmin - slack and a <= lmax + slack:
         start = time.perf_counter()
-        density = _density(pencil, rng, method=opts["dos"], interval=None, npts=2,
-                           msteps=opts["steps"], nvec=opts["nvec"], deg=opts["steps"], damping=1,
-                           sigma=None, bounds=(lmin, lmax), seed=seed)
+        options = dict(interval=None, npts=2, nvec=opts["nvec"], deg=opts["steps"], damping=1,
+                       sigma=None, bounds=(lmin, lmax), seed=seed)
+        try:
+            density = _density(pencil, rng, method=opts["dos"], msteps=opts["steps"], **options)
+        except BoundsError:
+            if bounds is not None:
+                raise
+            # The errors of the solves with an ill-conditioned M are too large for KPM.
+            density = _density(pencil, rng, method="lanczos",
+                               msteps=_STANDARD["PLanN"]["steps"], **options)
         lmin, lmax = spectral_range(lmin, lmax, a, b)
         whole = "point" in density.info
         count = float(n) if whole else density.count(max(a, lmin), min(b, lmax))

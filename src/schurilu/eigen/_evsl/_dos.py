@@ -67,7 +67,7 @@ def check_callback(pencil: Pencil, rng: np.random.Generator) -> None:
     # Rounding errors of the products move the Ritz values by less than this.
     if low < 0. and low < -8 * EPS * np.sqrt(pencil.n) * norm_estimate(pencil.B, x):
         raise ValueError(f"M must be positive definite, it has a Ritz value {low:.3g}")
-    pencil.solve_error = _solve_error(pencil, rng)
+    pencil.solve_error = solve_error(pencil, rng)
     if not pencil.solve_error < 0.5:
         raise ValueError(f"bsolve does not apply M^-1, its relative error is {pencil.solve_error:.2g}")
 
@@ -86,7 +86,7 @@ def check_sqrt(pencil: Pencil, rng: np.random.Generator) -> None:
                              "L^-1 is not)")
 
 
-def _solve_error(pencil: Pencil, rng: np.random.Generator, steps: int = 40) -> float:
+def solve_error(pencil: Pencil, rng: np.random.Generator, steps: int = 40) -> float:
     """Largest eigenvalue in magnitude of ``E = B^{-1} B - I`` with an inexact ``B^{-1}``.
 
     Lanczos with ``E``. Random vectors alone hardly see an error in directions of

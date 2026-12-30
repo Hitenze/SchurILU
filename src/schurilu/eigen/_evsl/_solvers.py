@@ -123,7 +123,8 @@ def _apply(pencil: Pencil, f: Any, v: np.ndarray, V: np.ndarray, BV: np.ndarray)
         if out[3] <= 2. + 8. * EPS * f.deg * (abs(f.cc) / f.dd + 1.):
             return out
     lo, hi = float(f.cc - f.dd), float(f.cc + f.dd)
-    raise BoundsError(f"bounds [{lo!r}, {hi!r}] do not enclose the spectrum")
+    why = ", or the errors of the solves with M are too large" if pencil.solve_error > 1e-3 else ""
+    raise BoundsError(f"bounds [{lo!r}, {hi!r}] do not enclose the spectrum{why}")
 
 
 def _useful(theta: np.ndarray, S: np.ndarray, beta: float, bar: float) -> np.ndarray:

@@ -718,6 +718,13 @@ def test_warning_for_a_mass_near_singular_after_scaling(hermitian):
     with pytest.warns(RuntimeWarning, match="condition number of about"):
         eigen.evsl(*problem(3e14), .4, .5, max_deg=200, hermitian=hermitian)
     solve(*problem(1e8), .4, .5, hermitian=hermitian)
+    # The bounds come from the solver, so their errors must not raise.
+    w += 10.
+    for seed in range(6):
+        Q = np.linalg.qr(np.random.default_rng(seed).standard_normal((60, 60)))[0]
+        with pytest.warns(RuntimeWarning, match="condition number of about"):
+            eigen.evsl(*problem(3e14), 10.4, 10.5, "PSI", max_deg=200, hermitian=hermitian)
+    w -= 10.
     # Different masses alone do no harm.
     m = 10. ** rng.uniform(0., 15., 60)
     assert len(solve(sp.diags(w*m), sp.diags(m), .395, .5, hermitian=hermitian)) == 6
