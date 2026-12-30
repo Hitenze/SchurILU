@@ -146,6 +146,23 @@ def test_memory_is_freed_with_the_last_reference():
         gc.enable()
 
 
+def test_failures_do_not_keep_the_matrix_alive():
+    rows = RowLayout.from_global_size(4*COMM.size)
+    gc.collect()
+    gc.disable()
+    try:
+        K = kernels.matrix(rows.random(3, 2), layout=rows).cached(max_bytes=10**6)
+        gone = weakref.ref(K)
+        with pytest.raises(ValueError):
+            K @ np.full(rows.nloc, np.nan)
+        with pytest.raises((IndexError, ValueError)):
+            K.block([rows.n], [0])
+        del K
+        assert gone() is None
+    finally:
+        gc.enable()
+
+
 def test_messages_do_not_meet_those_of_the_caller():
     rows = RowLayout.from_global_size(4*COMM.size)
     X = np.random.default_rng(3).random((rows.n, 2))

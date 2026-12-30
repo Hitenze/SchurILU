@@ -18,7 +18,7 @@ def _starts(counts):
 
 def _fetch(layout, points, idx):
     """Fetch just the requested global points. Lists can differ on each rank."""
-    comm, me = layout.comm, layout.rank
+    comm, me = private_comm(layout.comm), layout.rank
 
     # Allocate before each exchange. A rank that ran out of memory inside one
     # would leave the others waiting.
@@ -82,7 +82,10 @@ def _ring(source, packet, visit):
                               sendtag=_messages.TAG, recvbuf=[b[:m], m, kind],
                               source=(rank - 1) % p, recvtag=_messages.TAG)
                 a, b = b, a
-    source.agree(error, "kernel ring")
+    try:
+        source.agree(error, "kernel ring")
+    finally:
+        del error    # its traceback refers to this frame
 
 
 class DistributedKernel(_ParameterSnapshot, RowOperator):
