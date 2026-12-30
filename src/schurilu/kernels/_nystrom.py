@@ -121,7 +121,9 @@ def _rhs(layout, nloc, b, dtype, stage):
             raise ValueError("expected a finite numeric right-hand side")
         X = x if x.ndim == 2 else x[:, None]
         with np.errstate(over="ignore"):
-            X = X.astype(complex if x.dtype.kind == "c" else float, copy=False)
+            # Where long double is double, a cast without a copy keeps its type.
+            work = np.dtype(complex if x.dtype.kind == "c" else float)
+            X = X.astype(work, copy=X.dtype.char != work.char)
         return x, np.result_type(dtype, x.dtype), X
     x, result_dtype, X = _checked(layout, "preconditioner input", convert)
     _same(layout, (x.shape[1:], result_dtype.str, stage), "preconditioner input")
