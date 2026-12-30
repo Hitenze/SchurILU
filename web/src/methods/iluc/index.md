@@ -127,15 +127,17 @@ compensation (its §4) is not implemented.
 
 ### Pivots, patterns and precision
 
-- **Zero pivots.** A pivot is replaced only if it is zero or so small that
-  its reciprocal overflows (below about $5.6 \cdot 10^{-309}$ in double and
+- **Zero pivots.** A pivot is replaced if it is zero, smaller than the
+  rounding error $\epsilon \min(\max_j |a_{kj}|, \max_i |a_{ik}|)$ of row and
+  column $k$ of $A$, with $\epsilon = 2.2 \cdot 10^{-16}$, or so small that its
+  reciprocal overflows (below about $5.6 \cdot 10^{-309}$ in double and
   $2.9 \cdot 10^{-39}$ in single precision). Its new magnitude is
   $(10^{-4} + \tau)$ times the sum of the magnitudes of the original
   entries right of and below the diagonal, divided by the number of
-  entries in $z$ and $w$ before dropping, and at least the smallest normal
-  number. If those entries are all zero, it is $0.03$ times the mean
-  magnitude of the other entries of row and column $k$ of $A$, or of all
-  entries of $A$ if these are zero too and the pivot is exactly zero. A
+  entries in $z$ and $w$ before dropping, and at least that rounding error
+  and the smallest normal number. If those entries are all zero, it is
+  $0.03$ times the mean magnitude of the other entries of row and column
+  $k$ of $A$, or of all entries of $A$ if these are zero too and the pivot is exactly zero. A
   nonzero pivot keeps its sign or complex phase. An exact zero becomes
   positive. The routine warns, and
   replacements are counted in

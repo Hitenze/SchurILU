@@ -18,6 +18,7 @@ from schurilu.preconditioners._base import (
     _ZERO_ROW_PIVOT,
     _TypicalSize,
     _factor_input,
+    _magnitudes,
     _reciprocal,
     _replacement_pivot,
     _result_from_arrays,
@@ -176,7 +177,7 @@ def _factor(A: csr_matrix, tol: float, lfil: int, drop: int, dtype) -> ILUResult
     C = A.tocsc()
     C.sort_indices()
     piv = A.diagonal().copy()
-    limits = np.finfo(dtype)
+    limits, eps = np.finfo(dtype), np.finfo(A.dtype).eps
     typical = _TypicalSize(A.data)
     npiv, first = 0, -1
     strict = drop != _DROP_MATLAB
@@ -230,7 +231,9 @@ def _factor(A: csr_matrix, tol: float, lfil: int, drop: int, dtype) -> ILUResult
                     wl[r] = -(val[p] * ujk)
 
         pivot = piv[k]
-        if _vanishing(pivot, limits):
+        # A smaller pivot can be the rounding error of an exact zero.
+        floor = min(np.max(_magnitudes(v * eps), initial=0) for v in (vals, entries))
+        if _vanishing(pivot, limits) or abs(pivot) < floor:
             factor, count = 1.0e-4 + tol, len(wl) + len(wu)
             rest = [vals[cols > k], entries[rows > k]]
             if not any(v.any() for v in rest):
@@ -247,7 +250,7 @@ def _factor(A: csr_matrix, tol: float, lfil: int, drop: int, dtype) -> ILUResult
                 size = factor * (total / count) / scale
             elif pivot == 0:
                 size = typical.times(_ZERO_ROW_PIVOT)
-            pivot = _replacement_pivot(pivot, size, limits)
+            pivot = _replacement_pivot(pivot, max(size, floor), limits)
             if npiv == 0:
                 first = k
             npiv += 1

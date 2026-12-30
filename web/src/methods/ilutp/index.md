@@ -82,7 +82,8 @@ SchurILU's conventions:
   searches the whole remaining row.
 - **Zero pivots.** A pivot that is still zero after the search, or so small
   that its reciprocal overflows, is replaced by $(10^{-4} + \tau_U)\,\mu_i$
-  with the sign or phase of the old pivot. An empty row gets the pivot 1.
+  with the sign or phase of the old pivot. In an all-zero row it is $0.03$
+  times the mean magnitude of the entries of $A$.
   `M.nzero_pivots` counts these replacements, and the routine warns.
 
 ## From the literature

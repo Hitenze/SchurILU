@@ -85,6 +85,7 @@ Factor<T> iluc(idx_t n, const I *Ap, const I *Aj, const T *Aa, double droptol,
     std::vector<KeepEntry<T>> ukeep, lkeep;
     TypicalSize<T> typical(Aa, nnz);
     const R smallest = R(1) / largest;  // smaller pivots have no finite reciprocal
+    const R eps = std::numeric_limits<R>::epsilon();
 
     for (idx_t k = 0; k < n; ++k) {
         const idx_t rs = idx_t(Ap[k]), re = idx_t(Ap[k + 1]);
@@ -150,7 +151,12 @@ Factor<T> iluc(idx_t n, const I *Ap, const I *Aj, const T *Aa, double droptol,
         }
 
         T pivot = D[k];
-        if (absval(pivot) <= smallest) {
+        // A smaller pivot can be the rounding error of an exact zero.
+        R row_max = 0, col_max = 0;
+        for (idx_t p = rs; p < re; ++p) row_max = std::max(row_max, absval(Aa[p] * eps));
+        for (idx_t p = cs; p < ce; ++p) col_max = std::max(col_max, absval(Ca[p] * eps));
+        const R floor = std::min(row_max, col_max);
+        if (absval(pivot) <= smallest || absval(pivot) < floor) {
             auto sum = [&](bool beyond, R scale) {
                 R upper = 0, lower = 0;
                 for (idx_t p = rs; p < re; ++p)
@@ -180,7 +186,7 @@ Factor<T> iluc(idx_t n, const I *Ap, const I *Aj, const T *Aa, double droptol,
                 size = factor * (total / R(count)) / scale;
             else if (pivot == T(0))
                 size = typical.times(zero_row_pivot);
-            pivot = replacement_pivot(pivot, size, largest);
+            pivot = replacement_pivot(pivot, std::max(size, floor), largest);
             F.note_pivot(true, k);
         }
         D[k] = reciprocal(pivot);
