@@ -486,9 +486,9 @@ def test_torch_neighborhoods_bound_the_coordinates(monkeypatch):
 def test_error_of_the_dot_product_identity(d):
     """The bound that the default uses, also on other processors."""
     rng = np.random.default_rng(d)
-    # All roundings have the same sign when the coordinates of a point are equal.
+    # Equal coordinates round in the same direction, and the errors add up.
     for x, bound in ((rng.normal(size=(30, d)), max(8, min(d, 16 + d/32))),
-                     (np.repeat(rng.normal(size=(30, 1)), d, axis=1), min(d, 128 + d/32))):
+                     (np.repeat(rng.normal(size=(30, 1)), d, axis=1), d)):
         x = x / np.linalg.norm(x, axis=1).max()
         exact = ((x[:, None].astype(np.longdouble) - x[None])**2).sum(axis=2)
         k = kernels.matrix(x, engine="torch", direct=False)

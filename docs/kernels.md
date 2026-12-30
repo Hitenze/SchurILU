@@ -154,7 +154,7 @@ for points within four length scales of their center, in 1000 dimensions within
 1.6. `direct=True` always subtracts the coordinates. `direct=False` takes the
 product wherever it does not overflow. For points in `d` dimensions within `R`
 length scales of their center the error of `r²` is then up to about
-`(16 + d/32) * 2.2e-16 * R²`, and a few times that when all coordinates of a
+`(16 + d/32) * 2.2e-16 * R²`, or `d * 2.2e-16 * R²` when all coordinates of a
 point are equal. `K.direct` tells which way is in use.
 
 `kind="matern"` runs only with the default engine.
