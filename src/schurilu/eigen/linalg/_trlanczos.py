@@ -334,7 +334,16 @@ def trlan(matvec: Callable[[np.ndarray], np.ndarray], n: int, nev: int, *,
         # Leave room for the residual of retained vectors after a fresh start.
         # Half the smallest positive tolerance rounds to zero. A zero
         # estimate still qualifies for the independent residual check.
-        conv = np.abs(beta * Y[msz - 1, :]) <= (0.5 * limit if verify else limit)
+        estimates = np.abs(beta * Y[msz - 1, :])
+        reach = 0.5 * limit if verify else limit
+        if (tol is None and 1e-4 * spread < 10 * eps * anorm and matvecs + m <= maxiter * m
+                and not np.all(estimates[:nev] <= reach[:nev]) and error is None):
+            # Rounding errors of the products can be wider than the spectrum.
+            error = _rounding_error(space, matvec, V[:, :msz] @ Y[:, 0])
+            matvecs += 2
+        if error is not None:
+            reach = np.maximum(reach, np.minimum(cap, error))
+        conv = estimates <= reach
         lead = 0
         while lead < min(nev, msz) and conv[lead]:
             lead += 1
