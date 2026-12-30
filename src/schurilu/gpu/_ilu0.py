@@ -208,7 +208,8 @@ def factor(A: Csr, nB: int, order, level_ptr, modified: bool = False) -> ILU0:
         F = Csr.from_entries(nB - 1 - i, cols[mask] - nB, val[mask] * D[i], (nB, m))
         mask = ~leading & ~left
         S = Csr(pointers(rows[mask] - nB, m), cols[mask] - nB, val[mask], (m, m))
-    M = ILU0(n, nB, Triangle(L, level_ptr), Triangle(U, nB - level_ptr[::-1]), D.flip(0),
+    M = ILU0(n, nB, Triangle(L, level_ptr, D.abs().rsqrt()),
+             Triangle(U, nB - level_ptr[::-1], D.abs().sqrt().flip(0)), D.flip(0),
              p[:nB], p[:nB].flip(0), backwards, E, F, S)
     M.p = p
     if nB:

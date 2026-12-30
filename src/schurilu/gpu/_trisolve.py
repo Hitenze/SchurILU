@@ -88,9 +88,12 @@ def _blocks(level_ptr, nnz) -> list[Block]:
 
 
 class Triangle:
-    """A unit lower triangular factor whose levels are contiguous ranges of rows."""
+    """A unit lower triangular factor whose levels are contiguous ranges of rows.
 
-    def __init__(self, A: Csr, level_ptr) -> None:
+    `scale` estimates the sizes of the unknowns, up to a common factor.
+    """
+
+    def __init__(self, A: Csr, level_ptr, scale: Optional[torch.Tensor] = None) -> None:
         self.n = A.shape[0]
         self.nnz = A.nnz
         # The magnitude of a finite complex number can overflow, so take its parts.
@@ -103,7 +106,15 @@ class Triangle:
             inverses = self._invert(A)
             # Multiplying by an inverse with large entries is less accurate than substitution.
             bound = torch.finfo(A.val.dtype).eps ** -.25
-            safe = torch.stack([v.abs().max() <= bound for v in inverses.values()]).tolist()
+            safe = []
+            for first, v in inverses.items():
+                size = v.abs()
+                ok = size.max() <= bound
+                if scale is not None:    # badly scaled unknowns alone do no harm
+                    s = scale[first:first + len(v)]
+                    ok |= (size / s[:, None] * s).max() <= bound
+                safe.append(ok)
+            safe = torch.stack(safe).tolist()
             rejected = {first for first, ok in zip(inverses, safe) if not ok}
             self.blocks = _split(self.blocks, level_ptr, rejected)
             self._inverses = {k: v for k, v in inverses.items() if k not in rejected}

@@ -633,6 +633,39 @@ def test_deep_hierarchy(device):
     np.testing.assert_allclose(N(torch.from_numpy(b).to(N.device)).cpu().numpy(), M(b), rtol=1e-12)
 
 
+@pytest.mark.parametrize("method", [si.ilu0, si.ilut])
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_scaling_keeps_the_merged_blocks(device, method, dtype):
+    """Scaling A symmetrically by powers of 2 changes neither the steps nor the accuracy."""
+    n = 300
+    A = fd3d(n)
+    d = 2.**np.linspace(-20, 20, n).round()
+    S = sparse.diags(d)
+    F, G = (method(sparse.csr_matrix(B, dtype=dtype)) for B in (A, S @ A @ S))
+    solves: Any = [_prepare.prepare(P, device) for P in (F, G)]
+    M, N = solves
+    assert N.levels == M.levels and max(N.levels) < 5
+    b = rhs(n, dtype=dtype)
+    b = (b * d).astype(dtype)
+    x = N.solve(torch.from_numpy(b).to(N.device))
+    expected = G.solve(b)
+    np.testing.assert_allclose(x.cpu().numpy() * d, expected * d, rtol=0,
+                               atol=1e2 * eps(dtype) * np.abs(expected * d).max())
+
+
+def test_parts_of_different_dtypes(device):
+    A = dominant(60, np.complex128)
+    F = si.ilu0(A)
+    L, D, U = F.L, np.abs(F._diagonal()), F.U
+    b = rhs(60)
+    for host in (si.ILUResult(L, D, U), si.ILUResult(L.real, D.astype(np.float32), U),
+                 si.ILUResult(L.real, D.astype(np.float32), U.real)):
+        M = _prepare.prepare(host, device)
+        assert M.dtype == host.dtype
+        x = M.solve(torch.from_numpy(b).to(M.device)).cpu().numpy()
+        np.testing.assert_allclose(x, host.solve(b), rtol=1e-12)
+
+
 def test_prepare_inputs(device):
     A = dominant(30)
     M = si.ilut(A, nB=10)

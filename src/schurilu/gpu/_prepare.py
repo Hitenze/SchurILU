@@ -53,7 +53,8 @@ def lu_from_host(L, U, D, device, E=None, F=None, S=None, p=None) -> LU:
     if p is not None:
         q = tensor(p, device)
         first, last = q[row_l], q[row_u]
-    return LU(n, nB, Triangle(lower, level_l), Triangle(upper, level_u), D[row_u], first, last,
+    return LU(n, nB, Triangle(lower, level_l, D[row_l].abs().rsqrt()),
+              Triangle(upper, level_u, D[row_u].abs().sqrt()), D[row_u], first, last,
               place_l[row_u], E, F, S)
 
 
@@ -258,15 +259,17 @@ def prepare(factor, device="cuda") -> GpuFactor:
         host, p, op = factor.factor, factor.p, factor._op
     M: Any
     if type(host) is ILUResult:
+        dtype = np.dtype(host.dtype)
         if TORCH_DTYPES.get(host.dtype) is None:
             raise TypeError(f"unsupported dtype {host.dtype} on a GPU")
         nB = host.nB
-        L, U = host.L.tocsr(), host.U.tocsr()
+        L, U = (T.tocsr().astype(dtype, copy=False) for T in (host.L, host.U))
+        D = host._diagonal().astype(dtype, copy=False)    # the three can differ in dtype
         if nB == host.n:
-            M = lu_from_host(L, U, host._diagonal(), device, p=p)
+            M = lu_from_host(L, U, D, device, p=p)
         else:
             order = None if p is None else p[:nB]
-            M = lu_from_host(L[:nB, :nB], U[:nB, :nB], host._diagonal(), device,
+            M = lu_from_host(L[:nB, :nB], U[:nB, :nB], D, device,
                              L[nB:, :nB], U[:nB, nB:], host.S, order)
     else:
         if not hasattr(host, "_native"):
