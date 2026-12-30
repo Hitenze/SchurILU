@@ -182,7 +182,7 @@ class AFN(KernelFSAI):
         return 2.*float(np.log(self._L.diagonal()).sum()) + super().logdet()
 
 
-def _low_rank(K, ids, seed):
+def _low_rank(K, ids, seed, jitter):
     """Whether the landmarks alone describe K up to a tenth of its noise.
 
     Compares the mean Nyström residual of up to 512 random points with the noise.
@@ -190,16 +190,18 @@ def _low_rank(K, ids, seed):
     if K.derivative_name is not None or not K.noise > 0:
         return False
     rows, n = getattr(K, "layout", None), K.shape[0]
-    points = _checked(rows, "AFN rank estimate", lambda: np.random.default_rng(seed).choice(
-        n, min(n, 512), replace=False)[:, None])
+    points = _checked(rows, "AFN rank estimate", lambda: np.random.default_rng([seed, 1]).choice(
+        n, min(n, 512), replace=False)[:, None])    # not the stream of the landmarks
     W = K.block(ids, ids, include_noise=False)
     C = K.block(points[:, 0], ids, include_noise=False)
     diagonal = K.local_blocks(points, include_noise=False)
 
     def residual():
-        values, V = np.linalg.eigh(_symmetric(W.astype(float)))
+        D = W.astype(float)
+        D.flat[::len(ids)+1] += jitter
+        values, V = np.linalg.eigh(_symmetric(D))
         try:
-            keep = values > _cutoff(K, W, values, None)[0]
+            keep = values > _cutoff(K, D, values, None)[0]
         except ValueError:    # an indefinite W has no Nyström approximation
             return np.inf
         U = C @ (V[:, keep] / np.sqrt(values[keep]))
@@ -231,7 +233,7 @@ def afn(K: Any, rank: Optional[int] = None, *, landmarks=None, seed: int = 0,
     _same(rows, checked, "AFN options")
     # With all neighbors AFN equals K.
     k = checked[0] if pattern is None else pattern.neighbors
-    if k < K.shape[0] - len(ids) - 1 and _low_rank(K, ids, seed):
-        return Nystrom(K, landmarks=ids)
+    if k < K.shape[0] - len(ids) - 1 and _low_rank(K, ids, seed, checked[-1]):
+        return Nystrom(K, landmarks=ids, jitter=checked[-1])
     return AFN(K, landmarks=ids, neighbors=neighbors, pattern=pattern, metric=metric,
                workers=workers, batch_size=batch_size, jitter=jitter)

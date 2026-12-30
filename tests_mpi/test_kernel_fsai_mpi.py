@@ -33,6 +33,24 @@ def test_sparse_exchange_and_substitution(n, k, monkeypatch):
     np.testing.assert_allclose(K @ U, B[rows.rows], atol=1.e-8)
 
 
+@pytest.mark.parametrize("build", ["fsai", "AFN"])
+def test_products_with_large_messages(build):
+    # Every process needs rows of all earlier ones, beyond the eager limit of MPI.
+    rows = dist.RowLayout.from_global_size(1200)
+    X = np.random.default_rng(5).random((rows.n, 2))
+    B = np.random.default_rng(6).normal(size=(rows.n, 64))
+    options = dict(noise=.1, length_scale=.3)
+    args = dict(neighbors=16) if build == "fsai" else dict(rank=20, neighbors=16)
+    Q = getattr(kernels, build)(kernels.matrix(X, **options), **args)
+    P = getattr(kernels, build)(kernels.matrix(X[rows.rows], layout=rows, **options), **args)
+    b = B[rows.rows]
+    np.testing.assert_allclose(P @ b, (Q @ B)[rows.rows], atol=1e-10)
+    np.testing.assert_allclose(P.factor(b), Q.factor(B)[rows.rows], atol=1e-10)
+    np.testing.assert_allclose(P.solve(b), Q.solve(B)[rows.rows], atol=1e-9)
+    d, e = P.derivative("length_scale"), Q.derivative("length_scale")
+    np.testing.assert_allclose(d @ b, (e @ B)[rows.rows], atol=1e-8)
+
+
 def test_empty_middle_and_local_failure():
     from mpi4py import MPI
     comm = MPI.COMM_WORLD

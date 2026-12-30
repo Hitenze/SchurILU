@@ -82,3 +82,17 @@ def test_landmarks_close_together():
     assert P.effective_rank == 4
     with pytest.warns(RuntimeWarning, match="correct digit"):
         P.derivative("length_scale")    # -3.47 exactly, about -4.2 here
+
+
+def test_noise_derivative_on_its_cutoff():
+    x = np.array([[0.], [1e-6], [2.]])
+    small = np.linalg.eigvalsh(kernels.matrix(x[:2]).block([0, 1], [0, 1]))[0]
+    k = kernels.matrix(x, noise=small / 1e-9)
+    p = kernels.nystrom(k, landmarks=[0, 1])
+    if abs(small - 1e-9 * k.noise) <= 4 * np.spacing(small):
+        for name in ("noise", "length_scale"):
+            with pytest.raises(ValueError, match="threshold"):
+                p.derivative(name)
+    # A cutoff of the user does not move with the noise.
+    p = kernels.nystrom(k, landmarks=[0, 1], rtol=small / 2.)
+    assert np.isfinite(p.derivative("noise").logdet_derivative())

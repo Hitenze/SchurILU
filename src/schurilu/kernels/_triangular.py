@@ -123,9 +123,10 @@ class _Lower:
             before, after = (send, halo.sends), (ghost, halo.receives)
             if not transpose:
                 before, after = after, before
+            # Post all receives first. Waiting for them one by one could close a
+            # cycle with the sends below.
             buffer, routes = before
-            for r, a, b in routes:
-                comm.Recv([buffer[a:b], b - a, kind], r, tag)
+            _wait([comm.Irecv([buffer[a:b], b - a, kind], r, tag) for r, a, b in routes])
             try:
                 out = local()
             except Exception as exc:

@@ -5,7 +5,6 @@ from typing import Any
 
 import numpy as np
 from scipy.spatial import cKDTree
-from scipy.spatial.distance import cdist
 
 from schurilu._params import check_int
 from ._nystrom import _checked, _same
@@ -65,14 +64,35 @@ def _origin(rows, X, landmarks, start):
         return np.where(low >= .5*high, low, np.where(high <= .5*low, high, 0.))
 
 
-def _search(X, ids, k, workers, scales=None):
-    """Search normalized points, or use raw coordinates with explicit scales."""
-    best = np.full((len(X), k), np.inf, dtype=float if scales is None else np.longdouble)
+def _search(X, ids, k, workers, scales, units=None):
+    """Nearest earlier points of raw coordinates with explicit scales.
+
+    `units` is the origin and the power of two that normalize the scaled
+    coordinates for a tree. Without it all distances are formed, in a wider type.
+    """
+    best = np.full((len(X), k), np.inf, dtype=float if units else np.longdouble)
     nearest = np.full((len(X), k), -1, dtype=np.intp)
+    dim = X.shape[1]
+    if units:
+        origin, power = units
+        mantissa, exponent = np.frexp(scales)
+        exponent = -(exponent + power)
+
+    def normalized(points):
+        with np.errstate(under="ignore"):
+            return np.ldexp((points - origin) / scales, -power)
+
+    def lengths(q, points):
+        """Distances from differences of the raw coordinates, with broadcasting."""
+        d = np.zeros(np.broadcast(q[..., 0], points[..., 0]).shape)
+        for axis in range(dim):
+            dx = np.ldexp(q[..., axis] - points[..., axis], exponent[axis]) / mantissa[axis]
+            d += dx * dx
+        return np.sqrt(d)
 
     def distances(q, points):
-        if scales is None:
-            return cdist(q, points)
+        if units:
+            return lengths(q[:, None], points[None])
         # No common scaling keeps the squared differences in FP64 range.
         # Take differences before dividing and avoid squaring tiny values.
         d = np.zeros((len(q), len(points)), dtype=np.longdouble)
@@ -85,50 +105,55 @@ def _search(X, ids, k, workers, scales=None):
     def earlier(points, keys, begin=0, end=len(X)):
         if not k or not len(points) or begin == end:
             return
-        if scales is not None:
+        if not units:
             for start in range(begin, end, 96):
                 q = X[start:min(end, start+96)]
                 for i in range(0, len(points), 96):
                     d = distances(q, points[i:i+96])
                     _merge(best, nearest, start, d, keys[i:i+96])
             return
-        tree = cKDTree(points)
+        scaled = normalized(points)
+        tree = cKDTree(scaled)
+        largest, eps = np.abs(scaled).max(initial=0.), np.finfo(float).eps
         count = min(len(points), k+1)
         for start in range(begin, end, 512):
-            q = X[start:min(end, start+512)]
+            raw = X[start:min(end, start+512)]
+            q = normalized(raw)
             d, ix = tree.query(q, k=count, workers=workers)
             d = np.asarray(d).reshape(len(q), count)
             ix = np.asarray(ix).reshape(d.shape)
             if not np.isfinite(d).all():
                 raise FloatingPointError("rescale coordinates for neighbor search")
+            exact = lengths(raw[:, None], points[ix])
             if count > k:
-                # cKDTree can return an arbitrary subset on a tied boundary.
-                # Resolve just these ties, one query at a time to bound storage.
-                for j in np.flatnonzero(d[:, k-1] == d[:, k]):
-                    radius = np.nextafter(d[j, k], np.inf)
-                    tie = np.asarray(tree.query_ball_point(q[j], radius), dtype=np.intp)
-                    lengths = cdist(q[j:j+1], points[tie])[0]
-                    pick = np.lexsort((keys[tie], lengths))[:count]
-                    ix[j], d[j] = tie[pick], lengths[pick]
-            _merge(best, nearest, start, d, keys[ix])
+                # The tree sees rounded coordinates and returns an arbitrary
+                # subset on a tied boundary. Resolve just these ties, one query
+                # at a time to bound storage.
+                size = max(largest, np.abs(q).max(initial=0.))
+                error = eps * (8*dim**.5 * size + (dim + 8) * d[:, k-1])
+                for j in np.flatnonzero(d[:, k] <= d[:, k-1] + 2*error):
+                    tie = np.asarray(tree.query_ball_point(q[j], d[j, k-1] + 3*error[j]),
+                                     dtype=np.intp)
+                    values = lengths(raw[j], points[tie])
+                    pick = np.lexsort((keys[tie], values))[:k]
+                    ix[j, :k], exact[j, :k] = tie[pick], values[pick]
+                ix, exact = ix[:, :k], exact[:, :k]
+            _merge(best, nearest, start, exact, keys[ix])
 
-    def local(begin, end):
-        if end - begin <= 1 or not k:
-            return
-        if end - begin <= 96:
+    parts = [(0, len(X))] if k else []
+    while parts:
+        begin, end = parts.pop()
+        if end - begin > 96:
+            mid = (begin + end)//2
+            earlier(X[begin:mid], ids[begin:mid], mid, end)
+            parts += [(begin, mid), (mid, end)]
+        elif end - begin > 1:
             points = X[begin:end]
             d = distances(points, points)
             if not np.isfinite(d).all():
                 raise FloatingPointError("rescale coordinates for neighbor search")
             d[np.triu_indices(len(points))] = np.inf
             _merge(best, nearest, begin, d, ids[begin:end])
-            return
-        mid = (begin + end)//2
-        earlier(X[begin:mid], ids[begin:mid], mid, end)
-        local(begin, mid)
-        local(mid, end)
-
-    local(0, len(X))
     return best, nearest, earlier
 
 
@@ -176,11 +201,11 @@ class NeighborPattern:
                 coords = raw / scales
             magnitude = np.abs(coords)
             largest = np.max(magnitude, initial=0.)
-            if np.any((coords == 0.) & (raw != 0.)):
+            if np.any((coords == 0.) & (raw != 0.)) or np.abs(raw).max(initial=0.) > 2.**1022:
                 largest = np.inf
             smallest = np.min(magnitude, where=magnitude != 0., initial=np.finfo(float).max)
-            return ids, coords, np.array([largest, -smallest])
-        ids, points, bounds = _checked(rows, "neighborhood coordinates", prepare)
+            return ids, np.array([largest, -smallest])
+        ids, bounds = _checked(rows, "neighborhood coordinates", prepare)
         if rows is not None:
             bounds = rows.max(bounds)
         # Leave headroom for summing squared coordinates and for the square
@@ -191,10 +216,10 @@ class NeighborPattern:
         fallback = not np.isfinite(bounds[0]) or high - power > 480
 
         def nearest():
-            units = self.X if fallback else np.ldexp(points, -power)
-            return (units,) + _search(units[ids-self.start], ids, k, workers,
-                                      scales if fallback else None)
-        points, best, closest, visit = _checked(rows, "local neighborhoods", nearest)
+            units = None if fallback else (0. if origin is None else origin, power)
+            return _search(np.asarray(self.X[ids-self.start], dtype=float), ids, k, workers,
+                           scales, units)
+        best, closest, visit = _checked(rows, "local neighborhoods", nearest)
         if rows is not None and k:
             from ._distributed import _ring
 
@@ -202,8 +227,8 @@ class NeighborPattern:
                 if owner < rows.rank and ids.size:
                     offset = rows.offsets[owner]
                     earlier = select(offset, len(coords))
-                    visit(coords[earlier-offset], earlier)
-            _ring(rows, points, incoming)
+                    visit(np.asarray(coords[earlier-offset], dtype=float), earlier)
+            _ring(rows, self.X, incoming)
 
         def finish():
             closest[~np.isfinite(best)] = -1

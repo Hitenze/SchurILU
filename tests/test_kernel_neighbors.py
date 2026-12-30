@@ -1,3 +1,5 @@
+import gc
+
 import numpy as np
 import pytest
 from scipy.spatial.distance import cdist
@@ -112,3 +114,28 @@ def test_batches_shrink_with_many_neighbors():
         np.testing.assert_allclose(P.solve(b), kernels.fsai(K, k, batch_size=9).solve(b),
                                    rtol=1e-10)
     np.testing.assert_allclose(K @ P.solve(b), b, atol=1e-10)
+
+
+def test_ties_that_the_tree_rounds_differently():
+    for seed in (2, *range(20, 60)):
+        x = np.r_[np.tile(np.random.default_rng(seed).random(40), (50, 1)), np.zeros((50, 40))]
+        p = kernels.neighbor_pattern(kernels.matrix(x), 16)
+        np.testing.assert_array_equal(p.indices[60], np.r_[0:6, 50:61])
+
+
+def test_neighbors_next_to_a_large_offset():
+    m = 2.**53 - 4
+    k = kernels.matrix(np.array([[0.], [m], [m + 1], [m + 2]]), length_scale=[3.])
+    np.testing.assert_array_equal(kernels.neighbor_pattern(k, 1).indices[:, 0], [-1, 0, 1, 2])
+
+
+def test_search_leaves_no_workspace():
+    x = np.random.default_rng(0).random((3000, 3))
+    k = kernels.matrix(x)
+    gc.collect()
+    gc.disable()
+    try:
+        kernels.neighbor_pattern(k, 8)
+        assert gc.collect() == 0
+    finally:
+        gc.enable()

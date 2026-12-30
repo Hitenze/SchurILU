@@ -10,6 +10,7 @@ from scipy.sparse.linalg import LinearOperator
 
 from schurilu._params import check_int, check_real
 import schurilu
+from ._matrix import on_matrices, on_vectors
 
 
 def _checked(layout, stage, fn, *args):
@@ -148,8 +149,13 @@ class _Solver:
         """The inverse for SciPy solvers, on one process."""
         if self.layout is not None:
             raise ValueError("SciPy solvers need all rows in one process, use schurilu.pcg")
-        return LinearOperator(self.shape, matvec=self.solve, matmat=self.solve,
-                              rmatvec=self.solve, dtype=self.dtype)
+        def vectors(x):
+            return on_vectors(self.solve, self.shape[0], x)
+
+        def matrices(X):
+            return on_matrices(self.solve, X)
+        return LinearOperator(self.shape, matvec=vectors, matmat=matrices, rmatvec=vectors,
+                              rmatmat=matrices, dtype=self.dtype)
 
 
 class _Preconditioner(_Solver):
@@ -237,8 +243,16 @@ class Nystrom(_Preconditioner):
         # Orthonormal columns keep both parts of P^-1 accurate when the noise
         # is far below the signal, where Woodbury subtracts equal numbers.
         self._u, sigma, right = _thin_svd(layout, U)
-        self._spectrum = sigma*sigma
-        self._weights = _checked(layout, "Nyström weights", lambda: (whitening @ right) * sigma)
+
+        def spectrum():
+            with np.errstate(over="ignore"):
+                values = sigma*sigma
+                largest = self.noise + values.max(initial=0.)
+            if not np.isfinite(largest):
+                raise FloatingPointError("Nyström spectrum exceeds double precision, "
+                                         "rescale the kernel")
+            return values, (whitening @ right) * sigma
+        self._spectrum, self._weights = _checked(layout, "Nyström weights", spectrum)
         # One projection leaves eps ||b|| in the span, which the noise divides.
         self._project_twice = bool(self.noise < 1.e-4 * self._spectrum.max(initial=0.))
 
@@ -322,6 +336,15 @@ class NystromDerivative:
         if axis is not None and name != "length_scale":
             raise ValueError("only length_scale takes a coordinate axis")
         self._identity = name == "noise"
+        eigen, split, cutoff = P._eigenvalues, P.rank - P.effective_rank, P._cutoff
+
+        def crossing():
+            # The hard cutoff is discontinuous there. The noise only moves the
+            # one that depends on it.
+            if (cutoff > 0 and np.any(np.abs(eigen - cutoff) <= 4*np.spacing(cutoff))
+                    and (not self._identity or P.rtol is None and cutoff == 1e-9*P.noise)):
+                raise ValueError("landmark eigenvalue lies on the truncation threshold")
+        _checked(layout, "Nyström differential", crossing)
         if self._identity:
             self._trace = float((P.shape[0] - P.effective_rank) / P.noise
                                 + np.sum(1 / (P.noise + P._spectrum)))
@@ -329,12 +352,8 @@ class NystromDerivative:
         dK = K.derivative(name) if axis is None else K.derivative(name, axis=axis)
         dW = dK.block(ids, ids, include_noise=False)
         dC = dK.block(P._rows, ids, include_noise=False)
-        eigen, split, cutoff = P._eigenvalues, P.rank - P.effective_rank, P._cutoff
 
         def factors(dW, dC):
-            # The hard cutoff is discontinuous at a crossing.
-            if cutoff > 0 and np.any(np.abs(eigen - cutoff) <= 4*np.spacing(cutoff)):
-                raise ValueError("landmark eigenvalue lies on the truncation threshold")
             dW = np.asarray(dW, dtype=float)
             Z = P._u @ P._weights.T
             B = dC - .5 * (Z @ dW)

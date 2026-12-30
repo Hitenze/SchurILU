@@ -112,3 +112,21 @@ def test_nystrom_when_the_landmarks_suffice():
                 kernels.afn(K, 60, **bad)
     K = kernels.matrix(X, length_scale=1., noise=0.)
     assert isinstance(kernels.afn(K, 60, jitter=.1), kernels.AFN)
+
+
+def test_nystrom_is_judged_at_points_of_its_own():
+    # 512 landmarks and the 512 sampled points came from the same random stream.
+    x = np.random.default_rng(1).uniform(0., 2000., (1500, 1))
+    k = kernels.matrix(x, noise=1e-3)
+    assert isinstance(kernels.afn(k, 512), kernels.AFN)
+
+
+def test_nystrom_keeps_the_jitter():
+    # Two landmarks describe coincident points, but not with this jitter.
+    k = kernels.matrix(np.zeros((50, 2)), noise=.1)
+    assert isinstance(kernels.afn(k, 2, neighbors=4), kernels.Nystrom)
+    p = kernels.afn(k, 2, jitter=1., neighbors=4)
+    assert isinstance(p, kernels.AFN) and p.jitter == 1.
+    k = kernels.matrix(np.random.default_rng(0).random((200, 2)), noise=.1)
+    p = kernels.afn(k, 40, jitter=1e-6)
+    assert isinstance(p, kernels.Nystrom) and p.jitter == 1e-6

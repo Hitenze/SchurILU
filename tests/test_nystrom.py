@@ -1,5 +1,6 @@
 import numpy as np
 import pytest
+import scipy
 from numpy.testing import assert_allclose
 from scipy.linalg import solve
 from scipy.sparse.linalg import cg
@@ -188,3 +189,24 @@ def test_all_landmarks_or_neighbors_take_one_step(kind):
             norms = []
             _, info = si.pcg(K, b, M=P, tol=1e-8, callback=norms.append)
             assert info == 0 and len(norms) == 1
+
+
+def test_spectrum_beyond_double_precision():
+    k = kernels.matrix(np.zeros((2, 1)), amplitude=1e154, noise=1e307)
+    with pytest.raises(FloatingPointError, match="rescale"):
+        kernels.nystrom(k, 1)
+
+
+@pytest.mark.skipif(np.lib.NumpyVersion(scipy.__version__) < "1.18.0",
+                    reason="SciPy has no batches")
+def test_batches_of_scipy():
+    k = kernels.matrix(np.random.default_rng(0).random((6, 2)), noise=.1)
+    p = kernels.nystrom(k, 3)
+    op, inverse = p.to_linear_operator(), p.solve(np.eye(6))
+    rng = np.random.default_rng(1)
+    for shape in ((6,), (6, 6), (2, 6), (2, 3, 6)):
+        b = rng.random(shape)
+        assert_allclose(op.matvec(b), b @ inverse.T, atol=1e-12)
+    for shape in ((6, 2), (2, 6, 3)):
+        b = rng.random(shape)
+        assert_allclose(op.matmat(b), inverse @ b, atol=1e-12)
