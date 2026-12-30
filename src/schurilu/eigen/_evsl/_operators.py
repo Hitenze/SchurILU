@@ -185,6 +185,7 @@ class OperatorPencil(Pencil):
                                  f"{self._poly_tol:g} at bsolve_deg={self._poly_deg}, "
                                  "increase the degree or supply a callback")
             self._solve = p
+            self.solve_error = p.err
             self.bsolve_kind = "poly"
         elif callable(bsolve):
             self._solve = _columnwise(bsolve)
@@ -198,10 +199,12 @@ class OperatorPencil(Pencil):
         """``B^{-1} A x`` (``A x`` for the standard problem)."""
         self.matvecs += 1
         y = self.A @ x
-        if self._solve is None:
-            return y
+        return y if self.B is None else self.solve(y)
+
+    def solve(self, x: np.ndarray) -> np.ndarray:
+        assert self._solve is not None
         self.solves += 1
-        return self._solve(y)
+        return self._solve(x)
 
     @property
     def inv_sqrt(self) -> Optional[Callable]:

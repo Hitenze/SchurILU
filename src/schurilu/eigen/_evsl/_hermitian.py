@@ -102,12 +102,14 @@ class HermitianPencil(Pencil):
     def op(self, x):
         self.matvecs += 1
         y = self.A @ x
-        if self.B is None:
-            return y
+        return y if self.B is None else self.solve(y)
+
+    def solve(self, x):
         if self._solve is None:
             self._solve = self._polynomial("bsolve", -1.)
+            self.solve_error = self.stats["bsolve_err"]
         self.solves += 1
-        return self._solve(y)
+        return self._solve(x)
 
     def random(self, rng: np.random.Generator) -> np.ndarray:
         return (rng.standard_normal(self.n) + 1j * rng.standard_normal(self.n)) / np.sqrt(2.)

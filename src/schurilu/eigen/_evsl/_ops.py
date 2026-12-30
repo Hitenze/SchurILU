@@ -89,6 +89,8 @@ class Pencil:
     blocks = False
     matvecs = 0
     solves = 0
+    # Relative error of a polynomial or callback for B^{-1}.
+    solve_error = 0.
 
     @property
     def inv_sqrt(self) -> Optional[Callable]:
@@ -96,6 +98,10 @@ class Pencil:
         raise NotImplementedError
 
     def op(self, x: np.ndarray) -> np.ndarray:
+        raise NotImplementedError
+
+    def solve(self, x: np.ndarray) -> np.ndarray:
+        """``B^{-1} x``."""
         raise NotImplementedError
 
     def bmul(self, x: np.ndarray) -> np.ndarray:
@@ -155,9 +161,12 @@ def borth(Q: np.ndarray, BQ: np.ndarray, x: np.ndarray, pencil: Pencil,
     return x, Bx, h, nrm0, 0.
 
 
-def random_bunit(pencil: Pencil, rng: np.random.Generator) -> Tuple[np.ndarray, np.ndarray]:
-    """A random vector ``x`` with ``x^H B x = 1``, and ``B x``."""
+def random_bunit(pencil: Pencil, rng: np.random.Generator,
+                 W: Optional[Callable] = None) -> Tuple[np.ndarray, np.ndarray]:
+    """A random vector ``x``, or ``W x``, with ``x^H B x = 1``, and ``B x``."""
     x = pencil.random(rng)
+    if W is not None:
+        x = W(x)
     Bx = pencil.bmul(x)
     nrm = pencil.sqrt_bnorm(pencil.dot(x, Bx), x, Bx)
     if not (np.isfinite(nrm) and nrm > 0):

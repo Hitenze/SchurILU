@@ -40,15 +40,15 @@ by entry and operators with two random vectors.
 |---|---|
 | `"lu"` (default) | Sparse LU of an explicit `M` |
 | `"poly"` | Chebyshev polynomial in `M` with relative error at most `bsolve_tol` and degree at most `bsolve_deg`. It raises `ValueError` if the error is larger |
-| function | `x -> M⁻¹ x` |
+| function | `x -> M⁻¹ x`. Its relative error is measured and moves the bounds outwards. A count raises `ValueError` if that error hides the eigenvalues |
 
 ## Bounds
 
 Thick-restart Lanczos computes both ends and moves each one outwards by its
 residual norm. `tol=1e-8` limits the residual relative to the eigenvalue, or to
 `1e-4` times the spectral radius for an end closer to zero, and always to the
-width `lmax - lmin`. Rounding errors and the error of `bsolve` can leave a larger
-residual. The bounds then move out by that much. Use
+width `lmax - lmin`. The bounds also move out by the rounding errors and by the
+error of `bsolve`. Use
 [`eigen.extreme`](extreme.md) if you need the eigenvalue itself. A warning
 reports ends that are still inaccurate after `maxit` restarts.
 
@@ -59,8 +59,9 @@ vectors and replaces every quadrature node by a Gaussian of width `sigma`.
 Each probe stores `2 n msteps` numbers while it runs.
 
 `method="kpm"` averages Chebyshev moments up to degree `deg` and damps them. It
-stores a few vectors. The given `bounds` must enclose the spectrum, or it raises
-`ValueError`. The default is `spectrum_bounds`. A real operator with a block product receives up to
+stores a few vectors. The given `bounds` must enclose the spectrum. It raises
+`ValueError` when the moments show that they do not. By default a short Lanczos
+run finds them. A real operator with a block product receives up to
 16 vectors at a time.
 
 For a pencil the random vectors are `W g` with `W Wᴴ = M⁻¹` and Gaussian `g`.
