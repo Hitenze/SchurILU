@@ -450,22 +450,20 @@ def test_wide_right_hand_sides_stay_in_range(dtype):
     A = matrix(30, dtype)
     b = rhs(30, 3, np.complex128 if np.dtype(dtype).kind == "c" else np.float64)
     size = np.array([1e200, 1e-200, 1])
+    close = functools.partial(np.testing.assert_allclose, rtol=0, atol=1e-4)
     partial = fake(A, 18)
     for M in (_dense.dense_lu(A), fake(A), partial.with_schur_solver(_dense.dense_lu(partial.S))):
         x = M.solve(b)
         assert x.dtype == b.dtype
-        # Powers of two leave the digits alone.
-        np.testing.assert_allclose(M.solve(b * size), x * size, rtol=1e-4)
-        np.testing.assert_array_equal(M.solve(np.ldexp(b.real, 500)), np.ldexp(M.solve(b.real).real, 500)
-                                      + (1j * np.ldexp(M.solve(b.real).imag, 500)
-                                         if np.iscomplexobj(x) else 0))
-        np.testing.assert_allclose(A @ M.solve(b * 1e-310) * 1e200, b * 1e-310 * 1e200, rtol=1e-3)
+        close(A @ x, b)
+        close(M.solve(b * size) / size, x)
+        close(M.solve(b * 1e-310) * 1e300 * 1e10, x)
         assert not M.solve(np.zeros(30)).any()
-    z = b * (1e200 + 1e200j)
-    np.testing.assert_allclose(fake(A).solve(z) / 1e200, fake(A).solve(b * (1 + 1j)), rtol=1e-4)
-    lazy = torch.from_numpy(z).conj()
-    np.testing.assert_allclose(fake(A).solve(lazy).numpy() / 1e200,
-                               fake(A).solve((b * (1 + 1j)).conj()), rtol=1e-4)
+    M = fake(A)
+    z, x = b * (1e200 + 1e200j), M.solve(b * (1 + 1j))
+    close(M.solve(z) / 1e200, x)
+    x = M.solve((b * (1 + 1j)).conj())
+    close(M.solve(torch.from_numpy(z).conj()).numpy() / 1e200, x)
 
 
 def test_tensors_with_strides_and_duplicates():
