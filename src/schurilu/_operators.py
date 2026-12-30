@@ -196,15 +196,21 @@ def check_shape(op, n):
         raise ValueError(f"operator must have shape ({n}, {n})")
 
 
+def has_own_solve(op) -> bool:
+    """Whether the solve of a factor is the one of this package, not that of a derived class."""
+    return str(getattr(op.solve, "__module__", None)).startswith("schurilu.")
+
+
 def native(op, n, dtype, inverse=True, *, compact=False):
     if op is None and inverse:
         return ("identity",)
     check_shape(op, n)
     if np.iscomplexobj(op) and np.dtype(dtype).kind != "c":
         raise TypeError("complex operator in a real solve; use fgmrez")
-    backends = ("cpp", "parallel", "python") if describe_python.get() else ("cpp", "parallel")
-    if inverse and getattr(op, "backend", None) in backends and hasattr(op, "_native"):
-        return op._native(dtype)
+    if inverse and hasattr(op, "_native"):
+        kind = getattr(op, "backend", None)
+        if kind in ("cpp", "parallel") or (kind == "python" and describe_python.get() and has_own_solve(op)):
+            return op._native(dtype)
     if issparse(op):
         return ("csr", csr(op, dtype, compact=compact))
     if isinstance(op, np.ndarray) and op.ndim == 2:

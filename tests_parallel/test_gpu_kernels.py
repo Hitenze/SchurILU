@@ -716,6 +716,11 @@ def test_inverse_that_underflows(device, both_setups):
         np.testing.assert_allclose(x, expected, rtol=1e-6)
 
 
+class Halved(si.ILUResult):
+    def solve(self, b):
+        return np.asarray(b) / 2
+
+
 @pytest.mark.parametrize("backend", ["cpp", "python"])
 def test_factors_of_both_backends_move(device, backend):
     A = fd3d(8, 8)
@@ -731,9 +736,22 @@ def test_factors_of_both_backends_move(device, backend):
     for F in factors:
         x = _prepare.prepare(F, device).solve(torch.from_numpy(b).to(device)).cpu().numpy()
         np.testing.assert_allclose(x, F.solve(b), rtol=0, atol=1e-13 * np.abs(x).max())
-    own = schur.with_schur_solver(lambda x: x)
-    with pytest.raises(TypeError, match="Python function"):
+    own = Halved(schur.S, np.ones(24), sparse.csr_matrix((24, 24)), backend="python")
+    for solver in (lambda x: x, own, own.solve):
+        with pytest.raises(TypeError, match="Python function"):
+            _prepare.prepare(schur.with_schur_solver(solver), device)
+    with pytest.raises(TypeError, match="Halved is a Python function"):
         _prepare.prepare(own, device)
+
+
+def test_factors_in_long_double(device):
+    if np.dtype(np.longdouble) == np.float64:
+        pytest.skip("long double is double here")
+    A = sparse.csr_matrix(fd3d(6, 6), dtype=np.longdouble)
+    schur = si.ilut(A, nB=20, backend="python")
+    for F in (si.ilut(A, backend="python"), schur.with_schur_solver(si.ilut(schur.S, backend="python"))):
+        with pytest.raises(TypeError, match="unsupported dtype"):
+            _prepare.prepare(F, device)
 
 
 @pytest.mark.parametrize("dtype", [np.float32, np.complex64])

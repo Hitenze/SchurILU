@@ -6,7 +6,7 @@ from typing import Any, Optional
 import numpy as np
 from scipy.sparse import csr_matrix
 
-from schurilu._operators import describe_python
+from schurilu._operators import describe_python, has_own_solve
 from schurilu.preconditioners._base import ILUResult
 from schurilu.preconditioners._storage import factor_nnz
 from schurilu.preconditioners.arms import ARMSResult
@@ -294,9 +294,13 @@ def prepare(factor, device="cuda") -> GpuFactor:
         return from_factor(host, device, p)
     if not hasattr(host, "_native"):
         raise TypeError("expected SchurILU factors with a native solve")
+    if not has_own_solve(host):
+        raise TypeError(f"the solve of {type(host).__name__} is a Python function and cannot move to a GPU")
     dtype = np.dtype(host.dtype)
     if isinstance(host, ARMSResult):
         dtype = np.result_type(dtype, np.float64)
+    if dtype not in TORCH_DTYPES:
+        raise TypeError(f"unsupported dtype {dtype} on a GPU")
     M = HostFactor(_description(host, dtype) if op is None else op, host.n, dtype, device, host)
     for name in ("n_pivot_replaced", "first_pivot_replaced"):
         if hasattr(host, name):
