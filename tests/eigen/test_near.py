@@ -5,9 +5,10 @@ import numpy as np
 import pytest
 import scipy.linalg as la
 import scipy.sparse as sp
-from scipy.sparse.linalg import LinearOperator, aslinearoperator
+from scipy.sparse.linalg import LinearOperator, aslinearoperator, splu
 
 from schurilu import eigen
+from schurilu.eigen._params import check_spd
 from schurilu.utils import fd3d
 
 
@@ -117,7 +118,7 @@ def test_close_shift_verifies_the_inverse_in_its_own_units():
         return b/(d-z)
 
     r = eigen.near(lambda x: d*x, 3, 11.+1.e-5, n=len(d), solve_shift=solve, m=12)
-    assert r.info["converged"] and r.info["matvecs"] == len(solves)
+    assert r.info["converged"] and r.info["shift_solver"]["solves"] == len(solves)
     np.testing.assert_allclose(r.eigenvalues, [10., 11., 12.], atol=1.e-10)
     assert max(r.residuals) <= r.info["tol"]
 
@@ -141,8 +142,6 @@ def test_inverse_residual_magnification_does_not_drop_repeated_values():
 
 def test_near_failures_and_short_budget():
     A = sp.diags(np.arange(100.))
-    with pytest.raises(ValueError, match="factor"):
-        eigen.near(sp.csr_matrix((9, 9)), 3, 0.)
     with pytest.raises(ValueError, match="solve_shift"):
         eigen.near(lambda x: x, 2, .5, n=12)
     with pytest.raises(ValueError, match="residual"):
@@ -305,3 +304,125 @@ def test_bad_shift_results(solve, msg):
         eigen.near(sp.diags(np.arange(8.)), 2, 2.5, solve_shift=solve)
     with pytest.raises(TypeError, match="solve_shift"):
         eigen.near(sp.diags(np.arange(8.)), 2, 2.5, solve_shift=True)
+
+
+def laplacian(n, offset=0., ends=0.):
+    d = np.full(n, 2. + offset)
+    d[[0, -1]] += ends
+    return sp.diags([-np.ones(n - 1), d, -np.ones(n - 1)], [-1, 0, 1]).tocsr()
+
+
+def closest(w, sigma, k):
+    return np.sort(w[np.argsort(abs(w - sigma))[:k]])
+
+
+@pytest.mark.parametrize("sigma,k", [(0., 6), (-.01, 6), (1.0003, 20)])
+@pytest.mark.parametrize("tol", [None, 1e-6])
+def test_huge_entries_do_not_hide_eigenvalues(sigma, k, tol):
+    # Dirichlet rows imposed by a penalty.
+    n = 1000
+    w = 2 - 2 * np.cos(np.arange(1, n - 1) * np.pi / (n - 1))
+    r = eigen.near(laplacian(n, ends=1e14), k, sigma, tol=tol)
+    assert r.info["converged"]
+    np.testing.assert_allclose(r.eigenvalues, closest(w, sigma, k), atol=1e-12)
+
+
+def test_huge_entries_do_not_hide_copies():
+    # Two edges of the grid are fixed by a penalty.
+    nx = 28
+    A = fd3d(nx, nx).tocsr()
+    i, j = np.divmod(np.arange(nx * nx), nx)
+    fixed = (i == 0) | (j == 0)
+    free = np.flatnonzero(~fixed)
+    w = la.eigvalsh(A[free][:, free].toarray())
+    for penalty, sigma in ((1e12, 6.731), (1e14, 6.416)):
+        r = eigen.near(A + sp.diags(penalty * fixed), 2, sigma)
+        assert r.info["converged"]
+        np.testing.assert_allclose(r.eigenvalues, closest(w, sigma, 2), rtol=1e-10)
+
+
+@pytest.mark.parametrize("hermitian", [False, True])
+@pytest.mark.parametrize("offset", [1e10, 1e12, -1e12])
+def test_a_large_offset_keeps_the_order(offset, hermitian):
+    n = 800
+    w = 2 - 2 * np.cos(np.arange(1, n + 1) * np.pi / (n + 1))
+    r = eigen.near(4 * laplacian(n, offset), 6, offset + 1.0003, M=4 * sp.eye(n),
+                   hermitian=hermitian)
+    assert r.info["converged"]
+    np.testing.assert_allclose(r.eigenvalues - offset, closest(w, 1.0003, 6),
+                               atol=4 * np.spacing(abs(offset)))
+
+
+@pytest.mark.parametrize("digits,shift_tol", [(np.float32, 1e-4), (np.float64, 1e-8)])
+def test_solves_with_few_digits_are_corrected(digits, shift_tol):
+    A = fd3d(20, 20).tocsc()
+    n, calls = A.shape[0], []
+    lu = splu((A - sp.eye(n)).tocsc().astype(digits))
+    noise = np.random.default_rng(0)
+
+    def solve(z, b):
+        calls.append(1)
+        e = noise.standard_normal(n)
+        return lu.solve((b + .3 * shift_tol * la.norm(b) / la.norm(e) * e).astype(digits))
+
+    r = eigen.near(A, 4, 1., solve_shift=solve, shift_tol=shift_tol)
+    assert r.info["converged"] and r.info["matvecs"] < 200
+    assert len(calls) == r.info["shift_solver"]["solves"] > r.info["matvecs"]
+    np.testing.assert_allclose(r.eigenvalues, closest(la.eigvalsh(A.toarray()), 1., 4),
+                               atol=1e-12)
+
+
+@pytest.mark.parametrize("m", [None, 6])
+def test_one_eigenvalue_with_a_shift_near_the_midpoint(m):
+    rng = np.random.default_rng(4)
+    for delta in 10. ** -np.arange(2, 8):
+        for seed in range(6):
+            w = np.sort(rng.uniform(size=300))
+            j = int(rng.integers(20, 280))
+            sigma = .5 * (w[j] + w[j + 1]) - delta * (w[j + 1] - w[j])
+            best = closest(w, sigma, 1)
+            r = eigen.near(sp.diags(w), 1, sigma, m=m, seed=seed)
+            assert r.info["converged"]
+            np.testing.assert_allclose(r.eigenvalues, best, rtol=1e-11)
+
+
+@pytest.mark.parametrize("k", [3, 20, 58])
+def test_shift_on_a_null_space_of_a_dense_matrix(k):
+    # The null space comes out as eigenvalues of the size of rounding errors.
+    for seed in range(8):
+        rng = np.random.default_rng(seed)
+        Q = np.linalg.qr(rng.standard_normal((60, 60)))[0]
+        w = np.r_[np.zeros(25), 1 + rng.random(35)]
+        r = eigen.near((Q * w) @ Q.T, k, 0., seed=seed)
+        assert r.info["converged"]
+        np.testing.assert_allclose(r.eigenvalues, np.sort(w)[:k], atol=1e-12)
+        np.testing.assert_allclose(r.eigenvectors.T @ r.eigenvectors, np.eye(k), atol=1e-10)
+
+
+def test_zero_matrix_and_column_vectors():
+    r = eigen.near(sp.csr_matrix((9, 9)), 3, 0.)
+    np.testing.assert_array_equal(r.eigenvalues, np.zeros(3))
+    d = np.arange(1., 41.)
+    r = eigen.near(sp.diags(d), 2, 3.4, v0=np.ones((40, 1)),
+                   solve_shift=lambda z, b: (b / (d - z))[:, None])
+    np.testing.assert_allclose(r.eigenvalues, [3., 4.])
+
+
+@pytest.mark.parametrize("n", [100, 400])
+def test_mass_matrix_check(n):
+    A, w = laplacian(n), np.cos(np.pi / (n + 1))
+    with pytest.raises(ValueError, match="M must be symmetric positive definite"):
+        eigen.near(A, 2, 1., M=sp.diags([1., 2 * w - .01, 1.], [-1, 0, 1], shape=(n, n)))
+    # Ill-conditioned, but positive definite.
+    block = np.array([[1., 1. - 1e-13], [1. - 1e-13, 1.]])
+    check_spd(sp.block_diag([sp.csr_matrix(block), sp.eye(n - 2)], format="csr"))
+
+
+def test_status_tells_budget_from_accuracy():
+    A = sp.diags(np.arange(100.))
+    with pytest.warns(RuntimeWarning, match="did not converge"):
+        r = eigen.near(A, 4, 72.55, m=5, maxiter=1)
+    assert r.info["status"] == "budget_exhausted"
+    with pytest.warns(RuntimeWarning, match="did not converge"):
+        r = eigen.near(random_pencil(12, 12, 0)[0], 4, 1., tol=1e-30)
+    assert r.info["status"] == "residual_rejected"

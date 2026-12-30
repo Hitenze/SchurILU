@@ -96,7 +96,7 @@ def _serial_operator(A: Any):
     if getattr(A, "layout", None) is not None:
         raise TypeError("extreme does not take row-distributed operators")
     if sp.issparse(A) or isinstance(A, (np.ndarray, list, tuple)):
-        explicit = as_symmetric_csr(A)
+        explicit = as_symmetric_csr(A, option="method='lobpcg'")
         return explicit.shape[0], explicit.__matmul__
     if not hasattr(A, "shape") or not hasattr(A, "dtype"):
         raise TypeError("supply a matrix or an operator with shape and dtype")

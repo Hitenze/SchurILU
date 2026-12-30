@@ -6,6 +6,7 @@ from __future__ import annotations
 from typing import Any, Optional, Tuple
 
 import numpy as np
+import scipy.linalg as la
 import scipy.sparse as sp
 
 from schurilu._params import check_int as check_int, check_real as _check_real
@@ -39,10 +40,12 @@ def check_operator_metadata(op: Any, name: str) -> None:
         raise ValueError(f"{name} must be {required}, operator declares {flag}=False")
 
 
-def as_symmetric_csr(A: Any, name: str = "A", *, hermitian: bool = False) -> sp.csr_matrix:
+def as_symmetric_csr(A: Any, name: str = "A", *, hermitian: bool = False,
+                     option: str = "hermitian=True") -> sp.csr_matrix:
     """Check shape, finiteness and symmetry or Hermiticity before solving.
 
     Without explicit Hermitian mode, every imaginary part must be zero.
+    ``option`` names the caller's way to pass a complex matrix.
     """
     A = ensure_csr(A)
     if A.ndim != 2 or A.shape[0] != A.shape[1]:
@@ -51,8 +54,7 @@ def as_symmetric_csr(A: Any, name: str = "A", *, hermitian: bool = False) -> sp.
         raise ValueError(f"{name} must be nonempty")
     if A.dtype.kind == "c" and not hermitian:
         if np.any(A.data.imag != 0):
-            raise TypeError(f"{name} is complex, use method='lobpcg' in eigen.extreme or "
-                            "hermitian=True in the spectral estimates")
+            raise TypeError(f"{name} is complex, use {option} for a Hermitian matrix")
         A = A.real
     if A.dtype.kind not in "fiubc":
         raise TypeError(f"{name} must have numeric entries, got dtype {A.dtype}")
@@ -73,12 +75,12 @@ def as_symmetric_csr(A: Any, name: str = "A", *, hermitian: bool = False) -> sp.
 def check_spd(M: sp.csr_matrix, name: str = "M") -> None:
     """Raise ``ValueError`` when the symmetric ``M`` is clearly not positive definite.
 
-    A positive diagonal is checked exactly.  Then the smallest eigenvalue of
-    the diagonally scaled ``D^{-1/2} M D^{-1/2}`` is estimated by a short
-    Lanczos run; a Ritz value is never below the true smallest eigenvalue, so
-    a non-positive one proves ``M`` is not positive definite.  The test is
-    cheap (no factorization) and can miss a tiny negative eigenvalue; solvers
-    that factor ``M`` also check the signs of its pivots.
+    A positive diagonal is checked exactly. Then the smallest eigenvalue of
+    the diagonally scaled ``D^{-1/2} M D^{-1/2}`` is computed for small
+    matrices and estimated by Lanczos for the others. A Ritz value is never
+    below the smallest eigenvalue, so a negative one proves that ``M`` is not
+    positive definite. The estimate needs no factorization and can miss a small
+    negative eigenvalue.
     """
     d = M.diagonal().real
     if np.any(d <= 0):
@@ -89,21 +91,16 @@ def check_spd(M: sp.csr_matrix, name: str = "M") -> None:
     s = sp.diags(1.0 / np.sqrt(d))
     Ms = (s @ M @ s).tocsr()
     if n <= 200:
-        lam = float(np.linalg.eigvalsh(Ms.toarray())[0])
+        w = np.linalg.eigvalsh(Ms.toarray())
     else:
-        from scipy.sparse.linalg import ArpackNoConvergence, eigsh
+        from schurilu.krylov import lanczos_tridiagonal
 
-        v0 = np.random.default_rng(0).standard_normal(n)
-        try:
-            lam = float(eigsh(Ms, k=1, which="SA", tol=1e-4, maxiter=10, ncv=30, v0=v0,
-                              return_eigenvectors=False)[0])
-        except ArpackNoConvergence as exc:
-            if len(exc.eigenvalues) == 0:
-                return
-            lam = float(np.min(exc.eigenvalues.real))
-    if lam <= 1e-12:
+        T = lanczos_tridiagonal(Ms, np.random.default_rng(0).standard_normal(n), m=60)
+        w = la.eigvalsh_tridiagonal(T.d, T.e)
+    # An ill-conditioned M is accepted down to the rounding level.
+    if w[0] <= 8 * np.finfo(float).eps * w[-1]:
         raise ValueError(f"{name} must be symmetric positive definite; the smallest "
-                         f"eigenvalue of its diagonally scaled form is about {lam:.3g}")
+                         f"eigenvalue of its diagonally scaled form is about {w[0]:.3g}")
 
 
 def check_interval(interval: Any, name: str = "interval") -> Tuple[float, float]:

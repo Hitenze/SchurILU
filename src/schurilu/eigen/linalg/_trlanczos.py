@@ -86,8 +86,9 @@ class VectorSpace(Protocol):
     def random(self) -> np.ndarray: ...
 
     # A space with a method limits(theta, largest) sets the residual limits of
-    # the Ritz values itself. It may order them by magnitude and has to check
-    # the pairs on its own, since trlan then only looks at the estimates.
+    # the Ritz values and how far rounding errors move them. It may order them
+    # by magnitude and has to check the pairs on its own, since trlan then only
+    # looks at the estimates.
 
     def dense(self, matvec: Callable[[np.ndarray], np.ndarray], n: int) -> np.ndarray:
         """The whole operator as a dense symmetric matrix (small ``n`` only)."""
@@ -270,7 +271,7 @@ def trlan(matvec: Callable[[np.ndarray], np.ndarray], n: int, nev: int, *,
     trlen = 0
     matvecs = 0
     anorm = spread = 0.0
-    limit = np.zeros(0)
+    limit = moves = np.zeros(0)
     custom = getattr(space, "limits", None)
     eps = np.finfo(np.float64).eps
     theta = np.zeros(0)
@@ -278,7 +279,7 @@ def trlan(matvec: Callable[[np.ndarray], np.ndarray], n: int, nev: int, *,
     msz = 0
     lead = 0
     it = 0
-    verify = check_multiplicity and (nev > 1 or v0 is not None)
+    verify = check_multiplicity and (nev > 1 or v0 is not None or custom is not None)
     previous: Optional[np.ndarray] = None
     residuals: Optional[np.ndarray] = None
     ok = False
@@ -327,7 +328,7 @@ def trlan(matvec: Callable[[np.ndarray], np.ndarray], n: int, nev: int, *,
         beta = H[msz, msz - 1].real if msz < n else 0.0
         anorm = max(anorm, float(np.max(np.abs(theta))))
         if custom is not None:
-            limit = custom(theta, anorm)
+            limit, moves = custom(theta, anorm)
         elif tol is None:
             spread = max(spread, _spectral_width(theta))
             limit = extreme_limits(theta, anorm, spread=spread)
@@ -359,10 +360,10 @@ def trlan(matvec: Callable[[np.ndarray], np.ndarray], n: int, nev: int, *,
             # Retain the wanted Ritz vectors and search their orthogonal
             # complement from an independent direction. Repeat on a change
             # anywhere in the list, even if the cutoff itself did not move.
-            gap = limit[:nev] if custom else np.maximum(limit[:nev], 64 * eps * anorm)
+            gap = moves[:nev] if custom else np.maximum(limit[:nev], 64 * eps * anorm)
             changed = previous is None or np.any(np.abs(theta[:nev] - previous) > gap)
             done = (msz >= n or not verify
-                    or (v0 is None and abs(theta[0] - theta[nev - 1]) <= np.max(gap))
+                    or (v0 is None and nev > 1 and abs(theta[0] - theta[nev - 1]) <= np.max(gap))
                     or (not changed and msz > nev and conv[nev]))
             if done and custom is not None:
                 ok = True
