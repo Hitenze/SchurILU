@@ -38,17 +38,13 @@ class _Exchange:
         messages of the others. An error raised here is agreed or arises after
         the messages, so the caller has to agree on it.
         """
-        halo, error = self.halo, None
+        halo = self.halo
         if width:
             halo.reserve(width)
-            if x is not None:
-                try:
-                    halo.pack(x)
-                except Exception as exc:
-                    error = exc
-            _mpi().Request.Waitall(halo.start(width))
-        if error is not None:
-            raise error
+            pending, failure = halo.send(x, width)
+            _mpi().Request.Waitall(pending)
+            if failure is not None:
+                raise failure
         return None if x is None else self.arrays.ghosts(halo, x, width)
 
 
