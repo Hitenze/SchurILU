@@ -4,6 +4,7 @@ import functools
 import gc
 import subprocess
 import sys
+import traceback
 import warnings
 from typing import Any
 
@@ -334,13 +335,61 @@ def test_no_memory_for_the_comparison(monkeypatch):
     assert f"backward error {known[0]:.1e}" in str(caught[-1].message)
 
 
-@pytest.mark.parametrize("error, kept", [(0.4, True), (0.6, False), (float("inf"), False)])
-def test_matched_factors_stay_when_they_halve_the_error(monkeypatch, error, kept):
-    errors = [1.0, error]
+@pytest.mark.parametrize("first, second, kept", [
+    (1.0, 0.4, True), (1.0, 0.6, False), (1.0, float("inf"), False), (1.0, None, False),
+    (float("inf"), 0.6, True), (1e-9, 1.5e-9, True), (1e-11, 1e-9, False), (1e-16, 1e-15, True),
+    (None, 1e-9, True), (None, 0.75, False), (None, None, False)])
+@pytest.mark.parametrize("check_stability", [True, False])
+def test_which_factors_stay(monkeypatch, first, second, kept, check_stability):
+    errors = [first, second]
     monkeypatch.setattr(_cudss.CuDSSResult, "_compared_error", lambda self, *args: errors.pop(0))
     A, nB = pivot_case("cyclic", np.float64)
-    with pytest.warns(RuntimeWarning, match=r"error 4.0e-01" if kept else r"error 1.0e\+00"):
-        assert (fake(A, nB)._order is not None) == kept
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        M = fake(A, nB, check_stability=check_stability)
+    assert (M._order is not None) == kept and (M.n_pivot_replaced == 0) == kept
+    error = second if kept else first
+    inaccurate = [str(w.message) for w in caught if "inaccurate" in str(w.message)]
+    if not check_stability or error is not None and error < 1e-8:
+        assert not inaccurate
+    elif error is not None:
+        assert f"backward error {error:.1e}" in inaccurate[0]
+    else:
+        assert "inf" not in inaccurate[0]
+
+
+def test_no_memory_for_the_matching(monkeypatch):
+    """The factors in the given order stay."""
+    A, nB = pivot_case("cyclic", np.float64)
+    calls, factor, move = [], _cudss._factor, torch.Tensor.to
+
+    def full(self, *args, **options):
+        if any(frame.name == "_match_rows" for frame in traceback.extract_stack(limit=3)):
+            calls.append("move")
+            raise torch.cuda.OutOfMemoryError("card full")
+        return move(self, *args, **options)
+
+    def count(*args, **options):
+        calls.append("factor")
+        return factor(*args, **options)
+
+    monkeypatch.setattr(_cudss, "_factor", count)
+    monkeypatch.setattr(torch.Tensor, "to", full)
+    with pytest.warns(RuntimeWarning, match="replaced"):
+        M = fake(A, nB)
+    assert calls == ["factor", "move"] and M._order is None and M.S is not None
+
+
+@pytest.mark.parametrize("dtype, small", [(np.float32, 2e-38), (np.float32, 1e-42), (np.float64, 2e-308)])
+def test_trial_solve_stays_in_range(dtype, small):
+    """Rows of the trailing block that are zero in the columns of B do not limit the trial solve."""
+    F = sparse.csr_matrix(([small], ([0], [0])), shape=(60, 1))
+    B = sparse.csr_matrix(np.roll(np.eye(60), 1, axis=0))
+    A = sparse.csr_matrix(sparse.bmat([[B, F], [None, [[32.0]]]]), dtype=dtype)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        M = fake(A, 60)
+    assert M._order is not None and M.S.to_dense().item() == 32
 
 
 def test_when_rows_are_matched(monkeypatch):

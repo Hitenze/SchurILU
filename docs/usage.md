@@ -541,9 +541,10 @@ The solvers also work alone:
   combines the steps. Here cuDSS pivots only within diagonal blocks. If it
   replaces pivots, or if the trial solve is inaccurate, SchurILU with the compiled
   kernels orders the rows of `B` for the largest product on the diagonal, scales
-  its rows and columns to match, and factors once more. If this fails or is not
-  clearly more accurate, it factors in the given order again. The order is
-  computed on the CPU. `S` does not depend on the order or the scales. The trial
+  its rows and columns to match, and factors once more. The new factors stay if
+  their trial solve is accurate and no worse than the first one, or if its error is
+  at most half as large. Otherwise, or without enough memory, SchurILU factors in
+  the given order again. The order is computed on the CPU. `S` does not depend on the order or the scales. The trial
   solve checks the factors and `S`. After the matching, its right-hand side
   follows the sizes of the rows of `A`. When the leading block is close to
   singular, `S` has large entries and the full solution loses digits without a

@@ -248,12 +248,12 @@ def _match_rows(A, nB) -> Optional[Tuple[Optional[torch.Tensor], Tuple[torch.Ten
     rows, u, v = _backend._core.match_rows(B.indptr, B.indices, B.data, nB)
     if len(rows) == 0:
         return None
-    order = None
+    order: Optional[torch.Tensor] = None
     old, new = B.diagonal(), B[rows].diagonal()
     if old.all() and np.log(old).sum() >= np.log(new).sum() - 1e-8 * nB:
         rows = np.arange(nB)
     else:
-        order = torch.from_numpy(np.concatenate((rows, np.arange(nB, A.shape[0])))).to(A.device)
+        order = torch.from_numpy(np.concatenate((rows, np.arange(nB, A.shape[0]))))
     # Powers of two. A factor can move from the rows to the columns, so center both in the range.
     u, v = u[rows] / np.log(2), v / np.log(2)
     middle = (np.median(u) - np.median(v)) / 2
@@ -262,7 +262,22 @@ def _match_rows(A, nB) -> Optional[Tuple[Optional[torch.Tensor], Tuple[torch.Ten
     scales = (np.ldexp(1.0, np.clip(np.rint(e), -limit, limit).astype(np.int32))
               for e in (u - middle, v + middle))
     dtype = torch.float32 if real.bits == 32 else torch.float64
-    return order, tuple(torch.from_numpy(e).to(A.device, dtype) for e in scales)
+    try:
+        return (order if order is None else order.to(A.device),
+                tuple(torch.from_numpy(e).to(A.device, dtype) for e in scales))
+    except RuntimeError:  # no memory
+        return None
+
+
+def _is_better(second: float, first: Optional[float], tolerance: float) -> bool:
+    """Whether to keep the factors of the matched rows, from the errors of two trial solves.
+
+    They stay if they are accurate and no worse, or if they halve the error.
+    """
+    if first is None:
+        return second <= tolerance
+    rounding = 10 * tolerance**2  # tolerance is the square root of the machine precision
+    return second < 0.5 * first or second <= min(tolerance, max(2 * first, rounding))
 
 
 def _permute_rows(A, order):
@@ -307,14 +322,16 @@ class CuDSSResult(DirectSolver):
             matching = _match_rows(A, nB)
             if matching is not None:
                 order, scales = matching
-                known = error if check_stability else float("inf")
-                first = self._compared_error(A, scales[1], known)
+                first = self._compared_error(A, scales[1])
                 self._factor_matched(A, order, scales)
-                error = self._compared_error(A, scales[1])
-                if not (error <= tolerance or error < 0.5 * first):  # not a clear gain
+                second = self._compared_error(A, scales[1])
+                if second is not None and _is_better(second, first, tolerance):
+                    error = second
+                else:
                     self._release()
-                    self._order, error = None, first
+                    self._order = None
                     self._factor(A)
+                    error = error if first is None else first
                 if not check_stability:
                     error = 0.0
         if self.n_pivot_replaced:
@@ -333,14 +350,14 @@ class CuDSSResult(DirectSolver):
         except RuntimeError:  # the new order can have more fill than the card can hold
             self._release()
 
-    def _compared_error(self, A, columns, known=float("inf")) -> float:
-        """The trial error in the units of the matching, or known if there is no memory for it."""
+    def _compared_error(self, A, columns) -> Optional[float]:
+        """The trial error in the units of the matching, None without factors or memory for it."""
         if self._handle is None:
-            return float("inf")
+            return None
         try:
             return self._trial_error(A, columns)
         except RuntimeError:
-            return known
+            return None
 
     def _factor(self, A, scales=None):
         lib = self._lib
@@ -382,9 +399,12 @@ class CuDSSResult(DirectSolver):
             rows = magnitudes @ torch.cat((columns, columns.new_zeros(n - nB)))
             rows = torch.repeat_interleave(rows, A.crow_indices().diff())
             ratio = torch.where(rows > 0, magnitudes.values() / rows, 0)
-            largest = torch.zeros(n, dtype=ratio.dtype, device=self.device).scatter_reduce(
-                0, A.col_indices().to(torch.int64), ratio, "amax")[nB:]
-            y = y / torch.where(largest > 0, largest, 1)
+            largest, entry = (torch.zeros(n, dtype=ratio.dtype, device=self.device).scatter_reduce(
+                0, A.col_indices().to(torch.int64), v, "amax")[nB:]
+                for v in (ratio, magnitudes.values()))
+            # Rows without entries in B's columns do not limit y, so keep A y in range as well.
+            limit = torch.finfo(ratio.dtype).max / (64 * n)
+            y = y * torch.minimum(1 / torch.where(largest > 0, largest, 1), limit / entry.clamp(min=1))
             rows = magnitudes @ torch.cat((columns, y.abs()))
             b = b * torch.where(rows > 0, rows, 1)
         elif size > 1:
