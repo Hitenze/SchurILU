@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from copy import copy
 from typing import TYPE_CHECKING, Any, Optional, Tuple, Union, overload
 
@@ -426,10 +427,7 @@ class KernelOperator(_ParameterSnapshot, LinearOperator):
             if self._derivative == "xy" and n:
                 return np.full(n, self._signal(slice(1), slice(1))[0, 0], dtype=self.dtype)
             v = {"amplitude": 2. * self.amplitude, None: self.amplitude * self.amplitude}
-            # Round the signal before the noise is added, as in the tiles.
-            out = np.full(n, v.get(self._derivative, 0.), dtype=self.dtype)
-            out += self._diagonal_shift
-            return out
+            return np.full(n, v.get(self._derivative, 0.) + self._diagonal_shift, dtype=self.dtype)
         return signal(self.X[:n], self.Y[:n], self.kind, self.length_scale,
                       self.amplitude, self._derivative, self.dtype, axis=self._axis,
                       nu=self.nu, paired=True)
@@ -504,7 +502,7 @@ class KernelOperator(_ParameterSnapshot, LinearOperator):
         n = self.shape[1 - transpose]
         if x.ndim < 2 or x.shape == (n, 1):
             return self._product(x, transpose)
-        out = self._product(x.reshape(-1, n).T, transpose)
+        out = self._product(x.reshape(math.prod(x.shape[:-1]), n).T, transpose)
         return out.T.reshape(x.shape[:-1] + (len(out),))
 
     def _stack(self, x, transpose):
@@ -513,7 +511,7 @@ class KernelOperator(_ParameterSnapshot, LinearOperator):
         if x.ndim < 3:
             return self._product(x, transpose)
         x = np.moveaxis(x, -2, 0)
-        out = self._product(x.reshape(len(x), -1), transpose)
+        out = self._product(x.reshape(len(x), math.prod(x.shape[1:])), transpose)
         return np.moveaxis(out.reshape((len(out),) + x.shape[1:]), 0, -2)
 
     def _matvec(self, x):

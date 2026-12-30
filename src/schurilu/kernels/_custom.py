@@ -74,7 +74,7 @@ class CustomKernel:
             # Copies prevent an in-place callback from modifying a snapshot.
             tx = torch.from_numpy(x.copy())
             ty = torch.from_numpy(y.copy())
-            with torch.no_grad():
+            with torch.no_grad(), torch.autocast("cpu", enabled=False):
                 result = fn(tx, ty, length_scale=tx.new_tensor(op.length_scale), **kwargs)
             if (not isinstance(result, torch.Tensor) or result.device.type != "cpu"
                     or result.requires_grad):

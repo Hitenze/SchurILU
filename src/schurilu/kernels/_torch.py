@@ -10,7 +10,7 @@ from typing import Any, Optional
 import numpy as np
 import torch
 
-from ._radial import _coefficient, _log2, _tiny_coordinates, signal
+from ._radial import _derivative_scale, _tiny_coordinates, signal
 
 # Largest error in r² from the dot-product identity, unless direct is given.
 GRAM_ERROR = 128 * float(np.finfo(float).eps)
@@ -30,11 +30,12 @@ def _distance2(x, y, length, direct, extreme):
     d = x.shape[-2]
     if extreme or (direct and length.ndim):
         # Pre-normalize for anisotropic or extreme length scales.
-        total = None
-        for j in range(d):
-            term = _scaled_delta(x, y, length, j, extreme).square_()
-            total = term if total is None else total.add_(term)
-        return total
+        # Many small terms next to a large one are lost in a float32 sum.
+        total = _scaled_delta(x, y, length, 0, extreme).square_()
+        total = total.double() if d > 64 else total
+        for j in range(1, d):
+            total.add_(_scaled_delta(x, y, length, j, extreme).square_())
+        return total.to(length.dtype)
     # Only specialize ordinary, fully compiled tiles. Batches can contain
     # many neighborhoods and eager execution should keep bounded workspace.
     compiled_tile = d > 3 and x.ndim == 2 and torch.compiler.is_compiling()
@@ -61,7 +62,9 @@ def _distance2(x, y, length, direct, extreme):
         d2 = d2.clamp_min_(0).to(length.dtype)
     elif d > 3 and not (compiled_tile and d <= 16):
         # Limit unrolling to avoid large graphs for long coordinate vectors.
-        d2 = torch.cdist(x.mT, y.mT, compute_mode="donot_use_mm_for_euclid_dist").square_()
+        a, b = (x.double(), y.double()) if d > 64 else (x, y)
+        d2 = torch.cdist(a.mT, b.mT, compute_mode="donot_use_mm_for_euclid_dist").square_()
+        d2 = d2.to(length.dtype)
     else:
         d2 = (x[..., 0, :, None] - y[..., 0, None, :]).square_()
         for j in range(1, d):
@@ -162,9 +165,10 @@ def _coordinates(X, Y, length, direct, extreme, compiled=False):
     """Center the points for the dot-product identity, or take direct differences.
 
     The identity subtracts large numbers. For points within a distance R of
-    the center, r² is wrong by up to about max(8, d) eps (R / length)². The product of
-    float32 points is formed in float64, where this does not show. Points in
-    float64 take the identity as long as the bound is below GRAM_ERROR.
+    the center, r² is wrong by up to about c eps (R / length)² with c = 8 for
+    d <= 8 and c = 16 + d / 32 for large d, since the sums run in blocks. The
+    product of float32 points is formed in float64, where this does not show.
+    Points in float64 take the identity as long as the bound is below GRAM_ERROR.
     Compiled float32 tiles are faster by differences up to 16 coordinates.
     """
     d = X.shape[1]
@@ -186,7 +190,7 @@ def _coordinates(X, Y, length, direct, extreme, compiled=False):
         info = np.finfo(float)
         if not radius2 < float(info.max) / 8 * min(1., length)**2:
             return X, Y, True
-        error = max(8, d) * float(info.eps) * radius2 / length**2
+        error = max(8, min(d, 16 + d/32)) * float(info.eps) * radius2 / length**2
         if direct is None and error > max(GRAM_ERROR, np.finfo(X.dtype).eps / 4):
             return X, Y, True
     return x, y, False
@@ -225,6 +229,7 @@ class TorchEvaluator:
         # The parameters carry the working precision of the kernel values.
         self.length = torch.from_numpy(np.array(length, dtype=op.dtype))
         self.scale = self.length.new_tensor(op.amplitude ** 2)
+        self.d_amplitude = self.length.new_tensor(2. * op.amplitude)
         self._parameters = op.amplitude, length, op.dtype
         self._partials: dict[Any, Any] = {}
         self._small_limit: Optional[float] = None
@@ -258,39 +263,30 @@ class TorchEvaluator:
         # A single tiny coordinate need not slow down unrelated blocks.
         return self._small_limit > 0. and _tiny_coordinates(x.numpy(), y.numpy(), self._small_limit)
 
-    def _long_separations(self, x, y):
-        """Whether a profile could underflow between two points of the tile."""
-        a, b = x.numpy().astype(float), y.numpy().astype(float)
-        high = np.maximum(a.max(axis=-1), b.max(axis=-1))
-        low = np.minimum(a.min(axis=-1), b.min(axis=-1))
-        with np.errstate(over="ignore"):
-            reach = np.linalg.norm((high*.5 - low*.5) / (np.asarray(self._parameters[1])*.5),
-                                   axis=-1).max()
-        return not reach <= (10. if self._parameters[2] == np.float32 else 30.)
-
     @_own_precision
     def _evaluate(self, x, y, derivative, axis, *, batch=False):
+        factor = self.d_amplitude if derivative == "amplitude" else self.scale
         if derivative == "noise":
             shape = x.shape[:-2] + (x.size(-1), y.size(-1))
             return self.length.new_zeros(shape)
-        amplitude, length, dtype = self._parameters
-        name = "length_scale" if derivative == "value_and_length" else derivative
-        if axis not in self._partials.setdefault(name, {}):
-            coefficient, power = _coefficient(amplitude, length, name, axis, dtype)
-            self._partials[name][axis] = (self.length.new_tensor(coefficient), power,
-                                          _log2(coefficient, power))
-        factor, power, size = self._partials[name][axis]
-        if derivative == "value_and_length":
-            size = max(size, _log2(amplitude * amplitude, 0))
-        if (size > (40 if dtype == np.float32 else 64) and self._long_separations(x, y)) or (
-                name in ("length_scale", "xy") and self._small_separations(x, y)):
+        if (derivative in ("length_scale", "xy", "value_and_length")
+                and self._small_separations(x, y)):
             # Keep the product in Torch, but use the exponent-aware CPU
-            # reference where a profile or a distance square could vanish.
+            # reference for a partial whose distance square could vanish.
+            amplitude, length, dtype = self._parameters
+            name = "length_scale" if derivative == "value_and_length" else derivative
             partial = torch.from_numpy(signal(x.mT.numpy(), y.mT.numpy(), self.kind,
                                               length, amplitude, name, dtype, axis=axis))
             if derivative == "value_and_length":
                 return self._evaluate(x, y, None, None, batch=batch), partial
             return partial
+        power = 0
+        if derivative not in (None, "amplitude"):
+            if axis not in self._partials:
+                amplitude, length, dtype = self._parameters
+                coefficient, exponent = _derivative_scale(amplitude, length, axis, dtype)
+                self._partials[axis] = self.length.new_tensor(coefficient), exponent
+            factor, power = self._partials[axis]
         # Incomplete boundary tiles stay eager to avoid compiling each tail.
         same = x is y
         signature = None
@@ -304,16 +300,17 @@ class TorchEvaluator:
         fn = _evaluator(self.kind, self.direct, self.extreme, mode, axis, batch, signature)
         joint = mode == "value_and_length"
         out = fn(x, y, self.length, (self.scale, factor) if joint else factor)
-        # Apply representable powers to preserve zero entries even
-        # when the coefficient alone exceeds the working dtype.
-        partial = out[1] if joint else out
-        step = 126 if dtype == np.float32 else 1022
-        while power:
-            piece = max(-step, min(step, power))
-            partial.mul_(math.ldexp(1., piece))
-            power -= piece
-        if size > step - 4 and not torch.isfinite(partial).all():
-            raise FloatingPointError("kernel derivative exceeds the working precision")
+        if power:
+            # Apply representable powers to preserve zero entries even
+            # when the coefficient alone exceeds the working dtype.
+            partial = out[1] if joint else out
+            step = 126 if partial.dtype == torch.float32 else 1022
+            while power:
+                piece = max(-step, min(step, power))
+                partial.mul_(math.ldexp(1., piece))
+                power -= piece
+            if not torch.isfinite(partial).all():
+                raise FloatingPointError("kernel derivative exceeds the working precision")
         if axis is None and (batch or (same and not self.direct)):
             out.diagonal(dim1=-2, dim2=-1).fill_(0. if mode == "length_scale" else factor)
         return out
