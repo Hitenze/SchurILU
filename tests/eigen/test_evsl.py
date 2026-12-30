@@ -11,7 +11,7 @@ from scipy.sparse.linalg import LinearOperator, aslinearoperator, factorized
 from scipy.special import eval_chebyt
 
 from schurilu import backend, eigen
-from schurilu.eigen._evsl import _solvers
+from schurilu.eigen._evsl import _operators, _solvers
 from schurilu.eigen._evsl._filter import find_pol
 from schurilu.eigen._evsl._hermitian import HermitianPencil
 from schurilu.eigen._evsl._ops import NotPositiveDefiniteError
@@ -560,3 +560,105 @@ def test_no_eigenvalue_is_lost_between_slices(mass):
             A, M = mass*A, mass*sp.identity(100, format="csr")
         r = solve(A, M, a, b, "PSI", 30, seed=seed, tol=1e-2*np.sqrt(mass or 1.))
         assert len(r) == 60
+
+
+@pytest.mark.parametrize("nslices", [1, 4])
+@pytest.mark.parametrize("tol", [1e-4, 1e-2])
+def test_a_large_tolerance_keeps_eigenvalues_on_the_ends(tol, nslices):
+    w = np.arange(1., 41.)
+    for seed in range(5):
+        r = solve(rotated(w, seed), None, 18., 22., "PSI", nslices, tol=tol, seed=seed)
+        np.testing.assert_allclose(r.eigenvalues, w[17:22], atol=tol)
+
+
+@pytest.mark.parametrize("method", METHODS)
+def test_an_eigenvalue_at_the_minimum_of_a_given_filter(method):
+    for a, b, degree in ((.7, .85, 70), (-.2, -.05, 75), (-.5, -.25, 50)):
+        f = find_pol(a, b, -1., 1., deg=degree, damping=0)
+        x = np.cos(np.linspace(np.arccos(b), np.arccos(a), 200001))
+        assert f.bar <= f(x).min()
+        w = np.r_[x[np.argmin(f(x))], -1., 1., np.random.default_rng(1).uniform(-1., 1., 80)]
+        r = solve(sp.diags(w), None, a, b, method, filter_deg=degree, damping=0, bounds=(-1., 1.))
+        assert len(r) == len(between(w, a, b))
+
+
+@pytest.mark.parametrize("method", ["PLanN", "PLanR"])
+def test_errors_of_bsolve_larger_than_the_interval(method):
+    # The filter sees eigenvalues that are off by 1e-3 of their size.
+    rng = np.random.default_rng(0)
+    w, d = np.sort(rng.uniform(99., 100., 400)), rng.uniform(1., 3., 400)
+    e = 1. + 1e-3*rng.choice([-1., 1.], 400)
+    a, b = .5*(w[149] + w[150]), .5*(w[159] + w[160])
+    r = solve(sp.diags(w*d), sp.diags(d), a, b, method, bsolve=lambda x: e*x/d,
+              bsqrt=lambda x: x/np.sqrt(d))
+    np.testing.assert_allclose(r.eigenvalues, w[150:160], rtol=1e-10)
+
+
+def test_mass_is_scaled_before_it_is_inverted(monkeypatch):
+    d = 10.**np.linspace(-4., 4., 60)
+    D, w = sp.diags(np.sqrt(d)), np.linalg.eigvalsh(path(60).toarray())
+    A, M = D @ path(60) @ D, sp.diags(d)
+    assert len(solve(A, M, 1., 2., bsolve="poly")) == len(between(w, 1., 2.))
+    factored = []
+    factor = _operators._factor_spd
+    monkeypatch.setattr(_operators, "_factor_spd", lambda B: factored.append(B) or factor(B))
+    assert len(solve(A, M, 1., 2.)) == len(between(w, 1., 2.))
+    assert len(factored) == 1
+
+
+@pytest.mark.parametrize("method", METHODS)
+def test_one_repeated_eigenvalue_and_many_slices(method):
+    assert len(solve(sp.identity(350), None, 0., 2., method, 10)) == 350
+
+
+@pytest.mark.parametrize("method", METHODS)
+@pytest.mark.parametrize("nslices", [1, 3])
+def test_all_products_are_counted(method, nslices):
+    calls = [0]
+
+    def product(x):
+        calls[0] += 1
+        return grid(12, 12) @ x
+
+    r = solve(product, None, 1., 3., method, nslices, n=144)
+    # Two products check that a function is symmetric.
+    assert r.info["matvecs"] == calls[0] - 2
+
+
+@pytest.mark.parametrize("method", METHODS)
+def test_no_eigenvalue_outside_the_interval(method):
+    A = sp.diags(np.arange(101.))
+    for seed in range(3):
+        r = solve(A, None, 1e-12, 1000., method, seed=seed)
+        assert len(r) == 100 and r.eigenvalues[0] > .5
+    # Rounding errors of a large penalty leave large residuals, but not large errors.
+    d = np.zeros(144)
+    d[::12] = 1e10
+    A = grid(12, 12) + sp.diags(d)
+    w = np.linalg.eigvalsh(grid(11, 12).toarray())
+    b = w[20] - 1e-3
+    r = solve(A, None, 1., b, "PLanR" if method == "PSI" else method)
+    np.testing.assert_allclose(r.eigenvalues, between(w, 1., b), atol=1e-4)
+
+
+@pytest.mark.parametrize("method", METHODS)
+def test_dense_matrices_with_eigenvalues_on_the_ends(method):
+    for seed in range(8):
+        A = rotated(np.sort(np.random.default_rng(seed).random(60)), seed)
+        w = np.linalg.eigvalsh(A)
+        r = solve(A, None, w[10], w[30], method, seed=seed)
+        assert len(r) == 21
+        np.testing.assert_allclose(r.eigenvalues, w[10:31], rtol=0., atol=5e-15)
+
+
+@pytest.mark.parametrize("method", ["PLanN", "PLanR"])
+@pytest.mark.parametrize("options", [dict(hermitian=True), dict(diag_scale=False)])
+def test_an_eigenvector_of_small_mass(method, options):
+    # A Gaussian start vector holds almost nothing of it.
+    for seed in range(2):
+        rng = np.random.default_rng(seed)
+        w, m = rng.random(400), np.full(400, 1e14)
+        w[(w > .43) & (w < .47)] = .7
+        w[7], m[7] = .45, 1.
+        r = solve(sp.diags(w*m), sp.diags(m), .44, .46, method, seed=seed, **options)
+        np.testing.assert_allclose(r.eigenvalues, [.45], rtol=1e-10)

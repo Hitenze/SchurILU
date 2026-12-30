@@ -72,6 +72,10 @@ absolute. The default multiplies `‖M v‖` by a factor of the method (from 1e-
 smaller. It never falls below the rounding errors of the products and of the polynomial, which
 grow with its degree.
 
+The ends belong to the interval up to rounding errors, about 1e-14 times the spectral radius
+without `M` and up to 2e-13 times it with `M`. The records in `info["slice_results"]` hold
+the pairs of a slightly wider interval.
+
 A slice has converged if all its pairs pass this test and no other eigenvalue is
 left. For the second part let `φ_j` be the Lanczos polynomials of the last search. An
 eigenvalue still missing would need a start vector with a component of at most

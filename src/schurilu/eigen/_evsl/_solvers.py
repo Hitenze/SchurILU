@@ -98,6 +98,7 @@ def _rayleigh_ritz(pencil: Pencil, Y: np.ndarray, a: float, b: float, tol: float
         return _rayleigh_ritz(pencil, _borthonormalize(pencil, Y @ (U[:, good] / np.sqrt(w[good]))),
                               a, b, tol)
     lam, Z, R = project(pencil.A, Y, BY, H)
+    pencil.matvecs += Y.shape[1]
     X, res = Y @ Z, pencil.residual_norms(R)
     slack = 10 * EPS * max(abs(a), abs(b))
     inside = (lam >= a - slack) & (lam <= b + slack)
@@ -234,7 +235,7 @@ def lanczos_tr(pencil: Pencil, f: Any, a: float, b: float, *, nev: int, mlan: in
     V = np.zeros((n, m + 1), dtype=pencil.dtype)
     BV = np.zeros((n, m + 1), dtype=pencil.dtype)
     H = np.zeros((m + 1, m + 1), dtype=pencil.dtype)
-    V[:, 0], BV[:, 0] = random_bunit(pencil, rng)
+    V[:, 0], BV[:, 0] = random_bunit(pencil, rng, light=True)
     start = 0
     its = 0
     last = None
@@ -365,13 +366,18 @@ def _borthonormalize(pencil: Pencil, X: np.ndarray) -> np.ndarray:
 
 
 def subspace_iteration(pencil: Pencil, f: Any, a: float, b: float, *, nev: int, max_its: int,
-                       tol: float, rng: np.random.Generator, stall: int = 50) -> SliceSolve:
+                       tol: float, rng: np.random.Generator, stall: int = 50,
+                       ends: Tuple[float, ...] = (), strict: float = 0.,
+                       unit: float = 1.) -> SliceSolve:
     """Block subspace iteration on ``f(B^{-1}A)`` with Rayleigh-Ritz on ``(A, B)``.
 
     ``stall``: stop (unconverged) when the number of converged pairs inside
     ``[a, b]`` has not grown for this many iterations.  With a weak filter
     subspace iteration can crawl for hundreds of iterations, and
     :func:`complete_slice` finishes the slice far faster.
+
+    A pair whose residual times ``unit`` exceeds its distance to one of ``ends`` goes on
+    to the residual ``strict``, so that rounding alone decides on which side it lies.
     """
     n = pencil.n
     # A block somewhat larger than the expected count separates the eigenvalues
@@ -393,10 +399,14 @@ def subspace_iteration(pencil: Pencil, f: Any, a: float, b: float, *, nev: int, 
             X = _borthonormalize(pencil, np.hstack([X, pencil.random(rng, extra)]))
             continue
         lam, Z, R = project(pencil.A, X, pencil.bmul(X), np.eye(X.shape[1]))
+        pencil.matvecs += X.shape[1]
         X, res = X @ Z, pencil.residual_norms(R)
         slack = 10 * EPS * max(abs(a), abs(b))
         inside = (lam >= a - slack) & (lam <= b + slack)
-        if np.all(res[inside] < tol):
+        good = res < tol
+        for end in ends:
+            good &= (np.abs(lam - end) > unit * res) | (res < strict)
+        if np.all(good[inside]):
             if (full_band or inside.sum() >= X.shape[1]) and grown < X.shape[1] < n:
                 # Every vector of the block is inside, so there may be more eigenvalues.
                 # The filter removes the new vectors if there are none.
@@ -409,7 +419,7 @@ def subspace_iteration(pencil: Pencil, f: Any, a: float, b: float, *, nev: int, 
             ok = inside & (res < tol)
             return SliceSolve(lam[ok], X[:, ok], res[ok], it, not full_band or X.shape[1] >= n,
                               int(inside.sum()), X[:, res < tol])
-        nok = int(np.sum(inside & (res < tol)))
+        nok = int(np.sum(inside & good))
         if nok > best:
             best, best_it = nok, it
         elif it - best_it >= stall:

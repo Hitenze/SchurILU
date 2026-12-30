@@ -93,11 +93,15 @@ def _safe_bar(f: "ChebFilter", lo: float, hi: float, npts: int = 2000) -> "ChebF
 
     ``bar`` is the filter value at the slice ends; a filter whose peak is
     narrower than the slice dips below it inside, and eigenvalues there would
-    never be wanted.  If that happens, lower ``bar`` to the smallest value on
-    the slice (sampled densely in theta).
+    never be wanted.  If that happens, lower ``bar`` to a lower bound of the
+    filter on the slice.
     """
     th = np.linspace(np.arccos(min(hi, 1.0)), np.arccos(max(lo, -1.0)), npts)
-    pmin = float(np.min(cheb_eval(f.mu, np.cos(th))))
+    p = cheb_eval(f.mu, np.cos(th))
+    # A minimum between two samples is lower by at most h^2/8 max|p''| in theta,
+    # and |p''| <= deg^2 max|p| (Bernstein).
+    dip = (f.deg * (th[1] - th[0])) ** 2 / 8. * max(1., float(np.max(np.abs(p))))
+    pmin = float(np.min(p[1:-1])) - dip
     if pmin < f.bar:
         f.bar = pmin - 1e-12 * max(abs(pmin), 1.0)
     return f

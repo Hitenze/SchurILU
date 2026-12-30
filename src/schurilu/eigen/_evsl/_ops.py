@@ -205,7 +205,7 @@ def random_direction(pencil: Pencil, rng: np.random.Generator, Q: np.ndarray,
                      BQ: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
     """A random B-unit vector that is B-orthogonal to ``Q``, and ``B`` times it."""
     for _ in range(5):
-        x, Bx, _, before, after = borth(Q, BQ, random_bunit(pencil, rng)[0], pencil)
+        x, Bx, _, before, after = borth(Q, BQ, random_bunit(pencil, rng, light=True)[0], pencil)
         if after > 1e-10 * before:
             return x / after, Bx / after
     raise RuntimeError("could not find a direction outside the basis")
