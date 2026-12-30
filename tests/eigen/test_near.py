@@ -110,6 +110,26 @@ def test_near_projection_avoids_doubling_large_eigenvalues(hermitian):
     np.testing.assert_allclose(r.eigenvalues/1.e308, [1.12, 1.14], rtol=1.e-12)
 
 
+@pytest.mark.parametrize("scale", [1.e-290, 1.e-170, 1.e170, 1.e290])
+@pytest.mark.parametrize("n", [6, 40])
+def test_complex_factors_with_extreme_scales(n, scale, monkeypatch):
+    # The dense and the sparse LU, with the complex division of a plain BLAS.
+    def lu_solve(factors, b):
+        U, x = factors[0], np.array(b)
+        assert np.isfinite(U.real**2 + U.imag**2).all() and U.diagonal().all()
+        assert (np.abs(U.diagonal())**2 > 0).all()
+        return solve(factors, x)
+
+    solve = la.lu_solve
+    monkeypatch.setattr(la, "lu_solve", lu_solve)
+    A = np.diag(np.arange(1., n + 1)) + np.diag(np.full(n - 1, .1j), 1)
+    A = scale * (A + np.diag(np.full(n - 1, -.1j), -1))
+    r = eigen.near(A, 2, 3.2 * scale, hermitian=True)
+    assert r.info["converged"]
+    w = la.eigvalsh(A / scale)
+    np.testing.assert_allclose(r.eigenvalues / scale, w[2:4], rtol=1.e-12)
+
+
 def test_close_shift_verifies_the_inverse_in_its_own_units():
     d = np.arange(32.)
     solves = []
@@ -446,20 +466,71 @@ def test_singular_shift_and_huge_entries(huge):
     np.testing.assert_allclose(r.eigenvalues, np.sort(w)[:3], atol=1e-12)
 
 
-def test_a_shift_moved_past_eigenvalues_does_not_converge(monkeypatch):
-    shifted = _near._ShiftedSolver._shifted
+def free_chain(springs):
+    d = np.r_[springs, 0.] + np.r_[0., springs]
+    return sp.diags([-springs, d, -springs], [-1, 0, 1]).tocsr()
 
-    def reluctant(self, M):
-        if abs(self.moved_by) < 1e-6:
-            raise RuntimeError("singular")
-        return shifted(self, M)
 
-    monkeypatch.setattr(_near._ShiftedSolver, "_shifted", reluctant)
-    # The last row lets the shift move far, over many of the close values.
-    A = sp.diags(np.r_[1e-8 * np.arange(200.), 1e12])
-    with pytest.warns(RuntimeWarning, match="did not converge"):
-        r = eigen.near(A, 1, 1e-6)
-    assert r.info["status"] == "shift_moved" and not r.info["converged"]
+@pytest.mark.parametrize("stiff", [40, 99, 101, 150])
+def test_singular_shift_with_many_huge_rows(stiff):
+    r = eigen.near(sp.diags(np.r_[np.arange(100.), np.full(stiff, 1e15)]), 3, 40.)
+    assert r.info["converged"]
+    np.testing.assert_allclose(r.eigenvalues, [39., 40., 41.], rtol=1e-12)
+    # The same eigenvalues by tiny masses.
+    mass = np.r_[np.ones(100), np.full(stiff, 1e-15)]
+    r = eigen.near(sp.diags(np.r_[np.arange(100.), np.ones(stiff)]), 1, 40., M=sp.diags(mass))
+    assert r.info["converged"]
+    np.testing.assert_allclose(r.eigenvalues, [40.], rtol=1e-12)
+
+
+@pytest.mark.parametrize("stiffness", [1e4, 1e6, 1e8, 1e10, 1e12])
+def test_free_chain_with_stiff_links(stiffness):
+    # The stiff rows make the solves inaccurate, and the null vector meets them.
+    for seed in range(12):
+        links = np.random.default_rng(seed).random(79) < .2
+        A = free_chain(np.where(links, stiffness, 1.))
+        r = eigen.near(A, 4, 0., seed=seed)
+        assert r.info["converged"]
+        # Rigid links join their ends to one mass.
+        group = np.r_[0, np.cumsum(~links)]
+        G = sp.csr_matrix((np.ones(80), (np.arange(80), group)))
+        soft = free_chain(np.ones(79) * ~links)
+        w = la.eigvalsh((G.T @ soft @ G).toarray(), (G.T @ G).toarray())[:4]
+        # The links stretch by 1 / stiffness, the entries carry eps * stiffness.
+        np.testing.assert_allclose(r.eigenvalues, w, atol=w[3] * (4 / stiffness) + 1e-15 * stiffness)
+
+
+@pytest.mark.parametrize("stiffness", [1e10, 1e12, 1e13, 1e15, 1e16])
+def test_soft_and_stiff_free_chains(stiffness):
+    A = sp.block_diag([free_chain(np.ones(59)), free_chain(np.full(99, stiffness))])
+    soft = 2. - 2. * np.cos(np.arange(60) * np.pi / 60)
+    for k in (1, 2, 3, 5):
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            r = eigen.near(A, k, 0.)
+        if stiffness < 1e14:
+            assert r.info["converged"]
+        if r.info["converged"]:
+            np.testing.assert_allclose(r.eigenvalues, np.r_[0., soft][:k],
+                                       atol=1e-15 * min(stiffness, 1e13))
+        else:
+            assert r.info["status"] == "order_open"
+    assert r.info["converged"] == (stiffness < 1e14)
+
+
+@pytest.mark.parametrize("n", [3, 12])
+def test_all_but_one_eigenvalue_next_to_a_singular_shift(n):
+    r = eigen.near(sp.diags(np.arange(n) - 1.), n - 1, 0.)
+    assert r.info["converged"]
+    np.testing.assert_allclose(np.sort(abs(r.eigenvalues)),
+                               np.sort(abs(np.arange(n) - 1.))[:-1], atol=1e-13)
+
+
+def test_default_limit_includes_the_rounding_of_the_shift():
+    d = np.r_[1e-17 * np.arange(1., 301.) / 300., 1. + np.linspace(0., 1., 100)]
+    r = eigen.near(sp.diags(d), 3, .01)
+    assert r.info["converged"]
+    np.testing.assert_allclose(r.eigenvalues, np.zeros(3), atol=2e-17)
 
 
 @pytest.mark.parametrize("n", [300, 600])
