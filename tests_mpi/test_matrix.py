@@ -1,5 +1,8 @@
 """Sparse matrices with neighbour exchange, on any number of ranks."""
 
+import gc
+import weakref
+
 import numpy as np
 import pytest
 import scipy.sparse as sp
@@ -312,6 +315,156 @@ def test_failed_local_product_completes_the_exchange(rank):
     assert failed == broken.fail
     broken.fail = False
     np.testing.assert_array_equal(D @ x, good)
+
+
+def kinds(A):
+    """The rows A and the function that makes their vectors, for CSR and tensor matrices."""
+    yield A, np.asarray
+    try:
+        import torch
+    except ImportError:
+        return
+    yield TensorCSR(A), lambda x: torch.from_numpy(np.array(x))
+
+
+def host(y):
+    return y if isinstance(y, np.ndarray) else y.numpy()
+
+
+def raises_no_room(call):
+    try:
+        call()
+    except MemoryError as exc:
+        assert "no room" in str(exc)
+        return True
+    return False
+
+
+def no_room(*args, **kwargs):
+    raise MemoryError("no room")
+
+
+@pytest.mark.parametrize("rank", [0, 1])
+def test_failed_packing_completes_the_exchange(monkeypatch, rank):
+    n = 12
+    rows = RowLayout.from_global_size(n)
+    fails = failing(rank, True, False)
+    for A, vector in kinds(fd3d(n)[rows.rows]):
+        D = dist.matrix(A, layout=rows)
+        x = vector(rows.random(1))
+        calls = D.matvec, D.rmatvec, D.exchange
+        good = [host(f(x)) for f in calls]
+        with monkeypatch.context() as patch:
+            if fails:
+                patch.setattr(D._halo, "pack", no_room)
+            assert raises_no_room(lambda: D.product(x)) == fails
+            assert raises_no_room(lambda: D @ x)
+            assert raises_no_room(lambda: D.exchange(x))
+        view = D._halo.view
+        with monkeypatch.context() as patch:
+            if fails:    # the copy that exchange returns
+                patch.setattr(D._halo, "view", lambda x, ghost: (no_room if ghost else view)(x, ghost))
+            assert raises_no_room(lambda: D.exchange(x))
+        for f, y in zip(calls, good):
+            np.testing.assert_array_equal(host(f(x)), y)
+
+
+def test_exchange_without_rows_to_send():
+    """A rank without a vector still completes the messages of the others."""
+    n = 3 * SIZE
+    rows = RowLayout.from_global_size(n)
+    for A, vector in kinds(fd3d(n)[rows.rows]):
+        halo = dist.matrix(A, layout=rows)._halo
+        halo.reserve(8)
+        pending, failure = halo.send(None if RANK == 0 else vector(rows.random(1)), 8)
+        MPI.Request.Waitall(pending)
+        assert failure is None
+
+
+def test_failed_scaled_copy_is_raised_everywhere():
+    n = 12
+    rows = RowLayout.from_global_size(n)
+
+    class Kind:
+        fail = False
+
+        def __init__(self, A):
+            if Kind.fail:
+                no_room()
+            self._matrix, self.shape, self.dtype = sp.csr_matrix(A), A.shape, A.dtype
+
+        def __matmul__(self, x):
+            return self._matrix @ x
+
+    D = dist.matrix(Kind(fd3d(n)[rows.rows] * 1e306), layout=rows)
+    Kind.fail = failing(1, True, False)
+    with pytest.raises(MemoryError, match="failed on rank .*no room"):
+        dist.pcg(D, rows.random(1))
+
+
+def test_failing_attribute_on_one_rank():
+    rows = RowLayout.from_global_size(6)
+
+    class Lost(sp.csr_matrix):
+        @property
+        def device(self):
+            raise RuntimeError("lost device")
+
+    A = fd3d(6)[rows.rows]
+    with pytest.raises(RuntimeError, match="failed on rank .*lost device"):
+        dist.matrix(failing(1, Lost(A), A))
+
+
+def test_gpu_aware_changes_nothing_on_the_cpu():
+    rows = RowLayout.from_global_size(12)
+    x = rows.random(1, 3)
+    for A, vector in kinds(fd3d(12)[rows.rows]):
+        D, E = (dist.matrix(A, layout=rows, gpu_aware=aware) for aware in (False, True))
+        for f, g in ((D.matmat, E.matmat), (D.rmatmat, E.rmatmat), (D.exchange, E.exchange)):
+            np.testing.assert_array_equal(host(f(vector(x))), host(g(vector(x))))
+
+
+def test_released_with_the_last_reference():
+    rows = RowLayout.from_global_size(12)
+    for A, vector in kinds(fd3d(12)[rows.rows]):
+        D = dist.matrix(A, layout=rows)
+        D @ vector(rows.random(1)), D.H @ vector(rows.random(1))
+        gone = weakref.ref(D)
+        gc.disable()
+        try:
+            del D
+            assert gone() is None
+        finally:
+            gc.enable()
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_memory_order_of_blocks(dtype):
+    rows = RowLayout.from_global_size(40)
+    D = dist.matrix(random_csr(40, 40, .2, dtype, 1)[rows.rows], layout=rows)
+    X = rows.local(random_block(40, 5, dtype, 2))
+    for Y in (np.asfortranarray(X), np.repeat(X, 2, axis=0)[::2], X[::-1].copy()[::-1]):
+        np.testing.assert_array_equal(D.exchange(Y), D.exchange(X))
+        close(D @ Y, D @ X, dtype)
+        close(D.product(Y), D @ X, dtype)
+
+
+def test_transpose_of_callbacks():
+    rows = RowLayout.from_global_size(6)
+    d = 1j * np.arange(rows.start, rows.stop)
+    x = np.ones(rows.nloc)
+    A = dist.RowOperator(rows, lambda x: list(d * x), rmatvec=lambda x: list(d.conj() * x),
+                         dtype=complex)
+    np.testing.assert_array_equal(A.T @ x, d)
+    torch = pytest.importorskip("torch")
+    t = torch.from_numpy(d)
+
+    def adjoint(x):
+        assert not x.is_conj()
+        return t.conj() * x
+
+    A = dist.RowOperator(rows, lambda x: t * x, rmatvec=adjoint, dtype=complex, device="cpu")
+    np.testing.assert_array_equal((A.T @ torch.from_numpy(x * 1j)).numpy(), d * 1j)
 
 
 def test_messages_do_not_meet_those_of_the_caller():
