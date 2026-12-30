@@ -116,3 +116,17 @@ def test_collective_checks():
             A.is_symmetric = rows.rank > 0
             eigen.mpi.extreme(A, 1)
     assert rows.sum(1) == rows.size
+
+
+def test_narrow_spectrum_far_from_zero():
+    n = 400
+    d = 1e14 + np.r_[np.random.default_rng(0).random(n - 2), -.5, 1.5]
+    rows = RowLayout.from_global_size(n)
+    local = rows.local(d)
+    A = RowOperator(rows, lambda x: local * x)
+    for tol in (None, 0.):
+        r = eigen.mpi.extreme(A, 2, which="LA", tol=tol, maxiter=60)
+        V = r.local_eigenvectors
+        np.testing.assert_allclose(rows.dot(V, V), np.eye(2), atol=1e-13)
+        np.testing.assert_allclose(r.eigenvalues, [d[-1], d[:-2].max()], rtol=0.,
+                                   atol=.5 if r.converged else 2.)

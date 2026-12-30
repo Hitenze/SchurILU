@@ -1,9 +1,12 @@
 # SPDX-License-Identifier: LGPL-2.1-only
 """Rank-revealing orthonormalization of a set of columns.
 
-Classical Gram-Schmidt with a second pass when a column loses too much of its
-norm (the "twice is enough" criterion of Daniel, Gragg, Kaufman and Stewart),
-and dropping columns that are numerically in the span of the earlier ones.
+Classical Gram-Schmidt, repeated while a column loses too much of its norm (the
+criterion of Daniel, Gragg, Kaufman and Stewart), and dropping columns that are
+numerically in the span of the earlier ones.
+
+Two passes are enough unless the column lies in the basis almost up to rounding.
+Then the loss of orthogonality would square and grow from column to column.
 """
 
 from __future__ import annotations
@@ -32,11 +35,14 @@ def cgs2_column(Q: np.ndarray, x: np.ndarray, reorth_tol: float = REORTH_TOL):
     h = Q.T @ x
     x -= Q @ h
     nrm = norm(x, check_finite=False)
-    if nrm < reorth_tol * nrm0:
+    before = nrm0
+    for _ in range(4):
+        if not nrm < reorth_tol * before:
+            break
         h2 = Q.T @ x
         x -= Q @ h2
         h += h2
-        nrm = norm(x, check_finite=False)
+        before, nrm = nrm, norm(x, check_finite=False)
     return x, h, nrm0, nrm
 
 

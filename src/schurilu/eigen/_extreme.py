@@ -8,7 +8,7 @@ from typing import Any, Callable, Optional
 import numpy as np
 import scipy.sparse as sp
 
-from ._params import as_symmetric_csr, check_int, check_nonneg, check_tol, residual_limits
+from ._params import as_symmetric_csr, check_int, check_nonneg, check_tol, extreme_limits
 from ._lobpcg import choose_method, lobpcg
 from ._result import EigResult
 from .linalg import trlan
@@ -121,7 +121,7 @@ def _run(apply: Callable, n: int, opts: _Options, v0, space=None):
             w = Av
         else:
             w = np.array([space.comm.allreduce(float(Av[0]) if Av.size else 0.)])
-        tol = float(residual_limits(w, 0.)[0]) if opts.tol is None else opts.tol
+        tol = float(extreme_limits(w, 0.)[0]) if opts.tol is None else opts.tol
         return w, V, np.zeros(1), dict(method="scalar", which=opts.which, tol=tol,
                                        converged=True, nconv=1, restarts=0, matvecs=1,
                                        budget=budget, reason="converged", dense=False,
@@ -169,10 +169,11 @@ def extreme(A: Any, k: int, *, which: str = "SA", method: str = "auto",
     Use float64 or complex128 products for a matrix-free operator.
     By default a pair converges when `‖A x - λ M x‖` is at most
     `1e-8 |λ| ‖M x‖` or `1e-14 ‖A‖ ‖x‖`, whichever is larger, with ‖A‖ estimated
-    from the products of the search. The range of the Ritz values replaces
-    `|λ|` where it is smaller, down to `1e-12 |λ|`. Positive tol is an absolute residual
-    tolerance in the original units. A zero tolerance selects float64 machine
-    epsilon. `info["tol"]` holds the largest limit in use.
+    from the products of the search. Where the range of the Ritz values is
+    smaller than `|λ|`, it replaces `|λ|`, and the second limit is at most `1e-4`
+    times the range (times `‖M x‖`) or `10 eps ‖A‖ ‖x‖`. Positive tol is an
+    absolute residual tolerance in the original units. A zero tolerance selects
+    float64 machine epsilon. `info["tol"]` holds the largest limit in use.
     TRLan uses up to `maxiter * m` products and k more to check the residuals.
     Always inspect `converged` before using the pairs.
     Asking for the full spectrum or a TRLan cycle spanning all n directions

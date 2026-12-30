@@ -53,14 +53,14 @@ def _sum_and_norm(comm, dots, x):
 
 
 def dcgs2_column(comm, Q: np.ndarray, x: np.ndarray, reorth_tol: float = REORTH_TOL):
-    """Distributed two-pass Gram-Schmidt of ``x`` against the columns of ``Q``.
+    """Distributed Gram-Schmidt of ``x`` against the columns of ``Q``.
 
     Returns ``(x, coefficients, norm_before, norm_after)`` (global norms).
-    Same decisions as the sequential ``cgs2_column`` (a second pass only when
-    the norm dropped below ``reorth_tol`` times the original), but with fewer
-    global sums: the second pass's coefficients are reduced together with the
-    norm after the first pass, and the final norm comes from Pythagoras
-    (``||x - Q h2||^2 = ||x||^2 - ||h2||^2``) unless that cancels badly.
+    Same decisions as the sequential ``cgs2_column`` (another pass only when
+    the norm dropped below ``reorth_tol`` times the previous one), but with fewer
+    global sums: the next pass's coefficients are reduced together with the
+    norm after the last pass, and the final norm comes from Pythagoras
+    (``||x - Q h2||^2 = ||x||^2 - ||h2||^2``).
     """
     k = Q.shape[1]
     h, nrm0 = _sum_and_norm(comm, Q.T @ x, x)
@@ -68,14 +68,18 @@ def dcgs2_column(comm, Q: np.ndarray, x: np.ndarray, reorth_tol: float = REORTH_
         return x, np.zeros(0), nrm0, nrm0
     x -= Q @ h
     h2, nrm = _sum_and_norm(comm, Q.T @ x, x)
-    if nrm < reorth_tol * nrm0:
+    before = nrm0
+    for _ in range(4):
+        if not nrm < reorth_tol * before:
+            break
         x -= Q @ h2
         h = h + h2
         correction = float(norm(h2, check_finite=False))
-        if correction < np.sqrt(.99) * nrm:
+        if correction < np.sqrt(1. - reorth_tol**2) * nrm:
             nrm *= float(np.sqrt(1. - (correction / nrm)**2))
-        else:
-            _, nrm = _sum_and_norm(comm, (), x)
+            break
+        before = nrm
+        h2, nrm = _sum_and_norm(comm, Q.T @ x, x)
     return x, h, nrm0, nrm
 
 
