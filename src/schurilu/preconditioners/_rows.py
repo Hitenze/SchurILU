@@ -5,7 +5,7 @@ import numpy as np
 
 from schurilu._operators import scale_power2
 
-from ._base import _inverse_pivot, _result_from_arrays, _typical_size
+from ._base import _TypicalSize, _inverse_pivot, _result_from_arrays
 
 
 def _arrays(rows, dtype, offset=0):
@@ -21,7 +21,7 @@ class RowFactors:
 
     def __init__(self, A, nB):
         self.nB = nB
-        self.typical = _typical_size(A.data)
+        self.typical = _TypicalSize(A.data)
         self.L = []
         self.U = []
         self.S = []

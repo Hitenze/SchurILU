@@ -151,25 +151,35 @@ Factor<T> iluc(idx_t n, const I *Ap, const I *Aj, const T *Aa, double droptol,
 
         T pivot = D[k];
         if (absval(pivot) <= smallest) {
-            R upper = 0, lower = 0;
-            for (idx_t p = rs; p < re; ++p)
-                if (idx_t(Aj[p]) > k) upper += absval(Aa[p]);
-            for (idx_t p = cs; p < ce; ++p)
-                if (Ci[p] > k) lower += absval(Ca[p]);
+            auto sum = [&](bool beyond, R scale) {
+                R upper = 0, lower = 0;
+                for (idx_t p = rs; p < re; ++p)
+                    if (beyond ? idx_t(Aj[p]) > k : idx_t(Aj[p]) != k)
+                        upper += absval(Aa[p] * scale);
+                for (idx_t p = cs; p < ce; ++p)
+                    if (beyond ? Ci[p] > k : Ci[p] != k) lower += absval(Ca[p] * scale);
+                return upper + lower;
+            };
             auto count = idx_t(upat.size() + lpat.size());
-            R factor = R(1.0e-4 + droptol);
-            if (upper + lower == R(0)) {
+            R factor = R(1.0e-4 + droptol), scale = 1;
+            const bool beyond = sum(true, scale) > R(0);
+            if (!beyond) {
                 // Nothing beyond the pivot: use the rest of the row and column of A.
                 factor = R(zero_row_pivot);
                 count = 0;
-                for (idx_t p = rs; p < re; ++p)
-                    if (idx_t(Aj[p]) != k) upper += absval(Aa[p]), ++count;
-                for (idx_t p = cs; p < ce; ++p)
-                    if (Ci[p] != k) lower += absval(Ca[p]), ++count;
+                for (idx_t p = rs; p < re; ++p) count += idx_t(Aj[p]) != k;
+                for (idx_t p = cs; p < ce; ++p) count += Ci[p] != k;
             }
-            const R alone = pivot == T(0) ? typical.get() : R(0);
-            const R mean = upper + lower > R(0) ? (upper + lower) / R(count) : alone;
-            const R size = factor * mean;
+            R total = sum(beyond, scale);
+            if (std::isinf(total)) {
+                scale = std::numeric_limits<R>::min();
+                total = sum(beyond, scale);
+            }
+            R size = 0;
+            if (total > R(0))
+                size = factor * (total / R(count)) / scale;
+            else if (pivot == T(0))
+                size = typical.times(zero_row_pivot);
             pivot = replacement_pivot(pivot, size, largest);
             F.note_pivot(true, k);
         }
@@ -199,9 +209,9 @@ Factor<T> iluc(idx_t n, const I *Ap, const I *Aj, const T *Aa, double droptol,
             thr_u = average(upat, wu);
         } else {
             const auto [sl, su] = estimator.scales(k, dk, lpat, wl, upat, wu);
-            const R base = R(0.1) * absval(pivot * tol);
-            thr_l = base + R(0.9) * (tol * absval(pivot) / sl);
-            thr_u = base + R(0.9) * (tol * absval(pivot) / su);
+            const R size = absval(pivot * tol);
+            thr_l = R(0.1) * size + R(0.9) * (size / sl);
+            thr_u = R(0.1) * size + R(0.9) * (size / su);
         }
 
         auto select = [&](std::vector<idx_t> &pat, const std::vector<T> &w, R threshold,

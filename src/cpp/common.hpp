@@ -109,16 +109,33 @@ template <class T> inline real_t<T> row_mean_abs(const T *row, idx_t len) {
 template <class T> class TypicalSize {
     const T *val;
     idx_t nnz;
-    real_t<T> size = 0;
+    double mean = 0, scale = 1;
+
+    double scaled_mean() const {
+        double sum = 0;
+        for (idx_t k = 0; k < nnz; ++k) {
+            if constexpr (is_complex<T>::value)
+                sum += absval(std::complex<double>(val[k]) * scale);
+            else
+                sum += absval(double(val[k]) * scale);
+        }
+        return nnz ? sum / double(nnz) : 0.;
+    }
 
   public:
     TypicalSize(const T *val, idx_t nnz) : val(val), nnz(nnz) {}
-    real_t<T> get() {
-        if (size == 0) {
-            const auto mean = row_mean_abs(val, nnz);
-            size = mean > 0 ? mean : real_t<T>(1);
+
+    // factor times the mean, which can itself exceed the largest number.
+    real_t<T> times(double factor) {
+        if (mean == 0) {
+            mean = scaled_mean();
+            if (std::isinf(mean)) {
+                scale = std::numeric_limits<double>::min();
+                mean = scaled_mean();
+            }
+            if (!(mean > 0)) mean = 1;
         }
-        return size;
+        return real_t<T>(factor * mean / scale);
     }
 };
 
@@ -138,7 +155,7 @@ inline real_t<T> pivot_floor(const T *row, idx_t len, TypicalSize<T> &typical) {
         for (idx_t k = 0; k < len; ++k) floor = std::max(floor, absval(row[k] * eps));
         return floor;
     }
-    const R scaled = eps * ((scale != R(0)) ? scale : typical.get());
+    const R scaled = scale != R(0) ? eps * scale : typical.times(eps);
     return (scaled > tiny) ? scaled : tiny;
 }
 
@@ -188,7 +205,8 @@ inline T inverse_pivot(T pivot, const T *row, idx_t len, double droptol,
         R size = floor;
         if (!floor_only) {
             const R mean = row_mean_abs(row, len);
-            size = mean > R(0) ? R(1e-4 + droptol) * mean : R(zero_row_pivot) * typical.get();
+            size = mean > R(0) ? R(1e-4 + droptol) * mean
+                               : std::max(typical.times(zero_row_pivot), floor);
             if (!(size > R(0) && std::isfinite(size))) size = R(1);
             if (size < floor) size = floor;
         }

@@ -56,7 +56,8 @@ def _pivot_floor(entries, typical):
         scale = np.max(_magnitudes(entries), initial=0)
     if np.isinf(scale):
         return np.max(_magnitudes(entries * precision.eps))
-    return max(precision.tiny, precision.eps * (scale or typical))
+    size = precision.eps * scale if scale else precision.dtype.type(typical.times(precision.eps))
+    return max(precision.tiny, size)
 
 
 def _row_mean_abs(row):
@@ -94,16 +95,39 @@ def _row_norm2(values, factor=1):
 _ZERO_ROW_PIVOT = 0.03
 
 
-def _typical_size(entries):
+class _TypicalSize:
     """The mean magnitude of the entries of A, or 1 if they are all zero."""
-    return _row_mean_abs(entries) or np.finfo(entries.dtype).dtype.type(1)
+
+    def __init__(self, entries):
+        self._entries = entries
+        self._mean, self._scale = None, 1.
+
+    def _scaled_mean(self):
+        entries = self._entries
+        wide = np.complex128 if entries.dtype.kind == "c" else np.float64
+        with np.errstate(over="ignore"):
+            total = np.cumsum(_magnitudes(entries.astype(wide) * self._scale))
+        return total[-1] / total.size if total.size else 0.
+
+    def times(self, factor):
+        """factor times the mean, which can itself exceed the largest number."""
+        if self._mean is None:
+            self._mean = self._scaled_mean()
+            if np.isinf(self._mean):
+                self._scale = np.finfo(np.float64).tiny
+                self._mean = self._scaled_mean()
+            self._mean = float(self._mean) if self._mean > 0 else 1.
+        return float(factor) * self._mean / self._scale
 
 
 def _replacement_pivot_size(row, droptol, typical):
     real = np.finfo(row.dtype).dtype.type
     floor = _pivot_floor(row, typical)
     mean = _row_mean_abs(row)
-    size = real(1e-4 + droptol) * mean if mean else real(_ZERO_ROW_PIVOT) * typical
+    if mean:
+        size = real(1e-4 + droptol) * mean
+    else:
+        size = max(real(typical.times(_ZERO_ROW_PIVOT)), floor)
     if not (size > 0 and np.isfinite(size)):
         size = real(1)
     if size < floor:
@@ -179,8 +203,9 @@ def _factor_block(method, block, values, **options):
     n = block.shape[0]
     if n == 0 or block.data.any():
         return method(block, **options)
-    size = block.dtype.type(_ZERO_ROW_PIVOT * _typical_size(values))
-    M = method(identity(n, dtype=block.dtype, format="csr") * size, **options)
+    # Not below the smallest pivot that the method keeps.
+    size = max(_TypicalSize(values).times(_ZERO_ROW_PIVOT), np.finfo(block.dtype).tiny)
+    M = method(identity(n, dtype=block.dtype, format="csr") * block.dtype.type(size), **options)
     M.n_pivot_replaced, M.first_pivot_replaced = n, 0
     _warn_replaced_pivots(n, 0, method.__name__)
     return M
