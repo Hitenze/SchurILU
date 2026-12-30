@@ -112,8 +112,9 @@ class HermitianPencil(Pencil):
         self.solves += 1
         return self._solve(x)
 
-    def random(self, rng: np.random.Generator) -> np.ndarray:
-        return (rng.standard_normal(self.n) + 1j * rng.standard_normal(self.n)) / np.sqrt(2.)
+    def random(self, rng: np.random.Generator, k: Optional[int] = None) -> np.ndarray:
+        size = self.n if k is None else (self.n, k)
+        return (rng.standard_normal(size) + 1j * rng.standard_normal(size)) / np.sqrt(2.)
 
     def dot(self, X, Y):
         return X.conj().T @ Y

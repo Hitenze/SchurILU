@@ -1,0 +1,435 @@
+# SPDX-License-Identifier: LGPL-2.1-only
+"""Interval solves against dense solutions."""
+
+import warnings
+
+import numpy as np
+import pytest
+import scipy.linalg as la
+import scipy.sparse as sp
+from scipy.sparse.linalg import LinearOperator, aslinearoperator, factorized
+from scipy.special import eval_chebyt
+
+from schurilu import backend, eigen
+from schurilu.eigen._evsl import _solvers
+from schurilu.eigen._evsl._filter import find_pol
+from schurilu.eigen._evsl._hermitian import HermitianPencil
+from schurilu.eigen._evsl._ops import NotPositiveDefiniteError
+from schurilu.eigen._evsl._solver import cut_slices, merge_slices, spectral_range
+from schurilu.eigen._kernels import cheb_apply
+
+METHODS = ["PLanN", "PLanR", "PSI"]
+needs_cpp = pytest.mark.skipif(not backend.compiled_available(),
+                               reason="compiled extension not built")
+
+
+def path(n):
+    off = -np.ones(n - 1)
+    return sp.diags([off, np.full(n, 2.), off], [-1, 0, 1]).tocsr()
+
+
+def grid(*sizes):
+    A = path(sizes[0])
+    for n in sizes[1:]:
+        A = sp.kronsum(A, path(n))
+    return A.tocsr()
+
+
+def fem(nx, ny):
+    """Bilinear elements on a rectangle, ``(K, M)``."""
+    def mass(n):
+        return sp.identity(n) - path(n) / 6.
+    return ((sp.kron(mass(ny), path(nx)) + sp.kron(path(ny), mass(nx))).tocsr(),
+            sp.kron(mass(ny), mass(nx)).tocsr())
+
+
+def rotated(d, seed=5, dtype=float):
+    rng = np.random.default_rng(seed)
+    Z = rng.standard_normal((len(d), len(d)))
+    if dtype is complex:
+        Z = Z + 1j * rng.standard_normal(Z.shape)
+    Q = np.linalg.qr(Z)[0]
+    A = (Q * d) @ Q.conj().T
+    return .5 * (A + A.conj().T)
+
+
+def hermitian_pencil(n=15):
+    """Noncommuting complex ``(A, M)`` with the eigenvalues 0, 1, 2, 3, 4, 5, 5, ..."""
+    w = np.r_[np.arange(6.), 5., np.arange(6., n - 1)]
+    L = np.linalg.cholesky(rotated(np.linspace(1., 3., n), 7, complex))
+    A = L @ rotated(w, 3, complex) @ L.conj().T
+    M = L @ L.conj().T
+    return .5 * (A + A.conj().T), .5 * (M + M.conj().T), w
+
+
+def check(r, wanted, A, M=None, atol=1e-10):
+    """The count first, then the values, the residuals and the orthogonality."""
+    assert len(r) == len(wanted), (len(r), len(wanted))
+    np.testing.assert_allclose(r.eigenvalues, wanted, rtol=1e-10, atol=atol)
+    X = r.eigenvectors
+    MX = X if M is None else M @ X
+    np.testing.assert_allclose(np.linalg.norm(A @ X - MX * r.eigenvalues, axis=0), r.residuals,
+                               rtol=1e-5, atol=1e-11)
+    assert np.all(r.residuals < r.info["tol"])
+    np.testing.assert_allclose(X.conj().T @ MX, np.eye(len(r)), atol=1e-9)
+    assert all(part.converged for part in r.info["slice_results"])
+
+
+def solve(*args, **options):
+    """A solve that must not warn."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        return eigen.evsl(*args, **options)
+
+
+def between(w, a, b):
+    return w[(w >= a) & (w <= b)]
+
+
+# -- real pencils ------------------------------------------------------------------------
+@pytest.mark.parametrize("method", METHODS)
+@pytest.mark.parametrize("nslices", [1, 3])
+def test_standard_and_generalized(method, nslices):
+    A = grid(30, 30)
+    w = np.linalg.eigvalsh(A.toarray())
+    r = solve(A, None, .4, 1., method, nslices)
+    check(r, between(w, .4, 1.), A)
+    cuts = r.info["slices"]
+    assert len(cuts) == nslices + 1 and cuts[0] == .4 and cuts[-1] == 1.
+    assert abs(r.info["ecount"] - len(r)) < 5*r.info["ecount_stderr"] + .1*len(r)
+    assert r.info["matvecs"] > 0 and r.info["solves"] == 0
+
+    K, M = fem(25, 20)
+    w = la.eigh(K.toarray(), M.toarray(), eigvals_only=True)
+    check(solve(K, M, 1., 3., method, nslices), between(w, 1., 3.), K, M)
+
+
+@pytest.mark.parametrize("method", METHODS)
+def test_repeated_eigenvalues(method):
+    # Multiplicities 3, 6 and more, also in the largest slice of the spectrum.
+    A = grid(9, 9, 9)
+    w = np.linalg.eigvalsh(A.toarray())
+    distinct = np.unique(np.round(w, 9))
+    a, b = .5*(distinct[40] + distinct[41]), .5*(distinct[48] + distinct[49])
+    check(solve(A, None, a, b, method, 2), between(w, a, b), A)
+    # The filter leaves nothing but the 20 copies of a repeated eigenvalue.
+    d = np.r_[np.zeros(20), np.random.default_rng(1).uniform(.05, 1., 80)]
+    r = solve(sp.diags(d), None, -1e-4, 1e-4, method)
+    check(r, np.zeros(20), sp.diags(d))
+    d[20:] = np.random.default_rng(1).uniform(.001, 1., 80)
+    check(solve(sp.diags(d), None, -1e-6, 1e-6, method), np.zeros(20), sp.diags(d))
+    assert method != "PSI" or r.info["slice_results"][0].steps < 10
+
+
+@pytest.mark.parametrize("method", METHODS)
+def test_both_ends_of_the_spectrum(method):
+    K, M = fem(20, 18)
+    w = la.eigh(K.toarray(), M.toarray(), eigvals_only=True)
+    for a, b in ((w[0] - 1., .5*(w[7] + w[8])), (.5*(w[-9] + w[-10]), w[-1] + 1.),
+                 (w[0] - 1., w[-1] + 1.)):
+        check(solve(K, M, a, b, method), between(w, a, b), K, M)
+
+
+@pytest.mark.parametrize("method", METHODS)
+def test_eigenvalues_on_the_ends_of_the_interval(method):
+    A = grid(25, 21)
+    w = np.linalg.eigvalsh(A.toarray())
+    check(solve(A, None, w[100], w[139], method, 2), w[100:140], A)
+    # Eleven copies on the left end and a simple eigenvalue on the right one.
+    d = np.r_[np.ones(11), 2., 5.]
+    for nslices in (1, 4):
+        for B in (np.diag(d), rotated(d)):
+            check(solve(B, None, 1., 2., method, nslices), d[:12], B)
+
+
+@pytest.mark.parametrize("method", METHODS)
+@pytest.mark.parametrize("offset", [-1e8, 1e10, 1e12])
+def test_narrow_spectrum_far_from_zero(method, offset):
+    # A residual limit relative to the ends of the interval exceeds the whole spectrum.
+    for seed in range(3):
+        w = np.sort(np.random.default_rng(seed).random(80))
+        A = rotated(w, seed) + offset*np.eye(80)
+        a, b = .5*(w[29] + w[30]), .5*(w[49] + w[50])
+        gap = min(w[30] - w[29], w[50] - w[49])
+        if gap < 1e-14*abs(offset):
+            continue
+        r = eigen.evsl(A, None, offset + a, offset + b, method, seed=seed)
+        assert r.info["tol"] < .02
+        assert len(r) == 20 and r.info["slice_results"][0].converged
+        np.testing.assert_allclose(r.eigenvalues - offset, w[30:50], atol=1e-15*abs(offset) + 1e-7)
+
+
+@pytest.mark.parametrize("hermitian", [False, True])
+@pytest.mark.parametrize("method", METHODS)
+def test_one_point_and_narrow_spectra(method, hermitian):
+    s = np.sqrt(np.linspace(1., 2., 9))
+    for nslices in (1, 4):
+        for c in (1., -2., 1e5, 0.):
+            size = abs(c) or 1.
+            for M in (None, sp.diags(s**2)):
+                A = c*np.eye(9) if M is None else c*M.toarray()
+                for a, b in ((c, c + size), (c - size, c), (c, c + 1e12*size)):
+                    r = solve(A, M, a, b, method, nslices, hermitian=hermitian)
+                    assert r.info["slices"][0] == a and r.info["slices"][-1] == b
+                    assert len(r) == 9
+                    np.testing.assert_allclose(r.eigenvalues, c, atol=1e-10*size)
+                assert not len(solve(A, M, c + .5*size, c + size, method, nslices,
+                                     hermitian=hermitian))
+        for width in (1e-6, 1e-8, 1e-9):
+            d = 1. + width*np.linspace(0., 1., 10)
+            for a, b, wanted in ((d[0], d[-1], d), (.5*(d[2] + d[3]), 2., d[3:])):
+                r = solve(rotated(d), None, a, b, method, nslices, hermitian=hermitian)
+                assert len(r) == len(wanted)
+                np.testing.assert_allclose(r.eigenvalues, wanted, rtol=0., atol=1e-12)
+
+
+@pytest.mark.parametrize("dtype", [float, complex])
+@pytest.mark.parametrize("method", METHODS)
+def test_low_rank(method, dtype):
+    rng = np.random.default_rng(0)
+    values = (np.zeros(40), np.r_[1.3, np.zeros(39)], rng.choice([-1., 0., .5, 1.], 40),
+              np.r_[rng.uniform(.1, 2., 20)*rng.choice([-1, 1], 20), np.zeros(20)])
+    for w in values:
+        A, w = rotated(w, 1, dtype), np.sort(w)
+        for a, b in ((.05, 10.), (-10., -.05), (-.01, .01)):
+            r = solve(A, None, a, b, method, hermitian=dtype is complex)
+            check(r, between(w, a, b), A)
+
+
+@pytest.mark.parametrize("scale, mass", [(1e-300, 1.), (1e-150, 1.), (1e150, 1.), (1e280, 1.),
+                                         (1., 1e-200), (1., 1e200)])
+@pytest.mark.parametrize("method", METHODS)
+def test_units_do_not_matter(method, scale, mass):
+    K, M = fem(13, 9)
+    w = la.eigh(K.toarray(), M.toarray(), eigvals_only=True)
+    a, b, f = .5*(w[9] + w[10]), .5*(w[19] + w[20]), scale/mass
+    r = solve(scale*K, mass*M, a*f, b*f, method)
+    np.testing.assert_allclose(r.eigenvalues/f, w[10:20], rtol=1e-9)
+    w = np.linalg.eigvalsh(K.toarray())
+    a, b = .5*(w[9] + w[10]), .5*(w[19] + w[20])
+    r = solve(scale*K, None, a*scale, b*scale, method)
+    np.testing.assert_allclose(r.eigenvalues/scale, w[10:20], rtol=1e-9)
+
+
+@pytest.mark.parametrize("method", METHODS)
+def test_light_masses(method):
+    K, M = fem(16, 12)
+    d = 10.**np.random.default_rng(1).uniform(-4, 4, M.shape[0])
+    D = sp.diags(d)
+    w = la.eigh(K.toarray(), M.toarray(), eigvals_only=True)
+    r = solve(D @ K @ D, D @ M @ D, 1., 3., method)
+    np.testing.assert_allclose(r.eigenvalues, between(w, 1., 3.), rtol=1e-8)
+
+
+def test_slices_give_orthogonal_vectors():
+    # Vectors from two slices with close eigenvalues are orthogonal only up to their residuals.
+    w = np.sort(np.random.default_rng(3).random(200))
+    A = rotated(w)
+    r = solve(A, None, .3, .7, "PSI", 5, tol=1e-4)
+    np.testing.assert_allclose(r.eigenvectors.T @ r.eigenvectors, np.eye(len(r)), atol=1e-12)
+    assert len(r) == len(between(w, .3, .7)) and np.all(r.residuals < 1e-4)
+
+
+# -- operators ---------------------------------------------------------------------------
+@pytest.mark.parametrize("method", METHODS)
+def test_matrix_free_products(method):
+    A = grid(18, 16)
+    w = np.linalg.eigvalsh(A.toarray())
+    want = eigen.evsl(A, None, .5, 1.2, method)
+    for op in (aslinearoperator(A), lambda x: A @ x,
+               LinearOperator(A.shape, matvec=lambda x: A @ x, dtype=float)):
+        r = solve(op, None, .5, 1.2, method, n=A.shape[0])
+        check(r, between(w, .5, 1.2), A)
+        assert r.info["matvecs"] == want.info["matvecs"]
+    assert not len(solve(lambda x: np.arange(1., 11.)*x, None, 1.2, 1.5, method, n=10))
+
+
+@pytest.mark.parametrize("method", METHODS)
+@pytest.mark.parametrize("how", ["poly", "callback", "operators"])
+def test_mass_solves_without_a_factorization(method, how):
+    K, M = fem(16, 14)
+    w = la.eigh(K.toarray(), M.toarray(), eigvals_only=True)
+    L = la.cholesky(M.toarray(), lower=True)
+    options = dict(bsolve="poly") if how == "poly" else dict(
+        bsolve=factorized(M.tocsc()),
+        bsqrt=lambda x: la.solve_triangular(L, x, lower=True, trans="T"))
+    A, B = (aslinearoperator(K), aslinearoperator(M)) if how == "operators" else (K, M)
+    check(solve(A, B, 1., 2., method, **options), between(w, 1., 2.), K, M)
+
+
+# -- complex Hermitian pencils -----------------------------------------------------------
+@pytest.mark.parametrize("method", METHODS)
+def test_hermitian(method):
+    A, M, w = hermitian_pencil()
+    for nslices in (1, 2):
+        r = solve(A, M, 4., 9., method, nslices, hermitian=True)
+        check(r, w[4:11], A, M)
+        assert r.eigenvectors.dtype == np.complex128 and np.linalg.norm(r.eigenvectors.imag) > 0
+    if method == "PLanN":
+        r = solve(lambda x: A @ x, lambda x: M @ x, 3., 6., n=len(w), hermitian=True, bsolve="poly")
+        check(r, w[3:8], A, M)
+        assert r.info["bsolve_err"] <= 1e-12
+    r = solve(A, M, 16., 18., method, hermitian=True)
+    assert r.eigenvectors.shape == (len(w), 0) and r.eigenvectors.dtype == np.complex128
+    with pytest.raises(TypeError, match="hermitian=True"):
+        eigen.evsl(A, None, 3., 9., method)
+
+
+# -- convergence reports -----------------------------------------------------------------
+@pytest.mark.parametrize("method", METHODS)
+def test_a_slice_that_stops_early_is_reported(method):
+    A = sp.diags(np.linspace(0., 1., 400))
+    short = dict(max_its=1) if method != "PLanN" else dict(mlan=5)
+    with pytest.warns(RuntimeWarning, match="before convergence"):
+        r = eigen.evsl(A, None, .3, .6, method, nev=4, complete=False, **short)
+    assert not r.info["slice_results"][0].converged and np.all(r.residuals < r.info["tol"])
+    # A limit below the rounding errors.
+    B = 1e10*grid(6, 6)
+    with pytest.warns(RuntimeWarning, match="before convergence"):
+        r = eigen.evsl(B, 1e10*sp.identity(36), 1., 2., method, tol=1e-12, mlan=36, max_its=40)
+    assert r.info["tol"] == 1e-12 and np.all(r.residuals < 1e-12)
+
+
+def test_small_filter_degrees_find_all_pairs():
+    # The check pass completes a slice where the block iteration stalls.
+    A = grid(30, 17)
+    w = np.linalg.eigvalsh(A.toarray())
+    a, b = w[0] - 1e-3, .5*(w[244] + w[245])
+    check(solve(A, None, a, b, "PSI", 3), w[:245], A)
+    d = np.sort(np.random.default_rng(22).uniform(-1., 1., 48))
+    check(solve(sp.diags(d), None, .044, .054, "PSI", max_deg=100), between(d, .044, .054),
+          sp.diags(d))
+    # An interval with the whole spectrum uses A itself as the filter.
+    d = np.arange(11.)
+    check(solve(sp.diags(d), None, -1., 11., "PSI", max_its=1), d, sp.diags(d))
+
+
+@pytest.mark.parametrize("method", ["PLanN", "PLanR"])
+def test_tight_clusters(method):
+    rng = np.random.default_rng(3)
+    d = np.r_[np.zeros(3), 1e-13*rng.random(3), 1e-3*(.3 + 1e-6*rng.random(3)),
+              1e-3*(.31 + 1e-6*rng.random(5)), 1e-3*np.linspace(.05, 1.2, 30),
+              np.linspace(1.3e-3, 1., 1400)]
+    r = solve(sp.diags(d), None, 1.2e-5, 1.2e-3, method, 2)
+    check(r, between(np.sort(d), 1.2e-5, 1.2e-3), sp.diags(d))
+
+
+# -- parts -------------------------------------------------------------------------------
+def test_interior_filters():
+    for damping, thresh in ((2, .8), (1, .8), (0, .5)):
+        for a, b in ((.3, .5), (.45, .451), (1e-5, 6e-4), (.9, .99)):
+            f = find_pol(a, b, 0., 1., damping=damping, thresh_int=thresh)
+            x = np.linspace(a, b, 5001)
+            assert f(x).min() >= f.bar - 1e-12 and f.bar <= thresh
+            far = np.r_[np.linspace(0., a - .3*(b - a), 999), np.linspace(b + .3*(b - a), 1., 999)]
+            assert f(far[(far >= 0) & (far <= 1)]).max() < f.bar
+            # The degree is minimal.
+            lower = find_pol(a, b, 0., 1., damping=damping, thresh_int=thresh, deg=f.deg - 1)
+            assert f.deg <= 3 or lower(np.array([a, b])).max() > thresh
+    assert find_pol(.5, .5 + 1e-7, 0., 1., max_deg=500).deg == 500
+
+
+def test_end_filters_are_quotients_of_chebyshev_polynomials():
+    t = np.linspace(-1., 1., 257)
+    for side in (-1., 1.):
+        for width in np.geomspace(1e-5, .85, 32):
+            x = side*(1. - 2.*width)
+            edge = x - side*.1*np.sqrt(abs(side - x)*.5)
+            c, e = .5*(edge - side), .5*abs(edge + side)
+            for degree in (0, 13):
+                f = find_pol(min(side, x), max(side, x), -1., 1., max_deg=96, deg=degree)
+
+                def exact(k, s):
+                    return eval_chebyt(k, (s - c)/e)/eval_chebyt(k, (side - c)/e)
+
+                k = degree or next((k for k in range(1, 96) if exact(k, x) < .2), 96)
+                assert f.deg == k
+                np.testing.assert_allclose(f(t), exact(k, t), atol=1e-10)
+                assert abs(f.bar - exact(k, x)) < 1e-10
+
+
+def test_bounds_and_cuts_of_a_point():
+    lo, hi = spectral_range(3., 3., 0., 1.)
+    assert lo < 3. < hi and hi - lo < 1e-9
+    assert spectral_range(-1., 1., 0., 1.) == (-1., 1.)
+    lo, hi = spectral_range(0., 0., 0., 5.)
+    assert lo < 0. < hi
+    density = eigen.spectral_density(3.*np.eye(6))
+    np.testing.assert_array_equal(cut_slices(density, 1., 7., 3., 3. + 1e-10, 3, 100),
+                                  [1., 7., 7., 7.])
+
+
+def test_copies_from_two_slices_are_merged():
+    # Two bases of the same null space with very different rounding errors.
+    V = np.eye(3)[:, :2]
+    W = V @ np.array([[1., 1.], [-1., 1.]])/np.sqrt(2)
+    mu, X = merge_slices(np.diag([0., 0., 1.]), lambda x: x,
+                         [np.array([1e-37, 2e-36]), np.array([1e-32, 4e-31])], [V, W], 1.)
+    np.testing.assert_allclose(mu, [0., 0.], atol=1e-15)
+    np.testing.assert_allclose(X @ X.T, V @ V.T, atol=1e-15)
+
+
+def test_dependent_basis_is_reduced():
+    w = np.r_[np.zeros(20), np.linspace(.1, 2., 20)]
+    A = rotated(w, 1, complex)
+    V = la.eigh(A)[1][:, -3:]
+    P = HermitianPencil(A)
+    out = _solvers._rayleigh_ritz(P, np.hstack([V, V[:, :2]]), .05, 10., 1e-8)
+    np.testing.assert_allclose(out.eigenvalues, w[-3:], atol=1e-12)
+    # An indefinite mass is an error, not a dependent basis.
+    P.B = np.diag(np.r_[-1., np.ones(39)])
+    with pytest.raises(NotPositiveDefiniteError):
+        _solvers._rayleigh_ritz(P, np.eye(40, 3, dtype=complex), .05, 10., 1e-8)
+
+
+# -- options and backends ----------------------------------------------------------------
+@pytest.mark.parametrize("options", [
+    dict(mlan=0), dict(max_its=0), dict(nev=0), dict(nev_factor=-1.), dict(max_deg=0),
+    dict(damping=3), dict(thresh_int=1.5), dict(thresh_ext=0.), dict(filter_deg=-1),
+    dict(seed=-1), dict(method="RLanN"), dict(dos="exact"), dict(tol=0.), dict(nslices=0),
+    dict(bounds=(2., 1.)), dict(a=2., b=1.), dict(bsolve="qr")])
+def test_bad_options(options):
+    with pytest.raises(ValueError):
+        eigen.evsl(path(10), sp.identity(10), **dict(dict(a=1., b=2.), **options))
+
+
+def test_empty_interval_and_values_only():
+    A = grid(10, 10)
+    r = solve(A, None, 20., 30.)
+    assert len(r) == 0 and r.eigenvectors.shape == (100, 0) and r.info["slice_results"] == []
+    r = solve(A, None, 1., 2., "plann", eigvecs=False)
+    assert r.eigenvectors is None and len(r) == len(between(np.linalg.eigvalsh(A.toarray()), 1., 2.))
+
+
+@needs_cpp
+@pytest.mark.parametrize("index", [np.int32, np.int64])
+def test_compiled_filter(index):
+    A = grid(12, 10)
+    A.indices, A.indptr = A.indices.astype(index), A.indptr.astype(index)
+    rng = np.random.default_rng(1)
+    for deg in (0, 1, 2, 7, 60):
+        mu = rng.standard_normal(deg + 1)
+        for X in (rng.standard_normal(120), rng.standard_normal((120, 3)),
+                  np.asfortranarray(rng.standard_normal((120, 4)))[:, ::2]):
+            want = cheb_apply(A, mu, 4., 4.05, X, "python")
+            got = cheb_apply(A, mu, 4., 4.05, X, "cpp")
+            np.testing.assert_allclose(got, want, rtol=0., atol=1e-13*max(1., abs(want).max()))
+    for mu, dd, x in ((np.ones(3), 0., np.ones(120)), (np.ones(3), 1., np.ones(119)),
+                      (np.zeros(0), 1., np.ones(120))):
+        with pytest.raises(ValueError):
+            cheb_apply(A, mu, 0., dd, x, "cpp")
+    A.indices[7] = 500
+    for x in (np.ones(120), np.ones((120, 2))):
+        with pytest.raises(ValueError, match="out of range"):
+            cheb_apply(A, np.ones(4), 0., 1., x, "cpp")
+
+
+@needs_cpp
+@pytest.mark.parametrize("method", METHODS)
+def test_backends_agree(method):
+    A = grid(20, 18)
+    python, cpp = (solve(A, None, .5, 1., method, backend=name) for name in ("python", "cpp"))
+    assert python.info["backend"] == "python" and cpp.info["backend"] == "cpp"
+    np.testing.assert_allclose(python.eigenvalues, cpp.eigenvalues, rtol=1e-12)
+    with backend.use_backend("python"):
+        assert solve(A, None, .5, 1., method).info["backend"] == "python"

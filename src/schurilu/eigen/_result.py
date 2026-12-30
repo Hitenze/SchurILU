@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-2.1-only
-"""The result of an eigenvalue solver."""
+"""Results of the eigenvalue solvers."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ from typing import Any, ClassVar, Dict, Iterator, Optional, Tuple
 
 import numpy as np
 
-__all__ = ["EigResult"]
+__all__ = ["EigResult", "SliceResult"]
 
 
 @dataclass
@@ -52,3 +52,19 @@ class EigResult:
 
     def __len__(self) -> int:
         return int(self.eigenvalues.shape[0])
+
+
+@dataclass
+class SliceResult:
+    """One slice of an interval solve.
+
+    ``steps`` counts filter applications to a vector, or to a block for ``PSI``.
+    """
+
+    interval: Tuple[float, float]
+    eigenvalues: np.ndarray
+    residuals: np.ndarray
+    nev_estimate: int
+    filter_degree: int
+    steps: int
+    converged: bool

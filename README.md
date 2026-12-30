@@ -110,6 +110,7 @@ With sparse LU it converges in **29 iterations**, before the first restart.
 | [Krylov methods](https://github.com/Hitenze/SchurILU/blob/main/docs/usage.md#solvers-and-right-hand-sides), one or [several right-hand sides](https://github.com/Hitenze/SchurILU/blob/main/docs/usage.md#several-right-hand-sides) | `fgmres`, `fgmrez`, `pcg`, `solve`, `planczos`, `arnoldi` |
 | [Smallest or largest eigenpairs](https://github.com/Hitenze/SchurILU/blob/main/docs/extreme.md) of a symmetric or Hermitian operator or pencil | `eigen.extreme`, `eigen.trlan` |
 | [Selected eigenpairs](https://github.com/Hitenze/SchurILU/blob/main/docs/eigs.md) of a general matrix or operator | `eigen.eigs` |
+| [All eigenpairs in an interval](https://github.com/Hitenze/SchurILU/blob/main/docs/evsl.md) of a symmetric or Hermitian operator or pencil | `eigen.evsl` |
 | [Spectral bounds, density and eigenvalue counts](https://github.com/Hitenze/SchurILU/blob/main/docs/spectrum.md) | `eigen.spectrum_bounds`, `eigen.spectral_density`, `eigen.eigenvalue_count` |
 | [Lanczos quadrature](https://github.com/Hitenze/SchurILU/blob/main/docs/lanczos.md) and [selected PCG iterates](https://github.com/Hitenze/SchurILU/blob/main/docs/pcg-snapshots.md) | `lanczos_tridiagonal`, `pcg_snapshots` |
 | [MPI row distributions](https://github.com/Hitenze/SchurILU/blob/main/docs/distributed.md) | `distributed.RowLayout`, `distributed.RowOperator`, `distributed.pcg` |

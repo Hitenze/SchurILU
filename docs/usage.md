@@ -3,7 +3,8 @@
 For rows spread over MPI ranks see [distributed rows](distributed.md) and
 [PCG over distributed rows](distributed-pcg.md). For the smallest or largest
 eigenpairs of a symmetric or Hermitian operator see [extreme eigenpairs](extreme.md), and for
-a general matrix see [Krylov–Schur](eigs.md). Bounds and eigenvalue counts are in
+a general matrix see [Krylov–Schur](eigs.md). For all eigenpairs in an interval see
+[spectrum slicing](evsl.md). Bounds and eigenvalue counts are in
 [spectral density](spectrum.md).
 
 ## Choosing the kernels

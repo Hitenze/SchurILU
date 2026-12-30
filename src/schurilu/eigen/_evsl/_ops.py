@@ -23,6 +23,16 @@ REORTH_TOL = 1. / np.sqrt(2.)
 SQUARES = 1e-200, 1e250  # range of a squared norm without lost digits
 
 
+def column_norms(R: np.ndarray) -> np.ndarray:
+    with np.errstate(over="ignore", invalid="ignore"):
+        norms = np.linalg.norm(R, axis=0)
+    if np.all((np.sqrt(SQUARES[0]) < norms) & (norms < np.sqrt(SQUARES[1]))):
+        return norms
+    peaks = component_maximum(R, axis=0)
+    e = np.frexp(np.where(np.isfinite(peaks), peaks, 0.))[1]
+    return np.ldexp(np.linalg.norm(scale_power2(R, -e), axis=0), e)
+
+
 class NotPositiveDefiniteError(ValueError):
     """``B`` (the mass matrix ``M``) turned out not to be positive definite."""
 
@@ -78,7 +88,7 @@ def _factor_spd(B: sp.csr_matrix):
 
 
 class Pencil:
-    """What the spectral estimates need from ``(A, B)``. ``op`` applies ``B^{-1} A``."""
+    """What the estimates and solvers need from ``(A, B)``. ``op`` applies ``B^{-1} A``."""
 
     dtype: Any = np.dtype(np.float64)
     A: Any
@@ -89,8 +99,12 @@ class Pencil:
     blocks = False
     matvecs = 0
     solves = 0
+    # Backend of the Chebyshev kernel, None for the current default.
+    backend: Optional[str] = None
     # Relative error of a polynomial or callback for B^{-1}.
     solve_error = 0.
+    # The caller's residual is D^{-1} times the residual of (D A D, D B D).
+    residual_scale: Optional[np.ndarray] = None
 
     @property
     def inv_sqrt(self) -> Optional[Callable]:
@@ -115,9 +129,12 @@ class Pencil:
     def sqrt_bnorm(self, xBx: float, x: np.ndarray, Bx: np.ndarray) -> float:
         return bnorm_from(xBx, x, Bx)
 
-    def random(self, rng: np.random.Generator) -> np.ndarray:
-        """A Gaussian vector."""
-        return rng.standard_normal(self.n)
+    def random(self, rng: np.random.Generator, k: Optional[int] = None) -> np.ndarray:
+        """A Gaussian vector or ``n x k`` block."""
+        return rng.standard_normal(self.n if k is None else (self.n, k))
+
+    def residual_norms(self, R: np.ndarray) -> np.ndarray:
+        return column_norms(R if self.residual_scale is None else R * self.residual_scale[:, None])
 
     def dense_ends(self) -> Tuple[Tuple[float, float], np.ndarray]:
         """Both extreme eigenpairs of an explicit pencil by a dense solve."""
@@ -182,3 +199,13 @@ def random_bunit(pencil: Pencil, rng: np.random.Generator,
     elif light and pencil.B is not None:
         return unit(unit(x)[0] + unit(pencil.solve(x))[0])
     return unit(x)
+
+
+def random_direction(pencil: Pencil, rng: np.random.Generator, Q: np.ndarray,
+                     BQ: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """A random B-unit vector that is B-orthogonal to ``Q``, and ``B`` times it."""
+    for _ in range(5):
+        x, Bx, _, before, after = borth(Q, BQ, random_bunit(pencil, rng)[0], pencil)
+        if after > 1e-10 * before:
+            return x / after, Bx / after
+    raise RuntimeError("could not find a direction outside the basis")

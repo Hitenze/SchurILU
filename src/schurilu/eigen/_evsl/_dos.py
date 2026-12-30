@@ -364,10 +364,12 @@ def kpm_moments(pencil: Pencil, lmin: float, lmax: float, deg: int, nvec: int,
     return moments
 
 
-def slice_interval(dos: Any, a: float, b: float, nslices: int, npts: int) -> np.ndarray:
+def slice_interval(dos: Any, a: float, b: float, nslices: int, npts: int,
+                   bisect: bool = True) -> np.ndarray:
     """Break points ``a = s_0 < ... < s_nslices = b`` with equal estimated counts.
 
-    ``dos`` is anything with a ``cumulative(x)`` method.
+    ``dos`` is anything with a ``cumulative(x)`` method. ``bisect=False``
+    interpolates it between ``npts`` points.
     """
     if nslices == 1:
         return np.array([a, b])
@@ -376,10 +378,12 @@ def slice_interval(dos: Any, a: float, b: float, nslices: int, npts: int) -> np.
     target = np.linspace(F[0], np.max(F), nslices + 1)[1:-1]
     if not F[0] < target[0]:
         return np.linspace(a, b, nslices + 1)
-    # Bisect between the first grid point that reaches a target and the one before.
+    # Look between the first grid point that reaches a target and the one before.
     i = np.argmax(F >= target[:, None], axis=1)
     lo, hi = x[i - 1], x[i]
-    for _ in range(60):
+    if not bisect:
+        hi = lo + (target - F[i - 1]) / (F[i] - F[i - 1]) * (hi - lo)
+    for _ in range(60 if bisect else 0):
         mid = 0.5 * lo + 0.5 * hi
         below = dos.cumulative(mid) < target
         lo, hi = np.where(below, mid, lo), np.where(below, hi, mid)
