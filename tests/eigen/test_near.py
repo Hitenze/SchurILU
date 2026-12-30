@@ -712,3 +712,89 @@ def test_an_empty_row_is_an_eigenvector():
         r = eigen.near(sp.diags(.1 * np.arange(300.)), 3, 0., m=9, seed=seed)
         assert r.info["converged"]
         np.testing.assert_allclose(r.eigenvalues, [0., .1, .2], atol=1e-14)
+
+
+def test_residuals_belong_to_the_returned_values():
+    # The spacing of the numbers next to 1e12 is 1.2e-4.
+    A = np.array([[1e12, -1.], [-1., 1e12]])
+    r = eigen.near(A, 1, 1e12 + .1)
+    assert r.info["converged"] and abs(r.eigenvalues[0] - (1e12 + 1)) < 2e-4
+    with pytest.warns(RuntimeWarning, match="did not converge"):
+        r = eigen.near(A, 1, 1e12 + .1, tol=1e-7)
+    assert r.eigenvalues.size == 0 and r.info["status"] == "residual_rejected"
+
+
+@pytest.mark.parametrize("own", [False, True])
+def test_a_closer_eigenvalue_in_a_stiff_part(own):
+    A = np.zeros((5, 5))
+    A[:3, :3] = np.diag([.101, .21, 4.])
+    A[3:, 3:] = 2.**49 * np.array([[1., -1.], [-1., 1.]])
+    factors = la.lu_factor(A - .1 * np.eye(5))
+    r = eigen.near(A, 2, .1, solve_shift=(lambda z, b: la.lu_solve(factors, b)) if own else None)
+    assert r.info["converged"]
+    np.testing.assert_allclose(r.eigenvalues, [0., .101], atol=1e-14)
+
+
+def test_order_in_a_cluster_of_inverse_values():
+    r = eigen.near(np.diag(1e14 + np.arange(16.)), 1, 0., v0=np.eye(16)[0])
+    assert r.info["converged"] and abs(r.eigenvalues[0] - 1e14) < 3.
+    w = np.array([-3., -2., -2.*(1 - 1e-15), 1., 2., 3.*(1 + 1e-14)])
+    space = _near._ShiftSpace.__new__(_near._ShiftSpace)
+    out, Z = space.eigh(np.diag(w))
+    np.testing.assert_allclose(np.abs(out), np.sort(np.abs(w))[::-1], rtol=1e-13)
+    np.testing.assert_allclose(np.sign(out), [-1., 1., -1., -1., 1., 1.])
+    np.testing.assert_allclose(Z.T @ np.diag(w) @ Z, np.diag(out), atol=1e-14)
+
+
+@pytest.mark.parametrize("stiff", [1, 90])
+@pytest.mark.parametrize("k", [1, 3])
+def test_far_shift_with_stiff_rows(stiff, k):
+    A = sp.diags(np.r_[np.arange(10.), np.full(stiff, 1e15)])
+    with pytest.warns(RuntimeWarning, match="did not converge"):
+        assert eigen.near(A, k, -1e13).info["status"] == "order_open"
+
+
+def test_kernel_next_to_the_shift_is_not_far():
+    for d in (np.r_[np.zeros(60), np.arange(1., 41.)], np.arange(100.),
+              np.r_[np.full(60, 1e-20), np.arange(1., 41.)]):
+        for k in (1, 3):
+            r = eigen.near(sp.diags(d), k, .1)
+            assert r.info["converged"]
+            np.testing.assert_allclose(r.eigenvalues, np.sort(d)[:k], atol=1e-13)
+
+
+def test_own_solver_gets_the_test_of_the_rows():
+    d = np.r_[np.arange(1., 11.), np.full(20, 1e30)]
+    with pytest.warns(RuntimeWarning, match="did not converge"):
+        r = eigen.near(sp.diags(d), 3, 2.25, solve_shift=lambda z, b: b / (d - z))
+    np.testing.assert_allclose(r.eigenvalues, np.round(r.eigenvalues), atol=1e-3)
+
+
+@pytest.mark.parametrize("maxiter", [1, 2, 3, 4, 5, 6])
+def test_order_checks_stay_within_the_budget(maxiter):
+    A = sp.diags(np.arange(11.))
+    M = sp.diags(np.r_[1e-16, np.ones(10)])
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        r = eigen.near(A, 2, 0., M=M, maxiter=maxiter)
+        assert r.info["matvecs"] <= maxiter * r.info["m"]
+        rng = np.random.default_rng(maxiter)
+        for seed in range(30):
+            n, m = 30, int(rng.integers(3, 12))
+            d = np.sort(rng.random(n)) * 10.**rng.choice([0., 6., 13.], n)
+            calls = []
+
+            def solve(z, b):
+                calls.append(1)
+                return b / (d - z)
+            r = eigen.near(sp.diags(d), int(rng.integers(1, 4)), rng.random(), m=m,
+                           maxiter=maxiter, seed=seed, solve_shift=solve)
+            assert len(calls) == r.info["shift_solver"]["solves"]
+            assert r.info["matvecs"] <= maxiter * m
+
+
+@pytest.mark.parametrize("mass", [1e-100, 1e-32, 1.])
+def test_an_empty_row_with_a_tiny_mass(mass):
+    r = eigen.near(sp.diags(np.arange(10.)), 1, 0., M=sp.diags(np.r_[mass, np.ones(9)]))
+    assert r.info["converged"]
+    np.testing.assert_allclose(r.eigenvalues, 0., atol=1e-15)

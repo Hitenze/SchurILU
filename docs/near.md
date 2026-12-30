@@ -66,9 +66,11 @@ with the residual as right-hand side until it falls below `1e-12`. A single
 precision LU with `shift_tol=1e-4` gives the same eigenvalues as a double
 precision one.
 
-With your own solver `near` cannot tell how rounding errors move the eigenvalues.
-Next to unconnected parts that are about `1e13` times stiffer a closer
-eigenvalue can then be missing from the result without a warning.
+When `A` or `M` is a function, `near` cannot tell how rounding errors in its rows
+move the eigenvalues. Next to unconnected parts that are about `1e13` times
+stiffer a closer eigenvalue can then be missing from the result without a
+warning. Sparse and dense matrices get the test of the order described above also
+with your own solver.
 
 For a complex pencil pass `hermitian=True`. The shift stays real, the
 right-hand sides are complex.
@@ -80,11 +82,11 @@ Every returned pair satisfies `‖A x − λ M x‖ ≤ tol`. Without `tol` the 
 of `‖|A| |x|‖` and `|sigma| ‖|M| |x|‖`, where `|A|`, `|M|` and `|x|` hold
 absolute values. A few huge entries of `A` do not loosen this limit for
 eigenvectors that are small there. When more than half of the rows are huge, they
-do, because the rounding errors in these rows can be as large. With the built-in
-LU a second test therefore divides each entry of the residual by the size of its
+do, because the rounding errors in these rows can be as large. For sparse and dense
+matrices a second test therefore divides each entry of the residual by the size of its
 row, and the result must stay below `1e-4`. From a stiffness of about `1e12` on it
-also leaves out pairs that are right to a few digits. The distance `|λ - sigma|` replaces `|λ|` where it
-is smaller, down to `1e-12 |λ|`. Pairs above a limit are left out with a warning,
+also leaves out pairs that are right to a few digits. The distance
+`|λ - sigma|` replaces `|λ|` where it is smaller, down to `1e-12 |λ|`. Pairs above a limit are left out with a warning,
 and `info["converged"]` is false.
 
 `m` is the number of Lanczos steps between restarts, with `k <= m < n`. At most
