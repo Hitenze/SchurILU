@@ -466,6 +466,34 @@ def test_sorted_csr_tensors_are_not_sorted_again(monkeypatch, dtype):
 
 
 @pytest.mark.parametrize("dtype", DTYPES)
+def test_finite_entries_are_checked_in_parts(monkeypatch, dtype):
+    sizes = []
+    isfinite = torch.isfinite
+
+    def count(part):
+        sizes.append(part.numel())
+        return isfinite(part)
+
+    for module in (_direct, _dense):
+        monkeypatch.setattr(module, "_CHUNK", 1000)
+    monkeypatch.setattr(torch, "isfinite", count)
+    D = torch.from_numpy(rhs(90, 90, dtype)) + 20 * torch.eye(90)
+    for A in (D, D.T, D.to_sparse_csr()):
+        _dense.dense_lu(A)
+        _direct.csr_tensor(A, CPU)
+        assert sizes and max(sizes) <= 1000
+    for place in ((0, 0), (45, 7), (89, 89)):
+        for bad in (np.nan, np.inf):
+            broken = D.clone()
+            broken[place] = bad
+            for A in (broken, broken.T, broken.to_sparse_csr()):
+                for solver in (_dense.dense_lu, lambda A: _direct.csr_tensor(A, CPU)):
+                    with pytest.raises(ValueError, match="NaN"):
+                        solver(A)
+    assert _direct._all_finite(torch.zeros(0, 3)) and _direct._all_finite(torch.zeros(3, 0))
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
 def test_dense_matrix_in_parts(monkeypatch, dtype):
     """Row by row or at once, without the copies of Tensor.to_dense."""
     for n in (0, 1, 2, 30):

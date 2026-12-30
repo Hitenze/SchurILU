@@ -21,6 +21,8 @@ with warnings.catch_warnings():
     warnings.simplefilter("ignore")
     torch.zeros(0, 0, device="cpu").to_sparse_csr()
 
+_CHUNK = 2**20  # entries that are checked at once
+
 DTYPES = {
     torch.float32: np.dtype(np.float32),
     torch.float64: np.dtype(np.float64),
@@ -69,6 +71,15 @@ def _increasing(ptr, col) -> bool:
     return bool(ordered.all())
 
 
+def _all_finite(values) -> bool:
+    """torch.isfinite takes up to twice the memory of a tensor, so look at parts of it."""
+    finite = torch.ones((), dtype=torch.bool, device=values.device)
+    width = max(1, values.numel() // max(1, len(values)))
+    for part in values.split(max(1, _CHUNK // width)):
+        finite &= torch.isfinite(part).all()
+    return bool(finite)
+
+
 def _check_tensor(A):
     if A.requires_grad:
         raise ValueError("autograd is unsupported; pass a detached tensor")
@@ -81,7 +92,7 @@ def dense_tensor(A, device, check_finite) -> torch.Tensor:
     _check_tensor(A)
     wide = torch.complex128 if A.is_complex() else torch.float64
     A = A.to(device, A.dtype if A.dtype in DTYPES else wide).resolve_conj().resolve_neg()
-    if check_finite and not bool(torch.isfinite(A).all()):
+    if check_finite and not _all_finite(A):
         raise ValueError(_NONFINITE)
     return A
 
@@ -102,7 +113,7 @@ def _csr_from_tensor(A, device, check_finite, copy=True) -> torch.Tensor:
     layout = dict(copy=copy, memory_format=torch.contiguous_format)
     ptr, col = (v.to(device, **layout) for v in (A.crow_indices(), A.col_indices()))
     values = A.values().resolve_conj().resolve_neg().to(device, dtype, **layout)
-    if check_finite and not bool(torch.isfinite(values).all()):
+    if check_finite and not _all_finite(values):
         raise ValueError(_NONFINITE)
     return torch.sparse_csr_tensor(ptr, col, values, size=A.shape, device=device,
                                    check_invariants=False)

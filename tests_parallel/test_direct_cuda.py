@@ -252,7 +252,8 @@ def test_memory_for_a_dense_schur_complement(monkeypatch, dtype):
     before = torch.cuda.memory_allocated()
     _direct.csr_tensor(S, S.device, False, copy=False)
     assert torch.cuda.max_memory_allocated() - before < 3 * m**2
-    monkeypatch.setattr(_dense, "_CHUNK", 2**16)
+    for module in (_direct, _dense):
+        monkeypatch.setattr(module, "_CHUNK", 2**16)
     torch.cuda.reset_peak_memory_stats()
     M = dense_lu(S)
     limit = 2 * np.dtype(dtype).itemsize + 16
@@ -260,11 +261,17 @@ def test_memory_for_a_dense_schur_complement(monkeypatch, dtype):
     b = rhs(m, 1, dtype)
     assert residual(corner, M.solve(b), b) < 1e3 * np.finfo(dtype).eps
     D = _dense._to_dense(S, True)
-    before = torch.cuda.memory_allocated()
-    torch.cuda.reset_peak_memory_stats()
-    M = dense_lu(D)
-    assert torch.cuda.max_memory_allocated() - before < 1.5 * np.dtype(dtype).itemsize * m**2
-    assert residual(corner, M.solve(b), b) < 1e3 * np.finfo(dtype).eps
+
+    def peak(factor):
+        torch.cuda.reset_peak_memory_stats()
+        before = torch.cuda.memory_allocated()
+        factor(D)
+        return (torch.cuda.max_memory_allocated() - before) / (np.dtype(dtype).itemsize * m**2)
+
+    expected, found = peak(torch.linalg.lu_factor_ex), peak(dense_lu)
+    print(f"dense tensor: torch {expected:.2f}, dense_lu {found:.2f} times the matrix")
+    assert found < expected + 0.25
+    assert residual(corner, dense_lu(D).solve(b), b) < 1e3 * np.finfo(dtype).eps
 
 
 class Inverse:
