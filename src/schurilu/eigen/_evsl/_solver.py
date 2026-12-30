@@ -62,6 +62,12 @@ def spectral_range(lmin: float, lmax: float, a: float, b: float) -> Tuple[float,
     return (lmin - width, lmax + width) if lmax - lmin < width else (lmin, lmax)
 
 
+def _mass_size(pencil: Pencil, seed: int) -> float:
+    """``||M x||`` for a random ``x`` with ``x^H M x = 1``."""
+    Mx = random_bunit(pencil, np.random.default_rng([seed, 5]), light=True)[1]
+    return float(pencil.residual_norms(Mx[:, None])[0])
+
+
 def residual_limit(pencil: Pencil, default: float, a: float, b: float, lmin: float,
                    lmax: float, seed: int) -> Tuple[float, float]:
     """``default`` relative to ``||M x||`` times ``max(|a|, |b|)`` or the width of the spectrum.
@@ -105,16 +111,19 @@ def cut_slices(dos: SpectralDensity, a: float, b: float, lmin: float, lmax: floa
 
 def solve_slice(pencil: Pencil, method: str, sa: float, sb: float, first: bool, lmin: float,
                 lmax: float, k: int, opts: Dict[str, Any], tol: float, mass: float,
-                rng: np.random.Generator) -> Tuple[SliceResult, np.ndarray, float]:
+                error: float, rng: np.random.Generator) -> Tuple[SliceResult, np.ndarray, float]:
     """The eigenpairs in ``[sa, sb]``, about ``k`` of them expected, and the limit used.
 
     The rounding errors of a filter grow with its degree. ``tol`` is raised to
-    that level, with ``mass`` the size of ``||M x||`` (0 keeps ``tol``).
+    that level, with ``mass`` the size of ``||M x||`` (0 keeps ``tol``). ``error`` is the error
+    of an eigenvalue that the limit allows.
     """
     n = pencil.n
     # Filter and accept on a slightly wider interval, so an eigenvalue on a slice
-    # end is inside. The merge drops copies found by two neighbours.
-    pad = max(1e-8 * (lmax - lmin), _RESOLUTION * max(abs(lmin), abs(lmax)))
+    # end is inside, also if its error moves it across. The merge drops copies
+    # found by two neighbours.
+    pad = max(1e-8 * (lmax - lmin), _RESOLUTION * max(abs(lmin), abs(lmax)),
+              min(error, 0.1 * (sb - sa)))
     fa, fb = sa - pad, sb + pad
     if fb < lmin or fa > lmax or (sa == sb and not first):
         empty = np.zeros(0)
@@ -356,6 +365,7 @@ def evsl(A: Any, M: Any = None, a: float = 0.0, b: float = 1.0, method: str = "P
     limit, mass = opts["absolute"], 0.
     if limit is None:
         limit, mass = residual_limit(pencil, opts["tol"], a, b, lmin, lmax, seed)
+    error = limit / (mass or _mass_size(pencil, seed))
     info: Dict[str, Any] = dict(method=method, lmin=lmin, lmax=lmax, tol=limit, seed=seed,
                                 backend=pencil.backend, times=times, ecount=0.,
                                 ecount_stderr=0., slices=np.array([a, b]), slice_results=[])
@@ -386,7 +396,7 @@ def evsl(A: Any, M: Any = None, a: float = 0.0, b: float = 1.0, method: str = "P
                 k = int(opts["nev_factor"] * int(1 + count / nslices))
             # The merge can add the residuals of two copies.
             rec, Y, used = solve_slice(pencil, method, float(sa), float(sb), i == 0, lmin, lmax,
-                                       k, opts, 0.5 * limit, mass, rng)
+                                       k, opts, 0.5 * limit, mass, error, rng)
             limits.append(2. * used)
             records.append(rec)
             vecs.append(Y)
