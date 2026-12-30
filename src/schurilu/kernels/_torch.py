@@ -166,7 +166,8 @@ def _coordinates(X, Y, length, direct, extreme, compiled=False):
 
     The identity subtracts large numbers. For points within a distance R of
     the center, r² is wrong by up to about c eps (R / length)² with c = 8 for
-    d <= 8 and c = 16 + d / 32 for large d, since the sums run in blocks. The
+    d <= 8 and c = 16 + d / 32 for large d, since roundings cancel. Equal
+    coordinates can reach c = d, which stays small and is accepted. The
     product of float32 points is formed in float64, where this does not show.
     Points in float64 take the identity as long as the bound is below GRAM_ERROR.
     Compiled float32 tiles are faster by differences up to 16 coordinates.
