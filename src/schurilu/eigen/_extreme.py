@@ -113,7 +113,8 @@ def _serial_operator(A: Any):
 
 def _run(apply: Callable, n: int, opts: _Options, v0, space=None):
     k = opts.k
-    budget = opts.maxiter * opts.m + k
+    # A dense solve can add two products that measure rounding errors.
+    budget = opts.maxiter * opts.m + k + 2 * (opts.m == n)
     if n == 1:
         V = np.ones((1 if space is None else space.nloc, 1))
         Av = _vector(apply(V[:, 0].copy()), len(V), "matvec result")
@@ -171,7 +172,9 @@ def extreme(A: Any, k: int, *, which: str = "SA", method: str = "auto",
     `1e-8 |λ| ‖M x‖` or `1e-14 ‖A‖ ‖x‖`, whichever is larger, with ‖A‖ estimated
     from the products of the search. Where the range of the Ritz values is
     smaller than `|λ|`, it replaces `|λ|`, and the second limit is at most `1e-4`
-    times the range (times `‖M x‖`) or `10 eps ‖A‖ ‖x‖`. Positive tol is an
+    times the range (times `‖M x‖`) or `10 eps ‖A‖ ‖x‖`. A residual that larger
+    rounding errors of the products keep above its limit counts as converged once
+    it no longer falls and is within 30 times their measured size. Positive tol is an
     absolute residual tolerance in the original units. A zero tolerance selects
     float64 machine epsilon. `info["tol"]` holds the largest limit in use.
     TRLan uses up to `maxiter * m` products and k more to check the residuals.
