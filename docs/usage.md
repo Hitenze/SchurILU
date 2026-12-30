@@ -485,6 +485,9 @@ exact = partial(superlu, droptol=0)
 M = GeMSLR(A, rank_k=5, block_method=exact, last_method=exact)
 ```
 
+`sip.GeMSLR` accepts only solvers that run in C++, such as
+`lambda B: sip.ilut(B, 0, B.shape[0], ordering="nd")` for exact factors.
+
 Exact factors of 3D blocks fill in. For the 7-point Laplacian on a 64³ grid with
 two levels and `k=8`, the preconditioner stores 43 times the entries of `A`,
 against 2.7 times with the default ILUT, and FGMRES takes 25 steps instead of 49

@@ -11,6 +11,7 @@ import torch
 from scipy import sparse
 
 import schurilu as si
+import schurilu.parallel as sip
 from schurilu.gpu import _cudss, _dense, _direct, _gemslr
 from schurilu.utils import fd3d
 
@@ -285,9 +286,25 @@ def test_gemslr_on_device_matches_the_cpu(cpu_as_gpu, dtype, theta, rank_k):
     host = si.GeMSLR(A, block_method=exact_lu, last_method=exact_lu, **settings)
     device = si.GeMSLR(A, device="cuda", **settings)
     np.testing.assert_allclose(device.solve(b), host.solve(b), rtol=1e-6)
+    given = si.GeMSLR(_gemslr.Block(A, CPU), **settings)
+    np.testing.assert_array_equal(given.solve(b), device.solve(b))
     assert "device=cpu" in repr(device) and si.factor_nnz(device) > 0
     with pytest.raises(TypeError, match="takes tensors only"):
         si.fgmres(A, b[:, 0], M=device)
+
+
+@pytest.mark.parametrize("dtype", [np.float64, np.complex128])
+def test_parallel_gemslr_with_exact_blocks(two_threads, dtype):
+    def exact(B):
+        return sip.ilut(B, 0, B.shape[0], ordering="nd")
+
+    A = fd3d(8, 8, 8, dtype=dtype)
+    M = sip.GeMSLR(A, rank_k=512, block_method=exact, last_method=exact, **options())
+    b = rhs(512, 3, dtype)
+    np.testing.assert_allclose(A @ M.solve(b), b, atol=1e-11)
+    assert si.factor_nnz(M) > A.nnz
+    with pytest.raises(TypeError, match="require native operators"):
+        sip.GeMSLR(A, block_method=exact_lu, **options())
 
 
 def test_gemslr_with_empty_levels(cpu_as_gpu):
