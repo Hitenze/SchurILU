@@ -4,10 +4,13 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+import scipy.linalg as la
 import scipy.sparse as sp
 from scipy.sparse.linalg import LinearOperator, splu
 
 from schurilu import eigen
+
+EPS = np.finfo(float).eps
 
 
 @pytest.mark.parametrize("which", ["SA", "LA"])
@@ -58,6 +61,169 @@ def test_eigenvalues_close_together_far_from_zero(method, which, offset):
         assert r.converged
         np.testing.assert_allclose(r.eigenvalues - offset, d[:3] if which == "SA" else d[:-4:-1],
                                    rtol=0., atol=1e-6 + 1e-13*abs(offset))
+
+
+@pytest.mark.parametrize("method", ["trlan", "lobpcg"])
+@pytest.mark.parametrize("which", ["SA", "LA"])
+@pytest.mark.parametrize("offset", [1e10, 1e11, 1e12, -1e13])
+def test_converged_only_up_to_rounding_far_from_zero(method, which, offset):
+    # The spectrum is narrower than 1e-10 |lambda|.
+    d = offset + np.linspace(0., 1., 1001)
+    exact = d.min() if which == "SA" else d.max()
+    for seed in range(3):
+        for maxiter in (2, 400):
+            r = eigen.extreme(sp.diags(d).tocsr(), 1, which=which, method=method, seed=seed,
+                              maxiter=maxiter)
+            assert r.converged or maxiter == 2
+            if r.converged:
+                # A residual cannot tell the end from its neighbor at a distance of 1e-3.
+                error = abs(r.eigenvalues[0] - exact)
+                assert error <= 1.1e-3 + 10 * np.finfo(float).eps * abs(offset)
+
+
+@pytest.mark.parametrize("k", [1, 2])
+@pytest.mark.parametrize("tol", [None, 0.])
+def test_trlan_basis_stays_orthogonal_next_to_rounding(tol, k):
+    # The new directions are about ten rounding errors of a product long.
+    n = 400
+    d = 1e14 + np.r_[np.random.default_rng(0).random(n - 2), -.5, 1.5]
+    r = eigen.extreme(sp.diags(d).tocsr(), k, which="LA", method="trlan", tol=tol, maxiter=60)
+    np.testing.assert_allclose(r.eigenvectors.T @ r.eigenvectors, np.eye(k), atol=1e-13)
+    # Without convergence the rounding errors of 60 cycles add up.
+    np.testing.assert_allclose(r.eigenvalues, np.sort(d)[:-k-1:-1], rtol=0.,
+                               atol=.5 if r.converged else 2.)
+
+
+@pytest.mark.parametrize("method", ["trlan", "lobpcg"])
+@pytest.mark.parametrize("k", [1, 4])
+def test_width_hidden_by_rounding(method, k):
+    q = np.linalg.qr(np.random.default_rng(1).normal(size=(500, 500)))[0]
+    A = (q * 1e12) @ q.T
+    for seed in range(3):
+        r = eigen.extreme(.5*(A + A.T), k, method=method, seed=seed)
+        assert r.converged
+        np.testing.assert_allclose(r.eigenvalues, 1e12, rtol=1e-14)
+
+
+def random_spd(n, cond, rng):
+    q = np.linalg.qr(rng.standard_normal((n, n)))[0]
+    M = (q * np.geomspace(1 / cond, 1., n)) @ q.T
+    return (M + M.T) / 2
+
+
+@pytest.mark.parametrize("method", ["trlan", "lobpcg"])
+@pytest.mark.parametrize("matrix", ["laplacian", "biharmonic"])
+def test_products_with_large_rounding_errors(method, matrix):
+    # L^-1 K L^-T is the identity up to about 500 eps.
+    m = 400 if matrix == "laplacian" else 20
+    K = sp.diags([-np.ones(m-1), 2*np.ones(m), -np.ones(m-1)], [-1, 0, 1]).tocsr()
+    if matrix == "biharmonic":
+        K = sp.kronsum(K, K).tocsr()
+        K = K @ K
+    L = la.cholesky(K.toarray(), lower=True)
+    A = LinearOperator(K.shape, dtype=float, matvec=lambda x: la.solve_triangular(
+        L, K @ la.solve_triangular(L, x, lower=True, trans="T"), lower=True))
+    for k, which, seed in ((1, "SA", 0), (3, "SA", 1), (1, "LA", 2), (3, "LA", 3)):
+        r = eigen.extreme(A, k, which=which, method=method, seed=seed)
+        assert r.converged and r.matvecs < 400
+        assert np.all(r.residuals <= r.info["tol"]) and r.info["tol"] < 2e-12
+        np.testing.assert_allclose(r.eigenvalues, 1., atol=1e-12)
+
+
+@pytest.mark.parametrize("method", ["trlan", "lobpcg"])
+def test_rounding_errors_wider_than_the_spectrum(method):
+    A = LinearOperator((400, 400), matvec=lambda x: np.round(x * 2.**46) / 2.**46, dtype=float)
+    for k in (1, 2, 3):
+        for seed in range(3):
+            r = eigen.extreme(A, k, method=method, seed=seed)
+            assert r.converged and r.matvecs < 200
+            np.testing.assert_allclose(r.eigenvalues, 1., atol=1e-12)
+
+
+@pytest.mark.parametrize("offset", [0., 1e6, 1e10])
+@pytest.mark.parametrize("cond", [1e2, 1e6])
+def test_ill_conditioned_dense_mass(cond, offset):
+    n = 100
+    for seed in range(3):
+        rng = np.random.default_rng([28, seed])
+        M, u = random_spd(n, cond, rng), np.linalg.qr(rng.standard_normal((n, n)))[0]
+        L = la.cholesky(M, lower=True)
+        # Without an offset the smallest eigenvalue is 0.
+        K = L @ (u * np.r_[0., .1, .5 + .5*rng.random(n-2)]) @ u.T @ L.T
+        solve = la.cho_factor(M)
+        r = eigen.extreme((K + K.T)/2 + offset*M, 1, M=M, seed=seed, maxiter=200,
+                          preconditioner=lambda v: la.cho_solve(solve, v))
+        assert r.converged and r.matvecs < 100
+        error = 1e-15 * np.sqrt(cond) * max(1., offset)
+        assert abs(r.eigenvalues[0] - offset) <= 10*error + 1e-11
+
+
+@pytest.mark.parametrize("n, k", [(100, 100), (400, 400), (200, 100)])
+def test_gram_matrix_of_an_orthonormal_basis(n, k):
+    q = np.linalg.qr(np.random.default_rng(5).standard_normal((n, n)))[0]
+    r = eigen.extreme((q.T @ q + (q.T @ q).T)/2, k, allow_dense=True)
+    assert r.converged
+    np.testing.assert_allclose(r.eigenvalues, 1., atol=2e-14)
+
+
+def random_far_from_zero(seed, offset, n=300):
+    rng = np.random.default_rng([283, seed])
+    w = rng.random(n)
+    if seed % 2:
+        w[::2] = w[1::2]
+    q = np.linalg.qr(rng.standard_normal((n, n)))[0]
+    A = (q * w) @ q.T
+    return (A + A.T)/2 + offset*np.eye(n), np.sort(w)
+
+
+def test_full_dense_spectrum_far_from_zero():
+    A, w = random_far_from_zero(0, 1e12)
+    r = eigen.extreme(A, 300, allow_dense=True)
+    assert r.converged
+    # The shifted solve loses only the rounding of A itself.
+    np.testing.assert_allclose(r.eigenvalues - 1e12, w, rtol=0., atol=5e-4)
+
+
+@pytest.mark.parametrize("which", ["SA", "LA"])
+@pytest.mark.parametrize("offset, scale", [(1e11, 1.), (-1e12, 1.), (1e12, 2.**980), (-1e11, 2.**-960)])
+def test_trlan_is_accurate_far_from_zero(which, offset, scale):
+    errors = []
+    for seed in range(8):
+        A, w = random_far_from_zero(seed, offset)
+        r = eigen.extreme(scale*A, 10, which=which, method="trlan", seed=seed, maxiter=300)
+        assert r.converged and r.matvecs < 1000
+        w = w[:10] if which == "SA" else w[::-1][:10]
+        errors.append(abs(r.eigenvalues/scale - offset - w).max() / (EPS*abs(offset)))
+    # The errors stay those of the products: the offset is not in the small eigenproblem.
+    assert np.median(errors) < 4, errors
+
+
+@pytest.mark.parametrize("method, offset, k, typical", [
+    ("trlan", 1e11, 10, 4), ("trlan", 1e12, 10, 4), ("trlan", 1e12, 1, 4),
+    ("lobpcg", 1e11, 10, 15), ("lobpcg", 1e12, 10, 15), ("lobpcg", 1e12, 1, 8)])
+def test_slow_convergence_is_not_taken_for_rounding(method, offset, k, typical):
+    errors = []
+    for seed in range(24 if k == 1 else 8):
+        A, w = random_far_from_zero(seed, offset)
+        r = eigen.extreme(A, k, method=method, seed=seed, maxiter=300)
+        assert r.converged and r.matvecs < 3000
+        errors.append(abs(r.eigenvalues - offset - w[:k]).max() / (EPS*offset))
+    # Single runs scatter up to the limit of the residuals, about 100 eps.
+    assert max(errors) < 150 and np.median(errors) < typical, errors
+
+
+@pytest.mark.parametrize("offset, light", [(1e9, 1e-10), (1e11, 1e-6), (1e12, 1e-10)])
+def test_light_masses_far_from_zero(offset, light):
+    # The 2-norm of the residual hides the errors in the light entries.
+    n = 300
+    for seed in range(4):
+        rng = np.random.default_rng(seed)
+        w, m, some = rng.random(n), rng.uniform(.5, 1., n), rng.permutation(n)[:60]
+        m[some] *= light
+        w[some[:3]] = [-.03, -.02, -.01]
+        r = eigen.extreme(sp.diags(m * (offset + w)), 3, M=sp.diags(m), seed=seed, maxiter=400)
+        assert r.converged
+        np.testing.assert_allclose(r.eigenvalues - offset, [-.03, -.02, -.01], atol=4e-3)
 
 
 @pytest.mark.parametrize("offset", [0., 1e7])
