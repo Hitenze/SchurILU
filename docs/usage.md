@@ -1,6 +1,6 @@
 # Using SchurILU
 
-For rows spread over MPI ranks see [distributed rows](distributed.md) and
+For matrices spread over MPI processes see [distributed matrices](distributed.md) and
 [PCG over distributed rows](distributed-pcg.md). For the smallest or largest
 eigenpairs of a symmetric or Hermitian operator see [extreme eigenpairs](extreme.md), and for
 a general matrix see [Krylov–Schur](eigs.md). Bounds and eigenvalue counts are in
