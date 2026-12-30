@@ -306,9 +306,11 @@ class CuDSSResult(DirectSolver):
             # In Schur mode cuDSS pivots only within diagonal blocks and cannot match rows itself.
             matching = _match_rows(A, nB)
             if matching is not None:
-                first = error if check_stability else self._trial_error(A)
-                error = self._factor_matched(A, *matching)
-                if not (error <= tolerance or error < first):
+                order, scales = matching
+                first = self._compared_error(A, scales[1])
+                self._factor_matched(A, order, scales)
+                error = self._compared_error(A, scales[1])
+                if not (error <= tolerance or error < 0.1 * first):  # not a clear gain
                     self._release()
                     self._order, error = None, first
                     self._factor(A)
@@ -321,14 +323,22 @@ class CuDSSResult(DirectSolver):
             warnings.warn(f"cudss: the factors are inaccurate, a trial solve has relative "
                           f"backward error {error:.1e}", RuntimeWarning, stacklevel=3)
 
-    def _factor_matched(self, A, order, scales) -> float:
-        """Factor again with matched rows. Returns the trial error, infinite if this fails."""
+    def _factor_matched(self, A, order, scales):
+        """Factor again with matched rows. No factors are left if this fails."""
         self._release()
         self._order = order
         try:
             self._factor(A if order is None else _permute_rows(A, order), scales)
-            return self._trial_error(A)
         except RuntimeError:  # the new order can have more fill than the card can hold
+            self._release()
+
+    def _compared_error(self, A, columns) -> float:
+        """The trial error in the units of the matching, infinite without factors or memory."""
+        if self._handle is None:
+            return float("inf")
+        try:
+            return self._trial_error(A, columns)
+        except RuntimeError:
             return float("inf")
 
     def _factor(self, A, scales=None):
@@ -351,10 +361,12 @@ class CuDSSResult(DirectSolver):
             self._handle.release()
         self._handle = self.S = self._scales = None
 
-    def _trial_error(self, A) -> float:
+    def _trial_error(self, A, columns=None) -> float:
         """Componentwise backward error of one solve, and of S if there is one.
 
         For random b and y, x = [inv(B) (b_B - F y); y] satisfies A x = [b_B; S y + b_C - g].
+        With the column scales of B as columns, b and y follow the sizes of the rows and columns.
+        Otherwise good factors can have a large error when these sizes are far apart.
         """
         n, nB = self.n, self.nB
         rng = np.random.default_rng(0)
@@ -362,13 +374,22 @@ class CuDSSResult(DirectSolver):
         size = 1.0 if size == 0 else size
         b, y = (torch.from_numpy(rng.uniform(0.5, 1.5, m)).to(self.device, self._torch_dtype)
                 for m in (n, n - nB))
-        if size > 1:
-            y = y / size  # keep A x in range
-        else:
-            b = b * size
         magnitudes = torch.sparse_csr_tensor(A.crow_indices(), A.col_indices(), A.values().abs(),
                                              size=A.shape, device=self.device,
                                              check_invariants=False)
+        if columns is not None:
+            rows = magnitudes @ torch.cat((columns, columns.new_zeros(n - nB)))
+            rows = torch.repeat_interleave(rows, A.crow_indices().diff())
+            ratio = torch.where(rows > 0, magnitudes.values() / rows, 0)
+            largest = torch.zeros(n, dtype=ratio.dtype, device=self.device).scatter_reduce(
+                0, A.col_indices().to(torch.int64), ratio, "amax")[nB:]
+            y = y / torch.where(largest > 0, largest, 1)
+            rows = magnitudes @ torch.cat((columns, y.abs()))
+            b = b * torch.where(rows > 0, rows, 1)
+        elif size > 1:
+            y = y / size  # keep A x in range
+        else:
+            b = b * size
         if self.S is None:
             x = self.solve(b)
             target, scale = b, b.abs()
@@ -515,7 +536,8 @@ def cudss(A, nB: Optional[int] = None, *, device=None, check_finite: bool = True
 
     With nB < n, only the leading block B of [B F; E C] is factored, and the result holds
     S = C - E inv(B) F. If cuDSS replaces pivots of B or the factors are inaccurate, the rows of B
-    are reordered for a large diagonal and B is factored again. This does not change S.
+    are reordered for a large diagonal, B is scaled to match, and factored again. If that is no
+    better, it is factored in the given order once more. S stays in the units of A.
 
     The device defaults to that of a tensor or a GPU matrix, and to "cuda" otherwise. With
     check_stability, one trial solve checks the accuracy and warns.

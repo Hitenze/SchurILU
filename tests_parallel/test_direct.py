@@ -10,8 +10,8 @@ import fake_cudss
 import numpy as np
 import pytest
 import torch
-from pivot_cases import (NAMES, SCALED, backward_error, componentwise_error, pivot_case,
-                         scaled_case)
+from pivot_cases import (NAMES, SCALED, backward_error, componentwise_error, far_apart,
+                         pivot_case, scaled_case)
 from scipy import sparse
 from scipy.optimize import linear_sum_assignment
 
@@ -276,6 +276,42 @@ def test_matched_factors_that_are_worse(monkeypatch, fault, check_stability):
     assert M._order is None and M.n_pivot_replaced == first.n_pivot_replaced
     np.testing.assert_array_equal(M.S.to_dense(), first.S.to_dense())
     np.testing.assert_array_equal(M.solve(np.ones(72)), first.solve(np.ones(72)))
+
+
+@pytest.mark.parametrize("dtype, decades", [(np.float64, 18), (np.float32, 8), (np.complex64, 8)])
+def test_trial_solve_with_rows_of_different_sizes(dtype, decades):
+    """The good factors of the matched rows stay, without a warning."""
+    rng = np.random.default_rng(0)
+    for _ in range(60):
+        A, nB, S = far_apart(rng, decades)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            M = fake(sparse.csr_matrix(A.astype(dtype)), nB)
+        np.testing.assert_allclose(M.S.to_dense(), S, atol=1e3 * np.finfo(dtype).eps * abs(S).max())
+
+
+@pytest.mark.parametrize("scale", [1e-30, 1, 1e30])
+def test_trial_solve_checks_the_schur_complement_after_matching(monkeypatch, scale):
+    original = _cudss._Handle.schur_complement
+    monkeypatch.setattr(_cudss._Handle, "schur_complement", lambda self: (
+        original(self).to_dense() * (1 + 1e-3)).to_sparse_csr())
+    rng = np.random.default_rng(1)
+    for _ in range(20):
+        A, nB, _ = far_apart(rng, 3, scale)
+        with pytest.warns(RuntimeWarning, match="trial solve has relative backward error"):
+            fake(sparse.csr_matrix(A), nB)
+
+
+def test_no_memory_for_the_trial_solves(monkeypatch):
+    """Without check_stability the trial solves only compare, and the first factors stay usable."""
+    def trial(self, A, columns=None):
+        raise torch.cuda.OutOfMemoryError("card full")
+
+    A, nB = pivot_case("cyclic", np.float64)
+    monkeypatch.setattr(_cudss.CuDSSResult, "_trial_error", trial)
+    with pytest.warns(RuntimeWarning, match="replaced"):
+        M = fake(A, nB, check_stability=False)
+    assert M._order is None and M.S is not None
 
 
 def test_when_rows_are_matched(monkeypatch):

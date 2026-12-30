@@ -6,8 +6,8 @@ from typing import Any
 import numpy as np
 import pytest
 import torch
-from pivot_cases import (NAMES, SCALED, backward_error, componentwise_error, pivot_case,
-                         scaled_case)
+from pivot_cases import (NAMES, SCALED, backward_error, componentwise_error, far_apart,
+                         pivot_case, scaled_case)
 from scipy import sparse
 
 import schurilu as si
@@ -155,6 +155,19 @@ def test_scales_of_the_rows_of_the_leading_block(dtype, name, scale):
     error = componentwise_error(A[:nB, :nB], M.solve(b)[:nB].cpu().numpy(), b[:nB].cpu().numpy())
     print(f"{name} {scale:.0e}: rows matched {M._order is not None}, error {error:.1e}")
     assert error < 1e4 * np.finfo(dtype).eps
+
+
+@pytest.mark.parametrize("dtype, decades", [(np.float64, 18), (np.float32, 8), (np.complex64, 8)])
+def test_schur_complement_with_rows_of_different_sizes(dtype, decades):
+    rng = np.random.default_rng(0)
+    for _ in range(10):
+        A, nB, S = far_apart(rng, decades)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            M = cudss(sparse.csr_matrix(A.astype(dtype)), nB=nB)
+        assert M.S is not None
+        np.testing.assert_allclose(M.S.to_dense().cpu().numpy(), S,
+                                   atol=1e4 * np.finfo(dtype).eps * abs(S).max())
 
 
 def test_weak_diagonal():

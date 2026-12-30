@@ -537,14 +537,16 @@ The solvers also work alone:
   `C - E inv(B) F` as a CSR tensor. `w, g = M.eliminate(b)` gives the right-hand
   side for `S`, and `M.back_substitute(w, y)` the full solution from its solution
   `y`. Pass `w` on as it is, to the same `M`. `M.with_schur_solver(dense_lu(M.S))`
-  combines the steps. Here cuDSS pivots only within diagonal blocks. If it replaces
-  pivots, or if the trial solve is inaccurate, SchurILU with the compiled kernels
-  orders the rows of `B` for the largest product on the diagonal, scales its rows and
-  columns to match, and factors once more. If this fails or is less accurate, it
-  factors in the given order again. The order is computed on the CPU. `S` does not
-  depend on the order or the scales. The trial solve checks the factors and `S`.
-  When the leading block is close to singular, `S` has large entries and the full
-  solution loses digits without a warning.
+  combines the steps. Here cuDSS pivots only within diagonal blocks. If it
+  replaces pivots, or if the trial solve is inaccurate, SchurILU with the compiled
+  kernels orders the rows of `B` for the largest product on the diagonal, scales
+  its rows and columns to match, and factors once more. If this fails or is not
+  clearly more accurate, it factors in the given order again. The order is
+  computed on the CPU. `S` does not depend on the order or the scales. The trial
+  solve checks the factors and `S`. After the matching, its right-hand side
+  follows the sizes of the rows of `A`. When the leading block is close to
+  singular, `S` has large entries and the full solution loses digits without a
+  warning.
 - `dense_lu(A)` is a dense LU with partial pivoting, on the CPU or the GPU.
 
 A solve can run on any `torch.cuda.Stream`. Call the solvers from one host thread at

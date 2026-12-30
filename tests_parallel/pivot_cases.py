@@ -58,6 +58,17 @@ def scaled_case(name, dtype, scale):
     return sparse.csr_matrix(sparse.bmat([[B, F], [E, 4 * sparse.eye(10)]]), dtype=dtype), n
 
 
+def far_apart(rng, decades, scale=1.0):
+    """A well-conditioned matrix with rows and columns of very different sizes, nB and S."""
+    n = int(rng.integers(8, 40))
+    B = (sparse.random(n, n, 3 / n, random_state=rng) + 3 * sparse.eye(n)).toarray()
+    B = B[rng.permutation(n)]
+    F, E = (sparse.random(*shape, 0.3, random_state=rng).toarray() for shape in ((n, 5), (5, n)))
+    rows, cols = (np.append(10.0**rng.uniform(-decades, decades, n), np.ones(5)) for _ in range(2))
+    A = scale * rows[:, None] * np.block([[B, F], [E, 3 * np.eye(5)]]) * cols
+    return A, n, scale * (3 * np.eye(5) - E @ np.linalg.solve(B, F))
+
+
 def componentwise_error(A, x, b):
     A = A.astype(np.result_type(A.dtype, np.float64))
     return (abs(A @ x - b) / (abs(A) @ abs(x) + abs(b))).max()
