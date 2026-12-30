@@ -309,8 +309,13 @@ def trlan(matvec: Callable[[np.ndarray], np.ndarray], n: int, nev: int, *,
         # vectors that are not exactly invariant.
         T = np.triu(H[:msz, :msz], 1)
         T = T + T.conj().T
-        np.fill_diagonal(T, H.diagonal()[:msz].real)
+        diagonal = H.diagonal()[:msz].real
+        with np.errstate(over="ignore"):
+            offset = diagonal[0] if np.ptp(diagonal) < abs(diagonal[0]) else 0.
+        # The errors of eigh grow with an offset that all eigenvalues share.
+        np.fill_diagonal(T, diagonal - offset)
         theta, Y = space.eigh(T)
+        theta = theta + offset
         if which == "LA":
             theta, Y = theta[::-1], Y[:, ::-1]
         beta = H[msz, msz - 1].real if msz < n else 0.0
