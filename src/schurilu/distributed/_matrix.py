@@ -207,8 +207,12 @@ def matrix(A_local: Any, comm: Any = None, *, layout: Optional[RowLayout] = None
     to MPI directly, which the MPI library has to support. For a CPU matrix
     the option changes nothing.
     """
-    given = [v.comm for v in (layout, column_layout) if isinstance(v, RowLayout)]
-    group = given[0] if given else _comm(comm)
+    if isinstance(layout, RowLayout):
+        group = layout.comm
+    elif comm is None and isinstance(column_layout, RowLayout):
+        group = column_layout.comm
+    else:
+        group = _comm(comm)
 
     def check():
         for value, name in ((layout, "layout"), (column_layout, "column_layout")):

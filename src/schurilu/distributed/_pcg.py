@@ -69,6 +69,9 @@ def _preconditioner_signature(rows, M):
 
 def _prepare(A, op, b, x0, M, tol, maxiter, atol, callback, method, block_size, backend, observe):
     rows = op.layout
+    if op.device is not None:
+        raise NotImplementedError("pcg needs a matrix that takes NumPy arrays, "
+                                  f"got one on {op.device}")
     _require_hermitian(A, op.dtype, "PCG requires a Hermitian positive definite operator")
     for fn in (callback, observe):
         if fn is not None and not callable(fn):
