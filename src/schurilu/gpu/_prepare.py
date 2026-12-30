@@ -10,13 +10,13 @@ from schurilu.preconditioners._base import ILUResult
 from schurilu.preconditioners._storage import factor_nnz
 from schurilu.preconditioners.arms import ARMSResult
 
-from ._csr import TORCH_DTYPES, Csr, GpuFactor, rows_of, settle, tensor, torch, torch_device
+from ._csr import TORCH_DTYPES, Csr, GpuFactor, distinct, rows_of, settle, tensor, torch, torch_device
 from ._trisolve import LU, Triangle, by_level, levels
 
 
 def _entries(A, device):
-    """Rows, columns and values of a host CSR matrix on the device."""
-    A = A.tocsr()
+    """Rows, columns and values of a host matrix on the device."""
+    A = distinct(A)
     ptr = tensor(A.indptr, device, torch.int64)
     return rows_of(ptr, A.nnz), tensor(A.indices, device, torch.int64), tensor(A.data, device)
 

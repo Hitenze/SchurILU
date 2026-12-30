@@ -46,7 +46,8 @@ def order_rows(A, nB: int, ordering: str, leaf_size: int = 64):
         position[p] = np.arange(nB)
         rows, col = position[rows], position[col]
     low, high = np.minimum(rows, col), np.maximum(rows, col)
-    keys = np.unique(high[low < high] * nB + low[low < high])
+    keys = np.sort(high[low < high] * nB + low[low < high])
+    keys = keys[np.diff(keys, prepend=-1) > 0]    # np.unique hashes, which is slower here
     start = np.zeros(nB + 1, dtype=np.int64)
     np.cumsum(np.bincount(keys // nB, minlength=nB), out=start[1:])
     order, level_ptr = by_level(levels(start, keys % nB))
@@ -268,14 +269,14 @@ def factor(A: Csr, nB: int, order, level_ptr, modified: bool = False) -> ILU0:
     return M
 
 
-def _factor_on_host(A, nB: int, order, modified: bool, dtype, device) -> ILU0:
+def _factor_on_host(A, nB: int, order, reorder: bool, modified: bool, dtype, device) -> ILU0:
     from schurilu.parallel import _permute
 
     p = np.concatenate((order, np.arange(nB, A.shape[0], dtype=np.int64)))
-    F = _host_factor(_permute(A, p), nB, modified, dtype)
-    M: Any = from_factor(F, device, order, ILU0)
+    F = _host_factor(_permute(A, p) if reorder else A, nB, modified, dtype)
+    M: Any = from_factor(F, device, order if reorder else None, ILU0)
     M.p = tensor(p, device)
-    if F.n_pivot_replaced:
+    if reorder and F.n_pivot_replaced:
         M.first_pivot_replaced = int(p[F.first_pivot_replaced])
     settle(device)
     return M
@@ -297,7 +298,7 @@ def ilu0(A, nB: Optional[int] = None, modified: bool = False, dtype=None, *,
     if dtype not in TORCH_DTYPES:
         raise TypeError(f"unsupported dtype {dtype} on a GPU")
     if _NARROW * (len(level_ptr) - 1) > nB:
-        M = _factor_on_host(host, nB, order, bool(modified), dtype, G.device)
+        M = _factor_on_host(host, nB, order, ordering != "wavefront", bool(modified), dtype, G.device)
         M._warn_nonfinite(stacklevel=3)
         return M
     matrix = G._csr

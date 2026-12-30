@@ -58,6 +58,16 @@ def tensor(x, device, dtype=None) -> torch.Tensor:
     return torch.from_numpy(np.array(x)).to(device, dtype)
 
 
+def distinct(A) -> csr_matrix:
+    """The matrix in CSR format with sorted, distinct entries. The input stays as it is."""
+    A = A.tocsr()
+    A = csr_matrix((A.data, A.indices, A.indptr), shape=A.shape)    # without cached flags
+    if not A.has_canonical_format:
+        A = A.copy()
+        A.sum_duplicates()
+    return A
+
+
 def rows_of(ptr: torch.Tensor, nnz: int) -> torch.Tensor:
     """The row of each entry."""
     rows = torch.arange(len(ptr) - 1, device=ptr.device)
@@ -77,6 +87,11 @@ def settle(device: torch.device) -> None:
         torch.cuda.current_stream(device).synchronize()
 
 
+def full_precision(device: torch.device):
+    """A context without autocast, which would run products of float32 matrices in half precision."""
+    return torch.autocast(device.type, enabled=False)
+
+
 class Csr:
     """Rows, columns and values on a device. A wider dtype is made on first use and kept."""
 
@@ -89,7 +104,7 @@ class Csr:
 
     @classmethod
     def from_scipy(cls, A, device) -> "Csr":
-        A = A.tocsr()
+        A = distinct(A)
         return cls(tensor(A.indptr, device), tensor(A.indices, device), tensor(A.data, device), A.shape)
 
     @classmethod
@@ -153,9 +168,10 @@ def apply(kernel: Callable[[torch.Tensor], torch.Tensor], b, n: int, dtype: torc
     if kind not in DTYPES:
         raise TypeError(f"unsupported dtype {b.dtype}")
     x = b.to(kind).resolve_conj().resolve_neg()
-    if not kind.is_complex or dtype.is_complex:
-        return kernel(x)
-    y = kernel(torch.view_as_real(x).reshape(n, 2 * (1 if x.ndim == 1 else x.shape[1])))
+    with full_precision(device):
+        if not kind.is_complex or dtype.is_complex:
+            return kernel(x)
+        y = kernel(torch.view_as_real(x).reshape(n, 2 * (1 if x.ndim == 1 else x.shape[1])))
     return torch.view_as_complex(y.reshape(y.shape[0], *b.shape[1:], 2).contiguous())
 
 

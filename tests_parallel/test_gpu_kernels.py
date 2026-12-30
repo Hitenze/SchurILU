@@ -573,6 +573,19 @@ def test_modified_sum_overflows(device, monkeypatch, dtype, long_row, nB):
         np.testing.assert_allclose(M.S.to_dense().cpu().numpy() / h, F.factor.S.toarray() / h, rtol=10 * eps(dtype))
 
 
+def test_first_replaced_pivot(device, both_setups):
+    """The smallest row, not the first one by level."""
+    n = 130
+    rng = np.random.default_rng(1)
+    A = sparse.csr_matrix(sparse.bmat([[fd3d(10, 10), sparse.random(100, 30, .1, random_state=rng)],
+                                       [sparse.random(30, 100, .1, random_state=rng), None]]))
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        F, M = si.ilu0(A), build(si.ilu0, A, device)
+    assert F.n_pivot_replaced > 1 and A.shape == (n, n)
+    assert (M.n_pivot_replaced, M.first_pivot_replaced) == (F.n_pivot_replaced, F.first_pivot_replaced)
+
+
 @pytest.mark.parametrize("modified", [False, True])
 @pytest.mark.parametrize("dtype", DTYPES)
 def test_smallest_number_is_not_a_zero_row(device, dtype, modified):
@@ -628,6 +641,7 @@ def test_solves_near_the_ends_of_the_range(device, dense_rows, dtype):
         (zero, [c, 1, 1], [[0, c, 0], [0, 0, 0], [0, 0, 0]], [1, 0, 0], [c, 0, 0]),
         (zero, [1, c, 1], [[0, c, 0], [0, 0, 0], [0, 0, 0]], [0, c**-2, 0], [-1, 1 / c, 0]),
         (zero, [1, 1 / c, 1], [[0, 1 / c, 0], [0, 0, 0], [0, 0, 0]], [1 / c, h, 0], [1 / c - h / c / c, h / c, 0]),
+        (zero, [.95, 1, 1], zero, [.9 * float(limit.max), 0, 0], [.855 * float(limit.max), 0, 0]),
         (chain, [1, 1, 1], zero, [h, h, 0], [h, 0, 0]),
         (zero, [1, 1, 1], chain[::-1, ::-1], [0, h, h], [0, 0, h]),
     ]
@@ -639,6 +653,24 @@ def test_solves_near_the_ends_of_the_range(device, dense_rows, dtype):
             np.testing.assert_allclose(F.solve(r), expected, rtol=10 * eps(dtype))
             y = M.solve(torch.from_numpy(r).to(M.device)).cpu().numpy()
             np.testing.assert_allclose(y, expected, rtol=10 * eps(dtype))
+
+
+def test_columns_of_different_sizes(device, dense_rows):
+    """A huge column takes no digits from a tiny one."""
+    A = fd3d(50).astype(np.float32)
+    r = rhs(50)
+    b = np.stack((r * 1e37, r * 1e-36), 1).astype(np.float32)
+    x = build(sip.ilu0, A, device).solve(torch.from_numpy(b).to(device)).cpu().numpy()
+    np.testing.assert_allclose(x, si.ilu0(A).solve(b), rtol=1e-4)
+
+
+def test_duplicate_entries_in_factors(device, dense_rows):
+    L = sparse.csr_matrix((np.array([.25, .25]), np.array([0, 0]), np.array([0, 0, 2])), shape=(2, 2))
+    F = si.ILUResult(L, np.ones(2), sparse.csr_matrix((2, 2)))
+    M = _prepare.prepare(F, device)
+    x = M.solve(torch.ones(2, dtype=torch.float64, device=M.device))
+    np.testing.assert_array_equal(x.cpu().numpy(), [1, .5])
+    assert L.nnz == 2
 
 
 @pytest.mark.parametrize("dtype", [np.float32, np.complex64])
@@ -876,6 +908,33 @@ def test_separate_coupling_blocks(device):
     x = M.back_substitute(w, g).cpu().numpy()
     expected = two_level(host, lambda S: np.eye(20)).solve(b)
     np.testing.assert_allclose(x, expected, rtol=1e-12)
+
+
+def test_autocast_changes_nothing(device, dense_rows):
+    """Autocast would run products of float32 matrices in half precision."""
+    A = definite(200, np.float32)
+    G: Any = GpuMatrix(A, device=device)
+    b = torch.from_numpy(rhs(200, dtype=np.float32)).to(G.device)
+    host = [si.ilut(A), si.arms(A, 2), si.GeMSLR(A, nlev=2, k=2, rank_k=4), si.ilu0(A, nB=120)]
+
+    def results():
+        solves: list[Any] = [G, si.fsai0(G), si.ilu0(G), *(_prepare.prepare(M, device) for M in host)]
+        return [M(b) for M in solves] + list(solves[-1].eliminate(b))
+
+    expected = results()
+    with torch.autocast(G.device.type, dtype=torch.bfloat16):
+        seen = results()
+    for x, y in zip(expected, seen):
+        torch.testing.assert_close(x, y)
+
+
+def test_plans_are_stored_when_finished(device, monkeypatch):
+    """Other threads can take a stored plan at once, so the device must be done with it."""
+    M = build(si.ilu0, dominant(50, np.float32), device)
+    seen = []
+    monkeypatch.setattr(_trisolve, "settle", lambda _: seen.append(torch.float64 in M._L._plans))
+    M._L._plan(torch.float64)
+    assert seen == [False] and torch.float64 in M._L._plans
 
 
 def test_prepare_inputs(device):

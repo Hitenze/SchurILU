@@ -11,7 +11,7 @@ from typing import NamedTuple, Optional
 
 import numpy as np
 
-from ._csr import TORCH_DTYPES, Csr, GpuFactor, apply, pointers, rows_of, settle, torch
+from ._csr import TORCH_DTYPES, Csr, GpuFactor, apply, full_precision, pointers, rows_of, settle, torch
 
 # Consecutive small levels with at most this many rows together become one dense block.
 _DENSE_ROWS = 256
@@ -88,9 +88,9 @@ def _column(v: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
 class _Plan:
     """The steps of a solve in one dtype.
 
-    With pivots, x = D (b - U x) is solved for y = x / C, where C holds D rounded to powers of
-    2: y = (D / C) (b - (U C) y). So y has the size of b - U x and overflows no earlier. If
-    U C has entries out of range, the levels are solved one by one and scaled by D.
+    With pivots, x = D (b - U x) is solved for y = x / C, where C holds D rounded up to powers
+    of 2: y = (D / C) (b - (U C) y). So y is no larger than b - U x and overflows no earlier. If
+    C or U C is out of range, the levels are solved one by one and scaled by D.
     """
 
     def __init__(self, A: Csr, D: Optional[torch.Tensor], scale: torch.Tensor, level_ptr) -> None:
@@ -98,13 +98,18 @@ class _Plan:
         rows, cols = rows_of(A.ptr, A.nnz), A.col.to(torch.int64)
         if D is not None:
             size = _magnitude(D)
-            C = torch.where(torch.isfinite(size) & (size > 0), size, 1)
-            tiny = torch.finfo(size.dtype).tiny
-            C = torch.ldexp(torch.ones_like(C), torch.frexp(C.clamp(min=tiny))[1] - 1)
+            C = torch.where(torch.isfinite(size) & (size > 0), size, .25)
+            limits = torch.finfo(size.dtype)
+            tiny = limits.tiny
+            # The magnitude of a complex number is up to sqrt(2) times its larger part.
+            exponent = torch.frexp(C.clamp(min=tiny))[1] + int(D.is_complex())
+            fits = torch.isfinite(size) & (C < limits.max / 4)
+            C = torch.ldexp(torch.ones_like(C), torch.where(fits, exponent, 0))
             before = D / C
             val = A.val * C[cols] * before[rows]
             size = _magnitude(val)
-            if bool((torch.isfinite(size) & (size >= tiny) | (A.val == 0)).all()):
+            fits = torch.stack((fits.all(), (torch.isfinite(size) & (size >= tiny) | (A.val == 0)).all()))
+            if bool(fits.all()):
                 self.before, self.after = before, C
                 A = Csr(A.ptr, A.col, val, A.shape)
             else:
@@ -194,8 +199,9 @@ class Triangle:
             A, D, scale = self._factors
             scale = A.val.new_ones(self.n).real if scale is None else scale
             A = Csr(A.ptr, A.col, A.val.to(dtype), A.shape)
-            self._plans[dtype] = _Plan(A, None if D is None else D.to(dtype), scale.double(), self._level_ptr)
-            settle(A.val.device)
+            plan = _Plan(A, None if D is None else D.to(dtype), scale.double(), self._level_ptr)
+            settle(A.val.device)    # before other threads can see the plan
+            self._plans[dtype] = plan
         return self._plans[dtype]
 
     def solve_(self, x: torch.Tensor) -> None:
@@ -208,7 +214,7 @@ class Triangle:
         room = None
         if plan.dense:
             # The products with an inverse can overflow midway where the solution does not.
-            large = x.abs().max() > _ROOM * torch.finfo(x.dtype).max
+            large = x.abs().amax(0) > _ROOM * torch.finfo(x.dtype).max    # for each column
             room = torch.where(large, _ROOM, 1.).to(x.real.dtype)
             x *= room
         for a, b, M, inverse in plan.steps:
@@ -334,8 +340,9 @@ class LU(GpuFactor):
         def overflows(rhs, shift):
             z = torch.ldexp(rhs, torch.tensor(-shift, device=self.device)).to(D.dtype)
             z = z[torch.argsort(self._last)[self._first]]    # from the order of U to that of L
-            self._L.solve_(z)
-            size = self._backward(z).abs()
+            with full_precision(self.device):
+                self._L.solve_(z)
+                size = self._backward(z).abs()
             limit = float(np.ldexp(np.sqrt(limits.max), -shift))
             return not bool((size <= limit).all())
 

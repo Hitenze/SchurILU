@@ -10,7 +10,8 @@ from scipy.sparse.csgraph import connected_components
 from schurilu.preconditioners import fsai as _host
 
 from ._csr import (
-    TORCH_DTYPES, Csr, GpuFactor, GpuMatrix, as_gpu_matrix, pointers, rows_of, settle, torch,
+    TORCH_DTYPES, Csr, GpuFactor, GpuMatrix, as_gpu_matrix, full_precision, pointers, rows_of,
+    settle, torch,
 )
 
 # Entries of the local blocks that are factored in one batch.
@@ -206,7 +207,8 @@ def fsai0(A, repair: bool = False, check_finite: bool = True) -> FSAI0:
     G = as_gpu_matrix(A, check_finite)
     if G.shape[0] != G.shape[1]:
         raise ValueError(f"Matrix A must be square, got shape {G.shape}")
-    definite = _is_definite(G)
+    with full_precision(G.device):
+        definite = _is_definite(G)
     if definite:
         try:
             return factor(G._csr, G.device)

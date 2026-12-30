@@ -229,14 +229,18 @@ M = si.ilu0(A)
 r = b - A @ M.solve(b)
 ```
 
+The Krylov solvers run on the CPU and refuse a matrix on a GPU. Write an iteration
+on the GPU with `A @ x` and `M.solve(r)`.
+
 Vectors are tensors of shape `(n,)` or `(n, k)` on the device of the matrix,
 and the results have the same shape and device. A NumPy array or a tensor on
 another device raises an error instead of being copied. The dtype follows the
 promotion rules of the CPU version, so a `float32` factor applied to a
 `float64` vector computes in double precision. Products and solves don't look
 for NaN or Inf, because that would wait for the GPU. The first use of a wider
-dtype keeps a copy of the values in it on the GPU, also for factors: a
-`complex64` factor in FGMRES takes about three times its own memory.
+dtype keeps a copy of the values in it on the GPU, also for factors.
+`torch.autocast` changes no result. If you solve on several CUDA streams, keep
+the matrix and the factors until all of them have finished.
 
 | Method | Setup | Solve |
 |---|---|---|
@@ -256,13 +260,18 @@ also those of `iluc`, `ilutp` and `GeMSLR`.
 
 ILU(0) keeps the order of the matrix, so the factors and the iterations are those
 of the CPU. The rows of one level are eliminated together. With fewer than 32
-rows per level on average, the factors are computed on the CPU and moved.
+rows per level on average, the factors are computed on the CPU and moved. The
+solves still run on the GPU level by level, which is slow for band matrices and
+1D problems: a tridiagonal matrix of order 100,000 needs 6250 steps for each of L
+and U (`M.levels`). Take `"nd"` or `"multicolor"` there, or solve on the CPU.
 `sip.ilu0(A, ordering="multicolor")` gives a few wide levels, and with them the
 fastest setup and solves, but often needs many more iterations. Take it for
 matrices from regular grids and compare the total time. `"nd"` often lies in
 between.
+
 Steps to a relative residual of `1e-8` with a random right-hand side, FGMRES with
-restart 50:
+restart 50. The convection adds -0.8 and 0.8 to the off-diagonal entries in one
+direction.
 
 | Matrix | Solver | Colors | Original order | Multicolor | Nested dissection |
 |---|---|---|---|---|---|
@@ -274,12 +283,17 @@ restart 50:
 
 A triangular solve takes one sparse product per level. Consecutive small levels
 are merged into dense blocks of up to 256 rows, whose inverses are computed at
-setup. A block whose inverse has large entries gets a refinement step, or goes
-back to levels, so the solves are nearly as accurate as on the CPU. For very
+setup. They take memory, most where the levels are narrow: a factor in double
+precision keeps 1.2 times its own size for a 64³ grid and 9 times for a chain. A
+factor in single precision applied to vectors in double precision needs a second
+set of inverses, 3.4 and 25 times its size in all.
+
+A block whose inverse has large entries gets a refinement step, or goes back to
+levels, so the solves are nearly as accurate as on the CPU. For very
 ill-conditioned factors they can lose a few digits more. `M.levels` holds the
 remaining steps for L and U. ILUT and ILU(k) factors of 3D problems have hundreds
-of levels, and `sip.ilut(A, ordering="nd")` usually has the fewest. Parallel sums on a GPU have no fixed order, so the last bits can
-differ from run to run.
+of levels, and `sip.ilut(A, ordering="nd")` usually has the fewest. Parallel sums
+on a GPU have no fixed order, so the last bits can differ from run to run.
 
 `python benchmarks/gpu_kernels.py` compares setup and solve times on the GPU and
 on the CPU threads.
@@ -726,7 +740,7 @@ solves bit for bit.
 
 The `solve` method of every preconditioner accepts `(n,)`, `(n, 1)` and
 `(n, k)` arrays. ILU, ILUTP, FSAI(0), GeMSLR and two-level solves return a
-vector for `(n, 1)`. ARMS and SuperLU preserve the shape. SuperLU returns the factor precision
-and supports complex right-hand sides with real factors. GeMSLR computes
+vector for `(n, 1)`. ARMS, SuperLU and all solves on a GPU preserve the shape.
+SuperLU returns the factor precision and supports complex right-hand sides with real factors. GeMSLR computes
 nonempty low-rank corrections in at least double precision. Its
 `LinearOperator` reports that precision.
