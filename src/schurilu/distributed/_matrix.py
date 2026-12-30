@@ -71,7 +71,8 @@ class DistributedMatrix(RowOperator):
         forward, adjoint = self.product, self._adjoint_product
         super().__init__(layout, forward, matmat=forward, rmatvec=adjoint, rmatmat=adjoint,
                          column_layout=source, dtype=rows.dtype, device=place)
-        self._local_rows = rows
+        if type(self) is DistributedMatrix:    # a subclass may override the products
+            self._local_rows = rows
         self._halo = Halo(source, self.ghosts, self.device, self.gpu_aware)
         self.local, self._coupling = layout.checked(
             "local products", lambda: (self._like(self.diag), self._like(coupling)))
@@ -165,9 +166,9 @@ class DistributedMatrix(RowOperator):
     _rmv = _rmm = _adjoint_product
 
     def exchange(self, x: Any) -> Any:
-        """The ghost rows of x, in the order of `ghosts`. Collective."""
+        """The ghost rows of x, in the order of `ghosts` and the dtype of x. Collective."""
         halo = self._halo
-        x = self._input(x, self.column_layout, (1, 2))
+        x = self._input(x, self.column_layout, (1, 2), convert=False)
         width = _row_bytes(x)
         if not width:
             return (np.empty if self.device is None else x.new_empty)(
@@ -197,7 +198,7 @@ def matrix(A_local: Any, comm: Any = None, *, layout: Optional[RowLayout] = None
     matrix or as a `schurilu.parallel.SpMV` of them for products on CPU
     threads. The ranks own consecutive rows, in the order of their numbers.
     `layout` describes them if you have it, and `column_layout` the columns
-    of a rectangular matrix. The communicator defaults to that of the layout
+    of a rectangular matrix. The communicator defaults to that of the layouts
     or MPI.COMM_WORLD.
 
     A product sends each neighbour only the entries it reads and works on
@@ -206,7 +207,8 @@ def matrix(A_local: Any, comm: Any = None, *, layout: Optional[RowLayout] = None
     to MPI directly, which the MPI library has to support. For a CPU matrix
     the option changes nothing.
     """
-    group = layout.comm if isinstance(layout, RowLayout) else _comm(comm)
+    given = [v.comm for v in (layout, column_layout) if isinstance(v, RowLayout)]
+    group = given[0] if given else _comm(comm)
 
     def check():
         for value, name in ((layout, "layout"), (column_layout, "column_layout")):

@@ -27,7 +27,8 @@ Importing `schurilu.distributed` alone leaves MPI uninitialized.
    `python -m pip install torch --index-url https://download.pytorch.org/whl/cpu`.
    For a GPU follow pytorch.org.
 3. `python -m pip install "schurilu[distributed]"` adds mpi4py. It needs
-   Python 3.10 or newer.
+   Python 3.10 or newer. Without threads, `python -m pip install schurilu mpi4py`
+   is enough, also on Python 3.8 and 3.9.
 
 PyTorch supplies the threads inside each process. It is loaded only when you
 use `schurilu.parallel`.
@@ -50,7 +51,9 @@ the last digits can differ.
 | `diag` | CSR matrix of the local rows and own columns, with local column numbers |
 | `offdiag`, `ghosts` | CSR matrix of the other columns, and their sorted global numbers |
 | `A @ x`, `A.H @ x`, `A.T @ x` | Products with local rows of a vector or an (n, k) block |
-| `exchange(x)` | The rows `ghosts` of x |
+| `exchange(x)` | The rows `ghosts` of x, in the dtype of x |
+
+Don't change `diag` and `offdiag` in place. Build a new matrix instead.
 
 Pass `layout=` to reuse a layout and `column_layout=` for a rectangular
 matrix. To distribute a matrix that every process can build, slice it with
@@ -85,6 +88,10 @@ Processes times threads should not exceed the number of cores.
 
 `dist.device(comm)` gives each process one of the visible CUDA devices of its
 machine in turn, for example `"cuda:1"`. Start one process per GPU.
+
+The vectors of a GPU matrix pass through host memory on their way to other
+processes. If your MPI library is built with CUDA support,
+`dist.matrix(A_local, comm, gpu_aware=True)` hands them to MPI directly.
 
 ## Ownership
 
