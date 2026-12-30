@@ -15,6 +15,8 @@ from ._csr import TORCH_DTYPES, Csr, GpuFactor, apply, pointers, rows_of, settle
 
 # Consecutive small levels with at most this many rows together become one dense block.
 _DENSE_ROWS = 256
+# Inverses with larger entries get a refinement step.
+_LARGE_INVERSE = 10.
 
 
 def levels(ptr, col) -> np.ndarray:
@@ -101,23 +103,27 @@ class Triangle:
         self.largest = size.abs().max() if A.nnz else size.new_zeros(())
         level_ptr = [int(v) for v in level_ptr]
         self.blocks = _blocks(level_ptr, A.nnz)
-        self._inverses: dict[int, torch.Tensor] = {}
+        self._inverses: dict[int, tuple] = {}    # first row: (block or None, its inverse)
         if any(b.dense for b in self.blocks):
             inverses = self._invert(A)
-            # Multiplying by an inverse with large entries is less accurate than substitution.
-            bound = torch.finfo(A.val.dtype).eps ** -.25
-            safe = []
-            for first, v in inverses.items():
-                size = v.abs()
-                ok = size.max() <= bound
+            sizes = []
+            for first, (_, V) in inverses.items():
+                size = V.abs()
+                largest = size.max()
                 if scale is not None:    # badly scaled unknowns alone do no harm
-                    s = scale[first:first + len(v)]
-                    ok |= (size / s[:, None] * s).max() <= bound
-                safe.append(ok)
-            safe = torch.stack(safe).tolist()
-            rejected = {first for first, ok in zip(inverses, safe) if not ok}
-            self.blocks = _split(self.blocks, level_ptr, rejected)
-            self._inverses = {k: v for k, v in inverses.items() if k not in rejected}
+                    s = scale[first:first + len(V)]
+                    size = size / s[:, None] * s
+                sizes.append(torch.stack((largest, size.max())))
+            # Refinement makes up for the rounding of an inverse unless that is too inaccurate.
+            limit = torch.finfo(A.val.dtype).eps ** -.5
+            kept = {}
+            for (first, (T, V)), (largest, scaled) in zip(inverses.items(), torch.stack(sizes).tolist()):
+                if largest <= _LARGE_INVERSE:
+                    kept[first] = (None, V)
+                elif scaled <= limit:
+                    kept[first] = (T, V)
+            self.blocks = _split(self.blocks, level_ptr, inverses.keys() - kept.keys())
+            self._inverses = kept
             A = self._outside(A)
         self.coupling = A
         ends = torch.tensor([0] + [b.last for b in self.blocks], device=A.ptr.device)
@@ -132,7 +138,7 @@ class Triangle:
         block = torch.searchsorted(starts, rows, right=True) - 1
         return rows, cols, dense[block] & (cols >= starts[block]), starts
 
-    def _invert(self, A: Csr) -> dict[int, torch.Tensor]:
+    def _invert(self, A: Csr) -> dict[int, tuple]:
         rows, cols, inside, starts = self._inside(A)
         rows, cols, val = rows[inside], cols[inside], A.val[inside]
         ends = torch.searchsorted(rows, starts).tolist()
@@ -142,7 +148,8 @@ class Triangle:
                 one = torch.eye(b - a, dtype=val.dtype, device=val.device)
                 T = one.clone()
                 T[rows[e0:e1] - a, cols[e0:e1] - a] = val[e0:e1]
-                inverses[a] = torch.linalg.solve_triangular(T, one, upper=False, unitriangular=True)
+                V = torch.linalg.solve_triangular(T, one, upper=False, unitriangular=True)
+                inverses[a] = (T, V)
         return inverses
 
     def _outside(self, A: Csr) -> Csr:
@@ -161,7 +168,10 @@ class Triangle:
                     M = torch.sparse_csr_tensor(A.ptr[a:b + 1] - e0, A.col[e0:e1], val[e0:e1],
                                                 size=(b - a, a), device=val.device,
                                                 check_invariants=False)
-                inverse = self._inverses[a].to(dtype) if dense else None
+                inverse = None
+                if dense:
+                    T, V = self._inverses[a]
+                    inverse = (None if T is None else T.to(dtype), V.to(dtype))
                 if M is not None or dense:
                     plan.append((a, b, M, inverse))
             settle(val.device)
@@ -178,7 +188,11 @@ class Triangle:
                 else:
                     part.addmm_(M, x[:a], alpha=-1)
             if inverse is not None:
-                part.copy_(inverse @ part)
+                T, V = inverse
+                y = V @ part
+                if T is not None:
+                    y += V @ (part - T @ y)
+                part.copy_(y)
 
 
 class LU(GpuFactor):

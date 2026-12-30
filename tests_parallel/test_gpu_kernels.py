@@ -502,6 +502,22 @@ def test_ilu0_replacement_pivots(device, dtype):
     np.testing.assert_array_equal(M._D.cpu().numpy(), D[M._last.cpu().numpy()])
 
 
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_merged_blocks_are_refined(device, dtype):
+    """The inverse of U is large where the pivots suggest it is small, and terms of 1e11 cancel."""
+    single = eps(dtype) > 1e-10
+    k = 8 if single else 19
+    c = 2.**k
+    U = np.array([[1, c, .3], [0, 1, c], [0, 0, 1]])
+    d = 2.**-np.array([4 * k - (10 if single else 24), 2 * k - (5 if single else 12), 0])
+    x = np.array([1, 0, 1], dtype=dtype)
+    A = sparse.csr_matrix((d[:, None] * U).astype(dtype))
+    M = build(sip.ilu0, A, device, ordering="wavefront", check_stability=False)
+    assert M.levels == (1, 1)
+    y = M.solve(torch.from_numpy(A @ x).to(M.device)).cpu().numpy()
+    np.testing.assert_allclose(y, x, atol=10 * eps(dtype))
+
+
 def test_levels():
     A = sparse.tril(random_matrix(300, density=.01), -1).tocsr()
     level = _trisolve.levels(A.indptr, A.indices)

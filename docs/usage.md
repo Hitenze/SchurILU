@@ -271,7 +271,9 @@ right-hand side, FGMRES with restart 50:
 
 A triangular solve takes one sparse product per level. Consecutive small levels
 are merged into dense blocks of up to 256 rows, whose inverses are computed at
-setup. `M.levels` holds the remaining steps for L and U. ILUT and ILU(k) factors
+setup. A block whose inverse has large entries gets a refinement step, or goes
+back to levels, so the solves are nearly as accurate as on the CPU. For very
+ill-conditioned factors they can lose a few digits more. `M.levels` holds the remaining steps for L and U. ILUT and ILU(k) factors
 of 3D problems have hundreds of levels, and `sip.ilut(A, ordering="nd")` usually
 has the fewest. Parallel sums on a GPU have no fixed order, so the last bits can
 differ from run to run.
