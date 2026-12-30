@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 
@@ -60,7 +60,8 @@ class Halo:
         self.layout = layout
         self.comm = comm = private_comm(layout.comm)
         self.device = device
-        self.gpu_aware = gpu_aware
+        # MPI reads and writes the card itself. CPU rows need no such option.
+        self.direct = gpu_aware and device is not None and device.type == "cuda"
         self.nghost = len(ghosts)
 
         def requests():
@@ -101,7 +102,7 @@ class Halo:
         if self.device is None:
             return tuple(np.empty(n, dtype=np.uint8) for n in sizes)
         import torch
-        if self.gpu_aware:
+        if self.direct:
             return tuple(torch.empty(n, dtype=torch.uint8, device=self.device) for n in sizes)
         pin = self.device.type == "cuda"
         return tuple(torch.empty(n, dtype=torch.uint8, pin_memory=pin) for n in sizes)
@@ -117,25 +118,46 @@ class Halo:
 
     def pack(self, x: Any) -> None:
         """Copy the rows of x that other ranks read to the send buffer."""
-        if not len(self.positions):
-            return
-        out = self.view(x, ghost=False)
-        if self.index is None:
-            np.take(x, self.positions, axis=0, out=out, mode="clip")
-        else:
-            out.copy_(x.index_select(0, self.index).resolve_conj())
+        if x is not None and len(self.positions):
+            out = self.view(x, ghost=False)
+            if self.index is not None:
+                out.copy_(x.index_select(0, self.index).resolve_conj())
+            elif x.flags.c_contiguous:
+                np.take(x, self.positions, axis=0, out=out, mode="clip")
+            else:    # np.take would first copy all rows
+                out[...] = x[self.positions]
+        self.finish_kernels()
+
+    def finish_kernels(self) -> None:
+        """Wait until no kernel uses the buffers of a GPU-aware MPI. Raises earlier GPU errors."""
+        if self.direct:
+            import torch
+            torch.cuda.synchronize(self.device)
+
+    def send(self, x: Any, width: int) -> Tuple[List[Any], Optional[Exception]]:
+        """Pack and post. Return the messages and a failure, to raise once they are complete.
+
+        The neighbours wait for the messages also if this rank fails, or has
+        no x to send and passes None.
+        """
+        failure = None
+        try:
+            self.pack(x)
+        except Exception as exc:
+            failure = exc
+        return self.start(width), failure
 
     def start(self, width: int, reverse: bool = False) -> List[Any]:
-        """Post the messages for rows of `width` bytes, ghost rows to owners if reverse."""
+        """Post the messages for rows of `width` bytes, ghost rows to owners if reverse.
+
+        Kernels must have finished with the buffers.
+        """
         MPI = _mpi()
         if not self.sends and not self.receives:
             return []
         source, target = (self._send, self.sends), (self._ghost, self.receives)
         if reverse:
             source, target = target, source
-        if self.gpu_aware and self.device.type == "cuda":
-            import torch
-            torch.cuda.synchronize(self.device)
         kind = MPI.BYTE.Create_contiguous(width).Commit()
         buf, routes = target
         pending = [self.comm.Irecv([_bytes(buf, a*width, b*width), b - a, kind], r, TAG)

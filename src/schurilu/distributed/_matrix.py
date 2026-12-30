@@ -42,15 +42,14 @@ class DistributedMatrix(RowOperator):
     def __init__(self, matrix: Any, layout: RowLayout, column_layout: Optional[RowLayout] = None,
                  *, gpu_aware: bool = False):
         source = layout if column_layout is None else column_layout
-        place = getattr(matrix, "device", None)
-        # Products of a GPU matrix take tensors. Those of a CPU matrix take arrays.
-        tensors = getattr(matrix, "tensors", False) or (
-            place is not None and not str(place).startswith("cpu"))
-        self._kind = type(matrix) if hasattr(matrix, "_matrix") else None
-        self._place = place if tensors else None
         self.gpu_aware = bool(gpu_aware)
 
         def split():
+            place = getattr(matrix, "device", None)
+            # Products of a GPU matrix take tensors. Those of a CPU matrix take arrays.
+            tensors = getattr(matrix, "tensors", False) or (
+                place is not None and not str(place).startswith("cpu"))
+            self._kind = type(matrix) if hasattr(matrix, "_matrix") else None
             rows = _host_rows(matrix)
             if rows.shape != (layout.nloc, source.n):
                 raise ValueError(f"expected local rows of shape {(layout.nloc, source.n)} with "
@@ -64,13 +63,14 @@ class DistributedMatrix(RowOperator):
             own.sort_indices()
             # Only the rows with ghost columns take part in the second product.
             boundary = np.flatnonzero(np.diff(other.indptr))
-            return rows, own, other, ghosts.astype(np.int64), boundary, other[boundary]
+            return (rows, own, other, ghosts.astype(np.int64), boundary, other[boundary],
+                    place if tensors else None)
 
-        rows, self.diag, self.offdiag, self.ghosts, self._boundary, coupling = layout.checked(
-            "local matrix", split)
+        (rows, self.diag, self.offdiag, self.ghosts, self._boundary, coupling,
+         place) = layout.checked("local matrix", split)
         forward, adjoint = self.product, self._adjoint_product
         super().__init__(layout, forward, matmat=forward, rmatvec=adjoint, rmatmat=adjoint,
-                         column_layout=source, dtype=rows.dtype, device=self._place)
+                         column_layout=source, dtype=rows.dtype, device=place)
         self._local_rows = rows
         self._halo = Halo(source, self.ghosts, self.device, self.gpu_aware)
         self.local, self._coupling = layout.checked(
@@ -78,16 +78,18 @@ class DistributedMatrix(RowOperator):
         if self.device is not None:
             self._boundary = layout.checked("local products", self._halo._to_device, self._boundary)
         self._reverse: Any = None
+        # Bound methods stored in the object would keep it alive after its last reference.
+        del self._mv, self._mm, self._rmv, self._rmm
 
     def _like(self, csr):
         """csr in the form of the given matrix."""
         if self._kind is None:
             return csr
-        return self._kind(csr) if self._place is None else self._kind(csr, device=self._place)
+        return self._kind(csr) if self.device is None else self._kind(csr, device=self.device)
 
     def _with_rows(self, matrix: Any) -> RowOperator:
-        return DistributedMatrix(self._like(matrix), self.layout, self.column_layout,
-                                 gpu_aware=self.gpu_aware)
+        local = self.layout.checked("local products", self._like, matrix)
+        return DistributedMatrix(local, self.layout, self.column_layout, gpu_aware=self.gpu_aware)
 
     @classmethod
     def from_local_matrix(cls, layout: RowLayout, matrix: Any, *,
@@ -107,11 +109,13 @@ class DistributedMatrix(RowOperator):
         if not width:
             return self.local @ x
         halo.reserve(width)
-        halo.pack(x)
-        pending = halo.start(width)
+        pending, failure = halo.send(x, width)
         try:
+            if failure is not None:
+                raise failure
             y = self.local @ x
         finally:
+            failure = None    # the traceback of the exception refers to x
             _mpi().Request.Waitall(pending)
         if halo.nghost:
             ghost = halo.view(x, ghost=True)
@@ -137,6 +141,7 @@ class DistributedMatrix(RowOperator):
                     out[...] = coupling @ y
                 else:
                     out.copy_(coupling @ y)
+            halo.finish_kernels()
 
         self.layout.checked("local adjoint", contributions)
         pending = halo.start(width, reverse=True)
@@ -146,12 +151,18 @@ class DistributedMatrix(RowOperator):
             _mpi().Request.Waitall(pending)
         if len(halo.positions):
             extra = halo.view(y, ghost=False)
-            if self.device is None:
-                for _, a, b in halo.sends:    # no repeated row within a neighbour
+            if self.device is not None:
+                extra = extra.to(self.device)
+            # One neighbour at a time: its rows are distinct, so the sums have a fixed order.
+            for _, a, b in halo.sends:
+                if self.device is None:
                     x[halo.positions[a:b]] += extra[a:b]
-            else:
-                x.index_add_(0, halo.index, extra.to(self.device))
+                else:
+                    x.index_add_(0, halo.index[a:b], extra[a:b])
         return x
+
+    _mv = _mm = product
+    _rmv = _rmm = _adjoint_product
 
     def exchange(self, x: Any) -> Any:
         """The ghost rows of x, in the order of `ghosts`. Collective."""
@@ -162,10 +173,16 @@ class DistributedMatrix(RowOperator):
             return (np.empty if self.device is None else x.new_empty)(
                 (halo.nghost,) + tuple(x.shape[1:]), dtype=x.dtype)
         halo.reserve(width)
-        halo.pack(x)
-        _mpi().Request.Waitall(halo.start(width))
-        ghost = halo.view(x, ghost=True)
-        return ghost.copy() if self.device is None else ghost.to(self.device, copy=True)
+        pending, failure = halo.send(x, width)
+        _mpi().Request.Waitall(pending)
+
+        def received():
+            if failure is not None:
+                raise failure
+            ghost = halo.view(x, ghost=True)
+            return ghost.copy() if self.device is None else ghost.to(self.device, copy=True)
+
+        return self.layout.checked("exchange", received)
 
 
 def _row_bytes(x):
@@ -186,7 +203,8 @@ def matrix(A_local: Any, comm: Any = None, *, layout: Optional[RowLayout] = None
     A product sends each neighbour only the entries it reads and works on
     the local columns meanwhile. Messages use a private duplicate of comm.
     GPU vectors pass through host memory unless `gpu_aware=True` hands them
-    to MPI directly, which the MPI library has to support.
+    to MPI directly, which the MPI library has to support. For a CPU matrix
+    the option changes nothing.
     """
     group = layout.comm if isinstance(layout, RowLayout) else _comm(comm)
 
