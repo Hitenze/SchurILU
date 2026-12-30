@@ -82,15 +82,16 @@ left. For the second part let `φ_j` be the Lanczos polynomials of the last sear
 eigenvalue still missing would need a start vector with a component of at most
 `(Σ φ_j(t)²)^(-1/2)` along its eigenvector, where `t` is the smallest value of the filter on the
 slice. The search stops when this is `1e-6 / √n`, which a random vector has with
-a probability below 1e-6. The bound is weaker for a mass matrix with a large condition number.
-From about 5e13 on, after scaling its diagonal to 1, eigenvalues can be missing in a converged
-slice, and a `RuntimeWarning` says so if `M` is a matrix.
+a probability below 1e-6. The solves with an ill-conditioned `M` add rounding errors. From a condition
+number of about 1e13 on, after scaling its diagonal to 1, eigenvalues can be missing in a
+converged slice, and a `RuntimeWarning` says so if `M` is a matrix.
 
 Otherwise there is a `RuntimeWarning`, and the record of the slice in
 `info["slice_results"]` has `converged=False`. Eigenvalues can then be missing.
 If `filter_degree` has reached `max_deg`, the filter cannot separate the slice from its
 neighbours: raise `max_deg`, or take a wider interval. Otherwise raise `mlan` or `max_its`,
-or change `nslices`.
+or change `nslices`. A given `max_its` also limits the last search, which needs about as many steps
+as finding the pairs.
 
 `info["ecount"]` is the estimate used to divide the interval. Its standard error
 `info["ecount_stderr"]` leaves out the smoothing of the density, which can be much

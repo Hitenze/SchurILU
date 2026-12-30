@@ -58,7 +58,8 @@ class EigResult:
 class SliceResult:
     """One slice of an interval solve.
 
-    ``steps`` counts filter applications to a vector, or to a block for ``PSI``.
+    ``steps`` counts filter applications to a vector, or to a block for ``PSI``, with those of the
+    search for missed pairs.
     """
 
     interval: Tuple[float, float]

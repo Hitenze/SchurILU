@@ -30,8 +30,8 @@ import numpy as np
 import scipy.linalg as sla
 
 from schurilu.eigen._evsl._dos import BoundsError
-from schurilu.eigen._evsl._ops import (EPS, NotPositiveDefiniteError, Pencil, borth, random_bunit,
-                                      random_direction)
+from schurilu.eigen._evsl._ops import (EPS, NotPositiveDefiniteError, Pencil, borth, column_norms,
+                                      random_direction, random_start)
 
 
 class _Emptiness:
@@ -66,6 +66,35 @@ class _Emptiness:
 
 
 @dataclass
+class Sides:
+    """Points whose side an eigenvalue must be on before its pair is accepted.
+
+    An error below ``strict`` is always enough. The Rayleigh quotient of the final vector then
+    decides.
+    """
+
+    points: Tuple[float, ...] = ()
+    strict: float = 0.
+
+    def settled(self, pencil: Pencil, lam: np.ndarray, R: np.ndarray) -> np.ndarray:
+        """Whether the residuals ``R`` exclude an eigenvalue on the other side."""
+        if not self.points or not lam.size:
+            return np.ones(lam.size, dtype=bool)
+        away = np.min(np.abs(np.subtract.outer(self.points, lam)), axis=0)
+        error = _error_bounds(pencil, R)
+        return (away > error) | (error < self.strict)
+
+
+def _error_bounds(pencil: Pencil, R: np.ndarray) -> np.ndarray:
+    """Norms of the residuals in ``B^{-1}``. An eigenvalue lies within them of each Ritz value."""
+    if pencil.B is None:
+        return column_norms(R)
+    peaks = np.max(np.abs(R), axis=0, initial=0.)
+    R = R / np.where(peaks > 0., peaks, 1.)
+    return peaks * np.sqrt(np.abs(np.einsum("ij,ij->j", R.conj(), pencil.solve(R))))
+
+
+@dataclass
 class SliceSolve:
     eigenvalues: np.ndarray
     eigenvectors: np.ndarray
@@ -89,7 +118,8 @@ def _gram(pencil: Pencil, Y: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
     return BY, 0.5 * (H + H.conj().T)
 
 
-def _rayleigh_ritz(pencil: Pencil, Y: np.ndarray, a: float, b: float, tol: float) -> SliceSolve:
+def _rayleigh_ritz(pencil: Pencil, Y: np.ndarray, a: float, b: float, tol: float,
+                   sides: Sides = Sides()) -> SliceSolve:
     """Eigenpairs of ``(A, B)`` in span(Y) (Y nearly B-orthonormal) that pass the tests."""
     if Y.shape[1] == 0:
         return _empty(pencil)
@@ -103,13 +133,14 @@ def _rayleigh_ritz(pencil: Pencil, Y: np.ndarray, a: float, b: float, tol: float
         Y = _borthonormalize(pencil, Y @ (U[:, good] / np.sqrt(w[good])))
         # With an ill-conditioned B this is orthonormal only up to rounding errors.
         BY, H = _gram(pencil, Y)
-    lam, Z, R = project(pencil.A, Y, BY, H)
+    lam, Z, R = project(pencil.A @ Y, Y, BY, H)
     pencil.matvecs += Y.shape[1]
     X, res = Y @ Z, pencil.residual_norms(R)
     slack = 10 * EPS * max(abs(a), abs(b))
     inside = (lam >= a - slack) & (lam <= b + slack)
-    ok = inside & (res < tol)
-    return SliceSolve(lam[ok], X[:, ok], res[ok], 0, True, int(inside.sum()), X[:, res < tol])
+    good = (res < tol) & sides.settled(pencil, lam, R)
+    ok = inside & good
+    return SliceSolve(lam[ok], X[:, ok], res[ok], 0, True, int(inside.sum()), X[:, good])
 
 
 def _apply(pencil: Pencil, f: Any, v: np.ndarray, V: np.ndarray, BV: np.ndarray) -> Any:
@@ -137,14 +168,13 @@ def _useful(theta: np.ndarray, S: np.ndarray, beta: float, bar: float) -> np.nda
     return (theta >= bar) | near
 
 
-def project(A: Any, Y: np.ndarray, BY: np.ndarray, H: np.ndarray
+def project(AY: np.ndarray, Y: np.ndarray, BY: np.ndarray, H: np.ndarray
             ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Ritz values, coefficients and residuals in span(Y) with ``Y^H B Y = H``.
 
     ``A - c B`` is projected, since the errors of the small eigenproblem would grow
     with an offset ``c`` that all eigenvalues share.
     """
-    AY = A @ Y
     c = float(np.vdot(Y[:, 0], AY[:, 0]).real / H[0, 0].real)
     AY = AY - c * BY
     G = Y.conj().T @ AY
@@ -162,7 +192,7 @@ def _tridiagonal(d: np.ndarray, e: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
 
 def lanczos_nr(pencil: Pencil, f: Any, a: float, b: float, *, mlan: int, tol: float,
                rng: np.random.Generator, ntest: int = 30, cycle: int = 20,
-               lock: Any = None) -> SliceSolve:
+               lock: Any = None, sides: Sides = Sides()) -> SliceSolve:
     """Lanczos without restart on ``f(B^{-1}A)``.
 
     ``lock = (X, BX)`` (B-orthonormal ``X``) keeps the Krylov space B-orthogonal
@@ -228,21 +258,22 @@ def lanczos_nr(pencil: Pencil, f: Any, a: float, b: float, *, mlan: int, tol: fl
     Y = V[:, nlock:nlock + k] @ S
     if lock is not None:
         Y = np.hstack([lock[0], Y])
-    out = _rayleigh_ritz(pencil, Y, a, b, tol)
+    out = _rayleigh_ritz(pencil, Y, a, b, tol, sides)
     out.steps, out.converged = k, converged and len(out.eigenvalues) == out.candidates
     out.empty = k >= n - nlock and out.converged
     return out
 
 
 def lanczos_tr(pencil: Pencil, f: Any, a: float, b: float, *, nev: int, mlan: int,
-               max_its: int, tol: float, rng: np.random.Generator) -> SliceSolve:
+               max_its: int, tol: float, rng: np.random.Generator,
+               sides: Sides = Sides()) -> SliceSolve:
     """Thick-restart Lanczos on ``f(B^{-1}A)``; ``max_its`` bounds the filter applications."""
     n = pencil.n
     m = min(max(mlan, 2 * nev + 10), n)
     V = np.zeros((n, m + 1), dtype=pencil.dtype)
     BV = V if pencil.B is None else np.zeros_like(V)
     H = np.zeros((m + 1, m + 1), dtype=pencil.dtype)
-    V[:, 0], BV[:, 0] = random_bunit(pencil, rng, light=True)
+    V[:, 0], BV[:, 0] = random_start(pencil, rng)
     start = 0
     its = 0
     last = None
@@ -275,7 +306,7 @@ def lanczos_tr(pencil: Pencil, f: Any, a: float, b: float, *, nev: int, mlan: in
         theta, S = theta[::-1], S[:, ::-1]           # largest filter values first
         nwant = int(np.sum(theta >= f.bar))
         Y = V[:, :mm] @ S[:, _useful(theta, S, H[mm, mm - 1].real if mm < n else 0., f.bar)]
-        out = _rayleigh_ritz(pencil, Y, a, b, tol)
+        out = _rayleigh_ritz(pencil, Y, a, b, tol, sides)
         # How many of the wanted Ritz pairs are inside [a, b] (converged or not)?
         found = len(out.eigenvalues)
         full = mm >= n
@@ -312,7 +343,8 @@ def lanczos_tr(pencil: Pencil, f: Any, a: float, b: float, *, nev: int, mlan: in
 
 
 def complete_slice(pencil: Pencil, f: Any, a: float, b: float, out: SliceSolve, *, tol: float,
-                   rng: np.random.Generator, mlan: int, budget: int) -> SliceSolve:
+                   rng: np.random.Generator, mlan: int, budget: int, block: int = 1,
+                   sides: Sides = Sides()) -> SliceSolve:
     """Add the eigenpairs of the slice that ``out`` missed.
 
     Lanczos runs on ``f(B^{-1}A)`` B-orthogonal to the pairs found can only find new
@@ -320,7 +352,8 @@ def complete_slice(pencil: Pencil, f: Any, a: float, b: float, out: SliceSolve, 
     stopped early.  A Krylov space holds one vector of each eigenspace, so the runs
     repeat until one shows that nothing is left.  Otherwise the slice has not converged.
     A run has at most ``mlan`` steps, up to 4 times as many if the runs before found
-    nothing new, and all runs together have at most ``budget``.
+    nothing new, and all runs together have at most ``budget``.  ``out.steps`` counts them, too, in
+    units of ``block`` vectors.
     """
     if out.empty:
         return out
@@ -340,7 +373,7 @@ def complete_slice(pencil: Pencil, f: Any, a: float, b: float, out: SliceSolve, 
             X = _borthonormalize(pencil, X)
             lock = (X, pencil.bmul(X))
         new = lanczos_nr(pencil, f, a, b, mlan=min(mlan, room, budget - used), tol=tol, rng=rng,
-                         lock=lock)
+                         lock=lock, sides=sides)
         used += new.steps
         if new.empty and not new.candidates:
             # A candidate that did not converge is not an eigenvalue if nothing is left.
@@ -357,7 +390,7 @@ def complete_slice(pencil: Pencil, f: Any, a: float, b: float, out: SliceSolve, 
             X = new.basis
         else:
             mlan = min(2 * mlan, cap)
-    out.steps = steps
+    out.steps = steps + -(-used // block)
     return out
 
 
@@ -374,24 +407,27 @@ def _borthonormalize(pencil: Pencil, X: np.ndarray) -> np.ndarray:
     return X
 
 
+def block_size(nev: int) -> int:
+    """Vectors of a subspace iteration for ``nev`` expected pairs.
+
+    A block somewhat larger than the expected count separates the eigenvalues
+    near the slice ends from their neighbours outside.
+    """
+    return max(nev, 1) + max(5, nev // 2)
+
+
 def subspace_iteration(pencil: Pencil, f: Any, a: float, b: float, *, nev: int, max_its: int,
                        tol: float, rng: np.random.Generator, stall: int = 50,
-                       ends: Tuple[float, ...] = (), strict: float = 0.,
-                       unit: float = 1.) -> SliceSolve:
+                       sides: Sides = Sides()) -> SliceSolve:
     """Block subspace iteration on ``f(B^{-1}A)`` with Rayleigh-Ritz on ``(A, B)``.
 
     ``stall``: stop (unconverged) when the number of converged pairs inside
     ``[a, b]`` has not grown for this many iterations.  With a weak filter
     subspace iteration can crawl for hundreds of iterations, and
     :func:`complete_slice` finishes the slice far faster.
-
-    A pair whose residual times ``unit`` exceeds its distance to one of ``ends`` goes on
-    to the residual ``strict``, so that rounding alone decides on which side it lies.
     """
     n = pencil.n
-    # A block somewhat larger than the expected count separates the eigenvalues
-    # near the slice ends from their neighbours outside.
-    k = min(max(nev, 1) + max(5, nev // 2), n)
+    k = min(block_size(nev), n)
     X = _borthonormalize(pencil, pencil.random(rng, k))
     full_band = getattr(f, "kind", 0) == 3
     best, best_it, grown = -1, 0, 0
@@ -407,14 +443,12 @@ def subspace_iteration(pencil: Pencil, f: Any, a: float, b: float, *, nev: int, 
             extra = min(n - X.shape[1], max(1, X.shape[1] // 2))
             X = _borthonormalize(pencil, np.hstack([X, pencil.random(rng, extra)]))
             continue
-        lam, Z, R = project(pencil.A, X, pencil.bmul(X), np.eye(X.shape[1]))
+        lam, Z, R = project(pencil.A @ X, X, pencil.bmul(X), np.eye(X.shape[1]))
         pencil.matvecs += X.shape[1]
         X, res = X @ Z, pencil.residual_norms(R)
         slack = 10 * EPS * max(abs(a), abs(b))
         inside = (lam >= a - slack) & (lam <= b + slack)
-        good = res < tol
-        for end in ends:
-            good &= (np.abs(lam - end) > unit * res) | (res < strict)
+        good = (res < tol) & sides.settled(pencil, lam, R)
         if np.all(good[inside]):
             if (full_band or inside.sum() >= X.shape[1]) and grown < X.shape[1] < n:
                 # Every vector of the block is inside, so there may be more eigenvalues.
@@ -425,13 +459,12 @@ def subspace_iteration(pencil: Pencil, f: Any, a: float, b: float, *, nev: int, 
                 extra = max(1, X.shape[1] // 2)
                 X = _borthonormalize(pencil, np.hstack([X, pencil.random(rng, extra)]))
                 continue
-            ok = inside & (res < tol)
-            return SliceSolve(lam[ok], X[:, ok], res[ok], it, not full_band or X.shape[1] >= n,
-                              int(inside.sum()), X[:, res < tol])
+            return SliceSolve(lam[inside], X[:, inside], res[inside], it,
+                              not full_band or X.shape[1] >= n, int(inside.sum()), X[:, good])
         nok = int(np.sum(inside & good))
         if nok > best:
             best, best_it = nok, it
         elif it - best_it >= stall:
             break
-    ok = inside & (res < tol)
-    return SliceSolve(lam[ok], X[:, ok], res[ok], it, False, int(inside.sum()), X[:, res < tol])
+    ok = inside & good
+    return SliceSolve(lam[ok], X[:, ok], res[ok], it, False, int(inside.sum()), X[:, good])

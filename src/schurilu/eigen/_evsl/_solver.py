@@ -26,8 +26,8 @@ from schurilu.eigen._evsl._dos import (BoundsError, bounds_or_point, lanczos_bou
 from schurilu.eigen._evsl._filter import ChebFilter, find_pol
 from schurilu.eigen._evsl._operators import as_operator
 from schurilu.eigen._evsl._ops import EPS, Pencil, column_norms, norm_estimate, random_bunit
-from schurilu.eigen._evsl._solvers import (SliceSolve, complete_slice, lanczos_nr, lanczos_tr,
-                                          project, subspace_iteration)
+from schurilu.eigen._evsl._solvers import (Sides, SliceSolve, block_size, complete_slice,
+                                          lanczos_nr, lanczos_tr, project, subspace_iteration)
 from schurilu.eigen._params import check_int, check_interval, check_positive
 from schurilu.eigen._result import EigResult, SliceResult
 from schurilu.eigen.spectrum import SpectralDensity, _check_bounds, _density, _pencil
@@ -71,7 +71,7 @@ def spectral_range(lmin: float, lmax: float, a: float, b: float) -> Tuple[float,
     A spectrum of one point (``A = lambda M``) has no width of its own, and
     ``A = 0`` has no scale either. The interval then supplies one.
     """
-    width = _RESOLUTION * max(abs(lmin), abs(lmax), _RESOLUTION * max(abs(a), abs(b)))
+    width = _RESOLUTION * (max(abs(lmin), abs(lmax)) or _RESOLUTION * max(abs(a), abs(b)))
     return (lmin - width, lmax + width) if lmax - lmin < width else (lmin, lmax)
 
 
@@ -149,8 +149,11 @@ def solve_slice(pencil: Pencil, method: str, sa: float, sb: float, first: bool, 
     pad = max(1e-8 * (lmax - lmin), _RESOLUTION * max(abs(lmin), abs(lmax)),
               min(2. * error, 0.1 * (sb - sa)))
     # The filter sees the eigenvalues that the solves with M give.
-    pad += pencil.solve_error / (1. - pencil.solve_error) * max(abs(sa), abs(sb))
-    fa, fb = sa - pad, sb + pad
+    left, right = np.abs(np.clip([sa, sb], lmin, lmax))
+    if pencil.rounding:
+        left = right = max(left, right)
+    moved = pencil.solve_error / (1. - pencil.solve_error)
+    fa, fb = sa - pad - moved * float(left), sb + pad + moved * float(right)
     if fb < lmin or fa > lmax or (sa == sb and not first):
         empty = np.zeros(0)
         return (SliceResult((sa, sb), empty, empty, 0, 0, 0, True),
@@ -161,27 +164,29 @@ def solve_slice(pencil: Pencil, method: str, sa: float, sb: float, first: bool, 
     k = max(1, min(k, n))
     f = find_pol(fa, fb, lmin, lmax, damping=opts["damping"], thresh_int=opts["thresh_int"],
                  thresh_ext=opts["thresh_ext"], max_deg=opts["max_deg"], deg=opts["filter_deg"])
-    given, tol = tol, max(tol, mass * min(EPS * f.deg * size, 1e-2 * (fb - fa)))
+    tol = max(tol, mass * min(EPS * f.deg * size, 1e-2 * (fb - fa)))
     m = opts["mlan"]
     m = min(max(opts["basis"][0] * k, opts["basis"][1]) if m is None else m, n)
+    strict = max(1e-9, 10. * pencil.solve_error if pencil.rounding else 0.) * size
+    sides = Sides((*ends, fa, fb), strict)
+    limit = None if method == "PLanN" else opts["limit"]
+    its = limit or opts.get("max_its", 0)
     out: SliceSolve
     if method == "PLanN":
-        out = lanczos_nr(pencil, f, fa, fb, mlan=m, tol=tol, rng=rng)
+        out = lanczos_nr(pencil, f, fa, fb, mlan=m, tol=tol, rng=rng, sides=sides)
     elif method == "PLanR":
-        its = opts["max_its"] if opts["limit"] is None else opts["limit"]
         out = lanczos_tr(pencil, f, fa, fb, nev=k, mlan=m, tol=tol, rng=rng,
-                         max_its=its * m if opts["limit"] is None else its)
+                         max_its=its if limit else its * m, sides=sides)
     else:
-        its = opts["max_its"] if opts["limit"] is None else opts["limit"]
-        unit = error / given
         out = subspace_iteration(pencil, f, fa, fb, nev=k, max_its=its, tol=tol, rng=rng,
-                                 ends=ends, strict=1e-9 * size / unit, unit=unit)
+                                 sides=sides)
     if f.kind != 3:
-        # About as many filter applications as the main solve took.
-        applies = out.steps * (k if method == "PSI" else 1)
+        block = min(block_size(k), n) if method == "PSI" else 1
         m = min(max(m, 2 * len(out.eigenvalues) + 60, 100), n)
-        out = complete_slice(pencil, f, fa, fb, out, tol=tol, rng=rng, mlan=m,
-                             budget=max(applies, 4 * m))
+        # About as many filter applications as the main solve took, or what max_its leaves.
+        budget = (limit - out.steps) * block if limit else max(out.steps * block, 4 * m)
+        out = complete_slice(pencil, f, fa, fb, out, tol=tol, rng=rng, mlan=m, budget=budget,
+                             block=block, sides=sides)
     return (SliceResult((sa, sb), out.eigenvalues, out.residuals, k, f.deg, out.steps,
                         out.converged), out.eigenvectors, tol)
 
@@ -241,13 +246,14 @@ def _residual_errors(M: Any, R: np.ndarray, res: np.ndarray,
 
 
 def original_pairs(A: Any, M: Any, lam: np.ndarray, X: np.ndarray, dscale: Optional[np.ndarray],
-                   tol: float, records: List[SliceResult], slack: float, a: float, b: float
+                   tol: float, records: List[SliceResult], size: float, a: float, b: float
                    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Normalize the merged vectors and check their residuals with the caller's matrices.
 
-    ``slack`` follows the spectral radius and can admit eigenvalues well outside
-    ``[a, b]``. Those farther away than rounding errors explain are dropped.
+    Eigenvalues farther outside ``[a, b]`` than rounding errors explain are dropped. ``size`` is
+    the spectral radius.
     """
+    slack = 1e3 * EPS * size
     if not lam.size:
         return lam, X, np.zeros(0)
     if dscale is not None:
@@ -255,18 +261,25 @@ def original_pairs(A: Any, M: Any, lam: np.ndarray, X: np.ndarray, dscale: Optio
     MX = X if M is None else M @ X
     norms = np.sqrt(np.einsum("ij,ij->j", X.conj(), MX).real)
     X, MX = X / norms, MX / norms
-    R = A @ X - MX * lam
+    AX = A @ X
     # The Rayleigh quotients of the normalized vectors.
-    shift = np.einsum("ij,ij->j", X.conj(), R).real
-    order = np.argsort(lam + shift, kind="stable")
-    lam, X, R = (lam + shift)[order], X[:, order], (R - MX * shift)[:, order]
+    lam = lam + np.einsum("ij,ij->j", X.conj(), AX - MX * lam).real
+    order = np.argsort(lam, kind="stable")
+    lam, X = lam[order], X[:, order]
+    R = AX[:, order] - MX[:, order] * lam
     res = column_norms(R)
     away = np.maximum(a - lam, lam - b)
     if np.any(away > 0.):
-        near = away <= 10. * (_residual_errors(M, R, res, dscale) + EPS * np.abs(lam))
+        error = _residual_errors(M, R, res, dscale)
+        near = away <= 10. * (error + EPS * np.abs(lam))
         if M is None:
             # With M the errors grow with its condition number.
             near &= away <= .03 * slack
+        for x in np.clip(lam[~near & (away < error) & (error > 1e-8 * size)], a, b):
+            # The eigenvalue could be inside.
+            for rec in records:
+                if rec.interval[0] <= x <= rec.interval[1]:
+                    rec.converged = False
         lam, X, res = lam[near], X[:, near], res[near]
     ok = res < tol
     for rec in records:
@@ -294,8 +307,9 @@ def orthonormalize(A: Any, M: Any, lam: np.ndarray, X: np.ndarray, res: np.ndarr
     keep = w > 0.25
     Y = (X @ U[:, keep]) / np.sqrt(w[keep])
     MY = Y if M is None else M @ Y
-    mu, Z, R = project(A, Y, MY, np.eye(Y.shape[1]))
-    new = column_norms(R)
+    AY = A @ Y
+    mu, Z, _ = project(AY, Y, MY, np.eye(Y.shape[1]))
+    new = column_norms(AY @ Z - (MY @ Z) * mu)
     if np.all(keep) and not np.all(new < tol):
         return lam, X, res
     ok = new < tol
@@ -372,7 +386,8 @@ def evsl(A: Any, M: Any = None, a: float = 0.0, b: float = 1.0, method: str = "P
 
     ``nev`` replaces the estimated count of each slice, and ``mlan`` the size of the Lanczos
     basis.  ``max_its`` bounds the iterations of ``"PSI"`` or the filter applications of
-    ``"PLanR"``.  ``dos``, ``dos_deg`` and ``dos_nvec`` choose the density estimate.
+    ``"PLanR"`` for each slice, the search for missed pairs included.
+    ``dos``, ``dos_deg`` and ``dos_nvec`` choose the density estimate.
     ``damping`` is 0 (none), 1 (Jackson) or 2 (Lanczos sigma).  The degree of the filter
     grows until its value at the ends of a slice is at most ``thresh_int`` (inside the spectrum) or
     ``thresh_ext`` (at one end of it), or up to ``max_deg``.  ``filter_deg`` fixes it instead.
@@ -411,27 +426,30 @@ def evsl(A: Any, M: Any = None, a: float = 0.0, b: float = 1.0, method: str = "P
     else:
         pencil.residual_scale = 1.0 / dscale
     pencil.backend = _backend._resolve(backend)
-    rounding = 0.    # relative error of the solves with a factorization
     # A polynomial for the inverse reports a large condition number by itself.
     if (sp.issparse(pencil.B) and not (isinstance(bsolve, str) and bsolve == "poly")
             and np.all(pencil.B.diagonal().real > 0.)):
         condition = _mass_condition(pencil, seed)
-        if not condition * EPS < .01:
+        if not condition * EPS < .002:
             warnings.warn(f"eigen.evsl: M has a condition number of about {condition:.0e} after "
                           "scaling its diagonal to 1, eigenvalues can be missing",
                           RuntimeWarning, stacklevel=2)
         if not pencil.solve_error and not condition * EPS < 1e-9:
             # It moves the eigenvalues that the filter sees, like that of a given bsolve.
-            rounding = min(solve_error(pencil, np.random.default_rng([seed, 8])), .5)
-            pencil.solve_error = rounding
+            pencil.solve_error = min(solve_error(pencil, np.random.default_rng([seed, 8])), .5)
+            pencil.rounding = True
 
     times: Dict[str, float] = {}
     start = time.perf_counter()
     lmin, lmax = lanczos_bounds(pencil, rng=rng) if bounds is None else bounds
-    if bounds is None and rounding:
-        # Without symmetry the errors are not relative to each eigenvalue.
-        shift = 2. * rounding * max(abs(lmin), abs(lmax))
+    # The solver sees the eigenvalues that the solves with M give. The computed bounds allow for
+    # errors relative to each eigenvalue.
+    if pencil.rounding:
+        shift = 2. * pencil.solve_error * max(abs(lmin), abs(lmax))
         lmin, lmax = lmin - shift, lmax + shift
+    elif bounds is not None and pencil.solve_error:
+        shift = pencil.solve_error / (1. - pencil.solve_error)
+        lmin, lmax = lmin - shift * abs(lmin), lmax + shift * abs(lmax)
     times["bounds"] = time.perf_counter() - start
     limit, mass = opts["absolute"], 0.
     if limit is None:
@@ -482,12 +500,13 @@ def evsl(A: Any, M: Any = None, a: float = 0.0, b: float = 1.0, method: str = "P
             vecs.append(Y)
         info["tol"] = limit = max(limits)
         times["slices"] = time.perf_counter() - start
+        size = max(abs(lmin), abs(lmax))
         lam, X = merge_slices(_Counted(pencil.A, pencil), pencil.bmul,
-                              [r.eigenvalues for r in records], vecs, max(abs(lmin), abs(lmax)))
+                              [r.eigenvalues for r in records], vecs, size)
         inside = (lam >= a - slack) & (lam <= b + slack)
         A = _Counted(A, pencil)
         lam, X, res = original_pairs(A, M, lam[inside], X[:, inside], dscale, limit, records,
-                                     slack, a, b)
+                                     size, a, b)
         if nslices > 1:
             lam, X, res = orthonormalize(A, M, lam, X, res, limit)
         for rec in records:

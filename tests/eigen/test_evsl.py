@@ -728,3 +728,73 @@ def test_warning_for_a_mass_near_singular_after_scaling(hermitian):
     # Different masses alone do no harm.
     m = 10. ** rng.uniform(0., 15., 60)
     assert len(solve(sp.diags(w*m), sp.diags(m), .395, .5, hermitian=hermitian)) == 6
+
+
+@pytest.mark.parametrize("method", METHODS)
+def test_ends_on_eigenvalues_with_a_heavy_mass(method):
+    # The heavy mass makes a residual look like a much smaller error of the eigenvalue.
+    w, m = np.arange(1., 41.), np.r_[np.ones(39), 1e10]
+    r = solve(sp.diags(w*m), sp.diags(m), 11., 15., method)
+    np.testing.assert_allclose(r.eigenvalues, np.arange(11., 16.), rtol=1e-12)
+
+
+@pytest.mark.parametrize("method", ["PLanR", "PSI"])
+def test_an_early_stop_with_eigenvalues_on_the_ends(method):
+    A = sp.diags(np.arange(1., 41.))
+    assert len(solve(A, None, 18., 24., method, tol=.01)) == 7
+    for max_its in range(1, 25):
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            r = eigen.evsl(A, None, 18., 24., method, tol=.01, max_its=max_its)
+        record, = r.info["slice_results"]
+        assert len(r) == 7 or caught and not record.converged
+        assert record.steps <= max_its
+
+
+@pytest.mark.parametrize("method", METHODS)
+@pytest.mark.parametrize("hermitian", [False, True])
+def test_a_mass_between_very_different_ones(method, hermitian):
+    # Neither a Gaussian vector nor M^-1 times one has much of it.
+    m = np.array([1e-28, 1e-14, 1.])
+    for seed in range(5):
+        r = solve(sp.diags(np.array([.25, .5, .75])*m), sp.diags(m), .45, .55, method,
+                  hermitian=hermitian, diag_scale=False, seed=seed)
+        np.testing.assert_allclose(r.eigenvalues, [.5])
+
+
+def test_residuals_belong_to_the_returned_eigenvalues():
+    # Rounding an eigenvalue near 1e12 changes the residual by about 1e-4.
+    M, reported = np.diag([1.1, 1.3]), 0.
+    for shift in range(20):
+        A = np.array([[1e12 + shift, .3], [.3, 1e12]])
+        for tol in (None, 1e-6):
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", RuntimeWarning)
+                r = eigen.evsl(A, M, 5e11, 1.5e12, tol=tol)
+            X = r.eigenvectors
+            direct = np.linalg.norm(A @ X - M @ X * r.eigenvalues, axis=0)
+            np.testing.assert_allclose(r.residuals, direct, rtol=0., atol=2e-16 * 1e12)
+            assert tol is None or np.all(r.residuals < tol)
+            reported = max(reported, r.residuals.max(initial=0.))
+    assert reported > 1e-5
+
+
+@pytest.mark.parametrize("bounds", [None, (0., 1.)])
+def test_errors_of_bsolve_and_given_bounds(bounds):
+    A = sp.diags(np.linspace(0., 1., 101))
+    r = solve(A, sp.identity(101), .495, .505, bsolve=lambda x: 1.01*x, bounds=bounds)
+    np.testing.assert_allclose(r.eigenvalues, [.5])
+    with pytest.raises(ValueError, match="do not enclose the spectrum"):
+        eigen.evsl(A, sp.identity(101), .495, .505, bsolve=lambda x: 1.01*x, bounds=(0., .9))
+
+
+@pytest.mark.parametrize("method", METHODS)
+def test_an_end_far_outside_the_spectrum(method):
+    w = np.linspace(0., 1., 500)
+    near = solve(sp.diags(w), None, -1., .01, method)
+    far = solve(sp.diags(w), None, -1e22, .01, method)
+    assert len(near) == len(far) == 5 and far.info["tol"] <= 1.01*near.info["tol"]
+    assert solve(sp.diags(w + 1.), None, -1e300, 1.01, method).info["tol"] < 1e-5
+    # The error of bsolve is relative to the eigenvalues and not to the end.
+    r = solve(sp.diags(w), sp.identity(500), -1000., .01, method, bsolve=lambda x: 1.001*x)
+    assert len(r) == 5

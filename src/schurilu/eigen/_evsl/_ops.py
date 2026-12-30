@@ -113,8 +113,11 @@ class Pencil:
     solves = 0
     # Backend of the Chebyshev kernel, None for the current default.
     backend: Optional[str] = None
-    # Relative error of a polynomial or callback for B^{-1}.
+    # Relative error of a polynomial or callback for B^{-1}, or of an ill-conditioned factorization.
     solve_error = 0.
+    # Whether it comes from a factorization. The errors of the eigenvalues are then relative to the
+    # spectral radius and not to each eigenvalue.
+    rounding = False
     # The caller's residual is D^{-1} times the residual of (D A D, D B D).
     residual_scale: Optional[np.ndarray] = None
 
@@ -190,6 +193,15 @@ def borth(Q: np.ndarray, BQ: np.ndarray, x: np.ndarray, pencil: Pencil,
     return x, Bx, h, nrm0, 0.
 
 
+def _unit(pencil: Pencil, x: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """``x`` with ``x^H B x = 1`` and ``B x``."""
+    Bx = pencil.bmul(x)
+    nrm = pencil.sqrt_bnorm(pencil.dot(x, Bx), x, Bx)
+    if not (np.isfinite(nrm) and nrm > 0):
+        raise ValueError("M must be positive definite and finite")
+    return x / nrm, Bx / nrm
+
+
 def random_bunit(pencil: Pencil, rng: np.random.Generator,
                  W: Optional[Callable] = None,
                  light: bool = False) -> Tuple[np.ndarray, np.ndarray]:
@@ -198,26 +210,31 @@ def random_bunit(pencil: Pencil, rng: np.random.Generator,
     A Gaussian vector has hardly any components of small mass and ``B^{-1}`` times it
     hardly any others. ``light`` adds both.
     """
-    def unit(x):
-        Bx = pencil.bmul(x)
-        nrm = pencil.sqrt_bnorm(pencil.dot(x, Bx), x, Bx)
-        if not (np.isfinite(nrm) and nrm > 0):
-            raise ValueError("M must be positive definite and finite")
-        return x / nrm, Bx / nrm
-
     x = pencil.random(rng)
     if W is not None:
         x = W(x)
     elif light and pencil.B is not None:
-        return unit(unit(x)[0] + unit(pencil.solve(x))[0])
-    return unit(x)
+        return _unit(pencil, _unit(pencil, x)[0] + _unit(pencil, pencil.solve(x))[0])
+    return _unit(pencil, x)
+
+
+def random_start(pencil: Pencil, rng: np.random.Generator) -> Tuple[np.ndarray, np.ndarray]:
+    """A random ``x`` with ``x^H B x = 1`` and similar components along all eigenvectors.
+
+    These are Gaussian for ``W g`` with ``W W^H = B^{-1}``. The small second part keeps the
+    components of the largest and smallest masses if ``W`` is a polynomial that misses them.
+    """
+    x, Bx = random_bunit(pencil, rng, light=True)
+    if pencil.B is None:
+        return x, Bx
+    return _unit(pencil, random_bunit(pencil, rng, pencil.inv_sqrt)[0] + .1 * x)
 
 
 def random_direction(pencil: Pencil, rng: np.random.Generator, Q: np.ndarray,
                      BQ: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
     """A random B-unit vector that is B-orthogonal to ``Q``, and ``B`` times it."""
     for _ in range(5):
-        x, Bx, _, before, after = borth(Q, BQ, random_bunit(pencil, rng, light=True)[0], pencil)
+        x, Bx, _, before, after = borth(Q, BQ, random_start(pencil, rng)[0], pencil)
         if after > 1e-10 * before:
             return x / after, Bx / after
     raise RuntimeError("could not find a direction outside the basis")
