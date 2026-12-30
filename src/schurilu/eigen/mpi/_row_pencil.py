@@ -11,7 +11,7 @@ from scipy.special import ndtri
 from schurilu import backend as _backend
 from schurilu.distributed import RowOperator
 from schurilu.distributed._layout import _checked_same
-from schurilu.eigen._evsl._dos import check_callback, lanczos_bounds
+from schurilu.eigen._evsl._dos import Ends, bounds_or_point, check_callback, check_sqrt
 from schurilu.eigen._evsl._filter import RatFilter
 from schurilu.eigen._evsl._hermitian import complex_norm, norm_estimate
 from schurilu.eigen._evsl._lsrat import LSRatFilter
@@ -94,6 +94,7 @@ class RowPencil(DPencil):
         self._factor: Any = None
         self._exact = False
         self._size: Optional[float] = None
+        self._ends: Optional[Ends] = None
         self.solve_error = 0.
         self.stats: Dict[str, Any] = {}
 
@@ -122,6 +123,8 @@ class RowPencil(DPencil):
             self.matvecs = self.solves = 0
         if sqrt_mode == "user":
             self._sqrt = self._callback(bsqrt)
+            check_sqrt(self, np.random.default_rng([self.seed, 11]))
+            self.matvecs = self.solves = 0
 
     def setup_shift(self, root, solve_shift, shift_tol):
         """Row input solves collectively, explicit input solves on the leader."""
@@ -145,9 +148,9 @@ class RowPencil(DPencil):
         if "mass_bounds" not in self.stats:
             mass = RowPencil(self.B, None, self.seed)
             rng = np.random.default_rng([self.seed, 8])
-            lo, hi = lanczos_bounds(mass, rng=rng, tol=1e-10)
-            self.stats.update(mass_bounds=(lo, hi), mass_bound_matvecs=mass.matvecs)
-        lo, hi = positive_bounds(self.stats["mass_bounds"], exponent)
+            self._ends = bounds_or_point(mass, lanm=100, rng=rng)
+            self.stats.update(mass_bounds=self._ends[:2], mass_bound_matvecs=mass.matvecs)
+        lo, hi = positive_bounds(self._ends, exponent)
         coeff = root_call(self.comm, lambda: mass_series(lo, hi, exponent, self.mass_tol,
                                                          self.mass_cap, fallback))
         series = self.comm.bcast(coeff, root=0)

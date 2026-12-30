@@ -11,6 +11,8 @@ from scipy.integrate import trapezoid
 from scipy.sparse.linalg import LinearOperator, aslinearoperator, splu
 
 import schurilu.eigen as ae
+from schurilu.eigen._evsl._filter import damping_factors
+from schurilu.eigen._evsl._operators import PolyFunction
 
 from ._problems import fem_2d, laplacian, reference
 
@@ -49,7 +51,7 @@ def test_generalized_counts(method, bsolve):
     a, b = w[100], w[300]
     d = ae.spectral_density(K, M, method=method, bsolve=bsolve)
     assert abs(d.count(a, b) - 201) <= 15
-    assert d.lmin <= w[0] * (1 + 1e-6)
+    assert d.info["bounds"][0] <= w[0] * (1 + 1e-6)
 
 
 def test_exact_density_matches_lanczos_curve():
@@ -210,6 +212,8 @@ def test_inexact_mass_solves(hermitian):
         assert d.count(0., 200.) == n and d.count(0., 50.) == 0
         with pytest.raises(ValueError, match="hide"):
             d.count(101., 104.)
+        with pytest.raises(ValueError, match="hide"):
+            ae.slice_spectrum(d, 101., 112., 4)
         count = ae.eigenvalue_count(A, M, 101., 104., bounds=bounds, **solve(8))
         assert abs(count - np.count_nonzero((w >= 101) & (w <= 104))) < 6
     with pytest.warns(RuntimeWarning, match="error of bsolve"):
@@ -411,3 +415,120 @@ def test_extreme_mass_units(scale):
     else:
         np.testing.assert_allclose(np.array(ae.spectrum_bounds(A, M*scale))*scale, [-1., .5],
                                    rtol=1e-6)
+
+
+@pytest.mark.parametrize("hermitian", [False, True])
+def test_error_of_a_mass_solve_in_light_directions(hermitian):
+    # The eigenvalues of (M + eps I)^-1 M are off by eps / mu, most for small mu.
+    raised = 0
+    for cond, eps in ((1e4, 1e-5), (1e4, 2e-5), (1e4, 1e-4), (1e6, 1e-8), (1e6, 3e-7), (1e6, 1e-4)):
+        A, M, w = pencil(120, cond, hermitian, seed=int(cond) % 7)
+        factor = la.cho_factor(M + eps*np.eye(120))
+        opts = dict(bsolve=lambda x: la.cho_solve(factor, x), hermitian=hermitian)
+        try:
+            lo, hi = ae.spectrum_bounds(A, M, **opts)
+        except ValueError as error:
+            assert "does not apply M" in str(error) and eps*cond > .9
+            raised += 1
+        else:
+            assert lo <= w[0] and w[-1] <= hi and eps*cond < 1.1
+    assert raised
+
+
+def test_error_of_a_mass_solve_moves_the_bounds_far_enough():
+    rng = np.random.default_rng(4)
+    w, m = rng.uniform(1., 2., 200), rng.uniform(.5, 1., 200)
+    for factor in (.7, 1.4):
+        lo, hi = ae.spectrum_bounds(sp.diags(m*w), sp.diags(m), bsolve=lambda x: x/(factor*m))
+        assert lo <= w.min()*(1 + 1e-12) and w.max()*(1 - 1e-12) <= hi < 7.
+
+
+def test_lumped_mass_is_not_the_inverse():
+    K, M = fem_2d(30, 1)
+    lumped = np.asarray(M.sum(axis=1)).ravel()
+    for f in (ae.spectrum_bounds, ae.spectral_density):
+        with pytest.raises(ValueError, match="does not apply M"):
+            f(K, M, bsolve=lambda x: x/lumped)
+    w = la.eigh(K.toarray(), np.diag(lumped), eigvals_only=True)
+    np.testing.assert_allclose(ae.spectrum_bounds(K, sp.diags(lumped)), w[[0, -1]], rtol=1e-6)
+
+
+@pytest.mark.parametrize("tol", [1e-8, 1e-4])
+@pytest.mark.parametrize("light", [1e-8, 1e-12])
+def test_bounds_see_a_single_light_mass(light, tol):
+    n = 600
+    for seed in range(20):
+        rng = np.random.default_rng([31, seed])
+        some = rng.permutation(n)[:1 if seed % 2 else 10]
+        m, w = rng.uniform(.5, 1., n), rng.random(n)
+        m[some], w[some] = light, 1. + 10.**rng.uniform(-4, -2, len(some))
+        assert ae.spectrum_bounds(sp.diags(m*w), sp.diags(m), seed=seed, tol=tol)[1] >= w.max()
+
+
+@pytest.mark.parametrize("method", ["lanczos", "kpm"])
+def test_repeated_eigenvalues_exactly_at_the_ends(method):
+    # The default bounds lie a little outside.
+    for seed in range(3):
+        rng = np.random.default_rng([274, seed])
+        w = rng.permutation(np.r_[np.zeros(300), rng.random(500), np.ones(200)])
+        for sign in (1., -1.):
+            d = ae.spectral_density(sp.diags(sign*w), method=method, seed=seed, sigma=None
+                                       if method == "kpm" else 1e-3)
+            lo, hi = d.info["bounds"]
+            assert lo <= min(sign*w) and max(sign*w) <= hi
+            for cut in (.2, .9):
+                for exact, a, b in ((np.sum(w <= cut), 0., cut), (np.sum(w >= cut), cut, 1.)):
+                    count = d.count(*sorted((sign*a, sign*b)))
+                    assert abs(count - exact) < 5*d.count_stderr(*sorted((sign*a, sign*b))) + 5
+    s = ae.slice_spectrum(ae.spectral_density(sp.diags(w), method="kpm"), 0., 1., 5)
+    assert s[1] < 1e-3 and np.all(np.abs(np.histogram(w, s)[0][1:4] - 200) < [140, 40, 40])
+
+
+def test_zero_eigenvalues_of_a_graph_laplacian():
+    n = 1200
+    for seed in range(3):
+        rng = np.random.default_rng([27, seed])
+        i, j = rng.integers(0, n, (2, 600))
+        W = sp.coo_matrix((np.ones(600), (i, j)), shape=(n, n)).tocsr()
+        W = ((W + W.T) > 0).astype(float).tolil()
+        W.setdiag(0.)
+        A = (sp.diags(np.asarray(W.sum(axis=1)).ravel()) - W).tocsr()
+        exact = np.sum(la.eigvalsh(A.toarray()) < .25)
+        assert exact > 500 and abs(ae.eigenvalue_count(A, None, 0., .25, seed=seed) - exact) < 20
+
+
+@pytest.mark.parametrize("complex_", [False, True])
+@pytest.mark.parametrize("method", ["lanczos", "kpm"])
+def test_wrong_square_root_of_the_inverse_mass(method, complex_):
+    A, M, w = pencil(100, 100., complex_)
+    L = la.cholesky(M, lower=True)
+
+    def density(W):
+        return ae.spectral_density(A, M, method=method, bsqrt=W, hermitian=complex_)
+
+    good = density(lambda g: la.solve_triangular(L, g, lower=True, trans="C"))
+    assert abs(good.count(w[0] - 1., w[49]) - 50) < 5*good.count_stderr(w[0] - 1., w[49]) + 3
+    for W in (lambda g: la.solve_triangular(L, g, lower=True), lambda g: g, lambda g: L @ g):
+        with pytest.raises(ValueError, match="bsqrt"):
+            density(W)
+
+
+@pytest.mark.parametrize("deg", [5, 40])
+def test_damping_factors(deg):
+    # Jackson's factors are the autocorrelation of a sine window.
+    window = np.sin(np.pi*np.arange(1, deg + 1)/(deg + 1))
+    g = np.r_[np.correlate(window, window, "full")[deg-1:], 0.]
+    np.testing.assert_allclose(damping_factors(deg, 1), g/g[0], atol=1e-14)
+    np.testing.assert_allclose(damping_factors(deg, 2), np.sinc(np.arange(deg + 1)/(deg + 1)))
+    np.testing.assert_array_equal(damping_factors(deg, 0), 1.)
+
+
+def test_polynomial_for_an_ill_conditioned_mass():
+    rng = np.random.default_rng(32)
+    m, x = rng.permutation(np.geomspace(1e-6, 1., 200)), rng.standard_normal(200)
+    solve = PolyFunction(sp.diags(m), "inv", tol=1e-6, max_deg=20000, rng=rng)
+    assert solve.err <= 1e-6 and np.max(np.abs(m*solve(x)/x - 1.)) < 1e-5
+    M = sp.diags(rng.permutation(np.geomspace(1e-9, 1., 200)))
+    for hermitian in (False, True):
+        with pytest.raises(ValueError, match="smallest eigenvalue of M lies in"):
+            ae.spectrum_bounds(M, M, bsolve="poly", hermitian=hermitian)

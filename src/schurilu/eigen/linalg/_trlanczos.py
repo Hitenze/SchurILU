@@ -32,7 +32,7 @@ from scipy.linalg import norm
 from schurilu._operator_checks import real_product
 
 from schurilu.eigen._params import (
-    check_int, check_nonneg, check_tol, extreme_limits)
+    ROUNDING_FACTOR, check_int, check_nonneg, check_tol, extreme_limits, rounding_limits)
 from schurilu.eigen.linalg._orth import cgs2_column
 
 __all__ = ["TRLanResult", "trlan", "VectorSpace", "SequentialSpace"]
@@ -140,6 +140,14 @@ def _residuals(space, matvec, w, X):
     return R, np.array([space.norm(r) for r in R.T])
 
 
+def _rounding_error(space, matvec, x):
+    """How far the products of ``x`` and a random unit vector miss that of their sum."""
+    u = space.random()
+    u = u / space.norm(u)
+    y = .5 * matvec(u) + .5 * matvec(x)
+    return 2. * space.norm(matvec(.5 * x + .5 * u) - y)
+
+
 def _spectral_width(values: np.ndarray) -> float:
     """A width beyond float64 cannot tighten any finite residual limit."""
     lo, hi = sorted((float(values[0]), float(values[-1])))
@@ -168,7 +176,9 @@ def trlan(matvec: Callable[[np.ndarray], np.ndarray], n: int, nev: int, *,
     ``1e-14`` times the largest Ritz value in magnitude if that is larger. Where
     the range of the Ritz values is smaller than ``|theta|``, the first limit is
     ``1e-8`` times the range and the second at most ``1e-4`` times the range or
-    ten rounding errors of a product.
+    ten rounding errors of a product. Products with larger rounding errors can
+    keep a residual above these limits. It then counts as converged once it no
+    longer falls and is within 30 times the measured error of a product.
     A positive ``tol`` is absolute in the operator's units and zero selects
     float64 machine epsilon. The result holds the largest limit as ``tol``.
     ``converged`` and ``nconv`` rely on ``residuals``, computed with new products.
@@ -224,7 +234,13 @@ def trlan(matvec: Callable[[np.ndarray], np.ndarray], n: int, nev: int, *,
     nloc = space.nloc
     if m >= n:
         S = space.dense(matvec, n)
+        # A common offset costs no digits of small distances.
+        shift = float(S[0, 0].real)
+        with np.errstate(over="ignore"):
+            shift = shift if np.isfinite(S.diagonal() - shift).all() else 0.
+        S[np.diag_indices(n)] -= shift
         w, U = space.eigh(S)
+        w = w + shift
         nr = nev if nreturn is None else max(nev, min(int(nreturn), n))
         idx = np.arange(nr) if which == "SA" else np.arange(n - 1, n - 1 - nr, -1)
         wanted = idx[:nev]
@@ -232,11 +248,18 @@ def trlan(matvec: Callable[[np.ndarray], np.ndarray], n: int, nev: int, *,
                if tol is None else np.full(nev, tol))
         X = space.local_rows(U)[:, idx].copy()
         measured = None
+        count, products = nev, n
         if check_residuals:
             measured = _residuals(space, matvec, w[wanted], X[:, :nev])[1]
-        count = nev if measured is None else int(np.count_nonzero(measured <= top))
-        return TRLanResult(w[idx], X, count == nev, count, 0,
-                           n + (nev if check_residuals else 0), measured,
+            products += nev
+            if tol is None and np.any(measured > top):
+                # A dense solve cannot do better than the products.
+                noise = _rounding_error(space, matvec, X[:, int(np.argmax(measured - top))])
+                products += 2
+                cap = rounding_limits(w[wanted], np.max(np.abs(w)), spread=_spectral_width(w))
+                top = np.maximum(top, np.minimum(cap, ROUNDING_FACTOR * noise))
+            count = int(np.count_nonzero(measured <= top))
+        return TRLanResult(w[idx], X, count == nev, count, 0, products, measured,
                            float(np.max(top)), float(np.max(np.abs(w))), nev)
 
     # Internal Hermitian spaces use complex bases and restart couplings.
@@ -265,6 +288,8 @@ def trlan(matvec: Callable[[np.ndarray], np.ndarray], n: int, nev: int, *,
     residuals: Optional[np.ndarray] = None
     ok = False
     searched = False
+    error: Optional[float] = None
+    missed: Optional[np.ndarray] = None
     for it in range(1, maxiter + 1):
         msz = min(trlen + m, n)
         if msz + 1 > V.shape[1]:
@@ -303,12 +328,22 @@ def trlan(matvec: Callable[[np.ndarray], np.ndarray], n: int, nev: int, *,
         if tol is None:
             spread = max(spread, _spectral_width(theta))
             limit = extreme_limits(theta, anorm, spread=spread)
+            cap = rounding_limits(theta, anorm, spread=spread)
         else:
             limit = np.full(msz, tol)
         # Leave room for the residual of retained vectors after a fresh start.
         # Half the smallest positive tolerance rounds to zero. A zero
         # estimate still qualifies for the independent residual check.
-        conv = np.abs(beta * Y[msz - 1, :]) <= (0.5 * limit if verify else limit)
+        estimates = np.abs(beta * Y[msz - 1, :])
+        reach = 0.5 * limit if verify else limit
+        if (tol is None and 1e-4 * spread < 10 * eps * anorm and matvecs + m <= maxiter * m
+                and not np.all(estimates[:nev] <= reach[:nev]) and error is None):
+            # Rounding errors of the products can be wider than the spectrum.
+            error = _rounding_error(space, matvec, V[:, :msz] @ Y[:, 0])
+            matvecs += 2
+        if error is not None:
+            reach = np.maximum(reach, np.minimum(cap, error))
+        conv = estimates <= reach
         lead = 0
         while lead < min(nev, msz) and conv[lead]:
             lead += 1
@@ -336,10 +371,23 @@ def trlan(matvec: Callable[[np.ndarray], np.ndarray], n: int, nev: int, *,
                 # have outside the new Krylov subspace.
                 R, residuals = _residuals(space, matvec, theta[:nev], Q)
                 matvecs += nev
-                ok = bool(np.all(residuals <= limit[:nev]))
+                small = residuals <= limit[:nev]
+                if tol is None and not small.all():
+                    if error is None and it < maxiter and matvecs + 2 <= maxiter * m:
+                        error = _rounding_error(space, matvec, Q[:, int(np.argmin(small))])
+                        matvecs += 2
+                    if error is not None and (missed is not None or msz >= n):
+                        # Rounding errors of the products keep a residual from
+                        # falling between two checks.
+                        bound = np.minimum(cap[:nev], ROUNDING_FACTOR * error)
+                        steady = missed is None or residuals >= 0.5 * missed
+                        limit[:nev] = np.where(steady, np.maximum(limit[:nev], bound), limit[:nev])
+                        small = residuals <= limit[:nev]
+                    missed = residuals
+                ok = bool(small.all())
                 if ok:
                     break
-                direction = R[:, np.argmin(residuals <= limit[:nev])]
+                direction = R[:, np.argmin(small)]
                 # The restarts have added up rounding errors in the projection.
                 # The coefficients of the residuals in Q correct it.
                 G = np.column_stack([space.orth(Q, r.copy())[1] for r in R.T])

@@ -115,6 +115,31 @@ def test_inexact_mass_callback():
         eigen.mpi.spectrum_bounds(A, M, bsolve=lambda x: 3*x)
 
 
+@pytest.mark.parametrize("method", ["kpm", "lanczos"])
+def test_repeated_eigenvalues_at_the_ends(method):
+    layout = RowLayout.from_global_size(600)
+    w = np.r_[np.zeros(200), np.random.default_rng(3).random(300), np.ones(100)]
+    q = eigen.mpi.spectral_density(_diag(layout, w), method=method, seed=2, sigma=1e-3)
+    assert abs(q.count(0., .5) - np.sum(w <= .5)) < 5*q.count_stderr(0., .5) + 3
+    assert abs(q.count(.5, 1.) - np.sum(w >= .5)) < 5*q.count_stderr(.5, 1.) + 3
+    assert q.info["bounds"][0] <= 0. and 1. <= q.info["bounds"][1]
+
+
+def test_mass_callbacks_that_are_wrong_in_light_directions():
+    n = 300
+    layout = RowLayout.from_global_size(n)
+    d, w = np.geomspace(1e-6, 1., n), 1. + np.random.default_rng(4).random(n)
+    A, M = _diag(layout, d*w), _diag(layout, d)
+    for eps in (1e-7, 3e-7):
+        lo, hi = eigen.mpi.spectrum_bounds(A, M, bsolve=lambda x: x/(layout.local(d) + eps))
+        assert lo <= w.min() and w.max() <= hi
+    with pytest.raises(ValueError, match="bsolve does not apply"):
+        eigen.mpi.spectrum_bounds(A, M, bsolve=lambda x: x/(layout.local(d) + 1e-5))
+    for wrong in (lambda x: x, lambda x: x/layout.local(d)):
+        with pytest.raises(ValueError, match="bsqrt"):
+            eigen.mpi.spectral_density(A, M, bsolve=lambda x: x/layout.local(d), bsqrt=wrong)
+
+
 def test_collective_mass_errors():
     layout = RowLayout.from_global_size(12)
     d = np.arange(1., 13.)

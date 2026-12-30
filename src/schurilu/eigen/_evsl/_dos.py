@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import warnings
 from dataclasses import dataclass
-from typing import Any, Callable, Iterator, Optional, Sequence, Tuple
+from typing import Any, Callable, Iterator, NamedTuple, Optional, Sequence, Tuple
 
 import numpy as np
 from scipy.special import erf
@@ -31,6 +31,16 @@ from schurilu.eigen._kernels import cheb_apply
 
 class BoundsError(ValueError):
     """Chebyshev moments beyond the values possible inside the bounds."""
+
+
+class Ends(NamedTuple):
+    """Bounds ``lo, hi`` that enclose the spectrum and the Ritz values at both ends."""
+
+    lo: float
+    hi: float
+    first: float
+    last: float
+    point: bool  # errors of the products or of B^{-1} hide the width
 
 
 # -- extreme eigenvalues -------------------------------------------------------
@@ -59,13 +69,51 @@ def check_callback(pencil: Any, mass: Any, rng: Any) -> None:
     low = _trlan_end(mass, "SA", 30, 1, 1e-8, rng)[0]
     if low < -NEG_TOL * mass.peak(Bx) / mass.peak(x):
         raise ValueError(f"M must be positive definite, it has a Ritz value {low:.3g}")
-    empty = np.zeros((len(x), 0))
-    for _ in range(3):
-        x, Bx = random_bunit(pencil, rng)
-        error = borth(empty, empty, pencil.bsolve(Bx) - x, pencil)[4]
-        pencil.solve_error = max(pencil.solve_error, error)
+    pencil.solve_error = _solve_error(pencil, rng)
     if not pencil.solve_error < 0.5:
         raise ValueError(f"bsolve does not apply M^-1, its relative error is {pencil.solve_error:.2g}")
+
+
+def check_sqrt(pencil: Any, rng: Any) -> None:
+    """``W W^H = B^{-1}`` makes ``W^H B W`` the identity, so ``|W g|_B = |g|`` for every ``g``."""
+    W = pencil.inv_sqrt
+    assert W is not None
+    for _ in range(3):
+        g = pencil.random(rng)
+        v = W(g)
+        ratio = pencil.dot(v, pencil.bmul(v)).real / pencil.dot(g, g).real
+        if not abs(ratio - 1.) <= .05:
+            raise ValueError("bsqrt must return W g with W W^T = M^-1, but |W g|_M^2 is "
+                             f"{ratio:.2g} |g|^2 for a random g (L^-T of M = L L^T is such a W, "
+                             "L^-1 is not)")
+
+
+def _solve_error(pencil: Any, rng: Any, steps: int = 40) -> float:
+    """Largest eigenvalue in magnitude of ``E = B^{-1} B - I`` with an inexact ``B^{-1}``.
+
+    Lanczos with ``E``. Random vectors alone hardly see an error in directions of
+    small mass, which moves the eigenvalues as much as any other.
+    """
+    m = min(steps, pencil.n)
+    V = np.zeros((pencil.nloc, m + 1), dtype=pencil.dtype)
+    BV = np.zeros((pencil.nloc, m + 1), dtype=pencil.dtype)
+    H = np.zeros((m, m), dtype=pencil.dtype)
+    V[:, 0], BV[:, 0] = random_bunit(pencil, rng, light=True)
+    size, beta, error = m, 0., 0.
+    for j in range(m):
+        w, Bw, H[:j + 1, j], norm, beta = borth(V[:, :j + 1], BV[:, :j + 1],
+                                                pencil.bsolve(BV[:, j]) - V[:, j], pencil)
+        error = max(error, norm)
+        if not np.isfinite(norm):
+            return np.inf
+        if beta <= 1e-3 * error or j + 1 == pencil.n:
+            size, beta = j + 1, 0.
+            break
+        V[:, j + 1], BV[:, j + 1] = w / beta, Bw / beta
+    T = np.triu(H[:size, :size], 1)
+    values, S = np.linalg.eigh(T + T.conj().T + np.diag(H.diagonal()[:size].real))
+    # The Ritz values lie inside the spectrum, by up to about their residuals.
+    return max(error, float(np.max(np.abs(values) + beta * np.abs(S[-1]))))
 
 
 def _trlan_end(pencil: Any, which: str, m: int, maxit: int, tol: float,
@@ -85,7 +133,8 @@ def _trlan_end(pencil: Any, which: str, m: int, maxit: int, tol: float,
     BV = np.zeros((pencil.nloc, m + 1), dtype=pencil.dtype)
     H = np.zeros((m, m), dtype=pencil.dtype)
     # A loose tolerance needs a start that sees all eigenvectors alike.
-    V[:, 0], BV[:, 0] = random_bunit(pencil, rng, W=pencil.inv_sqrt if coarse else None)
+    V[:, 0], BV[:, 0] = random_bunit(pencil, rng, W=pencil.inv_sqrt if coarse else None,
+                                     light=not coarse)
     start = 0
     theta = res = 0.0
     for _ in range(maxit):
@@ -137,8 +186,8 @@ def _trlan_end(pencil: Any, which: str, m: int, maxit: int, tol: float,
 
 def bounds_or_point(pencil: Any, *, lanm: int = 50, maxit: int = 200, tol: float = 1e-8,
                     rng: Optional[np.random.Generator] = None,
-                    coarse: bool = False) -> Tuple[float, float, bool]:
-    """:func:`lanczos_bounds` and whether errors of the products hide the width of the spectrum."""
+                    coarse: bool = False) -> Ends:
+    """:func:`lanczos_bounds` with the Ritz values, to ``coarse`` accuracy if asked."""
     rng = rng if rng is not None else np.random.default_rng(0)
     if pencil.n <= max(lanm, 2) and not getattr(pencil, "matrix_free", False):
         ends, X = pencil.dense_ends()
@@ -156,11 +205,14 @@ def bounds_or_point(pencil: Any, *, lanm: int = 50, maxit: int = 200, tol: float
                       "increase lanm or maxit", RuntimeWarning, stacklevel=3)
     if not np.isfinite([lo, hi, rlo, rhi]).all():
         raise ValueError("the spectrum leaves the range of float64, scale the matrix")
-    # An error of B^{-1} changes each eigenvalue by at most about this relative amount.
-    elo, ehi = pencil.solve_error * abs(lo), pencil.solve_error * abs(hi)
+    # With eigenvalues of B^{-1} B in [1 - e, 1 + e] the computed ones are off by
+    # at most a factor in the same interval.
+    moved = pencil.solve_error / (1 - pencil.solve_error)
+    elo, ehi = moved * abs(lo), moved * abs(hi)
     point = done and width <= 8 * (max(rlo, elo) + max(rhi, ehi)) + 32 * EPS * peak
     rlo, rhi = rlo + elo, rhi + ehi
-    return float(min(lo - rlo, hi - rhi)), float(max(lo + rlo, hi + rhi)), bool(point)
+    return Ends(float(min(lo - rlo, hi - rhi)), float(max(lo + rlo, hi + rhi)),
+                float(min(lo, hi)), float(max(lo, hi)), bool(point))
 
 
 def lanczos_bounds(pencil: Any, *, lanm: int = 50, maxit: int = 200, tol: float = 1e-8,

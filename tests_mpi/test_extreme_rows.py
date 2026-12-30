@@ -130,3 +130,13 @@ def test_narrow_spectrum_far_from_zero():
         np.testing.assert_allclose(rows.dot(V, V), np.eye(2), atol=1e-13)
         np.testing.assert_allclose(r.eigenvalues, [d[-1], d[:-2].max()], rtol=0.,
                                    atol=.5 if r.converged else 2.)
+
+
+@pytest.mark.parametrize("method", ["trlan", "lobpcg"])
+def test_products_with_large_rounding_errors(method):
+    rows = RowLayout.from_global_size(400)
+    A = RowOperator(rows, lambda x: np.round(x * 2.**46) / 2.**46)
+    for k in (1, 3):
+        r = eigen.mpi.extreme(A, k, method=method, seed=k)
+        assert r.converged and r.matvecs < 400
+        np.testing.assert_allclose(r.eigenvalues, 1., atol=1e-12)

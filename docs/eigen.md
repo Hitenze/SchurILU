@@ -156,7 +156,8 @@ Both drivers also offer `rational="ls"`. Use `dos="kpm"` or
 Polynomial methods accept a SciPy `LinearOperator` or a function `x -> A @ x`
 with `n`. For an operator mass matrix pass `bsolve="poly"` or a function
 implementing `M⁻¹`. An optional `bsqrt` applies a factor `W` satisfying
-`W Wᵀ = M⁻¹`. It draws the probes of the Lanczos density estimate. By
+`W Wᵀ = M⁻¹`. It draws the probes of the density estimates, and a wrong `W`
+raises `ValueError`. By
 default a polynomial applies `M^(-1/2)`. If `M` is too ill-conditioned for
 it, an explicit `M` uses its factors, and an operator `M` uses the best
 available polynomial, with a warning if its error exceeds 5%. A kernel matrix
@@ -221,8 +222,14 @@ product and solve counts measure vectors even when the operator sees a
 block. Floating-point summation order can change with the block width.
 
 An inexact mass solve widens the bounds. The relative error of a `bsolve`
-function is measured. If it hides where the eigenvalues lie, a count of a part
-of the spectrum raises `ValueError`.
+function is measured by a few Lanczos steps. An error of 0.5 or more raises
+`ValueError`, and so does a count or slice of a part of the spectrum if the error
+hides where the eigenvalues lie. The inverse of a lumped mass matrix is not `M⁻¹`.
+Pass the lumped matrix as `M` instead.
+
+By default the density spans the extreme Ritz values, so `count(0., b)` holds all
+zero eigenvalues of a positive semidefinite matrix. `info["bounds"]` encloses the
+spectrum. Pass tight `bounds` if you pass any.
 
 For an EVSL solve, inspect `info["ecount"]`, `info["ecount_stderr"]`,
 `info["seed"]`, `info["dos_deg"]` and `info["dos_nvec"]`. These refer to
