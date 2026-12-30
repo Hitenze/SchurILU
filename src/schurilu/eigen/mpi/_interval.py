@@ -100,8 +100,8 @@ def solve_rows(dp, root, algorithm, *, a, b, nslices, tol, bounds, dos, dos_deg,
     lo, hi = spectral_range(bounds[0], bounds[1], a, b)
     size = mass_size(dp.B, layout.random(dp.seed) - .5, layout.dot)
     limit = residual_limit(tol, opts["tol"], a, b, lo, hi, size)
-    size, tol = size if tol is None else 0., limit
-    algorithm = replace(algorithm, mass=size)
+    algorithm = replace(algorithm, mass=size if tol is None else 0., error=limit / size)
+    size, tol = algorithm.mass, limit
     times = dict(bounds=time.perf_counter() - start, dos=0., slices=0.)
     info = dict(method=method, backend=dp.backend, lmin=lo, lmax=hi, tol=tol,
                 hermitian=dp.dtype.kind == "c", dtype=dp.dtype.name,

@@ -316,8 +316,9 @@ def evsl(A: Any, M: Optional[Any] = None, a: float = 0.0, b: float = 1.0,
         mass = mass_size(M, np.random.default_rng([seed, 5]).standard_normal(n))
         mass = comm.bcast(mass, root=0)
         limit = residual_limit(tol, opts["tol"], a, b, lmin, lmax, mass)
+        error = limit / mass
         mass, tol = mass if tol is None else 0., limit
-        algorithm = replace(algorithm, mass=mass)
+        algorithm = replace(algorithm, mass=mass, error=error)
         info: Dict[str, Any] = dict(method=method, backend=backend, lmin=lmin, lmax=lmax,
                                     tol=tol, generalized=M is not None, times=times,
                                     dtype="float64", hermitian=False, seed=seed,
