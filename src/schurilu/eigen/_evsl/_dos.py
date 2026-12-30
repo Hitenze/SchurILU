@@ -62,9 +62,9 @@ def check_callback(pencil: Pencil, rng: np.random.Generator) -> None:
     """
     kind: Any = type(pencil)
     mass = kind(pencil.B)
-    x, Bx = random_bunit(mass, rng)
+    x = random_bunit(mass, rng)[0]
     low = _trlan_end(mass, "SA", 30, 1, 1e-8, rng)[0]
-    if low < -NEG_TOL * component_maximum(Bx) / component_maximum(x):
+    if low < -NEG_TOL * component_maximum(pencil.bmul(x)) / component_maximum(x):
         raise ValueError(f"M must be positive definite, it has a Ritz value {low:.3g}")
     pencil.solve_error = _solve_error(pencil, rng)
     if not pencil.solve_error < 0.5:
@@ -336,7 +336,7 @@ def _kpm_block(pencil: Pencil, v: np.ndarray, cc: float, dd: float, deg: int) ->
     rounding = min(8 * deg * EPS * (abs(cc) / dd + 1.), 0.1)
     if not np.all(np.abs(moments) <= (1.01 + rounding) * moments[:, :1]):
         raise BoundsError(f"bounds [{cc - dd:g}, {cc + dd:g}] do not enclose the spectrum, "
-                          "or rounding errors are too large for method='kpm'")
+                          "or rounding errors are too large for KPM")
     # op() counts one product for a block.
     pencil.matvecs += (cols - 1) * deg
     if pencil.B is not None:

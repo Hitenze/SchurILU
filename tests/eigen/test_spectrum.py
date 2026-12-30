@@ -583,6 +583,19 @@ def test_callback_for_an_indefinite_mass(hermitian):
 
 
 @pytest.mark.parametrize("hermitian", [False, True])
+def test_callback_for_a_mass_with_few_small_entries(hermitian):
+    # Rounding errors of the largest mass exceed the smallest one.
+    for seed in range(8):
+        rng = np.random.default_rng(seed)
+        m = np.full(200, 1e15)
+        m[rng.choice(200, 5, replace=False)] = 1.
+        w = rng.random(200)
+        ends = eigen.spectrum_bounds(sp.diags(w*m), sp.diags(m), bsolve=lambda x: (x.T/m).T,
+                                     hermitian=hermitian)
+        assert ends[0] <= w.min() and ends[1] >= w.max()
+
+
+@pytest.mark.parametrize("hermitian", [False, True])
 def test_operators_are_checked(hermitian):
     A, M, _ = pencil(complex_=hermitian)
     name = "Hermitian" if hermitian else "symmetric"

@@ -21,7 +21,7 @@ import scipy.sparse as sp
 from scipy.sparse.linalg import aslinearoperator
 
 from schurilu import backend as _backend
-from schurilu.eigen._evsl._dos import lanczos_bounds, slice_interval
+from schurilu.eigen._evsl._dos import BoundsError, bounds_or_point, lanczos_bounds, slice_interval
 from schurilu.eigen._evsl._filter import ChebFilter, find_pol
 from schurilu.eigen._evsl._operators import as_operator
 from schurilu.eigen._evsl._ops import EPS, Pencil, column_norms, random_bunit
@@ -366,6 +366,8 @@ def evsl(A: Any, M: Any = None, a: float = 0.0, b: float = 1.0, method: str = "P
     ``damping`` is 0 (none), 1 (Jackson) or 2 (Lanczos sigma).  The degree of the filter
     grows until its value at the ends of a slice is at most ``thresh_int`` (inside the spectrum) or
     ``thresh_ext`` (at one end of it), or up to ``max_deg``.  ``filter_deg`` fixes it instead.
+    At an end of the spectrum the degree stops where that value falls below 1e-3, since a
+    stronger filter only makes the vectors less accurate.
 
     A pair is returned if its residual ``||A x - lambda M x||`` with ``x^H M x = 1``
     is below ``info["tol"]``.  A given ``tol`` is absolute.  The default is relative to
@@ -459,5 +461,12 @@ def evsl(A: Any, M: Any = None, a: float = 0.0, b: float = 1.0, method: str = "P
                 warnings.warn("eigen.evsl: slice [{!r}, {!r}] stopped before convergence, "
                               "eigenvalues can be missing".format(*rec.interval),
                               RuntimeWarning, stacklevel=2)
+    elif bounds is not None:
+        # Nothing else shows that the bounds are too narrow.
+        ends = bounds_or_point(pencil, rng=rng)
+        if (ends.last > lmax + slack and a <= ends.hi if a > lmax
+                else ends.first < lmin - slack and b >= ends.lo):
+            raise BoundsError(f"bounds [{lmin!r}, {lmax!r}] do not enclose the spectrum, "
+                              f"which reaches {ends.last if a > lmax else ends.first:g}")
     info.update(matvecs=pencil.matvecs, solves=pencil.solves)
     return EigResult(lam, X if eigvecs else None, res, info)

@@ -45,6 +45,11 @@ def cheb_eval(mu: np.ndarray, t: Any) -> Any:
     return np.cos(np.multiply.outer(th, j)) @ mu
 
 
+# Smallest value at the inner end of a slice at an end of the spectrum. The errors of the
+# computed eigenvectors grow like its reciprocal, and further products gain nothing.
+_MIN_END = 1e-3
+
+
 @dataclass
 class ChebFilter:
     """``p(lambda) = sum_j mu_j T_j((lambda - cc) / dd)``, scaled so its peak is 1.
@@ -118,7 +123,8 @@ def _end_filter(x: float, left: bool, cc: float, dd: float, thresh: float, max_d
     half width of ``[e0, e1]`` and ``gam = -1`` or ``1`` the spectrum end.
     It is at most ``1 / T_k(...)`` in size on the unwanted part and grows
     monotonically from ``x`` to ``gam``, so the slice is exactly where
-    ``p >= p(x) = bar``.  The degree is the smallest with ``p(x) < thresh``.
+    ``p >= p(x) = bar``.  The degree is the smallest with ``p(x) < thresh``, or ``deg``
+    unless ``p(x)`` falls below ``_MIN_END`` before.
     """
     gam = -1.0 if left else 1.0
     delta = 0.1 * np.sqrt(abs(gam - x) * 0.5)
@@ -127,6 +133,8 @@ def _end_filter(x: float, left: bool, cc: float, dd: float, thresh: float, max_d
     if e <= 0:
         # The slice is (almost) the whole spectrum.
         return ChebFilter(np.array([0.0, 1.0]), cc, dd, -np.inf, 0.0, 3)
+
+    thresh = _MIN_END if deg else max(thresh, _MIN_END)
 
     def scaled_cheb(t: Any, limit: int, search: bool = False) -> Any:
         # Carry the recurrence forward during the degree search, too.
@@ -142,10 +150,7 @@ def _end_filter(x: float, left: bool, cc: float, dd: float, thresh: float, max_d
             k += 1
         return k, p1
 
-    if deg:
-        k = max(1, int(deg))
-    else:
-        k, _ = scaled_cheb(x, max_deg, search=True)
+    k, _ = scaled_cheb(x, deg or max_deg, search=True)
     # Exact Chebyshev coefficients of the degree-k polynomial by interpolation
     # at the k + 1 Chebyshev points.
     i = np.arange(k + 1)

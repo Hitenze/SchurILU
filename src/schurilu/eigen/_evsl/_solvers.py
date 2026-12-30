@@ -82,21 +82,27 @@ def _empty(pencil: Pencil, steps: int = 0, converged: bool = True) -> SliceSolve
     return SliceSolve(np.zeros(0), X, np.zeros(0), steps, converged, basis=X)
 
 
+def _gram(pencil: Pencil, Y: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """``B Y`` and ``Y^H B Y``."""
+    BY = pencil.bmul(Y)
+    H = pencil.dot(Y, BY)
+    return BY, 0.5 * (H + H.conj().T)
+
+
 def _rayleigh_ritz(pencil: Pencil, Y: np.ndarray, a: float, b: float, tol: float) -> SliceSolve:
     """Eigenpairs of ``(A, B)`` in span(Y) (Y nearly B-orthonormal) that pass the tests."""
     if Y.shape[1] == 0:
         return _empty(pencil)
-    BY = pencil.bmul(Y)
-    H = pencil.dot(Y, BY)
-    H = 0.5 * (H + H.conj().T)
+    BY, H = _gram(pencil, Y)
     if np.max(np.abs(H - np.eye(len(H)))) > 1e-6:
         # Rounding made the basis dependent. Keep its independent part.
         w, U = sla.eigh(H)
         if w[0] < -1e-5 * abs(w).max():
             raise NotPositiveDefiniteError("B (the matrix M) is not positive definite")
         good = w > max(1e-10 * w[-1], -w[0])
-        return _rayleigh_ritz(pencil, _borthonormalize(pencil, Y @ (U[:, good] / np.sqrt(w[good]))),
-                              a, b, tol)
+        Y = _borthonormalize(pencil, Y @ (U[:, good] / np.sqrt(w[good])))
+        # With an ill-conditioned B this is orthonormal only up to rounding errors.
+        BY, H = _gram(pencil, Y)
     lam, Z, R = project(pencil.A, Y, BY, H)
     pencil.matvecs += Y.shape[1]
     X, res = Y @ Z, pencil.residual_norms(R)
@@ -169,7 +175,7 @@ def lanczos_nr(pencil: Pencil, f: Any, a: float, b: float, *, mlan: int, tol: fl
     # The locked vectors come first. Removing them in the same pass as the
     # Krylov basis keeps a direction at rounding level orthogonal to both.
     V = np.zeros((pencil.n, nlock + mlan + 1), dtype=pencil.dtype)
-    BV = np.zeros_like(V)
+    BV = V if pencil.B is None else np.zeros_like(V)
     if lock is not None:
         V[:, :nlock], BV[:, :nlock] = lock
     V[:, nlock], BV[:, nlock] = random_direction(pencil, rng, V[:, :nlock], BV[:, :nlock])
@@ -233,7 +239,7 @@ def lanczos_tr(pencil: Pencil, f: Any, a: float, b: float, *, nev: int, mlan: in
     n = pencil.n
     m = min(max(mlan, 2 * nev + 10), n)
     V = np.zeros((n, m + 1), dtype=pencil.dtype)
-    BV = np.zeros((n, m + 1), dtype=pencil.dtype)
+    BV = V if pencil.B is None else np.zeros_like(V)
     H = np.zeros((m + 1, m + 1), dtype=pencil.dtype)
     V[:, 0], BV[:, 0] = random_bunit(pencil, rng, light=True)
     start = 0
@@ -284,7 +290,8 @@ def lanczos_tr(pencil: Pencil, f: Any, a: float, b: float, *, nev: int, mlan: in
             # The space is too small for every wanted vector: grow it.
             grow = min(n, 2 * m)
             V = np.hstack([V, np.zeros((n, grow - m), dtype=pencil.dtype)])
-            BV = np.hstack([BV, np.zeros((n, grow - m), dtype=pencil.dtype)])
+            BV = V if pencil.B is None else np.hstack(
+                [BV, np.zeros((n, grow - m), dtype=pencil.dtype)])
             H2 = np.zeros((grow + 1, grow + 1), dtype=pencil.dtype)
             H2[:m + 1, :m + 1] = H
             H = H2
@@ -293,7 +300,8 @@ def lanczos_tr(pencil: Pencil, f: Any, a: float, b: float, *, nev: int, mlan: in
         p = max(p, 1)
         beta = H[mm, mm - 1].real if mm < n else 0.0
         V[:, :p] = V[:, :mm] @ S[:, :p]
-        BV[:, :p] = BV[:, :mm] @ S[:, :p]
+        if BV is not V:
+            BV[:, :p] = BV[:, :mm] @ S[:, :p]
         V[:, p], BV[:, p] = V[:, mm], BV[:, mm]
         H[:, :] = 0.0
         H[np.arange(p), np.arange(p)] = theta[:p]

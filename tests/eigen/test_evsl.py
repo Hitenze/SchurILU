@@ -437,7 +437,8 @@ def test_end_filters_are_quotients_of_chebyshev_polynomials():
                 def exact(k, s):
                     return eval_chebyt(k, (s - c)/e)/eval_chebyt(k, (side - c)/e)
 
-                k = degree or next((k for k in range(1, 96) if exact(k, x) < .2), 96)
+                low = 1e-3 if degree else .2
+                k = next((k for k in range(1, degree or 96) if exact(k, x) < low), degree or 96)
                 assert f.deg == k
                 np.testing.assert_allclose(f(t), exact(k, t), atol=1e-10)
                 assert abs(f.bar - exact(k, x)) < 1e-10
@@ -614,11 +615,11 @@ def test_one_repeated_eigenvalue_and_many_slices(method):
 @pytest.mark.parametrize("method", METHODS)
 @pytest.mark.parametrize("nslices", [1, 3])
 def test_all_products_are_counted(method, nslices):
-    calls = [0]
+    calls, A = [0], grid(12, 12)
 
     def product(x):
         calls[0] += 1
-        return grid(12, 12) @ x
+        return A @ x
 
     r = solve(product, None, 1., 3., method, nslices, n=144)
     # Two products check that a function is symmetric.
@@ -662,3 +663,43 @@ def test_an_eigenvector_of_small_mass(method, options):
         w[7], m[7] = .45, 1.
         r = solve(sp.diags(w*m), sp.diags(m), .44, .46, method, seed=seed, **options)
         np.testing.assert_allclose(r.eigenvalues, [.45], rtol=1e-10)
+
+
+@pytest.mark.parametrize("method", METHODS)
+@pytest.mark.parametrize("options", [dict(filter_deg=150), dict(filter_deg=400),
+                                     dict(thresh_ext=1e-16)])
+def test_strong_filter_at_an_end_of_the_spectrum(method, options):
+    # Its value at the inner end must stay above the rounding errors.
+    for seed in range(8):
+        w = np.sort(np.random.default_rng([seed, 6]).random(100))
+        a, b = [(-1., .5 * (w[9] + w[10])), (.5 * (w[-11] + w[-10]), 2.)][seed % 2]
+        r = solve(sp.diags(w), None, a, b, method, seed=seed, **options)
+        np.testing.assert_allclose(r.eigenvalues, between(w, a, b), rtol=0., atol=1e-13)
+
+
+@pytest.mark.parametrize("bounds, a, b", [((0., 6.), 6.5, 9.), ((1., 8.), -1., .9)])
+def test_bounds_that_leave_out_the_interval(bounds, a, b):
+    A = grid(12, 11)
+    with pytest.raises(ValueError, match="do not enclose the spectrum"):
+        eigen.evsl(A, None, a, b, bounds=bounds)
+    # Nothing is missing on the other side.
+    assert len(solve(A, None, -3., -1., bounds=bounds)) == 0
+    assert len(solve(A, None, 8., 9., bounds=(0., 7.9))) == 0
+
+
+def test_basis_that_rounding_keeps_from_being_orthonormal():
+    # The masses cover 14 decades and the diagonal scaling does not cure M = L L^T.
+    n = 60
+    for seed in (6, 10):
+        rng = np.random.default_rng(seed)
+        w, m = np.sort(rng.random(n)), 10. ** rng.uniform(0, 14, n)
+        L = np.tril(rng.uniform(-.3, .3, (n, n)) * (rng.random((n, n)) < .05), -1) + np.eye(n)
+        L = L * np.sqrt(m)
+        A, M = (L * w) @ L.T, L @ L.T
+        a, b = .5 * (w[20] + w[21]), .5 * (w[25] + w[26])
+        for method in METHODS:
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                r = eigen.evsl(sp.csr_matrix(.5 * (A + A.T)), sp.csr_matrix(.5 * (M + M.T)), a, b,
+                               method, seed=seed, max_deg=300)
+            assert len(r) == 5 or caught
