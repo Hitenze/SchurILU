@@ -125,8 +125,10 @@ def test_zero_diagonal(dtype):
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         M = cudss(P, nB=200)
-        x = M.with_schur_solver(dense_lu(M.S)).solve(b)
-    error = residual(P, x, b)
+        try:
+            error = residual(P, M.with_schur_solver(dense_lu(M.S)).solve(b), b)
+        except (RuntimeError, ValueError):  # S is singular or has overflowed
+            error = np.inf
     print(f"Schur mode, zero diagonal: {M.n_pivot_replaced} pivots replaced, residual {error:.1e}")
     # The trial solve warns above the square root of the machine precision.
     assert caught or error < (1e-6 if np.finfo(dtype).eps < 1e-10 else 1e-2)
@@ -191,9 +193,15 @@ def test_empty_blocks():
 def test_numpy_and_cpu_tensors_as_the_matrix():
     A = matrix(60)
     b = rhs(60, 1, np.float64)
-    for given in (A.toarray(), torch.from_numpy(A.toarray()), A.tocsc()):
-        for M in (cudss(given), dense_lu(given, device="cuda"), cudss(given, device="cuda:0")):
+    tensor = torch.from_numpy(A.toarray())
+    for given in (A.toarray(), tensor, A.tocsc()):
+        for M in (cudss(given, device="cuda"), dense_lu(given, device="cuda"),
+                  cudss(given, device="cuda:0")):
             assert residual(A, M.solve(b), b) < 1e-12
+    for given in (A.toarray(), A.tocsc()):  # the GPU is the default
+        assert residual(A, cudss(given).solve(b), b) < 1e-12
+    with pytest.raises(ValueError, match="NVIDIA GPUs only"):
+        cudss(tensor)  # a tensor stays on its device
     G = si.GeMSLR(A.toarray(), device="cuda", rank_k=60)
     assert residual(A, G.solve(b), b) < 1e-11
 
