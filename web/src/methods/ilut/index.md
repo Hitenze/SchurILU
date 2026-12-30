@@ -74,10 +74,19 @@ SchurILU's details:
   units of row $i$, so multiplying $A$ or one of its rows by a constant does
   not change which entries fall below the threshold.
   `drop_lower="multiplier"` drops $l_{ik}$ when
-  $\lvert l_{ik} \rvert < \texttt{droptol}$, as SPARSKIT, ITSOL and
-  [ILUTP](/methods/ilutp/) do. This rule does not change when $A$ or one of
-  its columns is multiplied by a constant. The fill limit ranks the
-  multipliers $l_{ik}$ with either rule.
+  $\lvert l_{ik} \rvert < \texttt{droptol}$, the threshold of SPARSKIT's
+  `ilut`, ITSOL's `ilutD` and [ILUTP](/methods/ilutp/). Those skip a small
+  multiplier before it updates the row; `ilut` drops it afterwards.
+  Multiplying $A$ by a constant changes nothing with this rule either. The
+  fill limit ranks the multipliers $l_{ik}$ with either rule.
+- **Column scaling.** Both rules compare the entries of a row with their
+  mean, so columns of very different size, such as unknowns in different
+  units, weaken the factorization. Scale the columns first: with
+  $D = \operatorname{diag}(1 / \max_i \lvert a_{ij} \rvert)$, solve
+  $(AD)\,y = b$ and set $x = Dy$. For the SuiteSparse matrix `orsirr_1` with
+  its columns multiplied by random numbers between $10^{-2}$ and $10^2$,
+  FGMRES(50) with `droptol=1e-2` takes 289 steps, and 28 after this
+  scaling.
 - **Modified ILUT.** `modified=True` adds the dropped entries of each row
   to its diagonal, so that $LU$ preserves the row sums of $A$
   ([MILU](/methods/ilu0/#milu-0)).
@@ -160,7 +169,8 @@ factorization without pivoting.
 
 ILUT does not pivot. A pivot smaller than `max(tiny, eps * row_max)` in
 magnitude is replaced by `(1e-4 + droptol) * row_mean`, bounded below by
-that floor; nonzero pivots keep their sign or complex phase. The
+that floor; nonzero pivots keep their sign or complex phase. An all-zero row
+gets the pivot $0.03$ times the mean magnitude of the entries of $A$. The
 factorization warns once when it replaces pivots, and
 `M.n_pivot_replaced` and `M.first_pivot_replaced` report them.
 

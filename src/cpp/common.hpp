@@ -92,7 +92,7 @@ template <class T> inline T reciprocal(T pivot) {
 }
 
 template <class T>
-inline real_t<T> pivot_floor(const T *row, idx_t len) {
+inline real_t<T> pivot_floor(const T *row, idx_t len, real_t<T> typical) {
     using R = real_t<T>;
     R scale = R(0);
     for (idx_t k = 0; k < len; ++k) {
@@ -107,7 +107,7 @@ inline real_t<T> pivot_floor(const T *row, idx_t len) {
         for (idx_t k = 0; k < len; ++k) floor = std::max(floor, absval(row[k] * eps));
         return floor;
     }
-    const R scaled = eps * ((scale != R(0)) ? scale : R(1));
+    const R scaled = eps * ((scale != R(0)) ? scale : typical);
     return (scaled > tiny) ? scaled : tiny;
 }
 
@@ -130,6 +130,15 @@ template <class T> inline real_t<T> row_mean_abs(const T *row, idx_t len) {
         return (sum / R(len)) / tiny;
     }
     return len ? sum / R(len) : R(0);
+}
+
+// The pivot of an all-zero row, relative to the mean magnitude of the entries of A.
+constexpr double zero_row_pivot = 0.03;
+
+// The mean magnitude of the entries of A, or 1 if they are all zero.
+template <class T> inline real_t<T> typical_size(const T *val, idx_t nnz) {
+    const auto mean = row_mean_abs(val, nnz);
+    return mean > 0 ? mean : real_t<T>(1);
 }
 
 // Give a nonzero pivot a new magnitude and keep its phase; an exact zero becomes positive.
@@ -158,15 +167,16 @@ inline T replacement_pivot(T pivot, real_t<T> size,
 
 template <class T>
 inline T inverse_pivot(T pivot, const T *row, idx_t len, double droptol,
-                       bool &replaced, bool floor_only = false) {
+                       bool &replaced, real_t<T> typical, bool floor_only = false) {
     using R = real_t<T>;
-    const R floor = pivot_floor(row, len);
+    const R floor = pivot_floor(row, len, typical);
     const R magnitude = absval(pivot);
     replaced = magnitude < floor;
     if (replaced) {
         R size = floor;
         if (!floor_only) {
-            size = R(1e-4 + droptol) * row_mean_abs(row, len);
+            const R mean = row_mean_abs(row, len);
+            size = mean > R(0) ? R(1e-4 + droptol) * mean : R(zero_row_pivot) * typical;
             if (!(size > R(0) && std::isfinite(size))) size = R(1);
             if (size < floor) size = floor;
         }

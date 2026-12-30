@@ -264,11 +264,15 @@ entries. They also support partial factorization through `nB`. The default
 
   The completed row filter compares each lower entry with the threshold
   before division by its pivot (`drop_lower="coefficient"`), as MATLAB's
-  `ilu` does. Multiplying the matrix or one of its rows by a constant does
-  not change which entries fall below the threshold.
-  `drop_lower="multiplier"` drops multipliers below `droptol` itself, as
-  SPARSKIT and ILUTP do. The fill limit ranks the surviving multipliers by
-  magnitude.
+  `ilu` does with column norms. Multiplying the matrix or one of its rows by a
+  constant does not change which entries fall below the threshold.
+  `drop_lower="multiplier"` drops multipliers below `droptol` itself, the
+  threshold of SPARSKIT's `ilut` and of ILUTP. Those skip a small multiplier
+  before it updates the row; `ilut` drops it afterwards. The fill limit ranks
+  the surviving multipliers by magnitude.
+
+  Columns of very different size, such as unknowns in different units, weaken
+  the factorization with either rule. Scale them to a similar size first.
 - **Crout ILU** uses the pivot-based rule `drop=0` (alias `"itsol"`).
   Rule `1` uses row and column averages. Rules `2`, `3` and `4` use inverse
   norm estimates. Use `drop="matlab", lfil=None` for original row and column
@@ -306,9 +310,11 @@ Rules `2`, `3` and `4` tighten rule `0` where the inverse factors are large.
 `max(tiny, eps * row_max)` in magnitude. The replacement magnitude is
 `(1e-4 + t) * row_mean`, bounded below by that floor. Here `t` is zero
 for ILU(0) and ILU(k), or the leading block's drop tolerance for ILUT.
-A nonpositive or nonfinite replacement size defaults to one before applying
-the floor. An all-zero row uses `row_max=1`. Nonzero pivots retain their
-sign or complex phase. Exact zeros receive a positive real value.
+In an all-zero row the pivot becomes `0.03 * mean`, where `mean` is the mean
+magnitude of all stored entries of `A`, and `mean` replaces `row_max`. A
+nonpositive or nonfinite replacement size defaults to one before applying the
+floor. Nonzero pivots retain their sign or complex phase. Exact zeros receive a
+positive real value.
 
 Modified ILU(0) raises tiny pivots only to the floor to preserve near-zero
 row sums. These routines warn once per factorization with replacements.
@@ -317,8 +323,9 @@ none).
 
 Crout ILU, ILUTP and ARMS replace a pivot only if it is zero or so small that
 its reciprocal overflows. The new magnitude is `1e-4 + t` times the mean
-magnitude of the entries of the row (Crout ILU: of the row and the column
-without the pivot). In the leading blocks of ARMS it is `1e-4 + t` itself when
+magnitude of the entries of the row (Crout ILU: of the entries right of and
+below the pivot, or `0.03` times the mean of the other entries of the row and
+column if these are all zero). In the leading blocks of ARMS it is `1e-4 + t` itself when
 `scale=True`, since scaled rows have size about one. These methods count and
 warn in the same way. For ARMS the counts cover all levels.
 

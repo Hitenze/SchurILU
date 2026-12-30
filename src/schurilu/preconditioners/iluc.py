@@ -15,11 +15,13 @@ from schurilu import backend as _backend
 from schurilu._params import check_int, check_real
 from schurilu.preconditioners._base import (
     ILUResult,
+    _ZERO_ROW_PIVOT,
     _factor_input,
     _reciprocal,
     _replacement_pivot,
     _result_from_arrays,
     _row_norm2,
+    _typical_size,
     _vanishing,
     _warn_replaced_pivots,
     _warn_unstable_solve,
@@ -175,6 +177,7 @@ def _factor(A: csr_matrix, tol: float, lfil: int, drop: int, dtype) -> ILUResult
     C.sort_indices()
     piv = A.diagonal().copy()
     limits = np.finfo(dtype)
+    typical = _typical_size(A.data)
     npiv, first = 0, -1
     strict = drop != _DROP_MATLAB
     U_idx: List[List[int]] = [[] for _ in range(n)]
@@ -228,10 +231,14 @@ def _factor(A: csr_matrix, tol: float, lfil: int, drop: int, dtype) -> ILUResult
 
         pivot = piv[k]
         if _vanishing(pivot, limits):
-            count = len(wl) + len(wu)
+            factor, count = 1.0e-4 + tol, len(wl) + len(wu)
             size = _sum_abs(vals[cols > k]) + _sum_abs(entries[rows > k])
-            pivot = _replacement_pivot(
-                pivot, (1.0e-4 + tol) * (size / count) if count else 0.0, limits)
+            if size == 0:
+                # Nothing beyond the pivot: use the rest of the row and column of A.
+                factor, count = _ZERO_ROW_PIVOT, int(np.sum(cols != k) + np.sum(rows != k))
+                size = _sum_abs(vals[cols != k]) + _sum_abs(entries[rows != k])
+            mean = size / count if size > 0 else typical if pivot == 0 else 0.0
+            pivot = _replacement_pivot(pivot, factor * mean, limits)
             if npiv == 0:
                 first = k
             npiv += 1

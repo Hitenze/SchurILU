@@ -102,7 +102,9 @@ of the $L$ column, compared before the division by $d_k$:
   $\pm 1$ entries: rule 2 uses all ones; rule 3 picks the sign at step $k$
   that makes $\lvert \xi_k \rvert$ (or $\lvert \eta_k \rvert$) largest;
   rule 4 picks the sign that makes the updated partial sums of the later
-  components largest.
+  components largest. ITSOL's ILUTC takes $\eta_k$ from $D \bar U$ and leaves
+  $\lvert d_k \rvert$ out of $t_U$, so its threshold depends on the units of
+  $A$.
 - **`drop="matlab"`**, relative to the original matrix:
   $t_U = \tau \lVert A(k, :) \rVert_2$ and $t_L = \tau \lVert A(:, k) \rVert_2$.
 
@@ -131,8 +133,11 @@ compensation (its §4) is not implemented.
   $(10^{-4} + \tau)$ times the sum of the magnitudes of the original
   entries right of and below the diagonal, divided by the number of
   entries in $z$ and $w$ before dropping, and at least the smallest normal
-  number. A nonzero pivot keeps its sign or complex phase. An exact zero
-  becomes positive, or 1 if there are no such entries. The routine warns, and
+  number. If those entries are all zero, it is $0.03$ times the mean
+  magnitude of the other entries of row and column $k$ of $A$, or of all
+  entries of $A$ if these are zero too and the pivot is exactly zero. A
+  nonzero pivot keeps its sign or complex phase. An exact zero becomes
+  positive. The routine warns, and
   replacements are counted in
   `M.n_pivot_replaced` and `M.first_pivot_replaced`.
 - **`symmetrize_pattern=True`** stores an explicit zero at $(j, i)$ for

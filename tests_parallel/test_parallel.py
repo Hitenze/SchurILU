@@ -71,6 +71,18 @@ def test_factor_and_solve(name, ordering, dtype, partial):
     np.testing.assert_array_equal(M(B[:, 0])[p], X[:, 0])
 
 
+@pytest.mark.filterwarnings("ignore:.*zero or tiny pivot")
+@pytest.mark.parametrize("name", ["ilu0", "iluk", "ilut"])
+@pytest.mark.parametrize("ordering", ["wavefront", "nd"])
+def test_factor_with_zero_rows(name, ordering):
+    A = poisson(25, float).tolil()
+    A[[3, 200, 480]] = 0
+    A = A.tocsr()
+    M = getattr(parallel, name)(1e6 * A, ordering=ordering)
+    assert_factor(M.factor, getattr(si, name)(1e6 * A[M.p][:, M.p], backend="cpp"))
+    assert M.factor.n_pivot_replaced == 3
+
+
 @pytest.mark.usefixtures("two_threads")
 @pytest.mark.parametrize("ordering", ["wavefront", "multicolor", "nd"])
 @pytest.mark.parametrize("drop_lower", ["coefficient", "multiplier"])

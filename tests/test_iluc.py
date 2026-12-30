@@ -276,7 +276,7 @@ class TestILUCEdgeCases:
     def test_zero_pivot_isolated(self):
         A = csr_matrix(np.diag([0.0, 2.0]))
         r = iluc(A, droptol=1e-2, lfil=10)
-        np.testing.assert_allclose(r.D, [1.0, 0.5])
+        np.testing.assert_allclose(r.D, [1 / (.03 * 2.0), 0.5])
 
     def test_missing_diagonal_entry(self):
         rng = np.random.default_rng(1)

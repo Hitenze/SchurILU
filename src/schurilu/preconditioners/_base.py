@@ -50,13 +50,13 @@ def _subtract_scaled(w, columns, multiplier, row):
         w[columns] -= multiplier * row
 
 
-def _pivot_floor(entries):
+def _pivot_floor(entries, typical):
     precision = np.finfo(entries.dtype)
     with np.errstate(over="ignore"):
         scale = np.max(_magnitudes(entries), initial=0)
     if np.isinf(scale):
         return np.max(_magnitudes(entries * precision.eps))
-    return max(precision.tiny, precision.eps * (scale or 1))
+    return max(precision.tiny, precision.eps * (scale or typical))
 
 
 def _row_mean_abs(row):
@@ -90,14 +90,20 @@ def _row_norm2(values, factor=1):
         return (scale * factor) * root if np.isinf(length) else factor * length
 
 
-def _replacement_pivot_size(row, droptol):
+# The pivot of an all-zero row, relative to the mean magnitude of the entries of A.
+_ZERO_ROW_PIVOT = 0.03
+
+
+def _typical_size(entries):
+    """The mean magnitude of the entries of A, or 1 if they are all zero."""
+    return _row_mean_abs(entries) or np.finfo(entries.dtype).dtype.type(1)
+
+
+def _replacement_pivot_size(row, droptol, typical):
     real = np.finfo(row.dtype).dtype.type
-    floor = _pivot_floor(row)
-    if row.size:
-        mean = _row_mean_abs(row)
-        size = real(1e-4 + droptol) * mean
-    else:
-        size = real(0)
+    floor = _pivot_floor(row, typical)
+    mean = _row_mean_abs(row)
+    size = real(1e-4 + droptol) * mean if mean else real(_ZERO_ROW_PIVOT) * typical
     if not (size > 0 and np.isfinite(size)):
         size = real(1)
     if size < floor:
@@ -112,8 +118,8 @@ def _reciprocal(pivot):
     return pivot.dtype.type(1) / pivot
 
 
-def _inverse_pivot(pivot, row, droptol=0.0, floor_only=False):
-    floor = _pivot_floor(row)
+def _inverse_pivot(pivot, row, typical, droptol=0.0, floor_only=False):
+    floor = _pivot_floor(row, typical)
     if np.iscomplexobj(pivot):
         if max(abs(pivot.real), abs(pivot.imag)) >= floor:
             return _reciprocal(row.dtype.type(pivot)), False
@@ -126,7 +132,7 @@ def _inverse_pivot(pivot, row, droptol=0.0, floor_only=False):
         if floor_only:
             size = np.finfo(row.dtype).dtype.type(floor)
         else:
-            size = _replacement_pivot_size(row, droptol)
+            size = _replacement_pivot_size(row, droptol, typical)
         pivot = _resize_pivot(pivot, magnitude, size)
     return _reciprocal(row.dtype.type(pivot)), replaced
 

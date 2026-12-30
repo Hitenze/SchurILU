@@ -202,7 +202,8 @@ Factor<T> parallel_ilu0(Executor exec, const FactorSchedule &levels, idx_t n, id
     Factor<T> f(n, nB, 0);
     FixedRows<T> out(f, n, nB, p, j);
     out.size_for(nB, modified, false);
-    factor_by_level(exec, levels, grain, [=] { return FixedWork<false, T>(n); },
+    const auto typical = typical_size(a, p[n]);
+    factor_by_level(exec, levels, grain, [=] { return FixedWork<false, T>(n, typical); },
                     [&](idx_t i, auto &work) {
                         work.factor(i, nB, p, j, a, 0, 0, 0, modified, out);
                     });
@@ -218,7 +219,8 @@ Factor<T> parallel_iluk(Executor exec, const FactorSchedule &levels, idx_t n, id
         return iluk(n, nB, p, j, a, b, ef, s, modified);
     ParallelRows<T> out(n, true);
     out.size_for(nB, modified, true);
-    factor_by_level(exec, levels, 16, [=] { return FixedWork<true, T>(n); },
+    const auto typical = typical_size(a, p[n]);
+    factor_by_level(exec, levels, 16, [=] { return FixedWork<true, T>(n, typical); },
                     [&](idx_t i, auto &work) {
                         work.factor(i, nB, p, j, a, b, ef, s, modified, out);
                     });
@@ -235,8 +237,9 @@ Factor<T> parallel_ilut(Executor exec, const FactorSchedule &levels, idx_t n, id
                     drop_fill, drop_row, l2, coefficient);
     ParallelRows<T> out(n, false);
     std::vector<T> sums(modified ? nB : 0);
+    const auto typical = typical_size(a, p[n]);
     factor_by_level(exec, levels, 8,
-                    [=] { return ThresholdWork<T>(n, nB, drop_row && coefficient); },
+                    [=] { return ThresholdWork<T>(n, nB, drop_row && coefficient, typical); },
                     [&](idx_t i, auto &work) {
                         work.factor(i, n, nB, p, j, a, db, def, ds, b, ef, s, modified,
                                     drop_fill, drop_row, l2, sums, out);

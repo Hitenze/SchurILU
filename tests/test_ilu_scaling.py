@@ -2,7 +2,7 @@ import numpy as np
 import pytest
 from scipy import sparse
 
-from schurilu import GeMSLR, arms, backend, factor_nnz, ilu0, iluc, iluk, ilut, ilutp
+from schurilu import GeMSLR, arms, backend, factor_nnz, fgmres, ilu0, iluc, iluk, ilut, ilutp
 from schurilu.utils import fd3d
 
 
@@ -226,3 +226,64 @@ def test_multiplier_is_compared_with_the_tolerance(name, nB, tol):
         assert (M.L[1, 0] != 0) == kept
         M = ilut(A, droptol=tol, nB=nB, backend=name)
         assert M.L[1, 0] == 0
+
+
+@pytest.mark.parametrize("name", BACKENDS)
+@pytest.mark.parametrize("dtype", [np.float32, np.float64, np.complex64, np.complex128])
+@pytest.mark.parametrize("factor, options", [
+    (ilu0, {}), (ilu0, {"modified": True}), (iluk, {"lfil": 1}), (ilut, {"droptol": .05}),
+    *((iluc, {"droptol": .05, "drop": drop}) for drop in (0, 1, 2, 3, 4, "matlab")),
+])
+def test_replaced_pivots_do_not_depend_on_units(name, dtype, factor, options):
+    A = _unsymmetric(40, dtype)
+    A[5] = 0                                   # an all-zero row
+    A[9] = 0
+    A[:, 9] = 0                                # nothing in the row and column
+    A[30:, 30:] = 0                            # nothing right of or below the pivots
+    A[20, 20] = 0
+    with pytest.warns(RuntimeWarning, match="zero or tiny pivot"):
+        M = factor(A, backend=name, **options)
+    for exponent in (-30, 30):
+        c = np.finfo(dtype).dtype.type(2.)**exponent
+        with pytest.warns(RuntimeWarning, match="zero or tiny pivot"):
+            N = factor(c * A, backend=name, **options)
+        assert N.n_pivot_replaced == M.n_pivot_replaced
+        np.testing.assert_array_equal(N.L.toarray(), M.L.toarray())
+        np.testing.assert_array_equal(N.U.toarray(), c * M.U.toarray())
+        np.testing.assert_array_equal(N.D * c, M.D)
+
+
+@pytest.mark.parametrize("name", BACKENDS)
+def test_iluc_pivot_with_nothing_beyond_it(name):
+    A = np.array([[2., 0., 1.], [0., 0., 0.], [3., 0., 1.5]])
+    with pytest.warns(RuntimeWarning, match="replaced 2 zero or tiny pivot"):
+        M = iluc(A, droptol=0, backend=name)
+    np.testing.assert_allclose(1 / M.D, [2., .03 * 7.5 / 4, .03 * 2.], rtol=1e-14)
+
+
+def _saddle_point(m, k, coupling):
+    """A grid Laplacian with k constraints and a zero block; nonsingular."""
+    rng = np.random.default_rng(1)
+    entries = coupling * rng.uniform(.5, 1, 4 * k) * rng.choice([-1, 1], 4 * k)
+    C = sparse.csr_matrix((entries, (np.repeat(np.arange(k), 4), rng.permutation(m * m)[:4 * k])),
+                          shape=(k, m * m))
+    return sparse.bmat([[fd3d(m, m), C.T], [C, None]], format="csr")
+
+
+@pytest.mark.filterwarnings("ignore:.*zero or tiny pivot")
+@pytest.mark.parametrize("name", BACKENDS)
+@pytest.mark.parametrize("build, steps", [
+    (lambda A: GeMSLR(A, nlev=3), 60), (lambda A: GeMSLR(A, nlev=3, ilu_type="iluk"), 60),
+    (lambda A: iluc(A, .05), 60),
+], ids=["gemslr", "gemslr-iluk", "iluc"])
+def test_saddle_point_does_not_depend_on_units(name, build, steps):
+    A = _saddle_point(12, 30, .1)
+    b = np.random.default_rng(0).standard_normal(A.shape[0])
+    with backend.use_backend(name):
+        M = build(A)
+        x = M.solve(b)
+        for c in (2.**-20, 2.**20):
+            np.testing.assert_allclose(c * build(c * A).solve(b), x, rtol=1e-10)
+        x, info = fgmres(A, b, M=M, tol=1e-8, restart=steps, maxiter=steps)
+    assert info == 0
+    assert np.linalg.norm(A @ x - b) <= 1.01e-8 * np.linalg.norm(b)
