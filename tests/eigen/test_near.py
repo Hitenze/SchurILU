@@ -8,6 +8,7 @@ import scipy.sparse as sp
 from scipy.sparse.linalg import LinearOperator, aslinearoperator, splu
 
 from schurilu import eigen
+from schurilu.eigen import _near
 from schurilu.eigen._params import check_spd
 from schurilu.utils import fd3d
 
@@ -426,3 +427,103 @@ def test_status_tells_budget_from_accuracy():
     with pytest.warns(RuntimeWarning, match="did not converge"):
         r = eigen.near(random_pencil(12, 12, 0)[0], 4, 1., tol=1e-30)
     assert r.info["status"] == "residual_rejected"
+
+
+@pytest.mark.parametrize("huge", [1e13, 1e15, 1e16])
+def test_singular_shift_and_huge_entries(huge):
+    A = sp.diags(np.r_[np.arange(100.), huge])
+    for tol in (None, 1e-6):
+        for k, want in ((1, [40.]), (3, [39., 40., 41.])):
+            r = eigen.near(A, k, 40., tol=tol)
+            assert r.info["converged"]
+            np.testing.assert_allclose(r.eigenvalues, want, rtol=1e-12)
+    # A free chain next to one that is held by a penalty.
+    free, held = laplacian(60, ends=-1.), laplacian(60, ends=huge)
+    w = np.r_[2 - 2 * np.cos(np.arange(60) * np.pi / 60),
+              2 - 2 * np.cos(np.arange(1, 59) * np.pi / 59)]
+    r = eigen.near(sp.block_diag([free, held]), 3, 0.)
+    assert r.info["converged"] and abs(r.info["shift_solver"]["moved_by"]) < 1e-12
+    np.testing.assert_allclose(r.eigenvalues, np.sort(w)[:3], atol=1e-12)
+
+
+def test_a_shift_moved_past_eigenvalues_does_not_converge(monkeypatch):
+    shifted = _near._ShiftedSolver._shifted
+
+    def reluctant(self, M):
+        if abs(self.moved_by) < 1e-6:
+            raise RuntimeError("singular")
+        return shifted(self, M)
+
+    monkeypatch.setattr(_near._ShiftedSolver, "_shifted", reluctant)
+    # The last row lets the shift move far, over many of the close values.
+    A = sp.diags(np.r_[1e-8 * np.arange(200.), 1e12])
+    with pytest.warns(RuntimeWarning, match="did not converge"):
+        r = eigen.near(A, 1, 1e-6)
+    assert r.info["status"] == "shift_moved" and not r.info["converged"]
+
+
+@pytest.mark.parametrize("n", [300, 600])
+def test_corrections_go_on_after_one_that_stalls(n):
+    A = laplacian(n)
+    lu = splu(A.tocsc().astype(np.float32))
+    r = eigen.near(A, 4, 0., shift_tol=1e-2,
+                   solve_shift=lambda z, b: lu.solve(b.astype(np.float32)))
+    assert r.info["converged"] and r.info["matvecs"] <= 60
+    np.testing.assert_allclose(r.eigenvalues, 2 - 2*np.cos(np.arange(1, 5)*np.pi/(n + 1)),
+                               atol=1e-12)
+
+
+@pytest.mark.parametrize("m", [8, 20])
+def test_one_cycle_stays_within_the_budget(m):
+    with pytest.warns(RuntimeWarning, match="did not converge"):
+        r = eigen.near(sp.diags(np.arange(1., 60.)), 1, 1. + 1e-15, m=m, maxiter=1)
+    assert r.info["matvecs"] <= m
+
+
+def null_space_with_a_penalty(seed, huge, n=60):
+    """19 eigenvalues are zero. One entry couples the block to the huge one."""
+    rng = np.random.default_rng(seed)
+    Q = np.linalg.qr(rng.standard_normal((n, n)))[0]
+    w = np.r_[np.zeros(20), 1 + rng.random(n - 20)]
+    A = np.zeros((n + 1, n + 1))
+    A[:n, :n] = (Q * w) @ Q.T
+    A = (A + A.T) / 2
+    A[n, n] = huge
+    A[0, n] = A[n, 0] = 1.
+    return A
+
+
+@pytest.mark.parametrize("huge", [1e10, 1e12, 1e14, 1e16])
+def test_copies_next_to_a_huge_entry_are_accurate(huge):
+    for seed in (2, 5, 11):
+        A = null_space_with_a_penalty(seed, huge)
+        r = eigen.near(A, 6, 0., seed=seed)
+        assert r.info["converged"]
+        np.testing.assert_allclose(r.eigenvalues, 0., atol=1e-14)
+        # The same with functions. Their LU leaves a residual close to the shift.
+        sigma = -1e-9
+        lu = splu(sp.csc_matrix(A - sigma * np.eye(61)))
+        r = eigen.near(aslinearoperator(A), 6, sigma, seed=seed,
+                       solve_shift=lambda z, b: lu.solve(b))
+        assert r.info["converged"]
+        np.testing.assert_allclose(r.eigenvalues, 0., atol=2 / huge + 1e-14)
+
+
+@pytest.mark.parametrize("copies", [40, 100])
+@pytest.mark.parametrize("sigma", [-.2, .26])
+def test_many_copies_next_to_the_shift(copies, sigma):
+    for seed in range(4):
+        rng = np.random.default_rng(seed)
+        Q = np.linalg.qr(rng.standard_normal((200, 200)))[0]
+        A = (Q * np.r_[np.zeros(copies), 1 + rng.random(200 - copies)]) @ Q.T
+        for k in (1, 3, 8):
+            r = eigen.near((A + A.T) / 2, k, sigma, seed=seed)
+            assert r.info["converged"] and r.info["matvecs"] < 400
+            np.testing.assert_allclose(r.eigenvalues, 0., atol=1e-13)
+
+
+def test_an_empty_row_is_an_eigenvector():
+    for seed in range(5):
+        r = eigen.near(sp.diags(.1 * np.arange(300.)), 3, 0., m=9, seed=seed)
+        assert r.info["converged"]
+        np.testing.assert_allclose(r.eigenvalues, [0., .1, .2], atol=1e-14)

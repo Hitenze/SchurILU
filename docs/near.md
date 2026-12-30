@@ -34,7 +34,8 @@ np.testing.assert_allclose(r.eigenvalues, 2. - 2.*np.cos(np.arange(3)*np.pi/n), 
 
 If `A - sigma M` is singular up to rounding errors and the solves lose all
 their digits, the shift moves by a small multiple of these errors.
-`info["shift_solver"]["moved_by"]` reports the distance.
+`info["shift_solver"]["moved_by"]` reports the distance. If eigenvalues could
+be missed because of it, `info["converged"]` is false.
 
 ## Functions and your own solver
 
@@ -50,7 +51,8 @@ np.testing.assert_allclose(r.eigenvalues, [41., 42., 43.])
 
 Your solver needs a nonsingular shifted matrix. Each solve must reach the
 relative residual `shift_tol`, by default `1e-8`, and `near` raises a
-`ValueError` when one does not. The eigenvalues need more digits than that, so
+`ValueError` when one does not. Close to an eigenvalue, where the solution is
+large, a residual of the size of the rounding errors is enough. The eigenvalues need more digits than that, so
 `near` calls your solver up to three more times with the residual as right-hand
 side until it falls below `1e-12`. A single precision LU with `shift_tol=1e-4`
 gives the same eigenvalues as a double precision one.
@@ -61,10 +63,11 @@ right-hand sides are complex.
 ## Accuracy and cost
 
 Every returned pair satisfies `‖A x − λ M x‖ ≤ tol`. Without `tol` the limit is
-`1e-8 |λ| ‖M x‖`, or `1e-12 ‖A‖ ‖x‖` for eigenvalues close to zero. The distance
-`|λ - sigma|` replaces `|λ|` where it is smaller, down to `1e-12 |λ|`. `‖A‖`
-stands for `‖A z‖ / ‖z‖` with a random vector `z`. Pairs above the limit are left
-out with a warning, and `info["converged"]` is false.
+`1e-8 |λ| ‖M x‖`, or `1e-12 ‖|A| |x|‖` for eigenvalues close to zero, where
+`|A|` and `|x|` hold absolute values. A few huge entries of `A` do not loosen
+this limit for eigenvectors that are small there. The distance `|λ - sigma|`
+replaces `|λ|` where it is smaller, down to `1e-12 |λ|`. Pairs above the limit
+are left out with a warning, and `info["converged"]` is false.
 
 `m` is the number of Lanczos steps between restarts, with `k <= m < n`. At most
 `maxiter * m` solves are used, not counting the corrections of your own solver.
@@ -75,7 +78,7 @@ eigenvalue and for closer eigenvalues that the first one missed.
 | `info` entry | Meaning |
 |---|---|
 | `converged`, `nconv`, `tol` | Result of the residual test and the largest limit in use |
-| `status` | `"converged"`, `"budget_exhausted"`, or `"residual_rejected"` when rounding errors keep a residual above its limit |
+| `status` | `"converged"`, `"budget_exhausted"`, `"residual_rejected"` when rounding errors keep a residual above its limit, or `"shift_moved"` when the shift had to move past possible eigenvalues |
 | `matvecs`, `restarts` | Products with `(A - sigma M)^-1 M` and restarts |
 | `refinement_solves` | Products spent on pairs whose first residual was above the limit |
 | `inverse_tol`, `inverse_scale_exponent` | Relative accuracy of the Lanczos search and the power of two that scales its products |

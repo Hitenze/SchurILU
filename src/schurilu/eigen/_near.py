@@ -41,28 +41,32 @@ class _ShiftedSolver:
             raise TypeError("solve_shift must be a callable solve_shift(z, rhs)")
         self.A, self.M, self.sigma, self.callback, self.tol = A, M, sigma, callback, tol
         self.dtype = np.dtype(A.dtype)
-        self.solves, self.worst, self.moved_by, self.slack = 0, 0., 0., 0.
-        self.corrects = callback is not None
-        self.moves = 0
+        self.solves, self.worst, self.moved_by = 0, 0., 0.
+        self.moves, self.typical = 0, 0.
+        self.absolute, self.signs = {}, np.random.default_rng(0)
         if callback is None:
             self.lu = self._factor()
 
     def _factor(self):
         # Row sums bound the 2-norm of a Hermitian matrix.
         M = sp.eye(self.A.shape[0], format="csr") if self.M is None else self.M
-        size, mass = (float(np.max(np.asarray(abs(X).sum(axis=1)))) for X in (self.A, M))
-        rounding = np.finfo(float).eps * size + np.finfo(float).eps * abs(self.sigma) * mass
-        rounding = rounding or np.finfo(float).eps    # A = 0
-        # Close to an eigenvalue the solution is large. A backward stable
-        # solve then leaves a residual of about this much per unit of it.
-        self.slack = 128 * rounding
-        for step in (0, 8, -8, 32):
-            self.moved_by = step * rounding / mass
+        size, mass = (np.asarray(abs(X).sum(axis=1)).ravel() for X in (self.A, M))
+        eps = np.finfo(float).eps
+        rounding = eps * size + eps * abs(self.sigma) * mass
+        # A singular matrix needs a shift that moves by the rounding errors.
+        # A few huge entries should not take it past eigenvalues, so start
+        # with a typical row.
+        move = 8 * (rounding / mass)[rounding > 0]
+        step, last = (float(np.median(move)), float(np.max(move))) if move.size else (eps, eps)
+        self.typical = step
+        while True:
             try:
                 return self._shifted(M)
             except (RuntimeError, la.LinAlgWarning) as exc:
-                error = exc
-        raise ValueError(f"could not factor A - sigma M at sigma={self.sigma}: {error}")
+                if abs(self.moved_by) > 1000 * last:
+                    raise ValueError(f"could not factor A - sigma M at sigma={self.sigma}: "
+                                     f"{exc}") from exc
+            self.moved_by = -16 * self.moved_by if self.moved_by else step
 
     def _shifted(self, M):
         return _lu(self.A - (self.sigma + self.moved_by) * M)
@@ -82,6 +86,28 @@ class _ShiftedSolver:
         except (RuntimeError, la.LinAlgWarning):
             return self.move(distance)
         return True
+
+    def rounding(self, U, matrix="A"):
+        """Norms of |A| |u|, the rounding errors of A u in units of eps.
+
+        A few huge entries set the norm of A. They only count where they meet
+        entries of u that are not small, so that an error there shows.
+        """
+        X = getattr(self, matrix)
+        if X is None:
+            return _lengths(U)
+        if not sp.issparse(X):
+            # Random signs prevent cancellation in the rows of an operator.
+            signs = self.signs.choice([-1., 1.], size=U.shape)
+            return _lengths(np.array(X @ (signs * U)))
+        if matrix not in self.absolute:
+            self.absolute[matrix] = abs(X)
+        return _lengths(self.absolute[matrix] @ np.abs(U))
+
+    def _backward_stable(self, x, error):
+        shift = abs(self.sigma + self.moved_by)
+        size = self.rounding(x[:, None])[0] + shift * self.rounding(x[:, None], "M")[0]
+        return error <= 128 * np.finfo(float).eps * size
 
     def mass(self, X):
         return X if self.M is None else np.array(self.M @ X)
@@ -115,18 +141,19 @@ class _ShiftedSolver:
         error, size = la.norm(r), la.norm(b)
         # A zero right-hand side has an absolute residual.
         relative = error / size if size else error
-        if not error <= self.tol * (size or 1.) + self.slack * la.norm(x):
+        # Close to an eigenvalue the solution is large. A backward stable solve
+        # then leaves a residual of the size of the rounding errors.
+        if not error <= self.tol * (size or 1.) and not self._backward_stable(x, error):
             raise ValueError(f"solve_shift at sigma={self.sigma} failed the residual check "
                              f"({relative:.3g} > shift_tol={self.tol:.3g})")
         # The eigenvalues need more digits than the caller's solver may have.
         for _ in range(3):
-            if not self.corrects or relative <= INVERSE_TOL:
+            if self.callback is None or relative <= INVERSE_TOL:
                 break
             y = x + self._once(r)
             r = self.residual(b, y)
             reduced = la.norm(r) / (size or 1.)
             if not reduced < .1 * relative:
-                self.corrects = False
                 break
             x, relative = y, reduced
         self.worst = max(self.worst, float(relative))
@@ -225,12 +252,33 @@ class _ShiftSpace:
         # TRLan keeps the leading columns. A deterministic tie break avoids
         # oscillating between ±theta when the shift bisects two eigenvalues.
         w, Z = la.eigh(H)
+        # Copies of an eigenvalue emerge from rounding errors one by one. Any
+        # basis of their space will do. Take the one where a single vector
+        # carries the coupling to the next Lanczos vector, so that a new copy
+        # leaves the converged ones as they are.
+        eps = np.finfo(float).eps
+        apart = np.diff(w) > 64 * eps * np.abs(w[1:]) + 4 * eps * np.max(np.abs(w))
+        for group in np.split(np.arange(w.size), np.flatnonzero(apart) + 1):
+            if group.size > 1:
+                Z[:, group] = _last_row_in_one_column(Z[:, group])
         order = np.argsort(-np.abs(w), kind="stable")
         mag = np.abs(w[order])
         ties = np.diff(mag) < -64 * np.finfo(float).eps * mag[:-1]
         for block in np.split(order, np.flatnonzero(ties) + 1):
             block.sort()
         return w[order], Z[:, order]
+
+
+def _last_row_in_one_column(Z):
+    """Rotate orthonormal columns by a reflection that leaves one last entry."""
+    z = Z[-1].conj()
+    size = la.norm(z)
+    if not size:
+        return Z
+    u = z.copy()
+    phase = u[-1] / abs(u[-1]) if u[-1] else 1.
+    u[-1] += phase * size
+    return Z - np.outer(Z @ u, 2 / np.vdot(u, u).real * u.conj())
 
 
 def _near_options(n, k, sigma, m, tol, shift_tol, maxiter, seed, check_multiplicity, eigvecs):
@@ -315,14 +363,19 @@ def _near(solver, options, v0):
         return scale_power2(y, exponent)
 
     # The solves only see values next to sigma. One product with a random
-    # vector supplies the size of A and a bound for the rounding errors.
+    # vector supplies the size of the rounding errors.
     x = space.random()[:, None]
-    size = float(_lengths(solver.A @ x)[0] / _lengths(x)[0])
-    mass = float(_lengths(solver.mass(x))[0] / _lengths(x)[0])
-    rounding = 64 * np.finfo(float).eps * (size / max(mass, np.finfo(float).tiny) + abs(sigma))
+    Ax, Mx = np.array(solver.A @ x), solver.mass(x)
+    # A few huge entries need not harm the others. Compare typical components.
+    tiny = np.finfo(float).tiny
+    size, mass = (float(np.median(y[y > 0])) if y.any() else 0. for y in (np.abs(Ax), np.abs(Mx)))
+    rounding = 64 * np.finfo(float).eps * (size / max(mass, tiny) + abs(sigma))
+    size /= float(np.median(np.abs(x)))
 
     def measure():
         nonlocal products
+        if products + 3 > maxiter * m:
+            return 0., 0.
 
         def unit(x):
             x, _, _, after = space.orth(none, x)
@@ -348,8 +401,9 @@ def _near(solver, options, v0):
     def limits(w, distance, U):
         if tol is not None:
             return np.full(len(w), tol)
-        return residual_limits(w, size * _lengths(U), _lengths(solver.mass(U)),
-                               spread=distance)
+        # The second term is for rows that vanish next to the others.
+        rounded = np.maximum(solver.rounding(U), size * _lengths(U))
+        return residual_limits(w, rounded, _lengths(solver.mass(U)), spread=distance)
 
     def refine(pairs):
         # A small residual in the inverse equation may still be magnified by
@@ -371,7 +425,6 @@ def _near(solver, options, v0):
                 break
             trial = _extract(solver, Y)
             bound = limits(*trial[:3])
-            tiny = np.finfo(float).tiny
             gain = (np.max(trial[3] / np.maximum(bound, tiny))
                     / np.max(res / np.maximum(limit, tiny)))
             if np.count_nonzero(trial[3] <= bound) < np.count_nonzero(~bad) or gain >= 1:
@@ -419,20 +472,26 @@ def _near(solver, options, v0):
         order = np.lexsort((res > limit,
                             np.where(distance * _lengths(solver.mass(U)) <= res, 0., distance)))
         passed = np.cumprod(res[order] <= limit[order]).sum()
-        if maxiter * m - products < min(m, n - max(passed, found) - 1):
-            break
         if passed > found:
             space.locked = U[:, order[:passed]]
-            continue
-        space.locked = locked
-        space.drift = space.drift or measure()[1]
-        if (space.drift * magnitudes[0] <= 1e-2
-                or not solver.move(float(np.ldexp(16 * float(space.drift), exponent or 0)))):
+        else:
+            # An eigenvalue so close to sigma leaves the solves no digits.
+            space.locked = locked
+            space.drift = space.drift or measure()[1]
+            if (space.drift * magnitudes[0] <= 1e-2
+                    or not solver.move(float(np.ldexp(16 * float(space.drift), exponent or 0)))):
+                break
+        if maxiter * m - products < min(m, n - space.locked.shape[1] - 1):
             break
     w, distance, U, res = pairs
     ok = res <= limit
     spent = not out.converged or (w.size < k and bool(ok.all()))
-    converged = bool(finished and ok.all())
+    # After a move of the shift the search is complete around the new one only.
+    moved = abs(solver.moved_by)
+    around = np.max(np.abs(w - sigma - solver.moved_by), initial=0.) - moved
+    missed = moved > 0 and bool(
+        np.max(distance, initial=0.) * (1 - 1e-6) > around + 4 * solver.typical)
+    converged = bool(finished and ok.all() and not missed)
     info = dict(method="shift-invert", sigma=sigma, k=k, seed=seed,
                 tol=float(np.max(limit, initial=0.)), m=m,
                 shift_solver=solver.report(), inverse_tol=INVERSE_TOL,
@@ -442,7 +501,8 @@ def _near(solver, options, v0):
                 check_multiplicity=check, generalized=solver.M is not None,
                 hermitian=space.dtype.kind == "c", dtype=space.dtype.name,
                 status="converged" if converged else
-                ("budget_exhausted" if spent else "residual_rejected"))
+                ("budget_exhausted" if spent else "shift_moved" if missed and ok.all()
+                 else "residual_rejected"))
     return w[ok], U[:, ok] if eigvecs else None, res[ok], info
 
 
@@ -465,10 +525,11 @@ def near(A: Any, k: int, sigma: float, *, M: Any = None, n: Optional[int] = None
     relative residual `shift_tol`, and a caller's solver is applied up to three
     more times to correct its result. Every returned pair satisfies
     `|A x - lambda M x| <= tol`. By default the limit is `1e-8 |lambda| |M x|`,
-    or `1e-12 |A| |x|` for eigenvalues close to zero, with `|lambda - sigma|`
-    in place of `|lambda|` where it is smaller, down to `1e-12 |lambda|`.
-    Pairs above the limit are left out with a warning, and
-    `info["converged"]` is then false.
+    or the norm of `1e-12 |A| |x|` with entrywise absolute values for
+    eigenvalues close to zero. `|lambda - sigma|` replaces `|lambda|` where it
+    is smaller, down to `1e-12 |lambda|`. Pairs above the limit are left out
+    with a warning, and `info["converged"]` is then false. So it is when the
+    shift had to move past possible eigenvalues.
     """
     if getattr(A, "layout", None) is not None:
         raise TypeError("near does not take row-distributed operators")
