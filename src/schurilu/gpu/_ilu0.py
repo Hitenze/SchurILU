@@ -8,7 +8,7 @@ import numpy as np
 
 from schurilu._params import check_int, check_nB
 from schurilu.backend import _core, _csr_args
-from schurilu.preconditioners._base import _factor_input, _result_from_arrays
+from schurilu.preconditioners._base import _ZERO_ROW_PIVOT, _factor_input, _result_from_arrays
 from schurilu.preconditioners.ilu0 import _factor as _host_factor
 
 from ._csr import TORCH_DTYPES, Csr, as_gpu_matrix, pointers, rows_of, settle, tensor, torch
@@ -67,7 +67,10 @@ def _reciprocal(z: torch.Tensor) -> torch.Tensor:
 
 
 def _row_sizes(rows, val, n):
-    """Half the largest and the mean magnitude of each row. The first is NaN for rows of zeros."""
+    """Half the largest and the mean magnitude of each row, and half the mean of the whole matrix.
+
+    The largest is NaN for rows of zeros.
+    """
     size = (val * .5).abs()    # the magnitude of a finite complex number can overflow
     count = torch.bincount(rows, minlength=n).clamp(min=1).to(size.dtype)
     zeros = torch.zeros(n, dtype=size.dtype, device=size.device)
@@ -77,16 +80,20 @@ def _row_sizes(rows, val, n):
     scaled = torch.zeros_like(largest).index_add_(0, rows, size / count[rows])
     # Divide the sum as the CPU does, which keeps exact zeros in matrices of integers.
     mean = torch.where(torch.isfinite(total), total / count, scaled)
-    return torch.where(nonzero > 0, largest, torch.nan), 2 * mean
+    overall = size.sum() / max(len(size), 1)
+    overall = torch.where(torch.isfinite(overall), overall, (size / max(len(size), 1)).sum())
+    overall = torch.where(overall > 0, overall, .5)
+    return torch.where(nonzero > 0, largest, torch.nan), 2 * mean, overall
 
 
-def _pivot_sizes(largest, mean, floor_only):
+def _pivot_sizes(largest, mean, overall, floor_only):
     """The magnitude below which a pivot is replaced, and that of its replacement."""
     limits = torch.finfo(largest.dtype)
-    floor = torch.where(largest.isnan(), limits.eps, 2 * limits.eps * largest).clamp(min=limits.tiny)
+    zero = largest.isnan()
+    floor = (2 * limits.eps * torch.where(zero, overall, largest)).clamp(min=limits.tiny)
     if floor_only:
         return floor, floor
-    size = 1e-4 * mean
+    size = torch.where(zero, (2 * _ZERO_ROW_PIVOT * overall).clamp(min=limits.tiny), 1e-4 * mean)
     size = torch.where((size > 0) & torch.isfinite(size), size, 1)
     return floor, torch.maximum(size, floor)
 
@@ -152,8 +159,8 @@ def factor(A: Csr, nB: int, order, level_ptr, modified: bool = False) -> ILU0:
     position = torch.empty_like(p)
     position[p] = torch.arange(n, device=device)
     rows, cols, val = position[rows_of(A.ptr, A.nnz)], position[A.col.to(torch.int64)], A.val
-    largest, mean = _row_sizes(rows, val, n)
-    floor, size = _pivot_sizes(largest, mean, modified)
+    largest, mean, overall = _row_sizes(rows, val, n)
+    floor, size = _pivot_sizes(largest, mean, overall, modified)
     has_diagonal = torch.zeros(n, dtype=torch.bool, device=device)
     has_diagonal[rows[rows == cols]] = True
     missing = torch.nonzero(~has_diagonal)[:, 0]

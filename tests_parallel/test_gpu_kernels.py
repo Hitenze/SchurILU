@@ -698,6 +698,22 @@ def test_smallest_number_is_not_a_zero_row(device, dtype, modified):
 
 
 @pytest.mark.filterwarnings("ignore:ilu0")
+@pytest.mark.parametrize("modified", [False, True])
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize("scale", [2.**-30, 1., 2.**30])
+def test_ilu0_zero_rows_follow_the_units(device, dtype, modified, scale, monkeypatch):
+    monkeypatch.setattr(_ilu0, "_NARROW", 0)
+    A = dominant(200, dtype=dtype).tolil()
+    A[[3, 90, 150]] = 0
+    A = scale * A.tocsr().astype(dtype)
+    A = sparse.csr_matrix(A, dtype=dtype)
+    M = build(sip.ilu0, A, device, modified=modified)
+    D = si.ilu0(A, modified=modified).D[M._last.cpu().numpy()]
+    np.testing.assert_allclose(M._D.cpu().numpy(), D, rtol=1e-4 if dtype in (np.float32, np.complex64) else 1e-11)
+    assert M.n_pivot_replaced == 3
+
+
+@pytest.mark.filterwarnings("ignore:ilu0")
 @pytest.mark.parametrize("dtype", DTYPES)
 def test_ilu0_replacement_pivots(device, dtype):
     """Zero pivots get the same size as on the CPU, for rows of 1 to 60 ones."""
