@@ -1,4 +1,5 @@
 """Direct solvers in schurilu.gpu, on CPU tensors. cuDSS is replaced by fake_cudss."""
+import contextlib
 import functools
 import gc
 import sys
@@ -507,6 +508,29 @@ def test_sorted_csr_tensors_are_not_sorted_again(monkeypatch, dtype):
     T.values().zero_()  # the factors keep their own copy
     assert whole._handle is not None and whole._handle._arrays[2].all()
     np.testing.assert_allclose(whole.solve(np.ones(30)), x, atol=tolerance(dtype))
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_dense_matrix_in_parts(monkeypatch, dtype):
+    """Row by row or at once, without the copies of Tensor.to_dense."""
+    for n in (0, 1, 2, 30):
+        A = matrix(n, dtype).tolil()
+        A[n // 2:n // 2 + 2] = 0
+        T = _direct.csr_tensor(sparse.csr_matrix(A), CPU)
+        for size in (1, 100, 2**20):
+            monkeypatch.setattr(_dense, "_CHUNK", size)
+            np.testing.assert_array_equal(_dense._to_dense(T, True), A.toarray())
+    monkeypatch.setattr(torch.Tensor, "to_dense", None)
+    A = matrix(30, dtype)
+    b = rhs(30, 2, dtype)
+    for value in (A, torch.from_numpy(A.toarray()).to_sparse_csr()):
+        np.testing.assert_allclose(A @ _dense.dense_lu(value).solve(b), b, atol=tolerance(dtype))
+    A.data[-1] = np.inf
+    for value in (A, torch.from_numpy(A.toarray()).to_sparse_csr()):
+        with pytest.raises(ValueError, match="infs or NaNs"):
+            _dense.dense_lu(value)
+        with contextlib.suppress(RuntimeError):
+            _dense.dense_lu(value, check_finite=False)
 
 
 def test_csr_tensors_in_any_order():

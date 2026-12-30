@@ -10,7 +10,7 @@ from pivot_cases import NAMES, backward_error, pivot_case
 from scipy import sparse
 
 import schurilu as si
-from schurilu.gpu import _direct, cudss, dense_lu
+from schurilu.gpu import _dense, _direct, cudss, dense_lu
 from schurilu.utils import fd3d
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs an NVIDIA GPU")
@@ -233,8 +233,8 @@ def test_tensors_on_the_device():
 
 
 @pytest.mark.parametrize("dtype", DTYPES)
-def test_memory_for_a_dense_schur_complement(dtype):
-    """S from cuDSS is in order, so that checking it takes one byte per entry and no sorting."""
+def test_memory_for_a_dense_schur_complement(monkeypatch, dtype):
+    """Checking S takes one byte per entry, and dense LU little more than the matrix and its factors."""
     m = 2000
     corner = sparse.csr_matrix(np.random.default_rng(0).uniform(1, 2, (m, m)) + 2 * m * np.eye(m))
     A = sparse.block_diag((sparse.identity(40) * 3, corner)).tocsr().astype(dtype)
@@ -246,6 +246,13 @@ def test_memory_for_a_dense_schur_complement(dtype):
     before = torch.cuda.memory_allocated()
     _direct.csr_tensor(S, S.device, False, copy=False)
     assert torch.cuda.max_memory_allocated() - before < 3 * m**2
+    monkeypatch.setattr(_dense, "_CHUNK", 2**16)
+    torch.cuda.reset_peak_memory_stats()
+    M = dense_lu(S)
+    limit = 2 * np.dtype(dtype).itemsize + 16
+    assert torch.cuda.max_memory_allocated() - before < limit * m**2
+    b = rhs(m, 1, dtype)
+    assert residual(corner, M.solve(b), b) < 1e3 * np.finfo(dtype).eps
 
 
 def test_users_solver_on_the_device():
