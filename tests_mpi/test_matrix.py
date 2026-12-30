@@ -196,7 +196,10 @@ def test_pcg_scales_extreme_matrices(scale):
 @pytest.mark.parametrize("dtype", DTYPES)
 def test_threads(dtype):
     pytest.importorskip("torch")
-    sip = pytest.importorskip("schurilu.parallel")
+    try:
+        import schurilu.parallel as sip
+    except ImportError as exc:    # a pure Python build
+        pytest.skip(str(exc))
     for n in (0, 3, 60):
         A = random_csr(n, n, .2, dtype, n)
         for rows in layouts(n):
@@ -248,6 +251,17 @@ def test_tensor_callbacks():
             dist.RowOperator(rows, bad, device="cpu") @ x
     with pytest.raises(ValueError, match="detached"):
         A @ x.clone().requires_grad_()
+
+
+def test_solvers_refuse_operators_on_tensors():
+    torch = pytest.importorskip("torch")
+    rows = RowLayout.from_global_size(9)
+    A = dist.RowOperator(rows, lambda x: 2 * x, device="cpu")
+    for b in (np.ones(rows.nloc), torch.ones(rows.nloc, dtype=torch.float64)):
+        for solve in (dist.lanczos_tridiagonal,
+                      lambda A, b: dist.pcg_snapshots(A, b, base=2, maxiter=4)):
+            with pytest.raises(NotImplementedError, match="NumPy arrays, got one on cpu"):
+                solve(A, b)
 
 
 def failing(rank, value, good):
@@ -516,6 +530,7 @@ def test_default_device_of_torch():
 
 def test_communicator_of_the_column_layout():
     half = COMM.Split(RANK % 2, RANK)
+    everyone = RowLayout.from_global_size(7)
     try:
         if RANK % 2 == 0:    # the others build nothing
             cols = RowLayout.from_global_size(7, half)
@@ -525,8 +540,9 @@ def test_communicator_of_the_column_layout():
             assert D.layout.comm == half
             x = random_block(7, 2, float, 3)
             close(D @ cols.local(x), (A @ x)[rows.rows], float)
-            with pytest.raises(ValueError, match="comm"):
-                dist.matrix(A[rows.rows], MPI.COMM_SELF, column_layout=cols)
+            for comm, columns in ((MPI.COMM_SELF, cols), (half, everyone)):
+                with pytest.raises(ValueError, match="comm"):
+                    dist.matrix(A[rows.rows], comm, column_layout=columns)
     finally:
         half.Free()
 

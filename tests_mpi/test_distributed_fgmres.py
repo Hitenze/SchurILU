@@ -186,22 +186,35 @@ def test_unsolved_column_returns_its_best_iterate(wrap):
 
 
 @KINDS
-def test_column_stops_before_its_residual_overflows(wrap):
-    """A projection. Without the stop the residual of the second column reaches 1e300."""
+def test_unsolvable_column_beside_a_solvable_one(wrap):
+    """A projection. Depending on rounding errors the residual of the second one can overflow."""
     n = 200
     A = np.eye(n) - 1 / n
     b = np.random.default_rng(0).standard_normal(n)
     B = np.column_stack([A @ b, b])
     rows = RowLayout.from_global_size(n)
     op, to = wrap(rows, sp.csr_matrix(A)[rows.rows])
-    history = []
-    for callback in (None, history.append):
-        X, info = si.fgmres(op, to(rows.local(B)), callback=callback)
-        assert info[0] == 0 and 0 < info[1] < 1000
-        norms = rows.column_norms(rows.local(B) - np.asarray(op @ X))
-        assert norms[0] <= 1e-6 * np.linalg.norm(B[:, 0])
-        assert norms[1] <= 2 * np.linalg.norm(b)
-    assert len(history) == info[1]
+    X, info = si.fgmres(op, to(rows.local(B)))
+    assert info[0] == 0 < info[1]
+    norms = rows.column_norms(rows.local(B) - np.asarray(op @ X))
+    assert norms[0] <= 1e-6 * np.linalg.norm(B[:, 0]) and norms[1] <= 2 * np.linalg.norm(b)
+
+
+@pytest.mark.parametrize("dtype,steps", [(np.float32, 2), (np.float64, 3)])
+def test_column_stops_when_its_residual_has_grown_by_1_over_eps(dtype, steps):
+    """The products of the residuals differ from those of the steps by a factor of -1e6."""
+    rows = RowLayout.from_global_size(9)
+    calls, history = [], []
+
+    def product(x):
+        calls.append(1)
+        return x if len(calls) % 2 else -1e6 * x
+
+    b = rows.random(1).astype(dtype)
+    op = RowOperator(rows, product, dtype=dtype)
+    x, info = si.fgmres(op, b, restart=1, callback=history.append)
+    assert info == len(history) == steps and not x.any()
+    np.testing.assert_allclose(history[-1], rows.norm(b), rtol=1e-6)    # that of x
 
 
 @pytest.mark.parametrize("dtype,power", [(np.float64, -290), (np.float64, 290),
