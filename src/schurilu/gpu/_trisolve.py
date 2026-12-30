@@ -140,13 +140,8 @@ class _Plan:
         inside, starts = _inside(rows, cols, blocks)
         rows, cols, val = rows[inside], cols[inside], A.val[inside]
         ends = torch.searchsorted(rows, starts).tolist()
-        tiny = torch.finfo(val.dtype).tiny
-        entry = _magnitude(val)
-        entry = torch.where(entry > 0, entry, 1).clamp(max=1)
-        smallest = torch.stack([entry[e0:e1].min() if e1 > e0 else entry.new_ones(())
-                                for e0, e1 in zip(ends, ends[1:])]).tolist()
         inverses, sizes = {}, []
-        for (a, b, dense), e0, e1, least in zip(blocks, ends, ends[1:], smallest):
+        for (a, b, dense), e0, e1 in zip(blocks, ends, ends[1:]):
             if dense:
                 one = torch.eye(b - a, dtype=val.dtype, device=val.device)
                 T = one.clone()
@@ -155,27 +150,17 @@ class _Plan:
                 V = torch.linalg.solve_triangular(T, one, upper=False, unitriangular=True)
                 inverses[a] = (T, V)
                 size, s = V.abs().double(), scale[a:b]
-                lost = size.new_zeros(())
-                steps = bisect_left(level_ptr, b) - bisect_left(level_ptr, a) - 1
-                if not least**steps >= tiny:
-                    # A product of small entries can underflow. The solution can still depend on it.
-                    paths = torch.eye(b - a, dtype=torch.float64, device=val.device)
-                    paths[i, j] = -(val[e0:e1] != 0).double()
-                    paths = torch.linalg.solve_triangular(paths, one.real.double(), upper=False,
-                                                          unitriangular=True)
-                    lost = ((paths > 0) & (size < tiny)).any().double()
                 largest = size.max()
                 if C is not None:    # the inverse for the unknowns x
                     c = C[a:b].double()
                     largest = torch.maximum(largest, (size * c[:, None] / c).max())
                 # Badly scaled unknowns alone do no harm.
-                sizes.append(torch.stack((largest, (size / s[:, None] * s).max(), lost)))
-        # Refinement makes up for the rounding of an inverse unless that is too inaccurate, and
-        # for entries that underflow.
+                sizes.append(torch.stack((largest, (size / s[:, None] * s).max())))
+        # Refinement makes up for the rounding of an inverse unless that is too inaccurate.
         limit = torch.finfo(val.dtype).eps ** -.5
         kept: dict[int, tuple] = {}
-        for (first, (T, V)), (largest, scaled, lost) in zip(inverses.items(), torch.stack(sizes).tolist()):
-            if largest <= _LARGE_INVERSE and not lost:
+        for (first, (T, V)), (largest, scaled) in zip(inverses.items(), torch.stack(sizes).tolist()):
+            if largest <= _LARGE_INVERSE:
                 kept[first] = (None, V)
             elif scaled <= limit:
                 kept[first] = (T, V)

@@ -201,7 +201,7 @@ def _is_definite(G: GpuMatrix):
     count = A.ptr.diff()
     gap = _dominance(rows, A.val.to(wide).abs().masked_fill(on_diagonal, 0), diag, count)
     # The diagonal of a singular matrix can be a rounded sum of its row.
-    strict = gap > count * eps * diag
+    strict = gap > eps * count.to(diag.dtype) * diag
     hermitian, positive, dominant, weak, width = torch.stack([
         (delta <= 64 * eps * scale[rows] * scale[cols]).all(), (diag > 0).all(),
         strict.all(), (gap >= 0).all(), (rows - cols).max()]).tolist()
