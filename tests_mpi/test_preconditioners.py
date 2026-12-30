@@ -12,6 +12,7 @@ from mpi4py import MPI
 
 import schurilu as si
 from schurilu import distributed as dist
+from schurilu.distributed import _messages
 from schurilu.utils import fd3d
 
 COMM = MPI.COMM_WORLD
@@ -501,6 +502,103 @@ def test_messages_of_the_caller_stay_apart(kind):
     COMM.Send(np.array([RANK + 1.]), (RANK + 1) % SIZE, 5)
     pending.Wait()
     assert received[0] == (RANK - 1) % SIZE + 1
+
+
+@several
+def test_overlap_rows_stay_apart_from_the_caller(monkeypatch):
+    # Large rows travel in messages of their own.
+    monkeypatch.setattr(_messages, "PIECE", 64 * SIZE)
+    rows = layout(60)
+    D = distribute(matrix(), rows)
+    received = np.zeros(1 << 14)
+    pending = COMM.Irecv(received, MPI.ANY_SOURCE, MPI.ANY_TAG)
+    M = dist.ras(D, si.ilut, overlap=2)
+    COMM.Send(np.array([RANK + 1.]), (RANK + 1) % SIZE, 5)
+    pending.Wait()
+    assert received[0] == (RANK - 1) % SIZE + 1
+    monkeypatch.undo()
+    b = rows.random(3)
+    np.testing.assert_array_equal(M.solve(b), dist.ras(D, si.ilut, overlap=2).solve(b))
+
+
+@pytest.mark.parametrize("method, options", METHODS.values(), ids=list(METHODS))
+@pytest.mark.parametrize("kind", KINDS)
+def test_distributed_matrix(kind, method, options):
+    A = matrix()
+    rows = layout(60)
+    b = rows.random(3)
+    x, y = (KINDS[kind](D, method, **options).solve(b)
+            for D in (distribute(A, rows), dist.matrix(A[rows.rows], layout=rows)))
+    np.testing.assert_array_equal(x, y)
+
+
+@pytest.mark.parametrize("kind", KINDS)
+@pytest.mark.parametrize("tensors", [False, True])
+def test_solver_that_reuses_its_output(kind, tensors):
+    A = matrix()
+    rows = layout(60)
+    D = device_operator(A, rows)[0] if tensors else distribute(A, rows)
+
+    class Reuse:
+        def __init__(self, a):
+            self.inverse = np.linalg.inv(a._dense.numpy() if tensors else a.toarray())
+            self.out = np.zeros(len(self.inverse))
+
+        def solve(self, b):
+            self.out[:] = self.inverse @ np.asarray(b)
+            return torch.from_numpy(self.out) if tensors else self.out
+
+    if tensors:
+        torch = pytest.importorskip("torch")
+    M = KINDS[kind](D, Reuse)
+    exact = KINDS[kind](distribute(A, rows), lambda a: si.superlu(a, droptol=0))
+    for shape in ((), (1,), (3,)):
+        b, c = (np.random.default_rng([s, RANK]).random((rows.nloc, *shape)) for s in range(2))
+        x = M.solve(torch.from_numpy(b) if tensors else b)
+        M.solve(torch.from_numpy(c) if tensors else c)
+        np.testing.assert_allclose(np.asarray(x), exact.solve(b), rtol=1e-10, atol=1e-10)
+
+
+@pytest.mark.parametrize("kind", KINDS)
+@pytest.mark.parametrize("tensors", [False, True])
+def test_overflow_in_the_conversion_of_a_result(kind, tensors):
+    A = matrix(dtype=np.float32)
+    rows = layout(60)
+    D = device_operator(A, rows)[0] if tensors else distribute(A, rows)
+
+    class Wide:
+        dtype = np.dtype(np.float32)
+
+        def __init__(self, a):
+            pass
+
+        def solve(self, b):
+            return 1e30 * (b.double() if tensors else b.astype(float))
+
+    b = np.full(rows.nloc, 1e20, np.float32)
+    M = KINDS[kind](D, Wide)
+    with np.errstate(over="ignore"), pytest.raises(ValueError, match="NaN or Inf"):
+        M.solve(pytest.importorskip("torch").from_numpy(b) if tensors else b)
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_dtype_of_the_factors(kind):
+    # The middle processes have no interior unknowns.
+    counts = {r: 2 for r in range(1, SIZE - 1)}
+    counts[0] = 20
+    rows = layout(60, counts)
+    A = sp.diags([-1., 4., -1.], [-1, 0, 1], (60, 60), format="csr")
+    M = KINDS[kind](distribute(A, rows), si.ilut, dtype=np.float32)
+    assert M.dtype == np.float32
+    assert M.solve(np.ones(rows.nloc, np.float32)).dtype == np.float32
+    assert M.solve(np.ones(rows.nloc)).dtype == np.float64
+
+
+def test_schur_method_without_a_schur_complement():
+    D = distribute(matrix(), layout(60))
+    for method in (si.iluc, si.ilutp, si.superlu, lambda a: si.ilut(a)):
+        with pytest.raises(TypeError, match="schur_method needs a method with an nB"):
+            dist.schur(D, method, schur_method=si.ilut)
 
 
 @pytest.mark.parametrize("kind", KINDS)

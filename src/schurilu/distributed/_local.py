@@ -178,13 +178,18 @@ class Local:
 
     def _one(self, b, dtype):
         if self.arrays.device is None:
-            return checked(self.solver, self.n, dtype)(b)
-        x = self.apply(self.arrays.copy(b))
-        if tuple(x.shape) != tuple(b.shape):
-            raise ValueError(f"preconditioner output must have shape {tuple(b.shape)}, got {tuple(x.shape)}")
+            x = checked(self.solver, self.n, dtype)(b)
+        else:
+            y = self.apply(self.arrays.copy(b))
+            if tuple(y.shape) != tuple(b.shape):
+                raise ValueError(f"preconditioner output must have shape {tuple(b.shape)}, got {tuple(y.shape)}")
+            x = self.arrays.cast(y, dtype)
+            if x is y:    # the solver may use its output again
+                x = self.arrays.copy(y)
+        # The conversion to a narrower dtype can overflow.
         if not self.arrays.finite(x):
             raise ValueError("preconditioner returned NaN or Inf")
-        return self.arrays.cast(x, dtype)
+        return x
 
     def __call__(self, B: Any, dtype: Any) -> Any:
         if B.ndim == 1 or (self.blocks and B.shape[1] > 1):

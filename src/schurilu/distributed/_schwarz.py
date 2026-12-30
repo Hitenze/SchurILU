@@ -9,7 +9,7 @@ import scipy.sparse as sp
 
 from schurilu._params import check_int
 
-from ._halo import Halo
+from ._halo import Halo, private_comm
 from ._layout import RowLayout, _checked_same, _mpi
 from ._local import Host, arrays_of, factor, row_bytes
 from ._messages import alltoall
@@ -55,7 +55,7 @@ def _local_csr(A) -> Tuple[RowLayout, sp.csr_matrix, Host]:
 
     def convert():
         if rows is None:
-            raise TypeError("A must hold its local rows, as RowOperator.from_local_matrix does")
+            raise TypeError("A must hold its local rows, as schurilu.distributed.matrix does")
         a = sp.csr_matrix(rows, copy=True)
         a.sum_duplicates()
         return a, arrays_of(op)
@@ -75,7 +75,7 @@ def _fetch(layout: RowLayout, A: sp.csr_matrix, wanted: np.ndarray) -> sp.csr_ma
             parts[q] = np.diff(a.indptr), a.indices, a.data
         return parts
 
-    parts = alltoall(layout.comm, layout.checked("overlap rows", pack))
+    parts = alltoall(private_comm(layout.comm), layout.checked("overlap rows", pack))
 
     def unpack():
         found = [parts[q] for q, _, _ in halo.receives]

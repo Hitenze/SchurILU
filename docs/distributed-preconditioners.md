@@ -19,14 +19,15 @@ x, info = dist.pcg(A, b, M=J, tol=1e-8)
 
 R = dist.ras(A, si.ilut, droptol=1e-3, lfil=50)
 S = dist.schur(A, si.ilut, droptol=1e-3, lfil=50)
-z = S.solve(b)
+for M in (R, S):
+    x, info = si.fgmres(A, b, M=M, tol=1e-8)
 ```
 
 | Function | Local matrix | Exchange per solve | Krylov method |
 |---|---|---|---|
-| `block_jacobi(A, method)` | Diagonal block of the process | None | PCG if the local solver is Hermitian positive definite, otherwise GMRES |
-| `ras(A, method, overlap=1)` | Diagonal block and `overlap` layers of neighbouring rows | One | GMRES or FGMRES |
-| `schur(A, method, inner=5, inner_tol=1e-2)` | Diagonal block, interior unknowns first | One per inner step, and one more | FGMRES |
+| `block_jacobi(A, method)` | Diagonal block of the process | None | [`dist.pcg`](distributed-pcg.md) if the local solver is Hermitian positive definite, otherwise [`si.fgmres`](distributed-fgmres.md), or `si.fgmrez` for complex systems |
+| `ras(A, method, overlap=1)` | Diagonal block and `overlap` layers of neighbouring rows | One | `si.fgmres` or `si.fgmrez` |
+| `schur(A, method, inner=5, inner_tol=1e-2)` | Diagonal block, interior unknowns first | One per inner step, and one more | `si.fgmres` or `si.fgmrez` |
 
 `method` is `si.ilu0`, `iluk`, `ilut`, `ilutp`, `iluc`, `arms`, `GeMSLR`,
 `superlu`, `fsai0` or the function of the same name in `schurilu.parallel`,
@@ -38,8 +39,9 @@ vectors are tensors on that device.
 
 The results have `solve(b)`, which takes the local rows of a vector or a block
 and is collective, and `local`, the factors of the process. `shape` is global
-and `layout` is the one of `A`. `dist.pcg` rejects `ras` and `schur`, because they
-are not symmetric.
+and `layout` is the one of `A`. A solution has the shape of `b`. This includes
+`(n_local, 1)`, where the factors themselves can return `(n_local,)`.
+`dist.pcg` rejects `ras` and `schur`, because they are not symmetric.
 
 ## Restricted additive Schwarz
 
@@ -66,7 +68,7 @@ side, even for a fixed number of steps, so the outer method must be flexible.
 
 `ilu0`, `iluk` and `ilut` form `S_i` by a partial factorization, and factor it
 with the same method and options. Set `schur_method` to a function of `S_i` for
-another choice:
+another choice. It needs a `method` with an `nB` argument:
 
 ```python
 S = dist.schur(A, si.ilut, droptol=1e-3, schur_method=lambda C: si.iluk(C, 1))
@@ -91,7 +93,9 @@ block without interface unknowns when it is called without `nB`.
 
 FGMRES(50) iterations to a relative residual of `1e-8`, with
 `ilut(droptol=1e-2, lfil=20)` on 1, 2 and 4 processes. The rows are in their
-original order and scaled by their largest entry, except for the grid.
+original order and scaled by their largest entry, except for the grid. The grid
+matrix is `fd3d(40, 40, 40)`, whose entries -1 at column minus row 1, -1, 40 and
+-40 become -0.55, -1.45, -0.7 and -1.3.
 
 | Matrix | One process | Block Jacobi | RAS | Schur |
 |---|---|---|---|---|
@@ -101,11 +105,14 @@ original order and scaled by their largest entry, except for the grid.
 | orsirr_1 | 29 | 225, 455 | 33, 42 | 56, 90 |
 
 RAS costs little more than block Jacobi per iteration. On a 64³ grid with four
-processes a Schur solve with five inner steps takes about three times as long
+processes a Schur solve with five inner steps takes two to three times as long
 as a RAS solve. With a few thousand unknowns the reductions of the inner steps
 dominate, and the factor is about ten. Schur pays off when the coupling between
-processes is strong. A partition that keeps neighbours together helps
-all three: with `schurilu.reordering.kway_partition` on four processes, sherman3 takes 103, 49
+processes is strong. If it needs more iterations than RAS or does not converge,
+raise `inner`. Saddle point problems can need 20 to 40 inner steps.
+
+A partition that keeps neighbours together helps all three: with
+`schurilu.reordering.kway_partition` on four processes, sherman3 takes 103, 49
 and 42 iterations.
 
 ## Errors

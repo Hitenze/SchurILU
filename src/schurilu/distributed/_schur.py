@@ -65,7 +65,8 @@ class _NoInterior:
     """A process whose unknowns are all coupled to other processes."""
 
     def __init__(self, A):
-        self.S, self.dtype = A, A.dtype
+        self.S: Any = A
+        self.dtype: Any = None    # of the factors of S
 
     def eliminate(self, b):
         return None, b
@@ -380,16 +381,22 @@ def _local_rows(method, schur_method, options, D, off, nB, arrays):
         raise TypeError("method and schur_method must be factorizations such as schurilu.ilut")
     block = arrays.matrix(D) if n else D
     couplings = arrays.matrix(off) if off.nnz else None
+    if schur_method is not None and not _takes_nB(method):
+        raise TypeError("schur_method needs a method with an nB argument, such as schurilu.ilut")
     partial: Any = None
     if m and _takes_nB(method) and "nB" not in options:
         partial = method(block, nB=nB, **options) if nB else _NoInterior(block)
         if not hasattr(partial, "eliminate"):
             # Factors on a device split their solves only if they say how.
             partial = _PartialILU(partial) if arrays.device is None else None
+            if partial is None and schur_method is not None:
+                raise TypeError("schur_method needs factors with eliminate and back_substitute")
     if partial is None:
         return _Implicit(factor(method, block, options, arrays), n, couplings, m, arrays)
     last = (factor(method, partial.S, options, arrays) if schur_method is None
             else factor(schur_method, partial.S, {}, arrays))
+    if not nB:
+        partial.dtype = last.dtype    # type: ignore[union-attr]
     return _Explicit(partial, last, couplings, m, arrays)
 
 

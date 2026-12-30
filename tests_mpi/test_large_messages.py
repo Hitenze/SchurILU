@@ -101,3 +101,22 @@ def test_bcast_buffer(comm):
     _messages.bcast_buffer(comm, x)
     np.testing.assert_array_equal(x, want)
     _messages.bcast_buffer(comm, np.zeros((0, 3)))
+
+
+@pytest.mark.skipif(COMM.size == 1, reason="needs several processes")
+@pytest.mark.parametrize("stage", ["packing", "buffers", "contents"])
+def test_memory_error_on_one_rank_ends_the_exchange_on_all(comm, monkeypatch, stage):
+    p, rank = comm.size, comm.rank
+    objects = [item(rank, b, 400) for b in range(p)]
+
+    def full(*args):
+        raise MemoryError("full")
+
+    with monkeypatch.context() as patch:
+        if rank == p - 1:
+            name = {"packing": "_Packed", "buffers": "bytearray", "contents": "_unpack"}[stage]
+            patch.setattr(_messages, name, full, raising=False)
+        with pytest.raises(MemoryError, match=f"message {stage} failed on rank {p - 1}"):
+            _messages.alltoall(comm, objects)
+    for b, got in enumerate(_messages.alltoall(comm, objects)):
+        same(got, item(b, rank, 400))

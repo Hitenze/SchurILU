@@ -63,29 +63,41 @@ def _unpack(frames):
     return pickle.loads(frames[0], buffers=frames[1:])
 
 
-def _transfer(comm, outgoing, incoming):
-    """Send the frames of each packed object. Receive those announced by sizes."""
+def _checked(comm, stage, func):
+    """Run local work. No rank may leave while the others wait for its messages."""
+    from ._layout import _checked
+
+    return _checked(comm, stage, func)
+
+
+def _transfer(comm, outgoing, received):
+    """Send the frames of each packed object and fill the received ones."""
     from mpi4py import MPI
 
-    received = {r: [bytearray(n) for n in sizes] for r, sizes in incoming.items()}
     requests = [comm.Irecv([p, len(p), MPI.BYTE], r, TAG)
                 for r, frames in received.items() for f in frames for p in _pieces(f)]
     requests += [comm.Isend([p, len(p), MPI.BYTE], r, TAG)
                  for r, packed in outgoing.items() for f in packed.frames for p in _pieces(f)]
     MPI.Request.Waitall(requests)
-    return received
 
 
 def _complete(comm, headers, outgoing):
+    received = _checked(comm, "message buffers", lambda: {
+        r: [bytearray(n) for n in h[1]] for r, h in enumerate(headers) if h is not None and not h[0]})
+    _transfer(comm, outgoing, received)
     frames = {r: h[1] for r, h in enumerate(headers) if h is not None and h[0]}
-    frames.update(_transfer(comm, outgoing, {
-        r: h[1] for r, h in enumerate(headers) if h is not None and not h[0]}))
-    return [_unpack(frames[r]) if r in frames else None for r in range(comm.size)]
+    frames.update(received)
+    return _checked(comm, "message contents", lambda: [
+        _unpack(frames[r]) if r in frames else None for r in range(comm.size)])
 
 
 def alltoall(comm: Any, objects) -> List[Any]:
-    packed = [_Packed(x) for x in objects]
-    headers = [x.header(PIECE // comm.size) for x in packed]
+    """Exchange objects. Large ones are point-to-point messages, so comm should be private."""
+    def pack():
+        packed = [_Packed(x) for x in objects]
+        return packed, [x.header(PIECE // comm.size) for x in packed]
+
+    packed, headers = _checked(comm, "message packing", pack)
     outgoing = {r: x for r, x in enumerate(packed) if not headers[r][0]}
     return _complete(comm, comm.alltoall(headers), outgoing)
 

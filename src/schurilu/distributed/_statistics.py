@@ -15,6 +15,7 @@ from schurilu.krylov._common import _scaled_matrix, block_rhs, rhs, working_dtyp
 from schurilu.krylov.planczos import _check_entries
 from schurilu.krylov.snapshots import _Recorder, _sample, snapshot_tolerance
 from . import _messages
+from ._halo import private_comm
 from ._operator import as_row_operator
 from ._pcg import _normalized, _pcg, _powers, _preconditioner_signature, _require_hermitian
 
@@ -73,7 +74,7 @@ def _check_row_entries(A, name):
 
     with np.errstate(all="ignore"):
         blocks, adjoints = rows.checked("Hermitian check", split)
-        received = _messages.alltoall(rows.comm, adjoints)
+        received = _messages.alltoall(private_comm(rows.comm), adjoints)
         skew, size = np.sqrt(rows.sum(rows.checked("Hermitian check", squares, received)))
     if skew > .05 * size:
         raise ValueError(f"{name} must be Hermitian")
