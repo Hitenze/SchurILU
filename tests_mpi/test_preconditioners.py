@@ -419,6 +419,38 @@ def test_schur_solution_that_overflows():
     np.testing.assert_allclose(M.solve(rows.local(b / 4)), rows.local(np.array([1e38, 1e38, 0, .5e38])), rtol=1e-4, atol=1e33)
 
 
+@several
+@pytest.mark.parametrize("columns", [None, 2])
+@pytest.mark.parametrize("dtype", [np.float32, np.complex64, np.complex128])
+def test_schur_right_hand_side_that_overflows(dtype, columns):
+    # The interface right-hand side of the last process does not fit the dtype.
+    n = 4 * SIZE
+    A = sp.diags([-.1, 1., -.1], [-1, 0, 1], shape=(n, n)).tolil()
+    j = n - 4
+    A[j, j + 1] = A[j + 1, j] = 0
+    A[j, j] = 2.**-20
+    rows = dist.RowLayout([4] * SIZE)
+    b = np.ones(n, dtype)
+    b[j] = np.finfo(dtype).max / 2
+    b = b if columns is None else np.column_stack((np.ones(n, dtype), b))
+    M = dist.schur(distribute(sp.csr_matrix(A, dtype=dtype), rows), si.superlu, droptol=0.)
+    with pytest.raises(ValueError, match="NaN or Inf"):
+        M.solve(rows.local(b))
+
+
+@several
+@pytest.mark.parametrize("dtype", [np.float32, np.complex64])
+def test_schur_overflow_in_the_first_inner_step(dtype):
+    # Unknown 0 is coupled to tiny diagonal entries, so the first product is about sqrt(m) * 1e38.
+    m = 40
+    A = sp.identity(m + 1, dtype=np.float64, format="lil") * 1.2e-38
+    A[0, :] = A[:, 0] = 1
+    rows = dist.RowLayout([1, m] + [0] * (SIZE - 2))
+    M = dist.schur(distribute(sp.csr_matrix(A, dtype=dtype), rows), si.ilu0)
+    with pytest.raises(ValueError, match="NaN or Inf"):
+        M.solve(rows.local(np.ones(m + 1, dtype)))
+
+
 @pytest.mark.parametrize("kind", KINDS)
 @pytest.mark.parametrize("name", ["ilut", "superlu"])
 def test_factors_are_released(kind, name):

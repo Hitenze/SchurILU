@@ -363,7 +363,7 @@ def _interface_gmres(rows, exchange, layout, rhs_rows, k, dtype, steps, tol, buf
     peak = reduce(k, np.float64, local.begin, rhs_rows, maximum=True)
     power = np.frexp(peak)[1]
     beta = np.sqrt(reduce(k, np.float64, local.scale, power))
-    active = beta > 0
+    active = beta != 0    # a NaN after an overflow has to raise in the first solve
     H, rhs, cs, sn, t, used = local.H, local.rhs, local.cs, local.sn, local.t, local.used
     rhs[:, 0] = rest = beta
     eps = np.finfo(dtype).eps
@@ -391,7 +391,10 @@ def _interface_gmres(rows, exchange, layout, rhs_rows, k, dtype, steps, tol, buf
         a = col[:, j].copy()
         pivot = np.hypot(np.abs(a), rest)
         # Without a pivot, or after an overflow, a column keeps its last solution.
-        active &= np.isfinite(pivot) & (pivot > 10 * eps * size)
+        # Before the first solution an overflow makes the result NaN, which raises.
+        finite = np.isfinite(pivot)
+        t[active & ~finite & (used == 0)] = np.nan
+        active &= finite & (pivot > 10 * eps * size)
         pivot[~active] = 1
         phase = np.where(a != 0, a / np.where(a != 0, np.abs(a), 1), 1)
         cs[:, j], sn[:, j] = np.abs(a) / pivot, phase * rest / pivot
