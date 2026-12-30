@@ -92,6 +92,11 @@ def check_real(value: Any, name: str) -> float:
 EXTREME_FLOOR = 1e-14
 
 
+# A residual that has stopped falling is accepted within this many times the
+# measured rounding error of a product.
+ROUNDING_FACTOR = 30.
+
+
 def residual_limits(w: Any, size: Any, mass: Any = 1., floor: float = 1e-12,
                     spread: Any = np.inf) -> np.ndarray:
     """Default residual limits ``max(1e-8 |lambda| ||M x||, floor ||A|| ||x||)``.
@@ -104,6 +109,25 @@ def residual_limits(w: Any, size: Any, mass: Any = 1., floor: float = 1e-12,
     """
     w = np.abs(w)
     return np.maximum(1e-8 * np.clip(spread, 1e-4 * w, w) * mass, floor * np.asarray(size))
+
+
+def extreme_limits(w: Any, size: Any, mass: Any = 1., spread: Any = np.inf,
+                   least: float = 10.) -> np.ndarray:
+    """:func:`residual_limits` for the extreme eigenvalues of a Hermitian pencil.
+
+    There ``spread`` also bounds the second term, by ``1e-4 spread ||M x||`` or
+    ``least`` rounding errors of a product.
+    """
+    size = np.asarray(size)
+    rounding = np.maximum(1e-4 * spread * mass, least * np.finfo(np.float64).eps * size)
+    return np.maximum(1e-8 * np.minimum(spread, np.abs(w)) * mass,
+                      np.minimum(rounding, EXTREME_FLOOR * size))
+
+
+def rounding_limits(w: Any, size: Any, mass: Any = 1., spread: Any = np.inf) -> np.ndarray:
+    """What :func:`extreme_limits` may grow to where products carry larger rounding errors."""
+    return np.maximum(residual_limits(w, size, mass, EXTREME_FLOOR, spread),
+                      1e-8 * np.minimum(spread, np.finfo(np.float64).max) * mass)
 
 
 def check_tol(tol: Optional[float]) -> Optional[float]:

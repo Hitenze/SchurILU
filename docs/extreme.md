@@ -32,9 +32,17 @@ A false declaration or a lack of symmetry can invalidate the algorithm.
 - By default `‖Av − λMv‖₂` must be at most `1e-8 |λ| ‖Mv‖₂` or
   `1e-14 ‖A‖ ‖v‖₂`, whichever is larger. The search estimates ‖A‖ from its
   products. Eigenvalues that lie close together far from zero need a smaller
-  limit. There the range of the computed Ritz values replaces `|λ|`, down to a
-  limit of `1e-12 |λ| ‖Mv‖₂`. Subtract a common offset from `A` if that is still
-  too large. A positive `tol` sets an absolute limit in the original units and
+  limit. There the range `w` of the computed Ritz values replaces `|λ|`, and the
+  second limit is at most `1e-4 w ‖Mv‖₂` or `10 eps ‖A‖ ‖v‖₂`, whichever is
+  larger. Subtract a common offset from `A` if these rounding errors are too large.
+- Products with larger rounding errors, such as `L⁻¹KL⁻ᴴv` or those of an
+  ill-conditioned `M`, can keep a residual above its limit. The search then
+  measures the rounding error of a product. A pair counts as converged once its
+  residual no longer falls and is within 30 of these errors, but at most
+  `1e-12 |λ| ‖Mv‖₂`, `1e-14 ‖A‖ ‖v‖₂` or `1e-8 w ‖Mv‖₂`, whichever is largest.
+  An `A` with an iterative solver inside may stay above that. Pass a `tol` that
+  its accuracy allows.
+- A positive `tol` sets an absolute limit in the original units and
   `info["tol"]` holds the largest limit in use. Both TRLan and LOBPCG use float64 machine epsilon when `tol=0`. `nconv` counts directly
   verified pairs. `converged` also requires that the requested search has
   completed. Always inspect `converged` and `info["reason"]`, particularly for
@@ -43,7 +51,8 @@ A false declaration or a lack of symmetry can invalidate the algorithm.
   eigenvalues closer than about `1e-6` in relative terms, the result can be a
   neighbor of the extreme one. Request a few more pairs or a smaller `tol`.
 - The product budget is `m * maxiter`, including independent searches for
-  missed directions, plus `k` for the final direct residuals.
+  missed directions, plus `k` for the final direct residuals, and two more for
+  a dense solve that measures rounding errors.
   `info["ritz_converged"]` records how many leading Ritz pairs passed the
   inner solver's test.
 - A single starting vector may see only one direction of a repeated
@@ -110,7 +119,7 @@ separately to real and imaginary parts.
   The supplied columns can be exact eigenvectors away from the wanted end,
   and these extra pairs keep the search going.
 - With a mass matrix the default test also needs
-  `|vᴴr| <= max(1e-8 |λ|, 1e-14 θ) ‖v‖_M`, with the same change of `|λ|`, for `v = D⁻¹r`, where `r` is the
+  `|vᴴr| <= max(1e-8 |λ|, 1e-14 θ) ‖v‖_M`, with the same changes for close eigenvalues, for `v = D⁻¹r`, where `r` is the
   residual, `D` the diagonal of `M` and `θ` the largest Ritz value in magnitude.
   The 2-norm alone hides errors in the light entries of an `M` with very
   uneven masses. Without a preconditioner the search directions are `D⁻¹r`.
