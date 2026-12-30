@@ -205,7 +205,7 @@ print(f"nnz_ilu={M.nnz_ilu}  nnz_lowrank={M.nnz_lowrank}  fill={M.fill_factor():
 ```text
 kway 3 [6472 1270  258]
 [(1528, 20), (258, 20)]
-nnz_ilu=118560  nnz_lowrank=36520  fill=3.12
+nnz_ilu=152369  nnz_lowrank=36520  fill=3.75
 ```
 
 Level 1 holds 6472 interior unknowns in four domains, level 2 the 1270
@@ -234,10 +234,10 @@ for rank_k in (0, 5, 20, 50):
 
 <!-- output -->
 ```text
-rank_k= 0  fill=2.43  iterations=92
-rank_k= 5  fill=2.60  iterations=83
-rank_k=20  fill=3.12  iterations=59
-rank_k=50  fill=4.19  iterations=49
+rank_k= 0  fill=3.07  iterations=88
+rank_k= 5  fill=3.23  iterations=80
+rank_k=20  fill=3.75  iterations=51
+rank_k=50  fill=4.82  iterations=44
 ```
 
 `fill_factor()` is `factor_nnz(M) / A.nnz`; it counts the ILU factors,
@@ -267,7 +267,7 @@ for ilu in ({"ilu_type": "ilut", "droptol": 1e-3, "lfil": 20},
 
 <!-- output -->
 ```text
-custom ilut fill=5.65 40
+custom ilut fill=5.92 40
 custom iluk fill=2.36 85
 ```
 

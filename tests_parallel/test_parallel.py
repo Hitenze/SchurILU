@@ -71,6 +71,31 @@ def test_factor_and_solve(name, ordering, dtype, partial):
     np.testing.assert_array_equal(M(B[:, 0])[p], X[:, 0])
 
 
+@pytest.mark.filterwarnings("ignore:.*zero or tiny pivot")
+@pytest.mark.parametrize("name", ["ilu0", "iluk", "ilut"])
+@pytest.mark.parametrize("ordering", ["wavefront", "nd"])
+def test_factor_with_zero_rows(name, ordering):
+    A = poisson(25, float).tolil()
+    A[[3, 200, 480]] = 0
+    A = A.tocsr()
+    M = getattr(parallel, name)(1e6 * A, ordering=ordering)
+    assert_factor(M.factor, getattr(si, name)(1e6 * A[M.p][:, M.p], backend="cpp"))
+    assert M.factor.n_pivot_replaced == 3
+
+
+@pytest.mark.usefixtures("two_threads")
+@pytest.mark.parametrize("ordering", ["wavefront", "multicolor", "nd"])
+@pytest.mark.parametrize("drop_lower", ["coefficient", "multiplier"])
+def test_ilut_does_not_depend_on_units(ordering, drop_lower):
+    A = poisson(60)
+    M = parallel.ilut(A, ordering=ordering, drop_lower=drop_lower)
+    for c in (2.**-20, 2.**20):
+        N = parallel.ilut(c * A, ordering=ordering, drop_lower=drop_lower)
+        assert_csr(N.factor.L, M.factor.L)
+        assert_csr(N.factor.U, c * M.factor.U)
+        np.testing.assert_array_equal(c * N.factor.D, M.factor.D)
+
+
 @pytest.mark.usefixtures("two_threads")
 @pytest.mark.parametrize("method", ["iluk", "ilut"])
 def test_fill_creates_a_new_predecessor(method):

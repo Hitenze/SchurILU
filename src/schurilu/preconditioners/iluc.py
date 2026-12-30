@@ -15,6 +15,8 @@ from schurilu import backend as _backend
 from schurilu._params import check_int, check_real
 from schurilu.preconditioners._base import (
     ILUResult,
+    _ZERO_ROW_PIVOT,
+    _TypicalSize,
     _factor_input,
     _reciprocal,
     _replacement_pivot,
@@ -95,14 +97,12 @@ class _InverseNormEstimator:
     def scales(self, k: int, inv_pivot: Any,
                wl: Dict[int, Any], wu: Dict[int, Any]) -> Tuple[float, float]:
         eL, eU = self.eL, self.eU
-        if self.rule == _DROP_INVNORM:
-            eU[k] *= inv_pivot
-        elif self.rule == _DROP_INVNORM_SIGN:
+        if self.rule == _DROP_INVNORM_SIGN:
             eL[k] = self._pick_sign(eL[k])
-            eU[k] = self._pick_sign(eU[k]) * inv_pivot
-        else:
+            eU[k] = self._pick_sign(eU[k])
+        elif self.rule == _DROP_INVNORM_GREEDY:
             eL[k] = self._pick_greedy(eL[k], inv_pivot, wl, eL)
-            eU[k] = self._pick_greedy(eU[k], inv_pivot, wu, eU) * inv_pivot
+            eU[k] = self._pick_greedy(eU[k], inv_pivot, wu, eU)
         return max(1.0, abs(eL[k])), max(1.0, abs(eU[k]))
 
     def update(self, k: int, inv_pivot: Any, wl: Dict[int, Any], l_keep: List[int],
@@ -112,7 +112,7 @@ class _InverseNormEstimator:
         t = sign * eL[k] * inv_pivot
         for m in l_keep:
             eL[m] += wl[m] * t
-        t = sign * eU[k]
+        t = sign * eU[k] * inv_pivot
         for m in u_keep:
             eU[m] += wu[m] * t
 
@@ -177,6 +177,7 @@ def _factor(A: csr_matrix, tol: float, lfil: int, drop: int, dtype) -> ILUResult
     C.sort_indices()
     piv = A.diagonal().copy()
     limits = np.finfo(dtype)
+    typical = _TypicalSize(A.data)
     npiv, first = 0, -1
     strict = drop != _DROP_MATLAB
     U_idx: List[List[int]] = [[] for _ in range(n)]
@@ -230,14 +231,26 @@ def _factor(A: csr_matrix, tol: float, lfil: int, drop: int, dtype) -> ILUResult
 
         pivot = piv[k]
         if _vanishing(pivot, limits):
-            count = len(wl) + len(wu)
-            size = _sum_abs(vals[cols > k]) + _sum_abs(entries[rows > k])
-            pivot = _replacement_pivot(
-                pivot, (1.0e-4 + tol) * (size / count) if count else 0.0, limits)
+            factor, count = 1.0e-4 + tol, len(wl) + len(wu)
+            rest = [vals[cols > k], entries[rows > k]]
+            if not any(v.any() for v in rest):
+                # Nothing beyond the pivot: use the rest of the row and column of A.
+                rest = [vals[cols != k], entries[rows != k]]
+                factor, count = _ZERO_ROW_PIVOT, len(rest[0]) + len(rest[1])
+            scale = 1.
+            total = _sum_abs(rest[0]) + _sum_abs(rest[1])
+            if np.isinf(total):
+                scale = limits.tiny
+                total = _sum_abs(rest[0] * scale) + _sum_abs(rest[1] * scale)
+            size = 0.
+            if total > 0:
+                size = factor * (total / count) / scale
+            elif pivot == 0:
+                size = typical.times(_ZERO_ROW_PIVOT)
+            pivot = _replacement_pivot(pivot, size, limits)
             if npiv == 0:
                 first = k
             npiv += 1
-        diag = abs(pivot)
         diag_tol = abs(pivot * tol)
         inv = _reciprocal(pivot)
         inv_piv[k] = inv
@@ -253,8 +266,8 @@ def _factor(A: csr_matrix, tol: float, lfil: int, drop: int, dtype) -> ILUResult
         else:
             assert estimator is not None
             sl, su = estimator.scales(k, inv, wl, wu)
-            thr_l = _BLEND * diag_tol + blend_keep * (tol * diag / sl)
-            thr_u = _BLEND * diag_tol + blend_keep * (tol / su)
+            thr_l = _BLEND * diag_tol + blend_keep * (diag_tol / sl)
+            thr_u = _BLEND * diag_tol + blend_keep * (diag_tol / su)
 
         u_keep = _select(wu, thr_u, lfil, strict)
         l_keep = _select(wl, thr_l, lfil, strict)

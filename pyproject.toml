@@ -46,7 +46,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-distributed = ["mpi4py>=3.1"]
+distributed = ["mpi4py>=3.1", "torch>=2.10"]
 parallel = ["torch>=2.10"]
 # cuDSS comes in one build per CUDA major version. The PyTorch on PyPI uses CUDA 13.
 gpu = [
