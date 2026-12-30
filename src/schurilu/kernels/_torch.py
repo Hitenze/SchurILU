@@ -158,15 +158,18 @@ def _evaluator(kind, direct, extreme, derivative, axis, batch, signature):
     return evaluate
 
 
-def _coordinates(X, Y, length, direct, extreme):
+def _coordinates(X, Y, length, direct, extreme, compiled=False):
     """Center the points for the dot-product identity, or take direct differences.
 
     The identity subtracts large numbers. For points within a distance R of
     the center, r² is wrong by up to about 8 eps (R / length)². The product of
     float32 points is formed in float64, where this does not show. Points in
     float64 take the identity as long as the bound is below GRAM_ERROR.
+    Compiled float32 tiles are faster by differences up to 16 coordinates.
     """
     d = X.shape[1]
+    if direct is None and compiled and d <= 16 and X.dtype == np.float32:
+        direct = True
     if direct or d <= 3 or extreme or not len(X) or not len(Y):
         return X, Y, True
     low = np.minimum(X.min(axis=0), Y.min(axis=0)).astype(float)
@@ -204,7 +207,8 @@ class TorchEvaluator:
         # when squared, while the Matérn profile is still appreciable.
         self.extreme = (1 if np.max(length) > math.sqrt(precision.max) / 1.e4
                         else -1 if smallest < math.sqrt(precision.eps) else 0)
-        x, y, self.direct = _coordinates(op.X, op.Y, smallest, direct, self.extreme)
+        x, y, self.direct = _coordinates(op.X, op.Y, smallest, direct, self.extreme,
+                                         op.compile)
         self.x = _contiguous(x.T, x.dtype)
         self.y = self.x if y is x else _contiguous(y.T, y.dtype)
         # The parameters carry the working precision of the kernel values.

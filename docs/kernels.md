@@ -147,8 +147,11 @@ dimension, kernel and derivative needs its own compilation. On Python 3.10 and
 With more than three coordinates Torch can compute squared distances by a matrix
 product of centered points, which is faster and loses some digits by
 cancellation. For float32 the product is formed in float64 and the entries keep
-float32 accuracy. In float64 the default uses it while the error of `r²` stays
-below `3e-14`, that is for points within four length scales of their center.
-`direct=True` always subtracts the coordinates, `direct=False` takes the product
-wherever it does not overflow, and `K.direct` tells which way is in use.
+float32 accuracy, except that `compile=True` subtracts the coordinates up to 16
+dimensions, where this is faster. In float64 the default uses the product while
+the error of `r²` stays below about `3e-14`, that is for points within four
+length scales of their center. `direct=True` always subtracts the coordinates.
+`direct=False` takes the product wherever it does not overflow. For points
+within `R` length scales of their center this changes `r²` by up to about
+`2e-15 R²`. `K.direct` tells which way is in use.
 `kind="matern"` runs only with the default engine.

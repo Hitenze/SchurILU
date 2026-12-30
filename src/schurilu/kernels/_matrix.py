@@ -175,6 +175,8 @@ class KernelOperator(_ParameterSnapshot, LinearOperator):
         # Newer SciPy versions define it too.
         getattr(super(), "__setstate__", self.__dict__.update)(state)
         # Unpickled arrays are writable.
+        if isinstance(self.length_scale, np.ndarray):
+            self.length_scale.setflags(write=False)
         if self.X.flags.writeable:
             same = self.X is self.Y
             X = _snapshot(self.X, self.dtype)

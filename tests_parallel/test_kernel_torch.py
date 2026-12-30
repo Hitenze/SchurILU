@@ -1,5 +1,7 @@
 """CPU Torch covariance evaluation and interchange with the solver API."""
 
+import os
+import shutil
 import sys
 from typing import Any
 
@@ -410,7 +412,8 @@ def test_wide_domain_keeps_float32_matrices_definite():
     assert info == 0 and np.linalg.norm(exact @ y - b) < 2e-2 * np.linalg.norm(b)
 
 
-@pytest.mark.skipif(sys.platform != "linux" or not torch._dynamo.is_dynamo_supported(),
+@pytest.mark.skipif(sys.platform != "linux" or not torch._dynamo.is_dynamo_supported()
+                    or not shutil.which(os.environ.get("CXX", "g++")),
                     reason="needs torch.compile and a C++ compiler")
 @pytest.mark.filterwarnings("ignore")
 def test_real_compiler():
@@ -418,7 +421,7 @@ def test_real_compiler():
     for dtype in (np.float32, np.float64):
         K: Any = kernels.matrix(x.astype(dtype), kind="matern52", length_scale=2.,
                                 engine="torch", compile=True, block_size=16)
-        assert not K.direct
+        assert K.direct == (dtype == np.float32)
         for op in (K, K.with_params(length_scale=3.)):
             eye = np.eye(40).astype(dtype)
             np.testing.assert_allclose(op @ eye, op.with_params(engine="scipy") @ eye,

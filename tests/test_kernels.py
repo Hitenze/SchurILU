@@ -130,6 +130,9 @@ def test_bounded_cache_and_snapshot():
             with pytest.raises(ValueError):
                 a[0] = 0.
         np.testing.assert_array_equal(other @ np.eye(7), k @ np.eye(7))
+    ard = pickle.loads(pickle.dumps(kernels.matrix(np.eye(3), length_scale=[1., 2., 3.])))
+    with pytest.raises(ValueError):
+        ard.length_scale[0] = 9.
 
 
 @pytest.mark.parametrize("engine", ["scipy", "torch"])
