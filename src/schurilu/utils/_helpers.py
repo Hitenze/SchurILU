@@ -32,6 +32,9 @@ def ensure_csr(A: Union[spmatrix, npt.ArrayLike], finite: bool = False) -> csr_m
 def _canonical_csr(A, dtype=None, check_finite=False) -> csr_matrix:
     """Canonical CSR storage; with check_finite, raise on NaN or Inf in A or after narrowing."""
     if not sparse.issparse(A):
+        if hasattr(A, "_local_rows"):
+            raise TypeError("A is distributed over MPI ranks. Precondition it with "
+                            "schurilu.distributed.ras(A, method), for example method=schurilu.ilut")
         matrix = csr_matrix(A)
         if check_finite:
             _check_finite(matrix.data)

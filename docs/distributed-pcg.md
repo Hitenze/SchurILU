@@ -101,7 +101,9 @@ failing columns.
 A preconditioner should apply its approximate inverse via `solve` and can
 declare `accepts_blocks=True` to process several columns at once. Supply a
 fixed positive definite Hermitian preconditioner. A
-rank-local function can apply, for example, a block Jacobi preconditioner.
+rank-local function can apply, for example, a block Jacobi preconditioner,
+and [`dist.block_jacobi`](distributed-preconditioners.md) builds one from a
+SchurILU factorization.
 Preconditioners with global coupling must perform the required exchanges
 and use the same layout as the operator. A preconditioner declaring a
 `shape` must be square, with the global dimension for a distributed

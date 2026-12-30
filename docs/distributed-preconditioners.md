@@ -1,0 +1,112 @@
+# Preconditioners over distributed rows
+
+New after version 0.3.0. Each process factors a local matrix with any SchurILU
+factorization. Three ways to combine the local factors are available for a
+matrix given by its [local rows](distributed.md).
+
+```python
+import schurilu as si
+from schurilu import distributed as dist
+from schurilu.utils import fd3d
+
+full = fd3d(20, 20, 20)
+rows = dist.RowLayout.from_global_size(full.shape[0])
+A = dist.RowOperator.from_local_matrix(rows, full[rows.rows])
+b = rows.random(seed=1)
+
+J = dist.block_jacobi(A, si.fsai0)
+x, info = dist.pcg(A, b, M=J, tol=1e-8)
+
+R = dist.ras(A, si.ilut, droptol=1e-3, lfil=50)
+S = dist.schur(A, si.ilut, droptol=1e-3, lfil=50)
+z = S.solve(b)
+```
+
+| Function | Local matrix | Exchange per solve | Krylov method |
+|---|---|---|---|
+| `block_jacobi(A, method)` | Diagonal block of the process | None | PCG if the local solver is Hermitian positive definite, otherwise GMRES |
+| `ras(A, method, overlap=1)` | Diagonal block and `overlap` layers of neighbouring rows | One | GMRES or FGMRES |
+| `schur(A, method, inner=5, inner_tol=1e-2)` | Diagonal block, interior unknowns first | One per inner step, and one more | FGMRES |
+
+`method` is `si.ilu0`, `iluk`, `ilut`, `ilutp`, `iluc`, `arms`, `GeMSLR`,
+`superlu`, `fsai0` or the function of the same name in `schurilu.parallel`,
+which uses the threads of each process. Any other keyword goes to `method`.
+A function of your own receives the local CSR matrix and returns an object
+with a `solve` method. On one process all three equal `method(A)`.
+
+The results have `solve(b)`, which takes the local rows of a vector or a block
+and is collective, and `local`, the factors of the process. `shape` is global
+and `layout` is the one of `A`. `dist.pcg` rejects `ras` and `schur`, because they
+are not symmetric.
+
+## Restricted additive Schwarz
+
+A layer consists of the rows that appear as columns in the rows already
+present. The neighbours send these rows once, during the setup. A solve
+collects the right-hand side on the overlap, solves with the local factors and
+keeps the part that the process owns. `overlap=0` is block Jacobi. One layer
+usually removes most of the extra iterations of block Jacobi.
+
+## Schur complement
+
+An unknown is an interface unknown if it is coupled to another process in
+either direction. With the interior unknowns first, process `i` has
+
+```text
+A_i = [B_i F_i; E_i C_i],    S_i = C_i - E_i inv(B_i) F_i
+```
+
+and the interface unknowns of all processes solve `S_i y_i + sum_j E_ij y_j = g_i`,
+where `E_ij` are entries of `A`. This system takes at most `inner` GMRES
+steps, or fewer once its residual falls by `inner_tol`, with the local `S_i` as
+the preconditioner. The number of steps varies from solve to solve, so the
+outer method must be flexible.
+
+`ilu0`, `iluk` and `ilut` form `S_i` by a partial factorization, and factor it
+with the same method and options. Set `schur_method` to a function of `S_i` for
+another choice:
+
+```python
+S = dist.schur(A, si.ilut, droptol=1e-3, schur_method=lambda C: si.iluk(C, 1))
+```
+
+The other methods factor all of `A_i`. The interface part of a solve with
+these factors is a solve with `S_i`, so the inner steps need one such solve
+each.
+
+A method with an `nB` argument can also return its own partial factorization,
+for example from a direct solver. It is called as `method(A_i, nB=nB, **options)`
+with the number of interior unknowns and returns an object with
+
+- `S` and `dtype`,
+- `eliminate(b)`, which returns `(w, g)` with `g = b_C - E inv(B) b_B`,
+- `back_substitute(w, y)`, which returns `[inv(B) (b_B - F y); y]`.
+
+`w` only passes from one call to the other. The same method factors `S_i` or a
+block without interface unknowns when it is called without `nB`.
+
+## Choosing one
+
+FGMRES(50) iterations to a relative residual of `1e-8`, with
+`ilut(droptol=1e-2, lfil=20)` on 1, 2 and 4 processes. The rows are in their
+original order and scaled by their largest entry, except for the grid.
+
+| Matrix | One process | Block Jacobi | RAS | Schur |
+|---|---|---|---|---|
+| 40³ convection-diffusion | 19 | 29, 29 | 20, 21 | 19, 19 |
+| af23560 | 34 | 63, 67 | 38, 43 | 38, 43 |
+| sherman3 | 42 | 229, 390 | 71, 103 | 44, 47 |
+| orsirr_1 | 29 | 225, 455 | 33, 42 | 56, 90 |
+
+RAS costs little more than block Jacobi per iteration. A Schur solve with five
+inner steps takes two to three times as long and pays off when the coupling
+between processes is strong. A partition that keeps neighbours together helps
+all three: with `schurilu.reordering.kway_partition` on four processes, sherman3 takes 103, 49
+and 42 iterations.
+
+## Errors
+
+If the factorization or a solve fails on one process, every process raises the
+same exception, which names the process. A result with NaN or Inf is an error
+too. Factorization functions called with the distributed matrix itself, such as
+`si.ilut(A)`, raise a `TypeError`.
