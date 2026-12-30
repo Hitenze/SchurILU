@@ -514,12 +514,21 @@ x = M.solve(b)
 The solvers also work alone:
 
 - `cudss(A)` is a sparse LU with cuDSS. `M.n_pivot_replaced` counts the pivots
-  that cuDSS had to replace, with a warning when there are any.
+  that cuDSS had to replace, with a warning when there are any. A trial solve
+  after the factorization warns when the backward error exceeds the square root of
+  the machine precision. Pass `check_stability=False` to skip it.
 - `cudss(A, nB=nB)` factors only the leading block of `[B F; E C]`. `M.S` is
   `C - E inv(B) F` as a CSR tensor. `w, g = M.eliminate(b)` gives the right-hand
   side for `S`, and `M.back_substitute(w, y)` the full solution from its solution
-  `y`. `M.with_schur_solver(dense_lu(M.S))` combines the steps.
+  `y`. `M.with_schur_solver(dense_lu(M.S))` combines the steps. Here cuDSS pivots
+  only within diagonal blocks, so a leading block with zeros on its diagonal can
+  need replaced pivots. The trial solve checks the factors and `S`. When the leading
+  block is close to singular, `S` has large entries and the full solution loses
+  digits without a warning.
 - `dense_lu(A)` is a dense LU with partial pivoting, on the CPU or the GPU.
+
+A solve can run on any `torch.cuda.Stream`. Call the solvers from one host thread at
+a time, because cuDSS is not thread-safe.
 
 Install PyTorch with CUDA support first, then `schurilu[gpu]` for CUDA 13 or
 `schurilu[gpu-cu12]` for CUDA 12. `python -c "import torch; print(torch.version.cuda)"`

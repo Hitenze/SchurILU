@@ -120,7 +120,8 @@ class GeMSLR:
         device: Any = None,
     ) -> None:
         self.device = None
-        if getattr(A, "tensors", False) or (device is not None and str(device) != "cpu"):
+        if getattr(A, "tensors", False) or (
+                device is not None and str(device).partition(":")[0] != "cpu"):
             from schurilu.gpu._direct import torch_device, unwrap
 
             A, device = unwrap(A, device)
@@ -224,7 +225,7 @@ class GeMSLR:
             else:
                 from schurilu.gpu._gemslr import factor
 
-                solver = factor(block, self.device, method, last)
+                solver = factor(block, self.device, method, last, self.check_stability)
         except (RuntimeError, np.linalg.LinAlgError) as exc:
             if type(exc) not in (RuntimeError, np.linalg.LinAlgError):
                 raise
@@ -236,7 +237,7 @@ class GeMSLR:
         if (getattr(solver, "shape", block.shape) != block.shape
                 or getattr(solver, "n", block.shape[0]) != block.shape[0]):
             raise ValueError(f"{name} must return a solver of shape {block.shape}")
-        if getattr(solver, "device", None) != self.device and self.device is not None:
+        if self.device is not None and str(getattr(solver, "device", None)) != str(self.device):
             raise ValueError(f"{name} must return a solver on {self.device}")
         return solver
 

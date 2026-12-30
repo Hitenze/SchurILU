@@ -25,11 +25,14 @@ class Block:
         self.dtype = A.dtype
 
 
-def factor(A, device, method, last):
+def factor(A, device, method, last, check_stability=True):
     """Factor a block with method, or with cuDSS, or a small last level with dense LU."""
-    if method is None:
-        method = dense_lu if last and A.shape[0] <= DENSE_LIMIT else cudss
-    return method(Block(A, device))
+    block = Block(A, device)
+    if method is not None:
+        return method(block)
+    if last and A.shape[0] <= DENSE_LIMIT:
+        return dense_lu(block)
+    return cudss(block, check_stability=check_stability)
 
 
 class Hierarchy(DirectSolver):

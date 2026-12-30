@@ -6,8 +6,8 @@ import os
 import sys
 import warnings
 import weakref
-from contextlib import nullcontext
-from typing import Any, Optional
+from contextlib import contextmanager, nullcontext
+from typing import Any, Optional, Tuple
 
 import numpy as np
 
@@ -20,6 +20,9 @@ _CUDA_TYPES = {
     torch.float32: 0, torch.float64: 1, torch.complex64: 4, torch.complex128: 5,
     torch.int32: 10, torch.int64: 24,
 }
+
+
+_INT32_MAX = 2**31 - 1
 
 
 def _load():
@@ -55,54 +58,102 @@ def _scope(device):
     return torch.cuda.device(device) if device.type == "cuda" else nullcontext()
 
 
+class _HostStream:
+    """In place of a CUDA stream where the vectors are on the CPU."""
+
+    cuda_stream = 0
+
+    def synchronize(self) -> None:
+        pass
+
+
+_host_stream = _HostStream()
+
+
+def _current_stream(device) -> Any:
+    return torch.cuda.current_stream(device) if device.type == "cuda" else _host_stream
+
+
+def _record(stream, *tensors) -> None:
+    """Keep the memory of tensors until the work now on stream is done."""
+    for tensor in tensors:
+        tensor.record_stream(stream)
+
+
 class _Handle:
     """cuDSS objects for one matrix. They are destroyed together with this object."""
 
-    def __init__(self, lib, A: torch.Tensor, schur: Optional[np.ndarray] = None) -> None:
+    def __init__(self, lib, A: torch.Tensor, schur: Optional[np.ndarray] = None,
+                 wide: bool = False) -> None:
         self.lib = lib
         self.device = A.device
         self.n = A.shape[0]
         self.dtype = A.dtype
         self._vectors: dict[int, tuple[int, int]] = {}
-        index = torch.int32 if max(self.n, A.values().numel()) < 2**31 else torch.int64
-        # cuDSS reads these arrays again in every phase.
-        self._arrays = A.crow_indices().to(index), A.col_indices().to(index), A.values()
-        self._index = index
+        self._failed = False
+        # cuDSS wants one integer type for A, the Schur flags and S.
+        wide = wide or max(self.n, A.values().numel()) > _INT32_MAX
+        self._index = torch.int64 if wide else torch.int32
+        # cuDSS reads these arrays again in later phases.
+        self._arrays = (A.crow_indices().to(self._index), A.col_indices().to(self._index), A.values())
+        # A cuDSS data object runs all its phases on the stream of its analysis.
+        self.stream = _current_stream(self.device)
         matrices: list[int] = []
         self._matrices = matrices
         with _scope(self.device):
             self.handle = lib.create()
             self.config = lib.config_create()
             self.data = lib.data_create(self.handle)
-            self._finalizer = weakref.finalize(
-                self, _destroy, lib, self.device, self.handle, self.config, self.data, matrices)
+            self.release = weakref.finalize(
+                self, _destroy, lib, self.device, self.stream, self.handle, self.config, self.data,
+                matrices)
+            lib.set_stream(self.handle, self.stream.cuda_stream)
             if self.device.type == "cuda":
                 threads = _threading_library()
                 if threads is not None:
                     lib.set_threading_layer(self.handle, threads)
-            ptr, col, val = self._arrays
-            self.matrix = lib.matrix_create_csr(
-                self.n, self.n, val.numel(), ptr.data_ptr(), 0, col.data_ptr(), val.data_ptr(),
-                _CUDA_TYPES[index], _CUDA_TYPES[index], _CUDA_TYPES[self.dtype],
-                int(lib.MatrixType.GENERAL), int(lib.MatrixViewType.FULL), int(lib.IndexBase.ZERO))
-            matrices.append(self.matrix)
+            self.matrix = self._csr(self.n, *self._arrays)
             if schur is not None:
                 # Schur mode does not work together with matching, which is on by default.
                 self._configure(lib.ConfigParam.MATCHING_ALG, int(lib.MatchingAlg.NONE))
                 self._configure(lib.ConfigParam.SCHUR_MODE, 1)
-                self._schur = schur.astype(np.int32)
+                flags = schur.astype(np.int64 if wide else np.int32)
                 lib.data_set(self.handle, self.data, int(lib.DataParam.USER_SCHUR_INDICES),
-                             self._schur.ctypes.data, self._schur.nbytes)
+                             flags.ctypes.data, flags.nbytes)
+                self._flags = flags
         x, b = torch.zeros((2, 1, self.n), dtype=self.dtype, device=self.device).unbind()
-        self.execute(lib.Phase.ANALYSIS, x, b)
-        self.execute(lib.Phase.FACTORIZATION, x, b)
-        self.synchronize()
+        try:
+            self.execute(lib.Phase.ANALYSIS, x, b)
+            self.execute(lib.Phase.FACTORIZATION, x, b)
+        except RuntimeError:
+            self.release()
+            raise
+        self.stream.synchronize()
         info = int(self.get(lib.DataParam.INFO, np.int32)[0])
         if info != 0:
             raise RuntimeError(f"cuDSS could not factor the matrix (info={info})")
-        self.perturbed = int(self.get(
-            lib.DataParam.NPIVOTS, np.int32 if index == torch.int32 else np.int64)[0])
+        self.perturbed = int(self.get(lib.DataParam.NPIVOTS, np.int64 if wide else np.int32)[0])
         self.lu_nnz = int(self.get(lib.DataParam.LU_NNZ, np.int64)[0])
+
+    @contextmanager
+    def _errors(self, what):
+        try:
+            yield
+        except self.lib.cuDSSError as exc:
+            # After most errors cuDSS allows no further call with the same data object.
+            self._failed = True
+            full = "ALLOC_FAILED" in str(exc)
+            raise (torch.cuda.OutOfMemoryError if full else RuntimeError)(
+                f"cuDSS failed {what}: {exc}") from exc
+
+    def _csr(self, n, ptr, col, val) -> int:
+        lib = self.lib
+        matrix = lib.matrix_create_csr(
+            n, n, val.numel(), ptr.data_ptr(), 0, col.data_ptr(), val.data_ptr(),
+            _CUDA_TYPES[self._index], _CUDA_TYPES[self._index], _CUDA_TYPES[self.dtype],
+            int(lib.MatrixType.GENERAL), int(lib.MatrixViewType.FULL), int(lib.IndexBase.ZERO))
+        self._matrices.append(matrix)
+        return matrix
 
     def _configure(self, name, value):
         setting = np.array([value], dtype=np.int32)
@@ -111,21 +162,18 @@ class _Handle:
     def get(self, name, dtype, size=1):
         value = np.zeros(size, dtype=dtype)
         written = np.zeros(1, dtype=np.uint64)
-        with _scope(self.device):
+        with _scope(self.device), self._errors(f"to return {name.name}"):
             self.lib.data_get(self.handle, self.data, int(name), value.ctypes.data, value.nbytes,
                               written.ctypes.data)
         return value
 
-    def synchronize(self):
-        if self.device.type == "cuda":
-            torch.cuda.current_stream(self.device).synchronize()
-
     def execute(self, phase, x: torch.Tensor, b: torch.Tensor) -> None:
         """Run a phase on (k, n) tensors, which cuDSS reads as column-major n x k matrices."""
         lib, k = self.lib, b.shape[0]
+        if self._failed:
+            raise RuntimeError("cuDSS failed in an earlier solve; factor the matrix again")
+        current = _current_stream(self.device)
         with _scope(self.device):
-            stream = torch.cuda.current_stream(self.device).cuda_stream if self.device.type == "cuda" else 0
-            lib.set_stream(self.handle, stream)
             if k in self._vectors:
                 xd, bd = self._vectors[k]
                 lib.matrix_set_values(xd, x.data_ptr())
@@ -137,34 +185,50 @@ class _Handle:
                 bd = lib.matrix_create_dn(self.n, k, self.n, b.data_ptr(), *kind)
                 self._matrices.append(bd)
                 self._vectors[k] = xd, bd
+            if current != self.stream:
+                self.stream.wait_stream(current)
             try:
-                lib.execute(self.handle, int(phase), self.config, self.data, self.matrix, xd, bd)
-            except lib.cuDSSError as exc:
-                raise RuntimeError(f"cuDSS failed in phase {int(phase)}: {exc}") from exc
+                with self._errors(f"in phase {int(phase)}"):
+                    lib.execute(self.handle, int(phase), self.config, self.data, self.matrix, xd, bd)
+            finally:
+                if current != self.stream:
+                    current.wait_stream(self.stream)
+                    _record(self.stream, x, b)
+
+    def schur_shape(self) -> Tuple[int, int]:
+        m, _, nnz = (int(v) for v in self.get(self.lib.DataParam.SCHUR_SHAPE, np.int64, 3))
+        return m, nnz
 
     def schur_complement(self) -> torch.Tensor:
         lib = self.lib
-        m, _, nnz = (int(v) for v in self.get(lib.DataParam.SCHUR_SHAPE, np.int64, 3))
-        ptr = torch.zeros(m + 1, dtype=torch.int32, device=self.device)
-        col = torch.zeros(nnz, dtype=torch.int32, device=self.device)
+        m, nnz = self.schur_shape()
+        ptr = torch.zeros(m + 1, dtype=self._index, device=self.device)
+        col = torch.zeros(nnz, dtype=self._index, device=self.device)
         val = torch.zeros(nnz, dtype=self.dtype, device=self.device)
-        with _scope(self.device):
-            wrapper = lib.matrix_create_csr(
-                m, m, nnz, ptr.data_ptr(), 0, col.data_ptr(), val.data_ptr(),
-                _CUDA_TYPES[torch.int32], _CUDA_TYPES[torch.int32], _CUDA_TYPES[self.dtype],
-                int(lib.MatrixType.GENERAL), int(lib.MatrixViewType.FULL), int(lib.IndexBase.ZERO))
-            self._matrices.append(wrapper)
-            target = np.array([wrapper], dtype=np.int64)
+        with _scope(self.device), self._errors("to return the Schur complement"):
+            target = np.array([self._csr(m, ptr, col, val)], dtype=np.int64)
             written = np.zeros(1, dtype=np.uint64)
             lib.data_get(self.handle, self.data, int(lib.DataParam.SCHUR_MATRIX),
                          target.ctypes.data, target.nbytes, written.ctypes.data)
-        self.synchronize()
+        self.stream.synchronize()
         S = torch.sparse_csr_tensor(ptr, col, val, size=(m, m), check_invariants=False)
         return csr_tensor(S, self.device, False)
 
 
-def _destroy(lib, device, handle, config, data, matrices):
+def _factor(lib, A, schur=None, wide=False) -> _Handle:
+    """Build a handle. If the card is full, return PyTorch's cached memory and try once more."""
+    try:
+        return _Handle(lib, A, schur, wide)
+    except torch.cuda.OutOfMemoryError:
+        pass
+    if A.device.type == "cuda":
+        torch.cuda.empty_cache()
+    return _Handle(lib, A, schur, wide)
+
+
+def _destroy(lib, device, stream, handle, config, data, matrices):
     with _scope(device):
+        stream.synchronize()
         for matrix in matrices:
             lib.matrix_destroy(matrix)
         lib.data_destroy(handle, data)
@@ -173,16 +237,19 @@ def _destroy(lib, device, handle, config, data, matrices):
 
 
 def _powers(A, rows, n):
-    """Powers of two that bring the largest entry in each row (or column) into [1/2, 1)."""
+    """Powers of two that bring the largest entry in each row (or column) to about 1."""
     size = A.abs()
     largest = torch.zeros(n, dtype=size.dtype, device=A.device).scatter_reduce(0, rows, size, "amax")
-    return torch.where(largest > 0, torch.ldexp(torch.ones_like(largest), -torch.frexp(largest)[1]), 1)
+    # The clamp keeps the powers finite when all entries of a row are subnormal.
+    shift = -torch.frexp(largest)[1]
+    shift = shift.clamp(max=int(np.frexp(torch.finfo(largest.dtype).max)[1]) - 1)
+    return torch.where(largest > 0, torch.ldexp(torch.ones_like(largest), shift), 1)
 
 
 class CuDSSResult(DirectSolver):
     """LU factors of the leading nB rows and columns, and the Schur complement S of the rest."""
 
-    def __init__(self, lib, A: torch.Tensor, nB: int) -> None:
+    def __init__(self, lib, A: torch.Tensor, nB: int, check_stability: bool = True) -> None:
         super().__init__(A.shape[0], A.dtype, A.device)
         self.nB = nB
         self.S: Optional[torch.Tensor] = None
@@ -194,16 +261,55 @@ class CuDSSResult(DirectSolver):
             self.S = A if self.n else None
             return
         if nB == self.n:
-            self._handle = _Handle(lib, A)
+            self._handle = _factor(lib, A)
         else:
-            A = self._equilibrate(A)
+            scaled = self._equilibrate(A)
             schur = np.arange(self.n) >= nB
-            self._handle = _Handle(lib, A, schur)
+            self._handle = _factor(lib, scaled, schur)
+            if self._handle.schur_shape()[1] > _INT32_MAX and self._handle._index == torch.int32:
+                self._handle.release()
+                self._handle = _factor(lib, scaled, schur, wide=True)
             self.S = self._handle.schur_complement()
         self.n_pivot_replaced = self._handle.perturbed
         if self.n_pivot_replaced:
             warnings.warn(f"cudss: replaced {self.n_pivot_replaced} zero or tiny pivot(s)",
                           RuntimeWarning, stacklevel=3)
+        if check_stability:
+            error = self._trial_error(A)
+            if not error <= torch.finfo(self._torch_dtype).eps ** 0.5:
+                warnings.warn(f"cudss: the factors are inaccurate, a trial solve has relative "
+                              f"backward error {error:.1e}", RuntimeWarning, stacklevel=3)
+
+    def _trial_error(self, A) -> float:
+        """Componentwise backward error of one solve, and of S if there is one.
+
+        For random b and y, x = [inv(B) (b_B - F y); y] satisfies A x = [b_B; S y + b_C - g].
+        """
+        n, nB = self.n, self.nB
+        rng = np.random.default_rng(0)
+        size = float(A.values().abs().max()) if A.values().numel() else 1.0
+        size = 1.0 if size == 0 else size
+        b, y = (torch.from_numpy(rng.uniform(0.5, 1.5, m)).to(self.device, self._torch_dtype)
+                for m in (n, n - nB))
+        if size > 1:
+            y = y / size  # keep A x in range
+        else:
+            b = b * size
+        magnitudes = torch.sparse_csr_tensor(A.crow_indices(), A.col_indices(), A.values().abs(),
+                                             size=A.shape, check_invariants=False)
+        if self.S is None:
+            x = self.solve(b)
+            target, scale = b, b.abs()
+        else:
+            w, g = self.eliminate(b)
+            x = self.back_substitute(w, y)
+            S = self.S
+            grown = torch.sparse_csr_tensor(S.crow_indices(), S.col_indices(), S.values().abs(),
+                                            size=S.shape, check_invariants=False)
+            target = torch.cat((b[:nB], S @ y + b[nB:] - g))
+            scale = torch.cat((b[:nB].abs(), grown @ y.abs() + b[nB:].abs() + g.abs()))
+        scale = scale + magnitudes @ x.abs()
+        return float(((A @ x - target).abs() / scale).max())
 
     def _equilibrate(self, A):
         # cuDSS replaces pivots below an absolute threshold. Without matching it does not scale A,
@@ -311,11 +417,13 @@ class TwoLevelSolver:
     __call__ = solve
 
 
-def cudss(A, nB: Optional[int] = None, *, device=None, check_finite: bool = True) -> CuDSSResult:
+def cudss(A, nB: Optional[int] = None, *, device=None, check_finite: bool = True,
+          check_stability: bool = True) -> CuDSSResult:
     """Factor a sparse matrix exactly on an NVIDIA GPU with cuDSS.
 
     With nB < n, only the leading block B of [B F; E C] is factored, and the result holds
-    S = C - E inv(B) F. The device defaults to that of A, and to "cuda" for SciPy matrices.
+    S = C - E inv(B) F. The device defaults to that of a tensor or a GPU matrix, and to
+    "cuda" otherwise. With check_stability, one trial solve checks the accuracy and warns.
     """
     A, device = unwrap(A, device)
     device = torch_device("cuda" if device is None else device)
@@ -325,4 +433,4 @@ def cudss(A, nB: Optional[int] = None, *, device=None, check_finite: bool = True
     A = csr_tensor(A, device, check_finite)
     if A.shape[0] != A.shape[1]:
         raise ValueError(f"matrix must be square, got shape {tuple(A.shape)}")
-    return CuDSSResult(lib, A, check_nB(nB, A.shape[0]))
+    return CuDSSResult(lib, A, check_nB(nB, A.shape[0]), check_stability)

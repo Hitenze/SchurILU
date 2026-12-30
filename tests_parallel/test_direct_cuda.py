@@ -97,6 +97,118 @@ def test_scaling_in_schur_mode(scale):
     np.testing.assert_allclose(x.cpu().numpy(), 1, atol=1e-8)
 
 
+def quiet(function, *args, **options):
+    """Fail on warnings about replaced pivots or inaccurate factors."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        return function(*args, **options)
+
+
+def cyclic(n, weak=1e-3):
+    """Regular, with a zero diagonal: pivots must come from other rows."""
+    rng = np.random.default_rng(3)
+    A = sparse.random(n, n, 0.02, random_state=rng, format="lil") * weak
+    A.setdiag(0)
+    A = A.tocsr() + sparse.csr_matrix((np.ones(n), (np.arange(n), np.roll(np.arange(n), 1))))
+    return sparse.csr_matrix(A)
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_zero_diagonal(dtype):
+    """Matching handles it in a whole matrix. Schur mode has no matching and must at least warn."""
+    n = 300
+    A = cyclic(n).astype(dtype)
+    b = rhs(n, 2, dtype)
+    assert residual(A, quiet(cudss, A).solve(b), b) < 1e4 * np.finfo(dtype).eps
+    P = sparse.block_diag((cyclic(200), matrix(100))) + 0.01 * sparse.random(300, 300, 0.02, random_state=1)
+    P = sparse.csr_matrix(P, dtype=dtype)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        M = cudss(P, nB=200)
+        x = M.with_schur_solver(dense_lu(M.S)).solve(b)
+    error = residual(P, x, b)
+    print(f"Schur mode, zero diagonal: {M.n_pivot_replaced} pivots replaced, residual {error:.1e}")
+    assert caught or error < 1e4 * np.finfo(dtype).eps
+
+
+def test_weak_diagonal():
+    rng = np.random.default_rng(5)
+    A = sparse.random(400, 400, 0.02, random_state=rng, format="csr")
+    A = sparse.csr_matrix(A + sparse.diags(1e-3 * rng.uniform(1, 2, 400)))
+    b = rhs(400, 2, np.float64)
+    M = quiet(cudss, A)
+    assert residual(A, M.solve(b), b) < 1e-7
+
+
+def test_streams():
+    """Work on another stream is ordered with the stream of the factorization."""
+    n = 40**3
+    A = fd3d(40, 40, 40)
+    whole, partial = cudss(A), cudss(A, nB=n - 2000)
+    exact = partial.with_schur_solver(dense_lu(partial.S))
+    slow = torch.rand(6000, 6000, device="cuda")
+    b = rhs(n, 1, np.float64)[:, 0]
+    for M in (whole, exact):
+        expected = M.solve(b)
+        for _ in range(5):
+            stream = torch.cuda.Stream()
+            stream.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(stream):
+                late = torch.zeros_like(b)
+                for _ in range(5):
+                    slow @ slow  # b is written long after the call of solve
+                late.copy_(b)
+                x = M.solve(late)
+                y = x + 0  # reads x on the other stream
+                del late, x
+            stream.synchronize()
+            torch.testing.assert_close(y, expected, rtol=1e-12, atol=1e-12)
+    with torch.cuda.stream(torch.cuda.Stream()):
+        inside = cudss(A)
+    torch.testing.assert_close(inside.solve(b), whole.solve(b), rtol=1e-10, atol=1e-10)
+
+
+def test_empty_blocks():
+    A = fd3d(6, 6)
+    for lev_ptr in ([0, 36, 36], [0, 0, 36], [0, 20, 20, 36], [0, 0, 0]):
+        n = lev_ptr[-1]
+        A_n = A[:n, :n]
+        M = si.GeMSLR(A_n, np.arange(n), lev_ptr, rank_k=40, device="cuda")
+        x = M.solve(torch.ones(n, 2, dtype=torch.float64, device="cuda"))
+        np.testing.assert_allclose(A_n @ x.cpu().numpy(), 1, atol=1e-10)
+    diagonal = sparse.block_diag((fd3d(5, 5), fd3d(4, 4))).tocsr()  # E and F without entries
+    M = si.GeMSLR(diagonal, np.arange(41), [0, 25, 41], device="cuda")
+    b = rhs(41, 1, np.float64)
+    assert residual(diagonal, M.solve(b), b) < 1e-13
+    S = cudss(diagonal, nB=25).S
+    assert S is not None
+    np.testing.assert_allclose(S.to_dense().cpu().numpy(), fd3d(4, 4).toarray(), atol=1e-14)
+    for solver in (cudss(A), dense_lu(A, device="cuda")):
+        assert solver.solve(torch.ones(36, 0, device="cuda")).shape == (36, 0)
+
+
+def test_numpy_and_cpu_tensors_as_the_matrix():
+    A = matrix(60)
+    b = rhs(60, 1, np.float64)
+    for given in (A.toarray(), torch.from_numpy(A.toarray()), A.tocsc()):
+        for M in (cudss(given), dense_lu(given, device="cuda"), cudss(given, device="cuda:0")):
+            assert residual(A, M.solve(b), b) < 1e-12
+    G = si.GeMSLR(A.toarray(), device="cuda", rank_k=60)
+    assert residual(A, G.solve(b), b) < 1e-11
+
+
+def test_memory_held_by_pytorch_is_returned():
+    """cuDSS allocates outside PyTorch's pool, so a full pool must be emptied for it."""
+    A = fd3d(30, 30, 30)
+    gc.collect()
+    torch.cuda.empty_cache()
+    free = torch.cuda.mem_get_info()[0]
+    held = torch.empty(int(free - 100e6), dtype=torch.uint8, device="cuda")
+    del held
+    b = rhs(27000, 1, np.float64)
+    assert residual(A, cudss(A).solve(b), b) < 1e-12
+
+
 def test_singular_matrix():
     A = sparse.lil_matrix(matrix(50))
     A[3] = 0

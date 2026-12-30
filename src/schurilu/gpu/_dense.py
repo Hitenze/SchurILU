@@ -26,7 +26,7 @@ class DenseLU(DirectSolver):
 def dense_lu(A, *, device=None, check_finite: bool = True) -> DenseLU:
     """Factor a sparse or dense matrix as a dense one, for small systems.
 
-    The device defaults to that of A, and to the CPU for SciPy and NumPy matrices.
+    The device defaults to that of a tensor or a GPU matrix, and to the CPU otherwise.
     """
     A, device = unwrap(A, device)
     device = torch_device("cpu" if device is None else device)

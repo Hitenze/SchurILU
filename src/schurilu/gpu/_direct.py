@@ -48,7 +48,11 @@ def torch_device(device) -> torch.device:
 
 def unwrap(A, device) -> Tuple[Any, Any]:
     """The matrix behind a GPU matrix object, and the device to factor it on."""
-    own = getattr(A, "device", None)
+    # NumPy arrays have a device too, which says nothing about where to factor them.
+    tensor = isinstance(A, torch.Tensor)
+    own: Any = A.device if tensor or getattr(A, "tensors", False) else None
+    if tensor and own.type == "cpu" and device is not None:
+        own = None  # a CPU tensor can be factored anywhere, like a SciPy matrix
     if own is not None and device is not None and torch_device(device) != torch_device(own):
         raise ValueError(f"A is on {own}, not on {device}")
     if getattr(A, "_matrix", None) is not None:
@@ -63,6 +67,8 @@ def csr_tensor(A, device, check_finite=True) -> torch.Tensor:
             raise ValueError("autograd is unsupported; pass a detached tensor")
         if A.ndim != 2:
             raise ValueError("expected a 2-D matrix")
+        if A.layout == torch.strided:
+            A = A.resolve_conj().resolve_neg()
         if A.layout != torch.sparse_coo:
             A = A.to_sparse_coo()
         A = A.to(device).coalesce()
@@ -128,7 +134,8 @@ class DirectSolver:
         rows = b.reshape(n, 1 if b.ndim == 1 else b.shape[1]).T
         if split:
             rows = torch.cat((rows.real, rows.imag))
-        rows = rows.to(self._torch_dtype).resolve_conj().contiguous()
+        # cuDSS reads the memory, which a lazy conjugate or negative view does not describe.
+        rows = rows.to(self._torch_dtype).resolve_conj().resolve_neg().contiguous()
         return rows, (array, tuple(b.shape[1:]), dtype, split)
 
     def _leave(self, X: torch.Tensor, like) -> Any:

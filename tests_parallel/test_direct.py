@@ -2,6 +2,7 @@
 import functools
 import gc
 import sys
+import warnings
 from typing import Any
 
 import fake_cudss
@@ -41,10 +42,10 @@ def tolerance(dtype):
     return 2e4 * np.finfo(dtype).eps
 
 
-def fake(A, nB=None):
+def fake(A, nB=None, check_stability=True):
     A, _ = _direct.unwrap(A, None)
     A = _direct.csr_tensor(A, CPU)
-    return _cudss.CuDSSResult(fake_cudss, A, A.shape[0] if nB is None else nB)
+    return _cudss.CuDSSResult(fake_cudss, A, A.shape[0] if nB is None else nB, check_stability)
 
 
 @pytest.fixture
@@ -127,17 +128,25 @@ def test_partial_factorization_with_complex_rhs():
         M.back_substitute(w, g[:, :1])
 
 
-@pytest.mark.parametrize("scale", [1e-20, 1e20])
+@pytest.mark.parametrize("scale", [1e-290, 1e-20, 1e20, 1e300])
 def test_partial_factorization_ignores_the_scale(scale):
     """cuDSS compares pivots with an absolute threshold and does not scale in Schur mode."""
     A = matrix(40)
-    rows = np.logspace(-12, 12, 40)
+    rows = np.logspace(-12, 12, 40) if 1e-250 < scale < 1e250 else np.ones(40)
     A = sparse.csr_matrix(sparse.diags(rows) @ A * scale)
-    M = fake(A, 25)
-    assert M.n_pivot_replaced == 0
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        M = fake(A, 25)
     b = A @ np.ones(40)
     x = M.with_schur_solver(exact_lu(sparse.csr_matrix(M.S.to_dense().numpy()))).solve(b)
     np.testing.assert_allclose(x, 1, atol=1e-10)
+
+
+def test_partial_factorization_of_subnormal_entries():
+    A = matrix(20)
+    tiny = fake(sparse.csr_matrix(A * 1e-310), 12, check_stability=False)
+    np.testing.assert_allclose(tiny.S.to_dense() * 1e300 * 1e10, fake(A, 12).S.to_dense(),
+                               rtol=1e-5, atol=1e-5)
 
 
 def test_singular_matrices():
@@ -146,11 +155,101 @@ def test_singular_matrices():
     A = A.tocsr()
     with pytest.raises(RuntimeError, match="exactly singular"):
         _dense.dense_lu(A)
-    with pytest.warns(RuntimeWarning, match=r"cudss: replaced 1 zero or tiny pivot"):
-        M = fake(A)
-    assert M.n_pivot_replaced == 1
-    with pytest.warns(RuntimeWarning, match="replaced 1"):
-        fake(A, 8)
+    for nB in (12, 8):
+        with pytest.warns(RuntimeWarning) as caught:
+            M = fake(A, nB)
+        assert M.n_pivot_replaced == 1
+        first, second = (str(w.message) for w in caught)
+        assert "replaced 1 zero or tiny pivot" in first and "factors are inaccurate" in second
+
+
+def test_inaccurate_factors_warn(monkeypatch):
+    """Tiny pivots that cuDSS replaces, and a Schur complement in another order."""
+    A = sparse.csr_matrix(np.array([[1, 1, 0], [1, 1 + 1e-15, 1], [0, 1, 3.0]]))
+    with pytest.warns(RuntimeWarning) as caught:
+        fake(A, 2)
+    assert ["replaced 1" in str(w.message) for w in caught] == [True]
+    A = matrix(30)
+    original = _cudss._Handle.schur_complement
+
+    def reversed_order(self):
+        S = original(self).to_dense()
+        return S.flip(0, 1).to_sparse_csr()
+
+    monkeypatch.setattr(_cudss._Handle, "schur_complement", reversed_order)
+    with pytest.warns(RuntimeWarning, match="trial solve has relative backward error"):
+        fake(A, 20)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        fake(A, 20, check_stability=False)
+
+
+def test_integer_types_of_the_schur_complement(monkeypatch):
+    A = matrix(60)
+    expected = fake(A, 20)
+    for limit in (A.nnz - 1, A.nnz):  # A needs 64-bit integers, or only S does
+        assert expected.S.values().numel() > A.nnz
+        monkeypatch.setattr(_cudss, "_INT32_MAX", limit)
+        M = fake(A, 20)
+        assert M._handle._index == torch.int64
+        np.testing.assert_array_equal(M.S.to_dense(), expected.S.to_dense())
+        np.testing.assert_allclose(M.solve(np.ones(60)), expected.solve(np.ones(60)))
+
+
+class Stream:
+    def __init__(self, number, log):
+        self.cuda_stream, self.log = number, log
+
+    def wait_stream(self, other):
+        self.log.append((self.cuda_stream, "waits for", other.cuda_stream))
+
+    def synchronize(self):
+        pass
+
+
+def test_solve_on_another_stream(monkeypatch):
+    log: list = []
+    first, second = Stream(1, log), Stream(2, log)
+    current = first
+    monkeypatch.setattr(_cudss, "_current_stream", lambda device: current)
+    monkeypatch.setattr(_cudss, "_record", lambda stream, *v: log.append((stream.cuda_stream, len(v))))
+    A = matrix(20)
+    whole, partial = fake(A), fake(A, 12)
+    b = rhs(20)
+    expected = whole.solve(b), partial.solve(b)
+    assert not log
+    fake_cudss.used_streams.clear()
+    current = second
+    np.testing.assert_array_equal(whole.solve(b), expected[0])
+    visit = [(1, "waits for", 2), (2, "waits for", 1), (1, 2)]
+    assert log == visit
+    np.testing.assert_array_equal(partial.solve(b), expected[1])
+    assert log == 3 * visit and set(fake_cudss.used_streams) == {1}
+    fake(A)
+    assert fake_cudss.used_streams[-1] == 2
+
+
+def test_out_of_memory():
+    gc.collect()
+    before = set(fake_cudss.objects)
+    A = matrix(20)
+    fake_cudss.fail_next[:] = ["ALLOC_FAILED (2)"]
+    M = fake(A, 12)
+    np.testing.assert_allclose(M.S.to_dense(), fake(A, 12).S.to_dense())
+    fake_cudss.fail_next[:] = ["ALLOC_FAILED (2)"] * 2
+    with pytest.raises(torch.cuda.OutOfMemoryError, match="ALLOC_FAILED"):
+        fake(A)
+    fake_cudss.fail_next[:] = ["INTERNAL_ERROR (6)"]
+    with pytest.raises(RuntimeError, match="phase 3: INTERNAL_ERROR"):
+        fake(A)
+    fake_cudss.fail_next[:] = ["ALLOC_FAILED (2)"]
+    with pytest.raises(torch.cuda.OutOfMemoryError):
+        M.solve(np.ones(20))
+    with pytest.raises(RuntimeError, match="factor the matrix again"):
+        M.solve(np.ones(20))
+    del M
+    gc.collect()
+    assert set(fake_cudss.objects) == before
 
 
 def test_cudss_objects_are_destroyed():
@@ -175,6 +274,14 @@ def test_inputs():
     for other in (T, T.to_sparse_csr(), coo, doubled, A.toarray(), A.tocsc()):
         np.testing.assert_allclose(_dense.dense_lu(other).solve(np.ones(10)), x, rtol=1e-12)
         np.testing.assert_allclose(fake(other).solve(np.ones(10)), x, rtol=1e-10)
+    z = rhs(10, dtype=np.complex128)
+    lazy = torch.from_numpy(z).conj().imag
+    assert lazy.is_neg()
+    for M in (_dense.dense_lu(A), fake(A)):
+        np.testing.assert_allclose(M.solve(lazy).numpy(), M.solve(-z.imag), rtol=1e-12)
+        np.testing.assert_allclose(M.solve(torch.from_numpy(z).conj()).resolve_conj().numpy(),
+                                   M.solve(z.conj()), rtol=1e-12)
+    np.testing.assert_allclose(_dense.dense_lu(torch._neg_view(T)).solve(np.ones(10)), -x, rtol=1e-12)
     eye = _dense.dense_lu(sparse.identity(4, dtype=int, format="csr"))
     assert eye.dtype == np.float64
     np.testing.assert_array_equal(eye.solve([1, 2, 3, 4]), [1, 2, 3, 4])
@@ -192,6 +299,18 @@ def test_inputs():
         M.solve(torch.ones(10, device="meta"))
     with pytest.raises(ValueError, match="autograd"):
         M.solve(torch.ones(10, requires_grad=True))
+
+
+def test_host_matrices_go_to_the_requested_device(monkeypatch):
+    """NumPy arrays have device == "cpu", like CPU tensors."""
+    monkeypatch.setattr(_direct, "torch_device", torch.device)
+    D = matrix(5).toarray()
+    for A in (D, matrix(5), torch.from_numpy(D)):
+        assert _direct.unwrap(A, "cuda")[1] == "cuda"
+    assert _direct.unwrap(D, None)[1] is None and _direct.unwrap(torch.from_numpy(D), None)[1] == CPU
+    with pytest.raises(ValueError, match="A is on cuda:1, not on cuda:0"):
+        _direct.unwrap(_gemslr.Block(D, torch.device("cuda:1")), "cuda:0")
+    assert si.GeMSLR(fd3d(8, 8), device="cpu:0").device is None
 
 
 def test_device_errors(monkeypatch):

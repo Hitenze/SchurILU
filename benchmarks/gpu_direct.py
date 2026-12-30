@@ -53,6 +53,7 @@ exact = functools.partial(si.superlu, droptol=0)
 options = dict(nlev=2, k=args.k, rank_k=args.rank)
 measure("SuperLU, CPU", lambda: exact(A), b)
 measure("cuDSS", lambda: cudss(A), b_gpu)
+measure("cuDSS, no trial solve", lambda: cudss(A, check_stability=False), b_gpu)
 M = measure("GeMSLR, ILUT, CPU", lambda: si.GeMSLR(A, **options), b, False)
 p, lev_ptr = M.p, M.lev_ptr
 options = dict(p=p, lev_ptr=lev_ptr, rank_k=args.rank)
