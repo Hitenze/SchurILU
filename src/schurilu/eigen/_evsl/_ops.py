@@ -1,0 +1,184 @@
+# SPDX-License-Identifier: LGPL-2.1-only
+"""The pencil ``(A, B)`` seen as the operator ``B^{-1} A`` with the B inner product.
+
+For the standard problem ``B = I`` and every B product is skipped.
+"""
+
+from __future__ import annotations
+
+from typing import Any, Callable, Optional, Tuple
+
+import numpy as np
+import scipy.sparse as sp
+import scipy.linalg as sla
+from scipy.sparse.linalg import splu
+
+from schurilu._operators import scale_power2
+from schurilu.eigen._params import component_maximum
+
+EPS = np.finfo(np.float64).eps
+# ``x^T B x`` below ``-NEG_TOL * |x| |Bx|`` is not rounding: B is not positive definite.
+NEG_TOL = 1e-10
+REORTH_TOL = 1. / np.sqrt(2.)
+SQUARES = 1e-200, 1e250  # range of a squared norm without lost digits
+
+
+class NotPositiveDefiniteError(ValueError):
+    """``B`` (the mass matrix ``M``) turned out not to be positive definite."""
+
+
+def bnorm_from(xBx: float, x: np.ndarray, Bx: np.ndarray) -> float:
+    """``sqrt(x^T B x)``; rounding-level negative values count as 0.
+
+    A clearly negative ``x^T B x`` proves that ``B`` is not positive definite
+    (an SPD ``B`` is required), and raises instead of being cut to 0.
+    """
+    if xBx >= 0.0:
+        return float(np.sqrt(xBx))
+    if xBx < -NEG_TOL * float(np.linalg.norm(x)) * float(np.linalg.norm(Bx)):
+        raise NotPositiveDefiniteError(
+            f"B (the matrix M) is not positive definite: x^T B x = {xBx:.3g} < 0")
+    return 0.0
+
+
+def symmetric_lu(B: sp.spmatrix):
+    return splu(B.tocsc(), permc_spec="MMD_AT_PLUS_A", diag_pivot_thresh=0.0,
+                options=dict(SymmetricMode=True))
+
+
+def _factor_spd(B: sp.csr_matrix):
+    """Sparse LU of an SPD matrix, ordered for symmetric matrices.
+
+    For SPD ``B`` no pivoting is needed, so SuperLU's symmetric mode with a
+    minimum-degree ordering of ``B + B^T`` keeps far less fill than its
+    default column ordering (EVSL's B.mtx: 1.2M instead of 3.4M nonzeros,
+    solves 2.4x faster).  The factor is checked on a random right-hand side;
+    if it is not accurate (``B`` not SPD enough), the default pivoting LU is used.
+    """
+    try:
+        lu = symmetric_lu(B)
+        if np.array_equal(lu.perm_r, lu.perm_c):
+            # Symmetric permutation, no pivoting: B = L U with U = D L^T, and
+            # the pivots D are positive exactly when B is positive definite.
+            piv = lu.U.diagonal().real
+            if np.any(piv <= 0):
+                raise NotPositiveDefiniteError(
+                    "B (the matrix M) is not positive definite: its LDL^T factorization "
+                    f"has {int(np.sum(piv <= 0))} non-positive pivot(s)")
+        x = np.random.default_rng(12345).standard_normal(B.shape[0])
+        r = np.linalg.norm(B @ lu.solve(x) - x)
+        if np.isfinite(r) and r <= 1e-10 * np.linalg.norm(x):
+            return lu
+    except RuntimeError:
+        pass
+    try:
+        return splu(B.tocsc())
+    except RuntimeError as exc:
+        raise ValueError("B (the matrix M) is singular, an SPD M is required") from exc
+
+
+class Pencil:
+    """What the spectral estimates need from ``(A, B)``. ``op`` applies ``B^{-1} A``."""
+
+    dtype: Any = np.dtype(np.float64)
+    A: Any
+    B: Any
+    n: int
+    matrix_free: bool
+    # Whether op() takes a block of real vectors.
+    blocks = False
+    matvecs = 0
+    solves = 0
+    # Relative error of a polynomial or callback for B^{-1}.
+    solve_error = 0.
+
+    @property
+    def inv_sqrt(self) -> Optional[Callable]:
+        """``W`` with ``W W^H = B^{-1}``, or ``None`` for the standard problem."""
+        raise NotImplementedError
+
+    def op(self, x: np.ndarray) -> np.ndarray:
+        raise NotImplementedError
+
+    def solve(self, x: np.ndarray) -> np.ndarray:
+        """``B^{-1} x``."""
+        raise NotImplementedError
+
+    def bmul(self, x: np.ndarray) -> np.ndarray:
+        return x if self.B is None else self.B @ x
+
+    def dot(self, X: np.ndarray, Y: np.ndarray) -> Any:
+        """``X^T Y`` (a float for two vectors)."""
+        r = X.T @ Y
+        return float(r) if np.ndim(r) == 0 else r
+
+    def sqrt_bnorm(self, xBx: float, x: np.ndarray, Bx: np.ndarray) -> float:
+        return bnorm_from(xBx, x, Bx)
+
+    def random(self, rng: np.random.Generator) -> np.ndarray:
+        """A Gaussian vector."""
+        return rng.standard_normal(self.n)
+
+    def dense_ends(self) -> Tuple[Tuple[float, float], np.ndarray]:
+        """Both extreme eigenpairs of an explicit pencil by a dense solve."""
+        w, X = sla.eigh(self.A.toarray(), None if self.B is None else self.B.toarray())
+        return (float(w[0]), float(w[-1])), X[:, [0, -1]]
+
+
+def borth(Q: np.ndarray, BQ: np.ndarray, x: np.ndarray, pencil: Pencil,
+          scaled: bool = False) -> Tuple[np.ndarray, np.ndarray, np.ndarray, float, float]:
+    """Gram-Schmidt of ``x`` against B-orthonormal ``Q`` (``BQ = B Q``).
+
+    Repeats a pass that removes more than about a third of the vector. The norm
+    is 0 if every pass does, so ``x`` depends on ``Q``. Whether the remainder is
+    small compared with ``x`` does not matter.
+
+    Returns ``(x, Bx, coefficients, norm_before, norm_after)`` (B norms).
+    """
+    Bx = pencil.bmul(x)
+    with np.errstate(over="ignore", invalid="ignore"):
+        q = pencil.dot(x, Bx)
+    if not (SQUARES[0] < abs(q) < SQUARES[1] or scaled):
+        # Squares of a vector in extreme units leave the floating point range.
+        peak = float(component_maximum(x))
+        if 0. < peak < np.inf:
+            e = int(np.frexp(peak)[1])
+            x, Bx, h, before, after = borth(Q, BQ, scale_power2(x, -e), pencil, True)
+            return (scale_power2(x, e), scale_power2(Bx, e), scale_power2(h, e),
+                    float(np.ldexp(before, e)), float(np.ldexp(after, e)))
+    nrm0 = nrm = pencil.sqrt_bnorm(q, x, Bx)
+    h = np.zeros(Q.shape[1], dtype=pencil.dtype)
+    if not h.size:
+        return x, Bx, h, nrm0, nrm
+    for _ in range(5):
+        c = np.atleast_1d(pencil.dot(BQ, x))
+        x = x - Q @ c
+        h += c
+        Bx = pencil.bmul(x)
+        last, nrm = nrm, pencil.sqrt_bnorm(pencil.dot(x, Bx), x, Bx)
+        if nrm > REORTH_TOL * last:
+            return x, Bx, h, nrm0, nrm
+    return x, Bx, h, nrm0, 0.
+
+
+def random_bunit(pencil: Pencil, rng: np.random.Generator,
+                 W: Optional[Callable] = None,
+                 light: bool = False) -> Tuple[np.ndarray, np.ndarray]:
+    """A random vector ``x``, or ``W x``, with ``x^H B x = 1``, and ``B x``.
+
+    A Gaussian vector has hardly any components of small mass and ``B^{-1}`` times it
+    hardly any others. ``light`` adds both.
+    """
+    def unit(x):
+        Bx = pencil.bmul(x)
+        nrm = pencil.sqrt_bnorm(pencil.dot(x, Bx), x, Bx)
+        if not (np.isfinite(nrm) and nrm > 0):
+            raise ValueError("M must be positive definite and finite")
+        return x / nrm, Bx / nrm
+
+    x = pencil.random(rng)
+    if W is not None:
+        x = W(x)
+    elif light and pencil.B is not None:
+        return unit(unit(x)[0] + unit(pencil.solve(x))[0])
+    return unit(x)
