@@ -568,9 +568,9 @@ where they are. `A` is then a dense or sparse CSR tensor, or an object that maps
 tensors to tensors and has `shape`, `dtype`, `device` and `tensors = True`. `b`
 and `x0` are tensors on the same device, and so is `x`. `M` is a function or an
 object with `solve` that takes and returns such tensors. `pcg` works in the widest
-dtype of `A`, `M`, `b` and `x0`, and `fgmres` in that of `b` and `x0`, complex if
-`A` or `M` is. Functions get their vectors in this dtype, and `A` also gets
-complex ones in `fgmrez`.
+dtype of `A`, `M`, `b` and `x0`, and `fgmres` in that of `b` and `x0`, or in
+`complex128` if `A`, `M` or `x0` is complex. `fgmrez` always works in `complex128`.
+Functions get their vectors in this dtype.
 
 ```python
 import torch

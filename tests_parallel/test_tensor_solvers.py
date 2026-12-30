@@ -230,6 +230,25 @@ def test_entries_near_the_limits_of_the_dtype(dtype, factor, solver, dense):
     np.testing.assert_allclose(np.asarray(y), x, atol=1e-2)
 
 
+@pytest.mark.parametrize("solver", ["fgmres", "pcg"])
+def test_precision_is_that_of_the_serial_solver(solver):
+    A, _ = system(np.float64, True)
+    b = np.ones(A.shape[0])
+    for kind, right in (("f", "F"), ("F", "f"), ("F", "F"), ("f", "d"), ("d", "f"), ("d", "F")):
+        matrix, rhs = A.astype(kind), b.astype(right)
+        expected = getattr(si, solver)(matrix, rhs, tol=1e-4)[0]
+        for G in (Matrix(matrix), torch.from_numpy(matrix.toarray())):
+            seen = []
+
+            def M(x):
+                seen.append(x.dtype)
+                return x / 6
+
+            x, info = getattr(si, solver)(G, torch.from_numpy(rhs), M=M, tol=1e-4)
+            assert info == 0 and x.numpy().dtype == expected.dtype
+            assert set(seen) == {x.dtype}
+
+
 def test_modules_with_parameters():
     """The outputs of a module record gradients, which the solvers drop."""
     A, B = system(np.float64, True)

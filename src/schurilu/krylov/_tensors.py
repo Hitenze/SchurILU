@@ -73,7 +73,9 @@ def fgmres(A, b, x0, M, tol, maxiter, restart, atol, callback, *, complex_work, 
     kind = v.dtype_of(b)
     if x0 is not None:
         x0 = v.guess(x0, b)
-    complex_work = complex_work or any(_dtype(v, x, kind).kind == "c" for x in (A, M, x0))
+    # As in the serial solver, a complex b alone keeps its precision.
+    complex_work = complex_work or any(_dtype(v, x, np.dtype("f")).kind == "c"
+                                       for x in (A, M, x0))
     dtype = np.result_type(kind, np.complex128 if complex_work else np.float32)
     if x0 is not None:
         dtype = np.result_type(dtype, v.dtype_of(x0))
