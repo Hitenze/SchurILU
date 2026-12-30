@@ -12,6 +12,9 @@ from schurilu._operators import action, check_shape, checked, takes_blocks
 from ._operator import _numeric
 
 
+_COMPLEX = "preconditioner returned complex values in a real solve; use fgmrez"
+
+
 class Host:
     """NumPy vectors and SciPy matrices."""
 
@@ -36,6 +39,8 @@ class Host:
         return x
 
     def cast(self, x, dtype):
+        if x.dtype.kind == "c" and np.dtype(dtype).kind != "c":
+            raise TypeError(_COMPLEX)
         return np.asarray(x, dtype)
 
     def promote(self, a, dtype):
@@ -106,6 +111,8 @@ class Device(Host):
         return self.torch.cat(parts)
 
     def cast(self, x, dtype):
+        if x.is_complex() and np.dtype(dtype).kind != "c":
+            raise TypeError(_COMPLEX)    # PyTorch only warns
         return x.to(self._type(dtype))
 
     def promote(self, a, dtype):

@@ -61,8 +61,8 @@ A_i = [B_i F_i; E_i C_i],    S_i = C_i - E_i inv(B_i) F_i
 and the interface unknowns of all processes solve `S_i y_i + sum_j E_ij y_j = g_i`,
 where `E_ij` are entries of `A`. This system takes at most `inner` GMRES
 steps, or fewer once its residual falls by `inner_tol`, with the local `S_i` as
-the preconditioner. The number of steps varies from solve to solve, so the
-outer method must be flexible.
+the preconditioner. The result of GMRES depends nonlinearly on the right-hand
+side, even for a fixed number of steps, so the outer method must be flexible.
 
 `ilu0`, `iluk` and `ilut` form `S_i` by a partial factorization, and factor it
 with the same method and options. Set `schur_method` to a function of `S_i` for
@@ -100,9 +100,11 @@ original order and scaled by their largest entry, except for the grid.
 | sherman3 | 42 | 229, 390 | 71, 103 | 44, 47 |
 | orsirr_1 | 29 | 225, 455 | 33, 42 | 56, 90 |
 
-RAS costs little more than block Jacobi per iteration. A Schur solve with five
-inner steps takes two to three times as long and pays off when the coupling
-between processes is strong. A partition that keeps neighbours together helps
+RAS costs little more than block Jacobi per iteration. On a 64³ grid with four
+processes a Schur solve with five inner steps takes about three times as long
+as a RAS solve. With a few thousand unknowns the reductions of the inner steps
+dominate, and the factor is about ten. Schur pays off when the coupling between
+processes is strong. A partition that keeps neighbours together helps
 all three: with `schurilu.reordering.kway_partition` on four processes, sherman3 takes 103, 49
 and 42 iterations.
 

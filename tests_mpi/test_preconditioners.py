@@ -316,7 +316,8 @@ def test_pcg():
         def __init__(self, a):
             self.solve = si.ilu0(a).solve
 
-    for M in (dist.ras(D, si.ilu0), dist.schur(D, si.ilu0), dist.block_jacobi(D, Nonsymmetric)):
+    for M in (dist.ras(D, si.ilu0), dist.schur(D, si.ilu0), dist.block_jacobi(D, Nonsymmetric),
+              dist.ras(D, Nonsymmetric, overlap=0)):
         with pytest.raises(ValueError, match="Hermitian positive definite preconditioner"):
             dist.pcg(D, B, M=M)
 
@@ -404,6 +405,65 @@ def test_memory_error_while_ras_packs(monkeypatch):
         monkeypatch.setattr(_halo.Halo, "pack", full)
     with pytest.raises(MemoryError, match="RAS solve failed on rank 0.*full"):
         M.solve(rows.random(3))
+
+
+class FailingNumPy:
+    """NumPy with one function that fails on the last process."""
+
+    def __init__(self, name, when=lambda *args: True):
+        self._name, self._when = name, when
+
+    def __getattr__(self, name):
+        original = getattr(np, name)
+        if name != self._name:
+            return original
+
+        def full(*args, **kwargs):
+            if RANK == SIZE - 1 and self._when(*args):
+                raise MemoryError("full")
+            return original(*args, **kwargs)
+        return full
+
+
+@several
+def test_memory_error_for_the_hessenberg_matrix(monkeypatch):
+    from schurilu.distributed import _schur
+    rows = layout(60)
+    M = dist.schur(distribute(matrix(), rows), si.ilut)
+    monkeypatch.setattr(_schur, "np", FailingNumPy("zeros", lambda shape, *_: np.ndim(shape) and len(shape) == 3))
+    with pytest.raises(MemoryError, match=f"failed on rank {SIZE - 1}.*full"):
+        M.solve(rows.random(3))
+
+
+@several
+def test_ras_failures_before_the_messages(monkeypatch):
+    from schurilu.distributed import _schwarz
+    rows = layout(60)
+    D = distribute(matrix(), rows)
+    M = dist.ras(D, si.ilut)
+
+    def full(*args):
+        raise MemoryError("full")
+
+    with monkeypatch.context() as patch:
+        if RANK == 0:
+            patch.setattr(_schwarz, "row_bytes", full)
+        with pytest.raises(MemoryError, match="RAS input failed on rank 0"):
+            M.solve(rows.random(3))
+    monkeypatch.setattr(_schwarz, "np", FailingNumPy("concatenate"))
+    with pytest.raises(MemoryError, match=f"overlap failed on rank {SIZE - 1}"):
+        dist.ras(D, si.ilut)
+
+
+def test_inner_steps_stop_at_the_interface():
+    rows = layout(60)
+    D = distribute(matrix(), rows)
+    b = rows.random(3)
+    options = dict(droptol=0., lfil=60, inner_tol=0)
+    exact = dist.schur(D, si.ilut, inner=60, **options).solve(b)
+    # All of these steps would need a Hessenberg matrix of several terabytes.
+    x = dist.schur(D, si.ilut, inner=10**6, **options).solve(b)
+    np.testing.assert_allclose(x, exact, rtol=1e-12)
 
 
 @several
@@ -640,3 +700,28 @@ def test_tensors_wider_than_the_factors(kind, dtype):
             y = M.solve(torch.from_numpy(x.copy())).numpy()
             assert y.dtype == dt
             np.testing.assert_allclose(y, exact.solve(x), rtol=1e-3, atol=1e-3)
+
+
+@pytest.mark.parametrize("kind", KINDS)
+@pytest.mark.parametrize("tensors", [False, True])
+def test_complex_result_in_a_real_solve(kind, tensors):
+    A = matrix()
+    rows = layout(60)
+    D = distribute(A, rows)
+
+    class Rotate:
+        def __init__(self, a):
+            pass
+
+        def solve(self, b):
+            return 1j * b
+
+    if tensors:
+        torch = pytest.importorskip("torch")
+        D = device_operator(A, rows)[0]
+    M = KINDS[kind](D, Rotate)
+    b = rows.random(3)
+    with pytest.raises(TypeError, match="complex values in a real solve"):
+        M.solve(torch.from_numpy(b) if tensors else b)
+    z = M.solve(torch.from_numpy(b + 0j) if tensors else b + 0j)
+    assert np.asarray(z).dtype == np.complex128

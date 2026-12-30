@@ -211,6 +211,12 @@ class _Krylov:
         self.W = self._power2(self.W, -power)
         self.V = self.arrays.zeros((self.k, self.steps + 1, self.m), self.wide)
         self.Z = self.arrays.zeros((self.k, self.steps, self.m), self.wide)
+        # The small arrays too, before the reduction that agrees on failures.
+        self.H = np.zeros((self.k, self.steps + 1, self.steps), self.wide)
+        self.rhs = np.zeros((self.k, self.steps + 1), self.wide)
+        self.cs = np.zeros((self.k, self.steps))
+        self.sn = np.zeros((self.k, self.steps), self.wide)
+        self.t = np.zeros((self.k, self.steps), self.wide)
         return self.squares()
 
     def squares(self):
@@ -263,10 +269,8 @@ def _interface_gmres(rows, exchange, layout, rhs_rows, k, dtype, steps, tol):
     power = np.frexp(peak)[1]
     beta = np.sqrt(reduce(k, np.float64, local.scale, power))
     active = beta > 0
-    H = np.zeros((k, steps + 1, steps), local.wide)
-    rhs = np.zeros((k, steps + 1), local.wide)
+    H, rhs, cs, sn, t = local.H, local.rhs, local.cs, local.sn, local.t
     rhs[:, 0] = rest = beta
-    cs, sn = np.zeros((k, steps)), np.zeros((k, steps), local.wide)
     used = np.zeros(k, np.int64)
     eps = np.finfo(dtype).eps
 
@@ -298,12 +302,11 @@ def _interface_gmres(rows, exchange, layout, rhs_rows, k, dtype, steps, tol):
         phase = np.where(a != 0, a / np.where(a != 0, np.abs(a), 1), 1)
         cs[:, j], sn[:, j] = np.abs(a) / pivot, phase * rest / pivot
         col[:, j], col[:, j + 1] = phase * pivot, 0
-        t = rhs[:, j].copy()
-        rhs[:, j], rhs[:, j + 1] = cs[:, j] * t, -sn[:, j].conj() * t
+        a = rhs[:, j].copy()
+        rhs[:, j], rhs[:, j + 1] = cs[:, j] * a, -sn[:, j].conj() * a
         used[active] = j + 1
         active &= (np.abs(rhs[:, j + 1]) > tol * beta) & (rest > 0)
 
-    t = np.zeros((k, steps), local.wide)
     for c in range(k):
         for i in range(used[c] - 1, -1, -1):
             u = slice(i + 1, used[c])
@@ -353,8 +356,10 @@ class Schur(_Preconditioner):
 
         with np.errstate(all="ignore"):
             if self.n_interface:
+                # The Krylov space cannot grow beyond the interface.
+                steps = min(self.inner, self.n_interface)
                 finish = _interface_gmres(rows, self._exchange, layout, rhs, k, dtype,
-                                          self.inner, self.inner_tol)
+                                          steps, self.inner_tol)
             else:
                 def finish():
                     return rows.start(rhs())[0]

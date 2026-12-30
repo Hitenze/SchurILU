@@ -101,13 +101,13 @@ def _overlapping_block(layout: RowLayout, A: sp.csr_matrix, overlap: int):
     for _ in range(overlap):
         def neighbours():
             cols = np.unique(new.indices).astype(np.int64)
-            return np.setdiff1d(cols[(cols < layout.start) | (cols >= layout.stop)], ghosts)
+            layer = np.setdiff1d(cols[(cols < layout.start) | (cols >= layout.stop)], ghosts)
+            return layer, np.concatenate((ghosts, layer))
 
-        layer = layout.checked("overlap", neighbours)
+        layer, ghosts = layout.checked("overlap", neighbours)
         if not layout.sum(len(layer)):
             break
         new = _fetch(layout, A, layer)
-        ghosts = np.concatenate((ghosts, layer))
         blocks.append(new)
 
     def assemble():
@@ -140,6 +140,12 @@ class _Preconditioner:
         self.dtype = np.result_type(*[t for t in found if t is not None] or [dtype])
         self._local = local
 
+    def _declare_symmetry(self):
+        """Pass on what the local solver declares. PCG rejects a nonsymmetric one."""
+        for name in ("is_symmetric", "is_hermitian"):
+            if hasattr(self.local, name):
+                setattr(self, name, getattr(self.local, name))
+
     @property
     def local(self) -> Any:
         """Factors of this process, or None without local rows."""
@@ -167,9 +173,7 @@ class BlockJacobi(_Preconditioner):
 
     def __init__(self, layout: RowLayout, local: Any, dtype: Any, arrays: Host):
         super().__init__(layout, local, dtype, arrays)
-        for name in ("is_symmetric", "is_hermitian"):
-            if hasattr(self.local, name):
-                setattr(self, name, getattr(self.local, name))
+        self._declare_symmetry()
 
     def _apply(self, b):
         def work():
@@ -186,18 +190,26 @@ class RAS(_Preconditioner):
                  ghosts: np.ndarray, overlap: int):
         super().__init__(layout, local, dtype, arrays)
         self.overlap = overlap
-        # PCG rejects a preconditioner that is declared nonsymmetric.
-        self.is_symmetric = self.is_hermitian = None if overlap == 0 else False
+        if overlap:
+            self.is_symmetric = self.is_hermitian = False    # rejected by PCG
+        else:
+            self._declare_symmetry()
         self._low = int(np.searchsorted(ghosts, layout.start))
         self._exchange = _Exchange(layout, ghosts, arrays)
 
     def _apply(self, b):
         rows, low = self.layout, self._low
-        a, dtype = _checked_same(rows.comm, "RAS input", self._input, b)
+
+        def prepare():
+            (a, dtype), metadata = self._input(b)
+            return (a, dtype, row_bytes(a, dtype)), metadata
+
+        # From here on every process has to reach the messages.
+        a, dtype, width = _checked_same(rows.comm, "RAS input", prepare)
         g: Any = None
         error = None
         try:
-            g = self._exchange(a, row_bytes(a, dtype))
+            g = self._exchange(a, width)
         except Exception as exc:
             error = exc
 
