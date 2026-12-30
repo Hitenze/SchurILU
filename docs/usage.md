@@ -586,7 +586,10 @@ The iteration is that of [FGMRES over distributed rows](distributed-fgmres.md) o
 one process, and the iteration counts are those of the serial solvers up to
 rounding. Vectors stay on the device, and only inner products and norms reach the
 host. For several right-hand sides these solvers have `method="pseudo"` only,
-which is also what `"auto"` selects. A SciPy matrix, a NumPy array or a CPU plan of
+which is also what `"auto"` selects. For a tensor `A` in single precision the
+solvers keep a copy of its values in double precision, for the residuals. Tensors
+and the matrices of schurilu are scaled when their entries are near the limits of
+the dtype, other objects are used as they are. A SciPy matrix, a NumPy array or a CPU plan of
 `schurilu.parallel` keeps the solvers for host memory, which return NumPy arrays
 for a CPU tensor `b` as well.
 

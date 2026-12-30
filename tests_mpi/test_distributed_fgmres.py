@@ -227,6 +227,8 @@ def test_failure_on_one_rank_is_raised_on_all(where, wrap):
     if where == "product":
         class Late(type(op)):
             """A product that communicates and then raises on the failing rank only."""
+            __module__ = RowOperator.__module__
+
             def product(self, x):
                 y = type(op).__mro__[1].product(self, x) if hasattr(self, "_halo") else self @ x
                 return fail(y)
@@ -240,25 +242,46 @@ def test_failure_on_one_rank_is_raised_on_all(where, wrap):
 
 
 @pytest.mark.parametrize("columns", [None, 3])
-@pytest.mark.parametrize("call", [1, 2, 5])
-def test_failure_of_a_collective_preconditioner(columns, call):
-    """It takes vectors, and the failure of one column must not end the calls for the others."""
+@pytest.mark.parametrize("where", ["raises", "nan", "storage"])
+def test_failure_around_a_collective_preconditioner(where, columns, monkeypatch):
+    """All ranks apply M to every column, also after a failure on one of them."""
+    from schurilu.krylov import _shared
     A = convection()
     rows = RowLayout.from_global_size(A.shape[0])
     op = dist.matrix(A[rows.rows])
+    last = rows.rank == rows.size - 1
     calls = []
 
     def solve(x):
         calls.append(1)
         y = rows.local(rows.allgather(x)) / 6
-        if rows.rank == rows.size - 1 and len(calls) == call:
+        if last and len(calls) == 2 and where == "raises":
             raise IndexError("on purpose")
-        return y
+        return y * np.nan if last and len(calls) == 2 and where == "nan" else y
 
+    direction = _shared._Cycle.direction
+
+    def store(self):
+        if where == "storage" and last and calls:
+            raise MemoryError("on purpose")
+        return direction(self)
+
+    monkeypatch.setattr(_shared._Cycle, "direction", store)
     M = SimpleNamespace(layout=rows, shape=A.shape, solve=solve)
-    with pytest.raises(IndexError, match="on purpose"):
+    error = {"raises": IndexError, "nan": ValueError, "storage": MemoryError}[where]
+    with pytest.raises(error):
         si.fgmres(op, rows.random(5, columns), M=M)
     assert rows.max(len(calls)) == len(calls)
+
+
+def test_attribute_of_a_subclass_named_product():
+    class Named(RowOperator):
+        product = "of another kind"
+
+    A = convection()
+    rows = RowLayout.from_global_size(A.shape[0])
+    op = Named(rows, lambda x: A[rows.rows] @ rows.allgather(x))
+    assert si.fgmres(op, rows.random(1))[1] == 0
 
 
 def test_floating_point_errors_reach_all_ranks():

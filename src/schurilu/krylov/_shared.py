@@ -452,8 +452,9 @@ def _fgmres(v, op, B, X, tol, atol, scalar, limit, restart, solve, blocks, callb
             j = ids[i]
             X[:, j] = v.add_scaled(X[:, j], cycles[i].correction(), powers[i] - matrix_shift)
 
-    # A distributed matrix can leave its error checks to the next reduction.
-    unchecked = getattr(work, "product", None)
+    # dist.matrix can leave its error checks to the next reduction.
+    own = type(work).__module__.startswith("schurilu.")
+    unchecked = getattr(work, "product", None) if own else None
     for step in range(1, limit + 1):
         # After an error a rank goes on with zeros until the next reduction reports it.
         Z = v.attempt(directions) or v.columns(v.zeros_like(v.take(B, ids)))

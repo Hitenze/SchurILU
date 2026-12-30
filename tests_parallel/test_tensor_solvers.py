@@ -201,6 +201,18 @@ def test_modules_with_parameters():
         np.testing.assert_allclose(A @ np.asarray(x), B[:, 0], atol=1e-7)
 
 
+def test_block_preconditioner_in_another_precision():
+    A, B = system(np.float32, True)
+
+    def M(R):
+        return R.double() / 6
+
+    M.accepts_blocks = True
+    for solver in (si.fgmres, si.pcg):
+        X, info = solver(Matrix(A), torch.from_numpy(B), M=M, tol=1e-4)
+        assert not info.any() and X.dtype == torch.float32
+
+
 def test_conjugate_views():
     A, B = system(np.complex128, True)
     b = torch.from_numpy(B[:, 0])
