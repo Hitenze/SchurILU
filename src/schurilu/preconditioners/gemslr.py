@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import warnings
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Callable, Dict, List, Optional, Union
 
 import numpy as np
 import numpy.typing as npt
@@ -82,7 +82,14 @@ class _SchurError:
 
 
 class GeMSLR:
-    """Multilevel ILU with low-rank Schur complement corrections."""
+    """Multilevel ILU with low-rank Schur complement corrections.
+
+    block_method and last_method factor the interior blocks and the last level in place of
+    the ILU. Each is a function such as superlu that takes a sparse block and returns an
+    object with a solve method. With device="cuda", all levels solve on the GPU and take
+    tensors. The methods then get blocks on that device, and default to cuDSS and, for a
+    small last level, dense LU.
+    """
 
     def __init__(
         self,
@@ -108,7 +115,21 @@ class GeMSLR:
         backend: Optional[str] = None,
         check_finite: bool = True,
         check_stability: bool = True,
+        block_method: Optional[Callable[..., Any]] = None,
+        last_method: Optional[Callable[..., Any]] = None,
+        device: Any = None,
     ) -> None:
+        self.device = None
+        if getattr(A, "tensors", False) or (device is not None and str(device) != "cpu"):
+            from schurilu.gpu._direct import torch_device, unwrap
+
+            A, device = unwrap(A, device)
+            self.device = torch_device(device)
+        for name, method in (("block_method", block_method), ("last_method", last_method)):
+            if method is not None and not callable(method):
+                raise TypeError(f"{name} must be a function that factors a sparse matrix")
+        self.block_method = block_method
+        self.last_method = last_method
         A = ensure_csr(A, finite=check_finite)
         self.check_finite = bool(check_finite)
         self.check_stability = bool(check_stability)
@@ -117,8 +138,11 @@ class GeMSLR:
 
         if A.dtype.kind not in "fc":
             A = A.astype(np.result_type(A.dtype, np.float64))
+        if self.device is not None and A.dtype.char not in "fdFD":
+            A = A.astype(np.complex128 if A.dtype.kind == "c" else np.float64)
         self.A_orig = A
         self.n = A.shape[0]
+        self.shape = A.shape
         self.dtype = A.dtype
         self.backend = _backend._resolve(backend, A.dtype)
 
@@ -177,15 +201,44 @@ class GeMSLR:
         blocks = _blocks(self.A_orig, self.p, self.p, self.lev_ptr, self.backend)
         self.A = next(blocks)
         self._setup(blocks)
-        if any(level["Z"].shape[1] for level in self.levels[:-1]):
+        if self.device is None and any(level["Z"].shape[1] for level in self.levels[:-1]):
             self.dtype = np.result_type(self.dtype, np.float64)
 
-    def _factor_block(self, block):
+    def _factor_block(self, block, levi):
+        last = levi == self.nlev - 1
+        method = self.last_method if last else self.block_method
+        if self.device is not None or (method is not None and block.shape[0]):
+            if not block.shape[0]:
+                return None
+            return self._factor_with(method, block, levi, last)
         if self.ilu_type == "iluk":
             return iluk(block, lfil=self.level_k, backend=self.backend,
                         check_finite=self.check_finite, check_stability=self.check_stability)
         return ilut(block, droptol=self.droptol, lfil=self.lfil, backend=self.backend,
                     check_finite=self.check_finite, check_stability=self.check_stability)
+
+    def _factor_with(self, method, block, levi, last):
+        try:
+            if self.device is None:
+                solver = method(block)
+            else:
+                from schurilu.gpu._gemslr import factor
+
+                solver = factor(block, self.device, method, last)
+        except (RuntimeError, np.linalg.LinAlgError) as exc:
+            if type(exc) not in (RuntimeError, np.linalg.LinAlgError):
+                raise
+            where = "the last level" if last else f"the interior block of level {levi}"
+            raise RuntimeError(f"GeMSLR could not factor {where}: {exc}") from exc
+        name = "last_method" if last else "block_method"
+        if not hasattr(solver, "solve"):
+            raise TypeError(f"{name} must return an object with a solve method")
+        if (getattr(solver, "shape", block.shape) != block.shape
+                or getattr(solver, "n", block.shape[0]) != block.shape[0]):
+            raise ValueError(f"{name} must return a solver of shape {block.shape}")
+        if getattr(solver, "device", None) != self.device and self.device is not None:
+            raise ValueError(f"{name} must return a solver on {self.device}")
+        return solver
 
     def _setup(self, blocks) -> None:
         n = self.n
@@ -208,7 +261,7 @@ class GeMSLR:
             level["nB"] = n_e - n_s
             level["nC"] = n - n_e
 
-            level["ilu_B"] = self._factor_block(B)
+            level["ilu_B"] = self._factor_block(B, levi)
             self.levels.append(level)
 
         n_s = lev_ptr[nlev - 1]
@@ -219,11 +272,22 @@ class GeMSLR:
         level_last["n_s"] = n_s
         level_last["nC"] = n - n_s
 
-        level_last["ilu_C"] = self._factor_block(C_last)
+        level_last["ilu_C"] = self._factor_block(C_last, nlev - 1)
         self.levels.append(level_last)
+
+        self._hierarchy = None
+        if self.device is not None:
+            from schurilu.gpu._gemslr import Hierarchy
+
+            self._hierarchy = Hierarchy(self.p, self.dtype, self.device, self._schur_scale)
+            for level in self.levels:
+                self._hierarchy.add(level)
 
         for levi in range(nlev - 2, -1, -1):
             self._build_low_rank(levi)
+            if self._hierarchy is not None:
+                level = self.levels[levi]
+                self._hierarchy.correct_with(levi, level["Z"], level["G"])
 
     def _build_low_rank(self, levi: int) -> None:
         level = self.levels[levi]
@@ -236,13 +300,19 @@ class GeMSLR:
 
         rank_k = min(self.rank_k, nC)
 
-        schur_error = _SchurError(self, levi)
+        schur_error: Any = (_SchurError(self, levi) if self._hierarchy is None
+                            else self._hierarchy.schur_error(levi))
         work_dtype = np.result_type(self.dtype, np.float64)
-        self._unit_tol = float(np.sqrt(np.finfo(work_dtype).eps))
+        solve_dtype = work_dtype if self.device is None else self.dtype
+        self._unit_tol = float(np.sqrt(np.finfo(solve_dtype).eps))
         if rank_k == nC and self.arnoldi_maxiter >= nC:
             m = nC
             V = np.eye(nC, dtype=work_dtype)
-            if self.backend == "cpp":
+            if self._hierarchy is not None:
+                H = np.empty_like(V)
+                for j in range(0, nC, 256):
+                    H[:, j:j + 256] = schur_error(V[:, j:j + 256])
+            elif self.backend == "cpp":
                 columns = _backend._core.materialize(schur_error._native(work_dtype), V[0])
                 H = columns.reshape(nC, nC).T
             else:
@@ -315,6 +385,8 @@ class GeMSLR:
         return ("gemslr", *blocks, (len(z), z.ravel(), g.ravel(), self._schur_scale))
 
     def _native(self, dtype):
+        if self.device is not None:
+            raise TypeError(f"this GeMSLR is on {self.device} and takes tensors only")
         return ("permute", self.p, self.p, self._native_level(0, dtype))
 
     def _solve_level(self, x: npt.NDArray[Any], levi: int) -> npt.NDArray[Any]:
@@ -370,7 +442,9 @@ class GeMSLR:
         _axpy(y, dtype.type(self._schur_scale), omitted)
         return y
 
-    def solve(self, b: npt.ArrayLike) -> npt.NDArray[Any]:
+    def solve(self, b: Any) -> Any:
+        if self._hierarchy is not None:
+            return self._hierarchy.solve(b)
         rhs = vectors(b, self.n)
         dtype = np.result_type(self.dtype, rhs.dtype)
         b = np.ascontiguousarray(rhs, dtype=dtype)
@@ -381,7 +455,7 @@ class GeMSLR:
         y_perm = self._solve_level(b[self.p], 0)
         return y_perm[self.p_inv]
 
-    def __call__(self, b: npt.ArrayLike) -> npt.NDArray[Any]:
+    def __call__(self, b: Any) -> Any:
         return self.solve(b)
 
     def to_linear_operator(self) -> LinearOperator:
@@ -392,13 +466,13 @@ class GeMSLR:
         )
 
     @property
+    def _solvers(self) -> List[Any]:
+        return [level["ilu_B"] for level in self.levels[:-1]] + [self.levels[-1]["ilu_C"]]
+
+    @property
     def nnz_ilu(self) -> int:
-        total = 0
-        for levi in range(self.nlev - 1):
-            level = self.levels[levi]
-            total += level["ilu_B"].nnz
-        total += self.levels[-1]["ilu_C"].nnz
-        return total
+        """Entries in the factors of the interior blocks and the last level."""
+        return sum(solver.nnz for solver in self._solvers if solver is not None)
 
     @property
     def nnz_lowrank(self) -> int:
@@ -423,6 +497,10 @@ class GeMSLR:
 
     def __repr__(self) -> str:
         s = f"GeMSLR(n={self.n}, nlev={self.nlev}"
-        s += f", nnz_ilu={self.nnz_ilu}, nnz_lr={self.nnz_lowrank}"
-        s += f", fill={self.fill_factor():.2f})"
-        return s
+        if self.device is not None:
+            s += f", device={self.device}"
+        try:
+            return s + (f", nnz_ilu={self.nnz_ilu}, nnz_lr={self.nnz_lowrank}"
+                        f", fill={self.fill_factor():.2f})")
+        except (AttributeError, TypeError):  # a user's solver need not report its storage
+            return s + f", nnz_lr={self.nnz_lowrank})"

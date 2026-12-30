@@ -469,6 +469,61 @@ print(info, M.partition, M.nlev, M.fill_factor())
   matrix-vector products and `arnoldi_maxits=3` cycles. Complex systems use
   conjugate inner products and the projector formed with `Z.conj().T`.
 
+#### Direct solvers for the blocks
+
+`block_method` and `last_method` replace the ILU of the interior blocks and of
+the last level. Each is a function that takes a sparse block and returns an
+object with `solve`. The ILU options then apply only to the levels that still
+use ILU. With exact factors everywhere and `rank_k` at least as large as the
+interface, the preconditioner is an exact inverse.
+
+```python
+from functools import partial
+from schurilu import superlu
+
+exact = partial(superlu, droptol=0)
+M = GeMSLR(A, rank_k=5, block_method=exact, last_method=exact)
+```
+
+Exact factors of 3D blocks fill in. For the 7-point Laplacian on a 64³ grid with
+two levels and `k=8`, the preconditioner stores 43 times the entries of `A`,
+against 2.7 times with the default ILUT, and FGMRES takes 25 steps instead of 49
+(`rank_k=20`, relative residual `1e-8`). A larger `k` makes the blocks smaller:
+with `k=32` the factor is 24 and FGMRES takes 34 steps.
+
+### GeMSLR on an NVIDIA GPU
+
+`GeMSLR(A, device="cuda")` partitions `A` on the CPU, factors each level on the
+GPU and solves there. Right-hand sides are tensors on that device, of shape `(n,)`
+or `(n, k)`. Interior blocks use cuDSS. The last level uses dense LU up to order
+4096 and cuDSS above it. `ilu_type`, `droptol`, `lfil` and `level_k` have no effect
+on a GPU. The solve runs in the precision of `A`.
+
+```python
+import torch
+from schurilu.gpu import dense_lu
+
+b = torch.ones(A.shape[0], dtype=torch.float64, device="cuda")
+M = GeMSLR(A, rank_k=20, device="cuda", last_method=dense_lu)
+x = M.solve(b)
+```
+
+The solvers also work alone:
+
+- `cudss(A)` is a sparse LU with cuDSS. `M.n_pivot_replaced` counts the pivots
+  that cuDSS had to replace, with a warning when there are any.
+- `cudss(A, nB=nB)` factors only the leading block of `[B F; E C]`. `M.S` is
+  `C - E inv(B) F` as a CSR tensor. `w, g = M.eliminate(b)` gives the right-hand
+  side for `S`, and `M.back_substitute(w, y)` the full solution from its solution
+  `y`. `M.with_schur_solver(dense_lu(M.S))` combines the steps.
+- `dense_lu(A)` is a dense LU with partial pivoting, on the CPU or the GPU.
+
+Install PyTorch with CUDA support first, then `schurilu[gpu]` for CUDA 13 or
+`schurilu[gpu-cu12]` for CUDA 12. `python -c "import torch; print(torch.version.cuda)"`
+prints the version. cuDSS needs Python 3.11 or later. On Linux, pip cannot install
+cuDSS 1.0 next to PyTorch 2.16.0, because the two packages pin different versions
+of cuBLAS. Use PyTorch 2.15.
+
 For standalone Arnoldi, `V, H, m, iters = arnoldi(matvec, n, neig=5)`
 returns the retained Schur vectors, the small Schur form, the retained
 dimension and the number of matrix-vector products. Use
