@@ -205,13 +205,13 @@ def test_ilut_empty_row_is_safe(backend_name, nB):
 
 
 @pytest.mark.parametrize("backend_name", BACKENDS)
-@pytest.mark.parametrize("tau,default_nnz,l2_nnz", [(0.01, 43722, 35727), (0.001, 82595, 81399)])
+@pytest.mark.parametrize("tau,default_nnz,l2_nnz", [(0.01, 51471, 43350), (0.001, 83271, 83064)])
 def test_poisson_row_thresholds(backend_name, tau, default_nnz, l2_nnz):
     A = fd3d(64, 64)
     default = ilut(A, tau, 10, backend=backend_name)
-    legacy = ilut(A, tau, 10, row_scale="l2", drop_fill=False, backend=backend_name)
+    l2 = ilut(A, tau, 10, row_scale="l2", drop_fill=False, backend=backend_name)
     assert factor_nnz(default) == default_nnz
-    assert factor_nnz(legacy) == l2_nnz
+    assert factor_nnz(l2) == l2_nnz
 
 
 @pytest.mark.parametrize("value", ["inf", "l1", None, 2, np.array(["mean"])])

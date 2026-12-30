@@ -117,8 +117,8 @@ for solver, P in ((si.fgmres, Mz), (si.fgmrez, lambda v: Mz.solve(v))):
 <!-- output -->
 ```text
 fgmres: preconditioner returned complex values in a real solve; use fgmrez
-fgmres complex128 0 7.8e-09
-fgmrez complex128 0 7.8e-09
+fgmres complex128 0 6.4e-09
+fgmrez complex128 0 6.4e-09
 ```
 
 Passing the factor object itself lets `fgmres` see its complex dtype.
@@ -176,9 +176,9 @@ for restart in (15, 20, 30, 50):
 
 <!-- output -->
 ```text
-restart=15  info=0  iterations=311
-restart=20  info=0  iterations=293
-restart=30  info=0  iterations=164
+restart=15  info=0  iterations=321
+restart=20  info=0  iterations=277
+restart=30  info=0  iterations=168
 restart=50  info=0  iterations=82
 ```
 
