@@ -249,6 +249,73 @@ def test_precision_is_that_of_the_serial_solver(solver):
             assert set(seen) == {x.dtype}
 
 
+@pytest.mark.parametrize("solver", ["fgmres", "fgmrez", "pcg"])
+@pytest.mark.parametrize("dense", [False, True])
+def test_subnormal_numbers(solver, dense):
+    """Systems that the serial solvers have to solve, see tests/test_krylov_scaling.py."""
+    solve = getattr(si, solver)
+    tiny = np.nextafter(0., 1.)
+
+    def run(A, b, x0=None, **options):
+        A, b = np.array(A), np.array(b)
+        T = torch.from_numpy(A) if dense else Matrix(A).product
+        x0 = None if x0 is None else torch.tensor(x0, dtype=torch.from_numpy(b).dtype)
+        x, info = solve(T, torch.from_numpy(b), x0, **options)
+        return np.asarray(x), info
+
+    for target in (0., 1.):
+        start = [0., target + .25]
+        for budget in (0, 1):
+            x, info = run(np.diag([1., tiny]), [0., target * tiny], start, tol=1e-10,
+                          maxiter=budget)
+            assert (info == 0) == (budget == 1)
+            np.testing.assert_array_equal(x, [0., target] if budget else start)
+    for budget in (0, 1):
+        x, info = run([[tiny]], [tiny], [.75], tol=.01, maxiter=budget)
+        assert (info == 0) == (budget == 1) and x[0] == (1. if budget else .75)
+    for dtype, power in ((np.float32, -130), (np.float64, -1060)):
+        A = np.diag([1., 2.**power]).astype(dtype)
+        x, info = run(A, A[1], maxiter=1)
+        assert info == 0
+        np.testing.assert_array_equal(x, [0., 1.])
+
+
+@pytest.mark.parametrize("solver", ["fgmres", "pcg"])
+def test_operators_without_block_products(solver):
+    A, B = system(np.float64, True)
+    one, info = getattr(si, solver)(Matrix(A), torch.from_numpy(B), method="pseudo")
+
+    def refuse(X):
+        raise AssertionError("not for blocks")
+
+    for matmat, signs in ((None, {}), (refuse, {"accepts_blocks": False}),
+                          (lambda X: G @ X, {})):
+        G = Matrix(A)
+        op = SimpleNamespace(tensors=True, device=G.device, shape=G.shape, dtype=G.dtype,
+                             matvec=lambda x: G @ x, matmat=matmat, **signs)
+        X, same = getattr(si, solver)(op, torch.from_numpy(B))
+        np.testing.assert_array_equal(info, same)
+        np.testing.assert_allclose(np.asarray(X), np.asarray(one), rtol=1e-9)
+        assert (max(G.widths) == 1) == (not signs and matmat is None or bool(signs))
+
+
+def test_another_default_device(monkeypatch):
+    """Tensors made by the solvers name their device."""
+    monkeypatch.undo()    # Card takes tensors made without a device for host memory
+    A, B = system(np.float64, True)
+    for factor in (1., 1e-280, 1e300):
+        for T in (Matrix(A * factor).product, torch.from_numpy((A * factor).toarray())):
+            b = torch.from_numpy(B * factor)
+            torch.set_default_device("meta")
+            try:
+                results = [solve(T, b, tol=1e-8, method="pseudo") for solve in (si.fgmres, si.pcg)]
+            finally:
+                torch.set_default_device(None)
+            for X, info in results:
+                np.testing.assert_array_equal(info, 0)
+                np.testing.assert_allclose(A @ X.numpy(), B, atol=1e-6)
+
+
 def test_modules_with_parameters():
     """The outputs of a module record gradients, which the solvers drop."""
     A, B = system(np.float64, True)

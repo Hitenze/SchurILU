@@ -10,7 +10,7 @@ from schurilu.krylov._common import iteration_limit
 from schurilu.krylov._vectors import blocks_and_tolerances, columns_only
 
 from ._operator import as_row_operator
-from ._pcg import _inverse, _iteration_operator, _local_inputs, _supported, _vectors
+from ._pcg import _Entries, _inverse, _local_inputs, _supported, _vectors
 
 
 def _prepare(v, A, op, b, x0, M, tol, maxiter, restart, atol, callback, complex_work, method,
@@ -50,6 +50,6 @@ def fgmres(A, b, x0, M, tol, maxiter, restart, atol, callback, *, complex_work, 
         complex_work, method, block_size, deflation, backend)
     rows.require_same(signature, "FGMRES options")
     with _backend.use_backend(signature[-2]):
-        info = _shared.fgmres(v, op, *data, scaled=_iteration_operator)
+        info = _shared.fgmres(v, op, *data, entries=_Entries(op))
     X, scalar = data[1], data[4]
     return (X[:, 0], int(info[0])) if scalar else (X, info)

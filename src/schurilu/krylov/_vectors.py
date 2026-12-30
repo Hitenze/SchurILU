@@ -12,7 +12,7 @@ from typing import Any, List, Optional
 
 import numpy as np
 
-from schurilu._operators import action, scale_power2, takes_blocks
+from schurilu._operators import action, scale_power2
 
 from ._block_fgmres import DEFLATION
 from ._common import _scaled_matrix, add_scaled, block_guess, block_rhs, iteration_limit, tolerances
@@ -152,13 +152,17 @@ class _Sums:
         number = np.count_nonzero(columns) if columns.dtype == bool else len(columns)
         return self.attempt(self.take, B, columns, default=B[:, :number])
 
-    def exponents(self, size, largest):
-        """Binary exponents of the global maxima of the numbers that largest returns."""
+    def maxima(self, size, largest):
+        """Global maxima of the numbers that largest returns."""
         def local():
             values = largest()
             return np.where(np.isnan(values), np.inf, values)    # MPI.MAX can drop NaN
 
-        return np.frexp(self.sums("vector scale", size, local, maximum=True))[1]
+        return self.sums("vector scale", size, local, maximum=True)
+
+    def exponents(self, size, largest):
+        """Binary exponents of the global maxima of the numbers that largest returns."""
+        return np.frexp(self.maxima(size, largest))[1]
 
     @quiet
     def powers(self, B):
@@ -506,9 +510,10 @@ class TorchVectors(_Sums):
         own = type(op).__module__.startswith("schurilu.") and (not inverse or hasattr(op, "solve"))
         apply = action(op, inverse)
         both = apply
-        if apply == getattr(op, "matvec", None) and hasattr(op, "matmat"):
+        if apply == getattr(op, "matvec", None) and callable(getattr(op, "matmat", None)):
             both = op.matmat
-        blocks = own or both is not apply or takes_blocks(op, inverse)
+        # A matmat needs no further sign, but accepts_blocks = False rules blocks out.
+        blocks = own or bool(getattr(op, "accepts_blocks", both is not apply))
         call = self._checked(lambda x: (apply if x.ndim == 1 else both)(x), name)
         # A function may overwrite its argument or return the same buffer each time. The solvers
         # hand M a copy, because a copy that fails here would keep a rank out of M.
@@ -581,33 +586,34 @@ class TensorOperator:
         self.matrix = A
         # A stored matrix can be applied in double precision for the residuals.
         own = type(A).__module__.startswith("schurilu.")
-        self._local_rows = A if isinstance(A, v.torch.Tensor) else (
-            getattr(A, "_matrix", None) if own else None)
+        self.rows = getattr(A, "_matrix", None) if own else None    # in host memory
+        self.stored = isinstance(A, v.torch.Tensor) or self.rows is not None
 
-    def scaled(self, dtype):
-        """This operator divided by 2**shift, and shift, if entries are near the limits of dtype."""
+    def _values(self):
+        """The numbers of a tensor as one column, or None."""
+        A, torch = self.matrix, self.v.torch
+        if A.layout not in (torch.strided, torch.sparse_csr) or self.v.dtype_of(A).kind not in "fc":
+            return None
+        return (A if A.layout == torch.strided else A.values()).detach().reshape(-1, 1)
+
+    def peak(self):
+        if self.rows is not None:
+            return int(Vectors(self.v.rows).powers(self.rows.data.reshape(-1, 1))[0])
+        values = self._values() if self.stored else None
+        return None if values is None else int(self.v.powers(values)[0])
+
+    def divided(self, dtype, shift):
         A, v, torch = self.matrix, self.v, self.v.torch
-        if isinstance(A, torch.Tensor):
-            if A.layout not in (torch.strided, torch.sparse_csr):
-                return self, 0
-            dense = A.layout == torch.strided
-            values = (A if dense else A.values()).detach().reshape(-1, 1)
-            kind = v.dtype_of(A)
-            shift = limit_shift(int(v.powers(values)[0]), self.shape[0], dtype)
-            if not shift or kind.kind not in "fc":
-                return self, 0
-            values = v.scale(v.cast(values, np.result_type(kind, np.float64)), -shift)
-            values = v.cast(values, np.result_type(kind, dtype))
-            return TensorOperator(v, values.reshape(A.shape) if dense else torch.sparse_csr_tensor(
-                A.crow_indices(), A.col_indices(), values[:, 0], size=A.shape)), shift
-        rows = self._local_rows
-        if rows is None:
-            return self, 0
-        peak = int(Vectors(v.rows).powers(rows.data.reshape(-1, 1))[0])
-        shift = limit_shift(peak, self.shape[0], dtype)
-        if not shift:
-            return self, 0
-        return TensorOperator(v, type(A)(_scaled_matrix(rows, dtype, shift), device=A.device)), shift
+        if self.rows is not None:
+            return TensorOperator(v, type(A)(_scaled_matrix(self.rows, dtype, shift),
+                                             device=A.device))
+        kind = v.dtype_of(A)
+        values = v.scale(v.cast(self._values(), np.result_type(kind, np.float64)), -shift)
+        values = v.cast(values, np.result_type(kind, dtype))
+        # Name the device, since torch.set_default_device can choose another.
+        return TensorOperator(v, values.reshape(A.shape) if A.layout == torch.strided else (
+            torch.sparse_csr_tensor(A.crow_indices(), A.col_indices(), values[:, 0], size=A.shape,
+                                    device=A.device)))
 
     def matvec(self, x):
         return self.apply(x)

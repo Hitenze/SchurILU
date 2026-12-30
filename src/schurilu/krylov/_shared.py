@@ -16,6 +16,8 @@ import numpy as np
 from schurilu._arith import _div_real, _scale
 from schurilu._operators import scale_power2
 
+from ._common import vector_exponent
+from ._vectors import limit_shift
 from .fgmres import _coefficients, _rotate
 
 
@@ -42,6 +44,82 @@ def precondition(v, solve, blocks, R, grouped=False):
     return Z
 
 
+class Matrix:
+    """The operator A of a solve, and A divided by powers of two.
+
+    `entries` knows the stored numbers of A, if there are any: `stored` says so, `peak()` is
+    their largest binary exponent or None, and `divided(dtype, shift)` is A / 2**shift with
+    entries of at least the precision of dtype. The methods can be collective.
+    """
+
+    def __init__(self, v, op, entries):
+        self.n = v.rows.n
+        self.op = op
+        self.matvec, self.matmat = op.matvec, op.matmat
+        # The products of stored numbers have the precision of the vector.
+        self.stored = entries.stored
+        self.peak = lru_cache(maxsize=None)(entries.peak)
+        self.divided = lru_cache(maxsize=None)(entries.divided)
+        self.lowest = 0    # exponent of the smallest right-hand side
+
+    def _over(self, dtype, shift):
+        return (self.divided(np.dtype(dtype), shift), shift) if shift else (self.op, 0)
+
+    def iteration(self, dtype):
+        """The operator for vectors of this dtype, and the shift by which it is divided."""
+        peak = self.peak()
+        if peak is None:
+            return self.op, 0
+        limits = np.finfo(dtype)
+        shift = limit_shift(peak, self.n, dtype)
+        if not shift and self.lowest <= limits.minexp:
+            # Entries that matter for such a right-hand side can be subnormal.
+            shift = min(0, max(-limits.nmant - 2, peak - self.room(dtype)))
+        return self._over(dtype, shift)
+
+    def raised(self, dtype):
+        """A with its largest entry at least about 1, and the shift by which it is divided."""
+        return self._over(dtype, min(0, self.peak()))
+
+    def room(self, dtype):
+        """Exponent up to which the sum of a row stays finite."""
+        return np.finfo(dtype).maxexp - int(self.n).bit_length() - 3
+
+    @property
+    def careful(self):
+        """Whether the products of a residual can lose digits below the normal numbers."""
+        tiny = np.finfo(np.float64).minexp // 2
+        return self.stored and self.peak() is not None and min(self.lowest, self.peak()) <= tiny
+
+
+def multiply(v, op, X, width):
+    """A X for all columns, at most `width` of them at a time."""
+    if width and X.shape[1] > width:
+        parts = [apply(v, op, X[:, i:i+width]) for i in range(0, X.shape[1], width)]
+        return v.attempt(np.column_stack, parts, default=X)
+    return apply(v, op, X)
+
+
+def scaled_residual(v, op, B, X, width):
+    """Like true_residual, with every product as far from underflow as possible."""
+    dtype = v.dtype_of(B)
+    raised, shift = op.raised(dtype)
+    lift = op.room(dtype) - max(0, op.peak()) - v.powers(X)
+    X = v.checked("residual", v.scale, X, lift)
+    AX = v.attempt(v.cast, multiply(v, raised, X, width), dtype, default=X)
+    shift = shift - lift
+    k = B.shape[1]
+    largest = v.maxima(2 * k, lambda: np.concatenate([v.largest(B), v.largest(AX)]))
+    sizes = np.frexp(largest)[1].reshape(2, k)
+    sizes[1] += shift
+    lowest = 4 * np.finfo(dtype).minexp
+    common = np.where(largest.reshape(2, k) > 0, sizes, lowest).max(axis=0)
+    common[common == lowest] = 0
+    R = v.attempt(lambda: v.scale(B, -common) - v.scale(AX, shift - common), default=B)
+    power = v.powers(R)
+    return v.attempt(v.scale, R, -power, default=R), power + common
+
+
 def true_residual(v, op, B, X, zero_guess=False, width=0):
     """Return scaled residual columns and binary exponents in original units."""
     wide = np.result_type(v.dtype_of(B), np.float64)
@@ -52,13 +130,11 @@ def true_residual(v, op, B, X, zero_guess=False, width=0):
     right = R = widened(B)
     shift = np.zeros(B.shape[1], dtype=np.int32)
     if not zero_guess:
-        if getattr(op, "_local_rows", None) is not None:
+        if getattr(op, "stored", False):
             X = v.checked("residual", v.cast, X, wide)    # A needs one dtype on all ranks
-        if width and X.shape[1] > width:
-            parts = [apply(v, op, X[:, i:i+width]) for i in range(0, X.shape[1], width)]
-            AX = widened(v.attempt(np.column_stack, parts, default=X))
-        else:
-            AX = widened(apply(v, op, X))
+            if op.careful:
+                return scaled_residual(v, op, right, X, width)
+        AX = widened(multiply(v, op, X, width))
         with np.errstate(all="ignore"):
             R = v.attempt(lambda: right - AX, default=right)
             overflow = v.sums("residual", B.shape[1], lambda: ~v.finite(R), maximum=True) > 0.
@@ -108,10 +184,18 @@ class Goal:
     def __init__(self, v, B, tol, atol):
         power = v.powers(B)
         norms = np.sqrt(v.square_norms(v.attempt(v.scale, B, -power, default=B)))
+        self.sizes = np.where(norms > 0, power, 4 * np.finfo(np.float64).minexp)
         fraction, tol_power = np.frexp(tol)
         self.exponent = power + tol_power
         self.relative = norms * fraction
         self.absolute = atol
+
+    def lowest(self, zero_guess):
+        """Exponent of the smallest right-hand side whose solve needs products with A."""
+        sizes = self.sizes
+        if zero_guess:
+            sizes = sizes[self.relative > 0]
+        return int(sizes.min(initial=0))
 
     def threshold(self, columns, powers):
         """Largest accepted norm in units of 2**powers."""
@@ -124,10 +208,10 @@ class Goal:
 
 
 def pcg(v, op, B, X, tol, atol, scalar, limit, solve, blocks, callback, zero_guess, *,
-        scaled, width=0, group=None, observe=None):
+        entries, width=0, group=None, observe=None):
     """Overwrite the start X by the solutions. Return the status of each column.
 
-    scaled(op, dtype) returns the operator of the iteration, A divided by 2**shift, and shift.
+    `entries` gives access to the stored numbers of op, see Matrix.
     A positive width selects block CG through `group`, for that many columns at a time.
     """
     rows = v.rows
@@ -146,7 +230,9 @@ def pcg(v, op, B, X, tol, atol, scalar, limit, solve, blocks, callback, zero_gue
     if not k:
         return info
 
+    op = Matrix(v, op, entries)
     goal = Goal(v, B, tol, atol)
+    op.lowest = goal.lowest(zero_guess)
     R, powers = true_residual(v, op, B, X, zero_guess, width)
     norms = np.sqrt(v.square_norms(R))
     done = goal.met(ids, norms, powers)
@@ -157,7 +243,7 @@ def pcg(v, op, B, X, tol, atol, scalar, limit, solve, blocks, callback, zero_gue
         report = np.ldexp(norms, powers)
     ids = ids[~done]
 
-    work, matrix_shift = scaled(op, dtype)
+    work, matrix_shift = op.iteration(dtype)
 
     def product(P, out=None, common=False):
         """Return A P divided by powers of two, one per column or a common one."""
@@ -306,16 +392,20 @@ class _Cycle:
         self.Z = v.basis(m, v.rows.nloc, dtype) if flexible else self.V
         self.eps = np.finfo(dtype).eps
         self.wide = np.result_type(dtype, np.float64)
+        # Later cycles use the same memory, since a rank cannot fail alone in start.
+        self.R = np.zeros((m + 1, m), dtype=self.wide)
+        self.cs = np.empty(m)
+        self.sn = np.empty(m, dtype=self.wide)
+        self.g = np.empty(m + 1, dtype=self.wide)
+        self.sizes = np.empty(m)    # norms of the products
 
     def start(self, r, beta, room):
         """Begin with the residual r of norm beta. The cycle takes at most room steps."""
         self.beta = beta
         self.size = 0
+        self.room = room
         self.next = r, None, beta
-        self.R = np.zeros((room + 1, room), dtype=self.wide)
-        self.cs = np.empty(room)
-        self.sn = np.empty(room, dtype=self.wide)
-        self.g = np.zeros(room + 1, dtype=self.wide)
+        self.g.fill(0)
         self.g[0] = 1
 
     def direction(self):
@@ -332,18 +422,29 @@ class _Cycle:
         self.size += 1
         self.next = step.w, step.pending, step.norm
         self.breakdown = step.norm <= self.eps * step.size
-        self.ended = self.breakdown or self.size == len(self.cs)
+        self.ended = self.breakdown or self.size == self.room
         R[:j + 1, j] = scale_power2(step.h, step.exponent)
         for i in range(j):
             R[i, j], R[i + 1, j] = _rotate(self.cs[i], self.sn[i], R[i, j], R[i + 1, j])
+        self.sizes[j] = np.ldexp(step.size, step.exponent)
         below = np.ldexp(step.norm, step.exponent)
         self.cs[j], self.sn[j], R[j, j] = _rotation(R[j, j], below)
         g[j], g[j + 1] = _rotate(self.cs[j], self.sn[j], g[j], g[j + 1])
         return _length(float(g[j + 1].real), float(g[j + 1].imag)) * self.beta
 
     def correction(self):
-        y = _coefficients(self.R, self.g, self.size, self.breakdown, self.eps)
-        return self.v.combine(y, self.Z[:self.size]) * float(self.beta)
+        """Return the update of the solution divided by a power of two, and the exponent.
+
+        The coefficients can exceed the range of the vectors although the update does not.
+        """
+        lift, R, g = 0, self.R, self.g
+        y = _coefficients(R, g, self.size, self.breakdown, self.eps)
+        if not np.isfinite(y).all():
+            lift, R, g = 1000, scale_power2(R, 500), scale_power2(g, -500)
+            y = _coefficients(R, g, self.size, self.breakdown, self.eps)
+        shift = vector_exponent(y)
+        y = scale_power2(y, -shift)
+        return self.v.combine(y, self.Z[:self.size]) * float(self.beta), shift + lift
 
 
 class _Projected(NamedTuple):
@@ -409,7 +510,7 @@ def _orthogonalize(v, cycles, W):
 
 
 def fgmres(v, op, B, X, tol, atol, scalar, limit, restart, solve, blocks, callback, zero_guess, *,
-           scaled):
+           entries):
     """Overwrite the start X by the solutions. Return the status of each column.
 
     Every column takes the steps of a separate solve. Up to 8 columns advance together, or
@@ -423,23 +524,24 @@ def fgmres(v, op, B, X, tol, atol, scalar, limit, restart, solve, blocks, callba
 
     k = B.shape[1]
     width = 8 if callback is None else max(k, 1)
-    scale = lru_cache(maxsize=None)(lambda: scaled(op, v.dtype_of(B)))    # once for all groups
+    op = Matrix(v, op, entries)
     info = np.zeros(k, dtype=np.int64)
     with np.errstate(all="ignore"):
         for start in range(0, k, width):
             part = slice(start, start + width)
             info[part] = _fgmres(v, op, B[:, part], X[:, part], tol[part], atol[part], scalar,
-                                 limit, restart, solve, blocks, callback, zero_guess, scale, user)
+                                 limit, restart, solve, blocks, callback, zero_guess, user)
     return info
 
 
 def _fgmres(v, op, B, X, tol, atol, scalar, limit, restart, solve, blocks, callback, zero_guess,
-            scale, user):
+            user):
     rows = v.rows
     k = B.shape[1]
     dtype = v.dtype_of(B)
     info = np.full(k, max(1, limit), dtype=np.int64)
     goal = Goal(v, B, tol, atol)
+    op.lowest = goal.lowest(zero_guess)
     R, powers = user(true_residual, v, op, B, X, zero_guess)
     norms = np.sqrt(v.square_norms(R))
     ids = np.arange(k)
@@ -448,7 +550,7 @@ def _fgmres(v, op, B, X, tol, atol, scalar, limit, restart, solve, blocks, callb
     if done.all() or not limit:
         return info
     report = np.ldexp(norms, powers)
-    work, matrix_shift = scale()
+    work, matrix_shift = op.iteration(dtype)
     size = min(restart, limit, rows.n)
     ids = ids[~done]
     cycles = v.checked("FGMRES storage", lambda: [_Cycle(v, size, dtype, solve is not None)
@@ -482,40 +584,63 @@ def _fgmres(v, op, B, X, tol, atol, scalar, limit, restart, solve, blocks, callb
         W = v.cast(W, dtype)
         return [W] if W.ndim == 1 else v.columns(W)
 
-    best: dict = {}    # solutions with a smaller residual than a later one, by column
+    # Residual norm and exponent of the last solution of each column, with a bound for the
+    # rounding errors, and solutions that are better than a later one.
+    reached = {j: (norms[j], powers[i]) for i, j in enumerate(ids)}
+    best: dict = {}
 
     def below(x, y):
         return x[0] < np.ldexp(y[0], y[1] - x[1])
 
-    def keep(columns, before, start, now):
-        """Remember the solution from before if a cycle made the residual grow.
+    def keep(j, before, now):
+        """Remember the solution from before if a cycle made it worse.
 
         In exact arithmetic none does. Rounding errors take over if A is singular and b is
         outside its range, or if M is far from an inverse.
         """
-        for i, j in enumerate(columns):
-            old, new = ((norm[i], power[i]) for norm, power in (start, now))
-            if below(old, new) and (j not in best or below(old, best[j][1])):
-                best[j] = v.attempt(lambda: v.copy(before[:, i])), old
-            elif j in best and not below(best[j][1], new):
-                del best[j]
+        old, reached[j] = reached[j], now
+        if below(old, now) and (j not in best or below(old, best[j][1])):
+            best[j] = v.attempt(lambda: v.copy(before)), old
+        elif j in best and not below(best[j][1], now):
+            del best[j]
 
     growth = 1 / np.finfo(dtype).eps
 
-    def diverged(j, now):
+    def diverged(j):
         """Whether the residual has grown by 1/eps since the best solution.
 
         The next cycle could at most come back to that solution, since the rounding errors of x
         are now as large as its residual. Going on can overflow.
         """
-        return j in best and below((best[j][1][0] * growth, best[j][1][1]), now)
+        return j in best and below((best[j][1][0] * growth, best[j][1][1]), reached[j])
+
+    residual_eps = np.finfo(np.result_type(dtype, np.float64) if op.stored else dtype).eps
+
+    def rounding(active):
+        """Estimate the rounding errors of residuals, eps |A| |x|, as numbers and exponents.
+
+        If A is nearly singular, a huge x can seem to have a small residual.
+        """
+        x = v.pick(X, ids[active])
+        exponents = v.powers(x)
+        lengths = np.sqrt(v.square_norms(v.attempt(v.scale, x, -exponents, default=x)))
+        parts = [cycles[i] for i in active]
+        inputs = np.ones(sum(c.size for c in parts))
+        if solve is not None:
+            inputs = np.sqrt(v.sums("norms", len(inputs), lambda: v.host(
+                [v.square(c.Z[m]) for c in parts for m in range(c.size)])))
+        gains = np.concatenate([c.sizes[:c.size] for c in parts]) / inputs
+        gains[~np.isfinite(gains)] = 0
+        first = np.cumsum([0] + [c.size for c in parts[:-1]])
+        return residual_eps * np.maximum.reduceat(gains, first) * lengths, exponents + matrix_shift
 
     def update():
         """Add the corrections of finished cycles. Keep the solutions before them."""
         before = v.take(X, ids[ended])
         for i in np.flatnonzero(ended):
             j = ids[i]
-            X[:, j] = v.add_scaled(X[:, j], cycles[i].correction(), powers[i] - matrix_shift)
+            step, exponent = cycles[i].correction()
+            X[:, j] = v.add_scaled(X[:, j], step, powers[i] - matrix_shift + exponent)
         return before
 
     # dist.matrix can leave its error checks to the next reduction.
@@ -538,18 +663,25 @@ def _fgmres(v, op, B, X, tol, atol, scalar, limit, restart, solve, blocks, callb
         done = np.zeros_like(ended)
         if ended.any():
             chosen = ids[ended]
-            start = np.array([c.beta for c in cycles])[ended], powers[ended].copy()
             before = v.checked("FGMRES update", update)
             R, powers[ended] = user(true_residual, v, op, v.pick(B, chosen),
                                      v.pick(X, chosen))
             norms[ended] = np.sqrt(v.square_norms(R))
-            keep(chosen, before, start, (norms[ended], powers[ended]))
             done[ended] = goal.met(chosen, norms[ended], powers[ended])
             info[chosen] = np.where(done[ended], 0, step)
-            for i in np.flatnonzero(ended & ~done):
-                if diverged(ids[i], (norms[i], powers[i])):
-                    done[i] = True
-                    norms[i], powers[i] = best[ids[i]][1]
+            errors = np.zeros(len(ids))
+            # Without real progress x may have grown instead.
+            slow = [i for i in np.flatnonzero(ended & ~done) if ids[i] in best
+                    or not below((2 * norms[i], powers[i]), reached[ids[i]])]
+            if slow:
+                error, exponent = rounding(np.array(slow))
+                errors[slow] = np.ldexp(error, exponent - powers[slow])
+            for column, i in enumerate(np.flatnonzero(ended)):
+                if not done[i]:
+                    keep(ids[i], before[:, column], (norms[i] + errors[i], powers[i]))
+                    if diverged(ids[i]):
+                        done[i] = True
+                        norms[i], powers[i] = best[ids[i]][1]
             for i, r in zip(np.flatnonzero(ended), v.attempt(
                     v.columns, R, default=[R[:, i] for i in range(len(chosen))])):
                 cycles[i].start(r, norms[i], min(restart, limit - step, rows.n))

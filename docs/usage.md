@@ -570,7 +570,8 @@ and `x0` are tensors on the same device, and so is `x`. `M` is a function or an
 object with `solve` that takes and returns such tensors. `pcg` works in the widest
 dtype of `A`, `M`, `b` and `x0`, and `fgmres` in that of `b` and `x0`, or in
 `complex128` if `A`, `M` or `x0` is complex. `fgmrez` always works in `complex128`.
-Functions get their vectors in this dtype.
+Functions get their vectors in this dtype. An object with a method `matmat` or with
+`accepts_blocks = True` gets several columns at once, others one after another.
 
 ```python
 import torch

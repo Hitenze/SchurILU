@@ -187,17 +187,19 @@ def test_unsolved_column_returns_its_best_iterate(wrap):
 
 @KINDS
 def test_unsolvable_column_beside_a_solvable_one(wrap):
-    """A projection. Depending on rounding errors the residual of the second one can overflow."""
+    """A projection. The second x can grow without end while its residual looks small."""
     n = 200
     A = np.eye(n) - 1 / n
-    b = np.random.default_rng(0).standard_normal(n)
-    B = np.column_stack([A @ b, b])
     rows = RowLayout.from_global_size(n)
     op, to = wrap(rows, sp.csr_matrix(A)[rows.rows])
-    X, info = si.fgmres(op, to(rows.local(B)))
-    assert info[0] == 0 < info[1]
-    norms = rows.column_norms(rows.local(B) - np.asarray(op @ X))
-    assert norms[0] <= 1e-6 * np.linalg.norm(B[:, 0]) and norms[1] <= 2 * np.linalg.norm(b)
+    for seed in range(4):
+        b = np.random.default_rng(seed).standard_normal(n)
+        B = np.column_stack([A @ b, b])
+        X, info = si.fgmres(op, to(rows.local(B)))
+        assert info[0] == 0 < info[1]
+        X = rows.allgather(np.asarray(X)).astype(np.longdouble)
+        norms = np.sqrt(((B - A.astype(np.longdouble) @ X)**2).sum(axis=0))
+        assert (norms <= [1e-6 * np.linalg.norm(B[:, 0]), 1.1 * np.linalg.norm(b)]).all()
 
 
 @pytest.mark.parametrize("dtype,steps", [(np.float32, 2), (np.float64, 3)])
@@ -325,6 +327,134 @@ def test_failure_around_a_collective_preconditioner(where, columns, monkeypatch)
     with pytest.raises(error):
         si.fgmres(op, rows.random(5, columns), M=M)
     assert rows.max(len(calls)) == len(calls)
+
+
+@pytest.mark.parametrize("solver,columns", [
+    ("fgmres", None), ("fgmres", 3), ("pcg", None), ("pcg", 3)])
+def test_failed_allocation_does_not_keep_a_rank_out(solver, columns, monkeypatch):
+    """Vector copies on the way to M and the projected problems, also those of later cycles."""
+    from schurilu import _operators
+    from schurilu.krylov import _shared
+    A = fd3d(6, 5, 4)
+    rows = RowLayout.from_global_size(A.shape[0])
+    op = dist.matrix(A[rows.rows])
+    b = rows.random(5, columns)
+    last = rows.rank == rows.size - 1
+    restart = 12
+    calls, fail = [], []
+
+    class Numpy:
+        """NumPy with a failing allocation of a vector or of a projected problem."""
+
+        def __getattr__(self, name):
+            return getattr(np, name)
+
+        def count(self, size):
+            if size >= restart:
+                calls.append(1)
+                if last and len(calls) in fail:
+                    raise MemoryError("on purpose")
+
+        def array(self, x, *args, **options):
+            self.count(np.size(x))
+            return np.array(x, *args, **options)
+
+        def empty(self, shape, *args, **options):
+            self.count(np.prod(shape))
+            return np.empty(shape, *args, **options)
+
+        def zeros(self, shape, *args, **options):
+            self.count(np.prod(shape))
+            return np.zeros(shape, *args, **options)
+
+    monkeypatch.setattr(_operators, "np", Numpy())
+    monkeypatch.setattr(_shared, "np", Numpy())
+    M = SimpleNamespace(layout=rows, shape=A.shape,
+                        solve=lambda x: rows.local(rows.allgather(x)) / 6)
+    options = {"restart": restart} if solver == "fgmres" else {}
+
+    def solve():
+        calls.clear()
+        return si.solve(op, b, M=M, solver=solver, tol=1e-10, maxiter=30, **options)[0]
+
+    solve()
+    for number in range(1, rows.max(len(calls)) + 1):
+        fail[:] = [number]
+        try:
+            solve()
+            failed = 0
+        except MemoryError:
+            failed = 1
+        assert rows.sum(failed) in (0, rows.size)
+
+
+@pytest.mark.parametrize("solver,dtype", [
+    ("fgmres", np.float32), ("pcg", np.float32), ("pcg", np.complex64)])
+@pytest.mark.parametrize("wrap", [RowOperator.from_local_matrix,
+                                  lambda rows, A: dist.matrix(A, layout=rows)])
+def test_residual_of_an_adjoint_is_in_double_precision(solver, dtype, wrap):
+    """In single precision the first residual looks like zero."""
+    rows = RowLayout.from_global_size(5)
+    A = sp.csr_matrix(3 * np.eye(5, dtype=dtype))
+    op = wrap(rows, A[rows.rows])
+    b = np.ones(rows.nloc, dtype=np.float32)
+    x0 = b / np.float32(3)
+    for D in (op, op.H, op.T, op.H.T):
+        for start in (None, x0):
+            assert getattr(si, solver)(D, b, start, tol=1e-12, maxiter=5)[1] == 5
+            assert getattr(si, solver)(D, b, start, tol=1e-6, maxiter=5)[1] == 0
+
+
+@pytest.mark.parametrize("scale", [2.**-1050, 2.**1018])
+@pytest.mark.parametrize("solver", ["fgmres", "pcg"])
+def test_adjoint_near_the_limits_of_the_dtype(solver, scale):
+    A = fd3d(4, 4, 3)
+    rows = RowLayout.from_global_size(A.shape[0])
+    x = np.random.default_rng(0).random(A.shape[0]) / 4
+    b = rows.local(A @ x)
+    op = dist.matrix((A * scale)[rows.rows], layout=rows)
+    for D in (op, op.H, op.T):
+        y, info = getattr(si, solver)(D, b * scale, tol=1e-6)
+        assert info == 0
+        np.testing.assert_allclose(y, rows.local(x), atol=1e-5)
+
+
+TINY = np.nextafter(0., 1.)
+
+
+@pytest.mark.parametrize("solver", ["fgmres", "fgmrez", "pcg"])
+@KINDS
+def test_subnormal_numbers(solver, wrap):
+    """The systems of tests/test_krylov_scaling.py that the serial solvers have to solve."""
+    solve = getattr(si, solver)
+
+    def run(A, b, x0=None, **options):
+        A, b = np.array(A), np.array(b)
+        rows = RowLayout.from_global_size(len(A))
+        op, to = wrap(rows, sp.csr_matrix(A)[rows.rows])
+        x0 = None if x0 is None else to(rows.local(np.array(x0, dtype=b.dtype)))
+        x, info = solve(op, to(rows.local(b)), x0, **options)
+        return rows.allgather(np.asarray(x)), info
+
+    # Rounded products would accept these starts.
+    for target in (0., 1.):
+        start = [0., target + .25]
+        for budget in (0, 1):
+            x, info = run(np.diag([1., TINY]), [0., target * TINY], start, tol=1e-10,
+                          maxiter=budget)
+            assert (info == 0) == (budget == 1)
+            np.testing.assert_array_equal(x, [0., target] if budget else start)
+    for budget in (0, 1):
+        x, info = run([[TINY]], [TINY], [.75], tol=.01, maxiter=budget)
+        assert (info == 0) == (budget == 1) and x[0] == (1. if budget else .75)
+    x, info = run([[TINY]], [np.finfo(float).tiny], maxiter=1)
+    assert info == 0 and x[0] == 2.**52
+    # The coefficients of the Krylov basis exceed the range of the vectors.
+    for dtype, power in ((np.float32, -130), (np.float64, -1060)):
+        A = np.diag([1., 2.**power]).astype(dtype)
+        x, info = run(A, A[1], maxiter=1)
+        assert info == 0
+        np.testing.assert_array_equal(x, [0., 1.])
 
 
 @pytest.mark.parametrize("columns", [None, 3])
