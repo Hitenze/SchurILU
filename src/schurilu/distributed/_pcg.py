@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from typing import Any, Callable, Optional, Tuple
 
 import numpy as np
@@ -12,7 +13,7 @@ from schurilu._operators import checked, scale_power2, takes_blocks
 from schurilu.krylov import _shared
 from schurilu.krylov._common import _scaled_matrix, add_scaled, iteration_limit, use_block
 from schurilu.krylov._vectors import (
-    TorchVectors, Vectors, blocks_and_tolerances, columns_only, torch_module,
+    TorchVectors, Vectors, blocks_and_tolerances, columns_only, limit_shift, torch_module,
 )
 
 from ._block_pcg import BlockCG, _Breakdown
@@ -81,7 +82,10 @@ def _local_inputs(v, A, op, b, x0, M):
     b = v.rhs(b)
     if len(b) != rows.nloc:
         raise ValueError(f"b must have {rows.nloc} local rows")
-    return b, None if x0 is None else v.guess(x0, b), _preconditioner_signature(rows, M)
+    # The layout of a tensor is its storage format. It acts on local rows.
+    owner = (SimpleNamespace(shape=tuple(M.shape))
+             if v.device is not None and isinstance(M, v.torch.Tensor) else M)
+    return b, None if x0 is None else v.guess(x0, b), _preconditioner_signature(rows, owner)
 
 
 def _inverse(v, M, dtype):
@@ -106,6 +110,8 @@ def _prepare(v, A, op, b, x0, M, tol, maxiter, atol, callback, method, block_siz
     for fn in (callback, observe):
         if fn is not None and not callable(fn):
             raise TypeError("callback must be callable")
+    if observe is not None and v.device is not None:
+        raise NotImplementedError("PCG snapshots need a matrix that takes NumPy arrays")
     maxiter = iteration_limit(maxiter, "maxiter", 0)
     b, x0, preconditioner = _local_inputs(v, A, op, b, x0, M)
     kinds = [v.dtype_of(x) for x in (b, op, M, x0) if getattr(x, "dtype", None) is not None]
@@ -160,15 +166,12 @@ def _iteration_operator(op, dtype):
     Return the operator divided by 2**shift, and shift.
     """
     X = getattr(op, "_local_rows", None)
-    if X is None or X.dtype.kind not in "fc" or getattr(op, "device", None) is not None:
+    if X is None or X.dtype.kind not in "fc":
         return op, 0
     rows = op.layout
     values = X.data if issparse(X) else X
     peak = int(_powers(rows, values.reshape(-1, 1))[0])
-    limits = np.finfo(dtype)
-    shift = peak
-    if peak > limits.minexp // 2:
-        shift = max(0, peak + 2*rows.n.bit_length() + 2 - limits.maxexp)
+    shift = limit_shift(peak, rows.n, dtype)
     if not shift:
         return op, 0
     with np.errstate(all="ignore"):

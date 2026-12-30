@@ -15,7 +15,7 @@ import numpy as np
 from schurilu._operators import action, scale_power2, takes_blocks
 
 from ._block_fgmres import DEFLATION
-from ._common import add_scaled, block_guess, block_rhs, iteration_limit, tolerances
+from ._common import _scaled_matrix, add_scaled, block_guess, block_rhs, iteration_limit, tolerances
 
 # Rounding, overflow or underflow can occur on some ranks only. With NumPy set
 # to raise on them, those ranks would leave the others waiting in a reduction.
@@ -37,6 +37,14 @@ def torch_module(A, b=None) -> Any:
             or isinstance(b, torch.Tensor) and b.device.type != "cpu"):
         return torch
     return None
+
+
+def limit_shift(peak, n, dtype):
+    """Power of two that brings entries below 2**peak away from the limits of dtype."""
+    limits = np.finfo(dtype)
+    if peak <= limits.minexp // 2:
+        return peak
+    return max(0, peak + 2 * int(n).bit_length() + 2 - limits.maxexp)
 
 
 def layout_of(A) -> Any:
@@ -278,6 +286,8 @@ class TorchVectors(_Sums):
         super().__init__(rows)
         self.torch = torch
         self.device = torch.empty(0, device=device).device
+        if self.device.type == "mps":
+            raise NotImplementedError("MPS devices have no double precision, which the sums need")
         names = ("float32", "float64", "complex64", "complex128")
         self.kinds = {np.dtype(name): getattr(torch, name) for name in names}
 
@@ -334,7 +344,7 @@ class TorchVectors(_Sums):
     # Blocks
 
     def cast(self, B, dtype):
-        return B.to(self.kinds[np.dtype(dtype)])
+        return B.detach().to(self.kinds[np.dtype(dtype)])
 
     def copy(self, B):
         return B.clone()
@@ -485,7 +495,7 @@ class TorchVectors(_Sums):
                 raise TypeError(f"{name} returned complex values in a real solve; use fgmrez")
             if not torch.isfinite(y).all():
                 raise ValueError(f"{name} returned NaN or Inf")
-            return y
+            return y.detach()    # a module with parameters records gradients
 
         return call
 
@@ -531,8 +541,34 @@ class TensorOperator:
             raise ValueError(f"operator must have shape ({v.rows.n}, {v.rows.n}), "
                              f"got {self.shape}")
         self.layout = v.rows
+        self.matrix = A
         # A stored matrix can be applied in double precision for the residuals.
         self._local_rows = A if isinstance(A, v.torch.Tensor) else getattr(A, "_matrix", None)
+
+    def scaled(self, dtype):
+        """This operator divided by 2**shift, and shift, if entries are near the limits of dtype."""
+        A, v, torch = self.matrix, self.v, self.v.torch
+        if isinstance(A, torch.Tensor):
+            if A.layout not in (torch.strided, torch.sparse_csr):
+                return self, 0
+            dense = A.layout == torch.strided
+            values = (A if dense else A.values()).detach().reshape(-1, 1)
+            kind = v.dtype_of(A)
+            shift = limit_shift(int(v.powers(values)[0]), self.shape[0], dtype)
+            if not shift or kind.kind not in "fc":
+                return self, 0
+            values = v.scale(v.cast(values, np.result_type(kind, np.float64)), -shift)
+            values = v.cast(values, np.result_type(kind, dtype))
+            return TensorOperator(v, values.reshape(A.shape) if dense else torch.sparse_csr_tensor(
+                A.crow_indices(), A.col_indices(), values[:, 0], size=A.shape)), shift
+        rows = self._local_rows
+        if rows is None or not type(A).__module__.startswith("schurilu."):
+            return self, 0
+        peak = int(Vectors(v.rows).powers(rows.data.reshape(-1, 1))[0])
+        shift = limit_shift(peak, self.shape[0], dtype)
+        if not shift:
+            return self, 0
+        return TensorOperator(v, type(A)(_scaled_matrix(rows, dtype, shift), device=A.device)), shift
 
     def matvec(self, x):
         return self.apply(x)

@@ -172,3 +172,40 @@ def test_vectors_near_the_limits(scale):
         X, info = solver(Matrix(A), b, tol=1e-9, method="pseudo")
         np.testing.assert_array_equal(info, 0)
         np.testing.assert_allclose(A @ (np.asarray(X) / scale), B, atol=1e-7)
+
+
+@pytest.mark.parametrize("dense", [False, True])
+@pytest.mark.parametrize("solver", ["fgmres", "pcg"])
+@pytest.mark.parametrize("dtype,factor", [("f", 5e37), ("f", 1e-40), ("d", 2e307), ("d", 1e-305)])
+def test_entries_near_the_limits_of_the_dtype(dtype, factor, solver, dense):
+    plain = fd3d(4, 4, 3)
+    A = sp.csr_matrix(plain * factor, dtype=dtype)
+    x = np.random.default_rng(0).random(A.shape[0]) / 2
+    b = (plain @ x * factor).astype(dtype)
+    T = torch.from_numpy(A.toarray()) if dense else Matrix(A).product
+    tol = 1e-4 if dtype == "f" else 1e-9
+    y, info = getattr(si, solver)(T, torch.from_numpy(b), tol=tol)
+    _, same = getattr(si, solver)(A, b, tol=tol)
+    assert info == same == 0
+    np.testing.assert_allclose(np.asarray(y), x, atol=1e-2)
+
+
+def test_modules_with_parameters():
+    """The outputs of a module record gradients, which the solvers drop."""
+    A, B = system(np.float64, True)
+    module = torch.nn.Linear(len(B), len(B), bias=False, dtype=torch.float64)
+    module.weight.data = torch.eye(len(B), dtype=torch.float64) / 6
+    for solver in (si.fgmres, si.pcg):
+        x, info = solver(Matrix(A), torch.from_numpy(B[:, 0]), M=module, tol=1e-9)
+        assert info == 0
+        np.testing.assert_allclose(A @ np.asarray(x), B[:, 0], atol=1e-7)
+
+
+def test_conjugate_views():
+    A, B = system(np.complex128, True)
+    b = torch.from_numpy(B[:, 0])
+    for solver in (si.fgmres, si.pcg):
+        x, info = solver(Matrix(A), b.conj().conj_physical().conj(), tol=1e-10,
+                         M=lambda v: (v.conj_physical() / 6).conj())
+        assert info == 0
+        np.testing.assert_allclose(A @ np.asarray(x), B[:, 0].conj(), atol=1e-8)

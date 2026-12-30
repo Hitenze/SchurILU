@@ -7,13 +7,15 @@ applies A to local rows, collectively if there are several ranks.
 
 from __future__ import annotations
 
+from math import frexp, fsum, ldexp, sqrt
 from typing import Any, NamedTuple
 
 import numpy as np
 
+from schurilu._arith import _div_real, _scale
 from schurilu._operators import scale_power2
 
-from .fgmres import _coefficients, _rotate, _rotation
+from .fgmres import _coefficients, _rotate
 
 
 def apply(v, A, B):
@@ -21,16 +23,12 @@ def apply(v, A, B):
     return A.matvec(v.copy(B[:, 0]))[:, None] if B.shape[1] == 1 else A.matmat(v.copy(B))
 
 
-def unscaled(op, dtype):
-    """The operator of the iteration, with A divided by 2**shift, and shift."""
-    return op, 0
-
-
 def precondition(v, solve, blocks, R, grouped=False):
     if solve is None:
         return v.copy(R)
     if blocks and (grouped or R.shape[1] > 1):
-        return v.copy(v.rows.checked("PCG preconditioner", solve, v.copy(R)))
+        return v.cast(v.copy(v.rows.checked("PCG preconditioner", solve, v.copy(R))),
+                      v.dtype_of(R))
     Z = v.zeros_like(R)
     for j in range(R.shape[1]):
         Z[:, j] = v.rows.checked("PCG preconditioner", solve, v.copy(R[:, j]))
@@ -112,9 +110,10 @@ class Goal:
 
 
 def pcg(v, op, B, X, tol, atol, scalar, limit, solve, blocks, callback, zero_guess, *,
-        width=0, group=None, observe=None, scaled=unscaled):
+        scaled, width=0, group=None, observe=None):
     """Overwrite the start X by the solutions. Return the status of each column.
 
+    scaled(op, dtype) returns the operator of the iteration, A divided by 2**shift, and shift.
     A positive width selects block CG through `group`, for that many columns at a time.
     """
     rows = v.rows
@@ -252,6 +251,27 @@ def pseudo_pcg(v, product, X, ids, R, powers, start, limit, psolve, finish):
         v.put(P, first, 0.)
 
 
+def _length(*parts):
+    """Euclidean length of a few numbers by operations that IEEE arithmetic rounds exactly.
+
+    All ranks have to take the same decisions, but hypot and BLAS can round differently on
+    another kind of processor.
+    """
+    exponent = frexp(max(map(abs, parts)))[1]
+    scaled = [ldexp(x, -exponent) for x in parts]
+    return ldexp(sqrt(fsum(x * x for x in scaled)), exponent)
+
+
+def _rotation(a, b):
+    """Givens rotation zeroing the real b below a: return (c, s, r)."""
+    size = _length(float(a.real), float(a.imag))
+    length = _length(float(a.real), float(a.imag), float(b))
+    if not length:
+        return 1., a * 0, a * 0
+    phase = _div_real(a, size) if size else a.dtype.type(1)
+    return size / length, _scale(phase, b / length), _scale(phase, length)
+
+
 class _Cycle:
     """Arnoldi cycle of one right-hand side. The projected problem is in double precision."""
 
@@ -294,7 +314,7 @@ class _Cycle:
         below = np.ldexp(step.norm, step.exponent)
         self.cs[j], self.sn[j], R[j, j] = _rotation(R[j, j], below)
         g[j], g[j + 1] = _rotate(self.cs[j], self.sn[j], g[j], g[j + 1])
-        return abs(g[j + 1]) * self.beta
+        return _length(float(g[j + 1].real), float(g[j + 1].imag)) * self.beta
 
     def correction(self):
         y = _coefficients(self.R, self.g, self.size, self.breakdown, self.eps)
@@ -353,7 +373,7 @@ def _orthogonalize(v, cycles, W):
         if not np.isfinite(squares).all():
             raise ValueError(f"operator returned NaN, Inf or values beyond {v.dtype_of(W[0])}")
     second, rest = reduced(second_pass)
-    left = rest - [np.vdot(h, h).real for h in second]
+    left = rest - [fsum(np.square(h.view(np.float64))) for h in second]
     pending = second
     if (left < .5 * rest).any():
         left = v.sums(stage, len(W), lengths)
@@ -364,7 +384,7 @@ def _orthogonalize(v, cycles, W):
 
 
 def fgmres(v, op, B, X, tol, atol, scalar, limit, restart, solve, blocks, callback, zero_guess, *,
-           scaled=unscaled):
+           scaled):
     """Overwrite the start X by the solutions. Return the status of each column.
 
     Every column takes the steps of a separate solve. The columns advance together.

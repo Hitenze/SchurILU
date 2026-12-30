@@ -9,32 +9,39 @@ pytest.importorskip("mpi4py")
 from mpi4py import MPI
 
 import schurilu as si
-from schurilu.distributed import RowLayout, RowOperator, pcg
+from schurilu import distributed as dist
+from schurilu.distributed import RowLayout, RowOperator, pcg, pcg_snapshots
 from schurilu.utils import fd3d
 
 COMM = MPI.COMM_WORLD
 
 
 def on_tensors(rows, A):
-    """Local rows of a matrix that takes and returns tensors."""
+    """The local rows as a distributed matrix that takes and returns tensors."""
     torch = pytest.importorskip("torch")
 
-    class Tensors(RowOperator):
-        def matvec(self, x):
-            x = self.layout.allgather(x.numpy())
-            return torch.from_numpy(np.ascontiguousarray(self._local_rows @ x))
+    class Tensors:
+        tensors = True
 
-        matmat = matvec
+        def __init__(self, A, device="cpu"):
+            A = sp.csr_matrix(A)
+            self._matrix, self.shape, self.dtype = A, A.shape, A.dtype
+            self.device = torch.device(device)
+            self.product = torch.sparse_csr_tensor(
+                torch.from_numpy(A.indptr), torch.from_numpy(A.indices), torch.from_numpy(A.data),
+                size=A.shape, device=self.device)
 
-    op = Tensors(rows, np.copy, dtype=A.dtype)
-    op.device = torch.device("cpu")
-    op._local_rows = A
-    return op, torch.from_numpy
+        def __matmul__(self, x):
+            dtype = torch.promote_types(self.product.dtype, x.dtype)
+            return self.product.to(dtype) @ x.to(dtype)
+
+    return dist.matrix(Tensors(A), layout=rows), torch.from_numpy
 
 
 KINDS = pytest.mark.parametrize("wrap", [
-    lambda rows, A: (RowOperator.from_local_matrix(rows, A), np.asarray), on_tensors],
-    ids=["numpy", "torch"])
+    lambda rows, A: (RowOperator.from_local_matrix(rows, A), np.asarray),
+    lambda rows, A: (dist.matrix(A, layout=rows), np.asarray), on_tensors],
+    ids=["callback", "matrix", "tensors"])
 
 
 def convection(shape=(7, 6, 5), dtype=float):
@@ -172,6 +179,21 @@ def test_products_near_the_limits_of_the_dtype(dtype, power):
     np.testing.assert_allclose(A @ rows.allgather(x), b, atol=100 * tol)
 
 
+@KINDS
+@pytest.mark.parametrize("solver", ["fgmres", "pcg"])
+@pytest.mark.parametrize("dtype,factor", [("f", 5e37), ("f", 1e-40), ("d", 2e307), ("d", 1e-305)])
+def test_entries_near_the_limits_of_the_dtype(dtype, factor, solver, wrap):
+    plain = fd3d(4, 4, 3)
+    A = sp.csr_matrix(plain * factor, dtype=dtype)
+    rows = RowLayout.from_global_size(A.shape[0])
+    op, to = wrap(rows, A[rows.rows])
+    x = np.random.default_rng(0).random(A.shape[0]) / 2
+    b = (plain @ x * factor).astype(dtype)
+    y, info = getattr(si, solver)(op, to(rows.local(b)), tol=1e-4 if dtype == "f" else 1e-9)
+    assert info == 0
+    np.testing.assert_allclose(rows.allgather(np.asarray(y)), x, atol=1e-2)
+
+
 def test_product_beyond_the_working_precision():
     rows = RowLayout.from_global_size(6)
     op = RowOperator(rows, lambda x: x * 1e200)
@@ -180,7 +202,7 @@ def test_product_beyond_the_working_precision():
 
 
 @KINDS
-@pytest.mark.parametrize("where", ["preconditioner", "unchecked", "product", "callback", "nan"])
+@pytest.mark.parametrize("where", ["preconditioner", "product", "callback", "nan"])
 def test_failure_on_one_rank_is_raised_on_all(where, wrap):
     A = convection()
     n = A.shape[0]
@@ -196,19 +218,19 @@ def test_failure_on_one_rank_is_raised_on_all(where, wrap):
         return x
 
     options = {}
-    if where in ("preconditioner", "unchecked"):
+    if where == "preconditioner":
         options["M"] = fail
     elif where == "callback":
         options["callback"] = fail
     elif where == "nan":
         options["M"] = lambda x: x * (np.nan if last else 1.)
-    if where in ("unchecked", "product"):
-        class Unchecked(type(op)):
+    if where == "product":
+        class Late(type(op)):
             """A product that communicates and then raises on the failing rank only."""
             def product(self, x):
-                y = self.matvec(x) if x.ndim == 1 else self.matmat(x)
-                return fail(y) if where == "product" else y
-        op.__class__ = Unchecked
+                y = type(op).__mro__[1].product(self, x) if hasattr(self, "_halo") else self @ x
+                return fail(y)
+        op.__class__ = Late
     for columns in (None, 2):
         calls.clear()
         with pytest.raises(ValueError if where == "nan" else IndexError,
@@ -323,6 +345,34 @@ def test_reductions_per_step(monkeypatch):
     assert 20 <= counts[2] - counts[0] <= 30
 
 
+def test_decisions_do_not_depend_on_the_processor(monkeypatch):
+    """hypot and BLAS may round differently on some ranks. The step counts must not use them."""
+    A = convection()
+    rows = RowLayout.from_global_size(A.shape[0])
+    op = dist.matrix(A[rows.rows])
+    b = rows.random(4)
+    if rows.rank == 0:
+        hypot = np.hypot
+        monkeypatch.setattr(np, "hypot", lambda x, y: hypot(x, y) * 1.5)
+    for tol in np.logspace(-3, -9, 40):
+        x, info = si.fgmres(op, b, tol=tol, restart=12)
+        assert info == 0
+
+
+def test_tensor_as_local_preconditioner():
+    torch = pytest.importorskip("torch")
+    A = convection()
+    rows = RowLayout.from_global_size(A.shape[0])
+    op, to = on_tensors(rows, A[rows.rows])
+    inverse = torch.linalg.inv(to(op.diag.toarray()))
+    x, info = si.fgmres(op, to(rows.random(4)), M=inverse, tol=1e-9)
+    assert info == 0
+    with pytest.raises(ValueError, match="shape"):
+        si.fgmres(op, to(rows.random(4)), M=torch.eye(rows.nloc + 1, dtype=torch.float64))
+    with pytest.raises(NotImplementedError, match="NumPy arrays"):
+        pcg_snapshots(op, to(rows.random(4)), base=2, maxiter=4)
+
+
 def test_pcg_dispatches_to_the_distributed_solver():
     A = fd3d(6, 5, 4)
     rows = RowLayout.from_global_size(A.shape[0])
@@ -346,7 +396,7 @@ def test_pcg_on_tensors(dtype):
     A = sp.csr_matrix(A)
     rows = RowLayout.from_global_size(n)
     op, to = on_tensors(rows, A[rows.rows])
-    host = RowOperator.from_local_matrix(rows, A[rows.rows])
+    host = dist.matrix(A[rows.rows], layout=rows)
     B = rows.local(right_sides(n, 3, dtype) * np.array([1, 0, 1e-15], dtype=dtype))
     tol = 1e-4 if np.finfo(dtype).eps > 1e-8 else 1e-10
     for M in (None, lambda v: v / 7):

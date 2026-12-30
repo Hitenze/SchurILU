@@ -56,7 +56,8 @@ def pcg(A, b, x0, M, tol, maxiter, atol, callback, *, method, block_size,
         x0 = v.guess(x0, b)
         dtype = np.result_type(dtype, v.dtype_of(x0))
     scalar, B, X, rt, at = blocks_and_tolerances(v, b, x0, tol, atol, dtype)
-    info = _shared.pcg(v, op, B, X, rt, at, scalar, maxiter, solve, blocks, callback, x0 is None)
+    info = _shared.pcg(v, op, B, X, rt, at, scalar, maxiter, solve, blocks, callback, x0 is None,
+                       scaled=TensorOperator.scaled)
     return _result(X, info, scalar)
 
 
@@ -76,5 +77,5 @@ def fgmres(A, b, x0, M, tol, maxiter, restart, atol, callback, *, complex_work, 
         dtype = np.result_type(dtype, v.dtype_of(x0))
     scalar, B, X, rt, at = blocks_and_tolerances(v, b, x0, tol, atol, dtype)
     info = _shared.fgmres(v, op, B, X, rt, at, scalar, maxiter, restart, solve, blocks, callback,
-                          x0 is None)
+                          x0 is None, scaled=TensorOperator.scaled)
     return _result(X, info, scalar)
