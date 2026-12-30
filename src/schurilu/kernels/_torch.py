@@ -25,16 +25,25 @@ def _scaled_delta(x, y, length, axis, extreme):
     return (a - b) / scale
 
 
+def _squares(x, y, length, start, end, extreme):
+    total = _scaled_delta(x, y, length, start, extreme).square_()
+    for j in range(start+1, end):
+        total.add_(_scaled_delta(x, y, length, j, extreme).square_())
+    return total
+
+
 def _distance2(x, y, length, direct, extreme):
     """Normalized squared distances. Coordinates are contiguous along points."""
     d = x.shape[-2]
     if extreme or (direct and length.ndim):
         # Pre-normalize for anisotropic or extreme length scales.
         # Many small terms next to a large one are lost in a float32 sum.
-        total = _scaled_delta(x, y, length, 0, extreme).square_()
-        total = total.double() if d > 64 else total
-        for j in range(1, d):
-            total.add_(_scaled_delta(x, y, length, j, extreme).square_())
+        first = d if d <= 64 else 32
+        total = _squares(x, y, length, 0, first, extreme)
+        if d > first:
+            total = total.double()
+            for start in range(first, d, 32):
+                total.add_(_squares(x, y, length, start, min(d, start+32), extreme))
         return total.to(length.dtype)
     # Only specialize ordinary, fully compiled tiles. Batches can contain
     # many neighborhoods and eager execution should keep bounded workspace.
@@ -55,7 +64,10 @@ def _distance2(x, y, length, direct, extreme):
             d2 = (xx[:, None] + yy[None, :]) - 2. * dot
         else:
             d2 = xx[..., :, None] + yy[..., None, :]
-            if x.ndim == 2:
+            if d > 64:
+                # Some BLAS add every product to d2 itself, with larger errors.
+                d2.sub_(x.mT @ y, alpha=2.)
+            elif x.ndim == 2:
                 d2.addmm_(x.mT, y, alpha=-2.)
             else:
                 d2.baddbmm_(x.mT, y, alpha=-2.)
@@ -166,8 +178,8 @@ def _coordinates(X, Y, length, direct, extreme, compiled=False):
 
     The identity subtracts large numbers. For points within a distance R of
     the center, r² is wrong by up to about c eps (R / length)² with c = 8 for
-    d <= 8 and c = 16 + d / 32 for large d, since roundings cancel. Equal
-    coordinates can reach c = d, which stays small and is accepted. The
+    d <= 8 and c = 16 + d / 32 for large d, since roundings cancel. With equal
+    coordinates they add up to c = d / 2, which is still small and accepted. The
     product of float32 points is formed in float64, where this does not show.
     Points in float64 take the identity as long as the bound is below GRAM_ERROR.
     Compiled float32 tiles are faster by differences up to 16 coordinates.
@@ -270,8 +282,15 @@ class TorchEvaluator:
         if derivative == "noise":
             shape = x.shape[:-2] + (x.size(-1), y.size(-1))
             return self.length.new_zeros(shape)
+        power = 0
+        if derivative not in (None, "amplitude"):
+            if axis not in self._partials:
+                amplitude, length, dtype = self._parameters
+                coefficient, exponent = _derivative_scale(amplitude, length, axis, dtype)
+                self._partials[axis] = self.length.new_tensor(coefficient), exponent
+            factor, power = self._partials[axis]
         if (derivative in ("length_scale", "xy", "value_and_length")
-                and self._small_separations(x, y)):
+                and (power or self._small_separations(x, y))):
             # Keep the product in Torch, but use the exponent-aware CPU
             # reference for a partial whose distance square could vanish.
             amplitude, length, dtype = self._parameters
@@ -281,13 +300,6 @@ class TorchEvaluator:
             if derivative == "value_and_length":
                 return self._evaluate(x, y, None, None, batch=batch), partial
             return partial
-        power = 0
-        if derivative not in (None, "amplitude"):
-            if axis not in self._partials:
-                amplitude, length, dtype = self._parameters
-                coefficient, exponent = _derivative_scale(amplitude, length, axis, dtype)
-                self._partials[axis] = self.length.new_tensor(coefficient), exponent
-            factor, power = self._partials[axis]
         # Incomplete boundary tiles stay eager to avoid compiling each tail.
         same = x is y
         signature = None
