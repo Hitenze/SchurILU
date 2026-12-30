@@ -171,15 +171,15 @@ class PolyFunction:
         self.kind = kind
         self.backend = _backend._resolve(backend) if sp.issparse(self.B) else "python"
         if bounds is None:
-            from schurilu.eigen._evsl._dos import lanczos_bounds
+            from schurilu.eigen._evsl._dos import bounds_or_point
 
             rng = rng if rng is not None else np.random.default_rng(0)
-            lo, hi = lanczos_bounds(OperatorPencil(self.B, backend=self.backend), lanm=50,
-                                    maxit=200, tol=1e-10, rng=rng)
+            ends = bounds_or_point(OperatorPencil(self.B, backend=self.backend), lanm=100,
+                                   rng=rng)[:3]
         else:
-            lo, hi = (float(t) for t in bounds)
+            ends = float(bounds[0]), float(bounds[1]), 0.
         exponent = -1. if kind == "inv" else -.5
-        lo, hi = positive_bounds((lo, hi), exponent)
+        lo, hi = positive_bounds(ends, exponent)
         self.lmin, self.lmax = lo, hi
         self.c, self.cc, self.dd, self.err = interpolate_power(lo, hi, exponent, tol, max_deg,
                                                                strict=False)

@@ -221,13 +221,23 @@ def borth(Q: np.ndarray, BQ: np.ndarray, x: np.ndarray, pencil: Any,
 
 
 def random_bunit(pencil: Any, rng: Any, Q: Optional[np.ndarray] = None,
-                 BQ: Optional[np.ndarray] = None,
-                 W: Optional[Callable] = None) -> Tuple[np.ndarray, np.ndarray]:
-    """A random B-unit vector, B-orthogonal to ``Q`` when given, or ``W`` times one."""
+                 BQ: Optional[np.ndarray] = None, W: Optional[Callable] = None,
+                 light: bool = False) -> Tuple[np.ndarray, np.ndarray]:
+    """A random B-unit vector, B-orthogonal to ``Q`` when given, or ``W`` times one.
+
+    A Gaussian vector has hardly any components of small mass and ``B^{-1}`` times it
+    hardly any others. ``light`` adds both.
+    """
+    def unit(x):
+        Bx = pencil.bmul(x)
+        return x / pencil.sqrt_bnorm(pencil.dot(x, Bx), x, Bx)
+
     for _ in range(5):
         x = pencil.random(rng)
         if W is not None:
             x = W(x)
+        elif light and pencil.B is not None:
+            x = unit(x) + unit(pencil.bsolve(x))
         if Q is not None and Q.shape[1]:
             x, Bx, _, before, nrm = borth(Q, pencil.bmul(Q) if BQ is None else BQ, x, pencil)
         else:

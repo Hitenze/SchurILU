@@ -9,7 +9,7 @@ import numpy as np
 import scipy.linalg as sla
 import scipy.sparse as sp
 
-from schurilu.eigen._evsl._dos import lanczos_bounds
+from schurilu.eigen._evsl._dos import Ends, bounds_or_point
 from schurilu.eigen._evsl._mass import (_mass_options, apply_series, check_probe, factor_probe,
                                         mass_series, positive_bounds)
 from schurilu.eigen._evsl._operators import _columnwise
@@ -64,6 +64,7 @@ class HermitianPencil(Pencil):
         self._sqrt: Any = None
         self._lu: Any = None
         self._size: Optional[float] = None
+        self._ends: Optional[Ends] = None
         self.stats: dict[str, Any] = {}
         if M is not None:
             self.bsolve_kind, sqrt = _mass_options(bsolve, bsqrt, not sp.issparse(M))
@@ -80,9 +81,9 @@ class HermitianPencil(Pencil):
         if "mass_bounds" not in self.stats:
             mass = HermitianPencil(self.B)
             rng = np.random.default_rng([self.seed, 8])
-            lo, hi = lanczos_bounds(mass, rng=rng, tol=1e-10)
-            self.stats.update(mass_bounds=(lo, hi), mass_bound_matvecs=mass.matvecs)
-        lo, hi = positive_bounds(self.stats["mass_bounds"], exponent)
+            self._ends = bounds_or_point(mass, lanm=100, rng=rng)
+            self.stats.update(mass_bounds=self._ends[:2], mass_bound_matvecs=mass.matvecs)
+        lo, hi = positive_bounds(self._ends, exponent)
         series = mass_series(lo, hi, exponent, self._tol, self._cap, fallback)
         if series is None:
             return None

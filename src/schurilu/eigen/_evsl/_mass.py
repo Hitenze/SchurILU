@@ -49,11 +49,16 @@ def factor_probe(M, lu):
     return lambda g: lu.solve(C @ g)
 
 
-def positive_bounds(bounds, exponent):
-    lo, hi = bounds
+def positive_bounds(ends, exponent):
+    """Bounds of the spectrum of ``M`` for a polynomial, from its ``Ends``."""
+    lo, hi, first = ends[:3]
     if exponent == -.5 and hi > 0 and -1e-3 * hi < lo <= 1e-8 * hi:
         # The lower bound of an ill-conditioned M is lost in its own error margin.
         lo = 1e-8 * hi
+    if lo <= 0 < first and np.isfinite(hi):
+        raise ValueError(f"the smallest eigenvalue of M lies in [{lo:.2g}, {first:.2g}], not located "
+                         f"well enough for a polynomial, the largest is {hi:.2g}. "
+                         "Use bsolve='lu' or a function")
     if not (np.isfinite(lo) and np.isfinite(hi) and min(lo, hi) > 0):
         raise ValueError(f"M must be positive definite, estimated bounds [{lo:g}, {hi:g}]")
     return lo, hi
