@@ -95,14 +95,12 @@ class _InverseNormEstimator:
     def scales(self, k: int, inv_pivot: Any,
                wl: Dict[int, Any], wu: Dict[int, Any]) -> Tuple[float, float]:
         eL, eU = self.eL, self.eU
-        if self.rule == _DROP_INVNORM:
-            eU[k] *= inv_pivot
-        elif self.rule == _DROP_INVNORM_SIGN:
+        if self.rule == _DROP_INVNORM_SIGN:
             eL[k] = self._pick_sign(eL[k])
-            eU[k] = self._pick_sign(eU[k]) * inv_pivot
-        else:
+            eU[k] = self._pick_sign(eU[k])
+        elif self.rule == _DROP_INVNORM_GREEDY:
             eL[k] = self._pick_greedy(eL[k], inv_pivot, wl, eL)
-            eU[k] = self._pick_greedy(eU[k], inv_pivot, wu, eU) * inv_pivot
+            eU[k] = self._pick_greedy(eU[k], inv_pivot, wu, eU)
         return max(1.0, abs(eL[k])), max(1.0, abs(eU[k]))
 
     def update(self, k: int, inv_pivot: Any, wl: Dict[int, Any], l_keep: List[int],
@@ -112,7 +110,7 @@ class _InverseNormEstimator:
         t = sign * eL[k] * inv_pivot
         for m in l_keep:
             eL[m] += wl[m] * t
-        t = sign * eU[k]
+        t = sign * eU[k] * inv_pivot
         for m in u_keep:
             eU[m] += wu[m] * t
 
@@ -254,7 +252,7 @@ def _factor(A: csr_matrix, tol: float, lfil: int, drop: int, dtype) -> ILUResult
             assert estimator is not None
             sl, su = estimator.scales(k, inv, wl, wu)
             thr_l = _BLEND * diag_tol + blend_keep * (tol * diag / sl)
-            thr_u = _BLEND * diag_tol + blend_keep * (tol / su)
+            thr_u = _BLEND * diag_tol + blend_keep * (tol * diag / su)
 
         u_keep = _select(wu, thr_u, lfil, strict)
         l_keep = _select(wl, thr_l, lfil, strict)

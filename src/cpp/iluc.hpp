@@ -32,7 +32,7 @@ template <class T> class IlucEstimator {
                            const std::vector<idx_t> &lpat, const std::vector<T> &wl,
                            const std::vector<idx_t> &upat, const std::vector<T> &wu) {
         eL[k] = choose(eL[k], inv, lpat, wl, eL);
-        eU[k] = scalar_mul(choose(eU[k], inv, upat, wu, eU), inv);
+        eU[k] = choose(eU[k], inv, upat, wu, eU);
         return {std::max(R(1), absval(eL[k])), std::max(R(1), absval(eU[k]))};
     }
 
@@ -40,7 +40,8 @@ template <class T> class IlucEstimator {
                 const std::vector<KeepEntry<T>> &lkeep, const std::vector<T> &wl,
                 const std::vector<KeepEntry<T>> &ukeep, const std::vector<T> &wu) {
         const T sign = T(rule == 2 ? -1 : 1);
-        const T tl = scalar_mul(scalar_mul(sign, eL[k]), inv), tu = scalar_mul(sign, eU[k]);
+        const T tl = scalar_mul(scalar_mul(sign, eL[k]), inv);
+        const T tu = scalar_mul(scalar_mul(sign, eU[k]), inv);
         for (const auto &e : lkeep) eL[e.col] += scalar_mul(wl[e.col], tl);
         for (const auto &e : ukeep) eU[e.col] += scalar_mul(wu[e.col], tu);
     }
@@ -187,7 +188,7 @@ Factor<T> iluc(idx_t n, const I *Ap, const I *Aj, const T *Aa, double droptol,
             const auto [sl, su] = estimator.scales(k, dk, lpat, wl, upat, wu);
             const R base = R(0.1) * absval(pivot * tol);
             thr_l = base + R(0.9) * (tol * absval(pivot) / sl);
-            thr_u = base + R(0.9) * (tol / su);
+            thr_u = base + R(0.9) * (tol * absval(pivot) / su);
         }
 
         auto select = [&](std::vector<idx_t> &pat, const std::vector<T> &w, R threshold,

@@ -91,12 +91,12 @@ of the $L$ column, compared before the division by $d_k$:
   $$
   t_L = \tau \lvert d_k \rvert \left(0.1 + \frac{0.9}{\max(1, \lvert \xi_k \rvert)}\right),
   \qquad
-  t_U = 0.1\,\tau \lvert d_k \rvert + \frac{0.9\,\tau}{\max(1, \lvert \eta_k \rvert)}.
+  t_U = \tau \lvert d_k \rvert \left(0.1 + \frac{0.9}{\max(1, \lvert \eta_k \rvert)}\right).
   $$
 
   Here $\xi_k$ is component $k$ of $L^{-1} b$ and $\eta_k$ component $k$
-  of $\bar U^{-T} c$, where $\bar U$ is the upper factor with the pivots on
-  its diagonal. Both are computed step by step as the factors are built,
+  of $\bar U^{-T} c$, where $\bar U$ is the unit upper triangular factor of
+  $A \approx L D \bar U$. Both are computed step by step as the factors are built,
   and estimate $\lVert e_k^T L^{-1} \rVert_\infty$ and the norm of column
   $k$ of $\bar U^{-1}$. The rules differ in the vectors $b$ and $c$ of
   $\pm 1$ entries: rule 2 uses all ones; rule 3 picks the sign at step $k$
@@ -201,9 +201,9 @@ for drop, droptol in runs:
 ```text
 drop=0       droptol=0.01  fill=2.46  iterations=21
 drop=1       droptol=0.01  fill=9.18  iterations=8
-drop=2       droptol=0.01  fill=6.63  iterations=13
-drop=3       droptol=0.01  fill=7.12  iterations=12
-drop=4       droptol=0.01  fill=7.12  iterations=12
+drop=2       droptol=0.01  fill=6.58  iterations=13
+drop=3       droptol=0.01  fill=7.07  iterations=12
+drop=4       droptol=0.01  fill=7.08  iterations=12
 drop=matlab  droptol=0.01  fill=1.75  iterations=27
 drop=0       droptol=0.002  fill=7.38  iterations=11
 ```
