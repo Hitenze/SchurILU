@@ -225,15 +225,18 @@ class _SliceSolver:
     pole_rule: str
     ls_beta: float
     mass: float = 0.    # see slice_limit
+    error: float = 0.   # of an eigenvalue, allowed by the residual limit
 
     def run(self, pencil, i, slices, lmin, lmax, D_, ecount, rng, tol, v0=None):
         n, nslices = pencil.n, len(slices) - 1
         opts = (_GENERALIZED if pencil.generalized else _STANDARD)[self.method]
-        pad = max(1e-8 * (lmax - lmin), _RESOLUTION * max(abs(lmin), abs(lmax)))
         sa, sb = float(slices[i]), float(slices[i + 1])
         # Filter and accept on a slightly wider interval, so an eigenvalue
         # lying exactly on a slice end is inside for this slice, not on the
-        # filter's edge; copies from neighbouring slices are merged later.
+        # filter's edge, also if its error moves it across. Copies from
+        # neighbouring slices are merged later.
+        pad = max(1e-8 * (lmax - lmin), _RESOLUTION * max(abs(lmin), abs(lmax)),
+                  min(self.error, 0.1 * (sb - sa)))
         fa, fb = sa - pad, sb + pad
         if fb < lmin or fa > lmax or (i and sa == sb):
             rec = SliceResult((sa, sb), np.zeros(0), np.zeros(0), 0, 0, 0, True)
@@ -600,6 +603,7 @@ def evsl(A: Any, M: Optional[Any] = None, a: float = 0.0, b: float = 1.0,
     times["bounds"] = time.perf_counter() - t0
     mass = mass_size(M, np.random.default_rng([seed, 5]).standard_normal(n))
     limit = residual_limit(tol, opts["tol"], a, b, lmin, lmax, mass)
+    error = limit / mass
     mass, tol = mass if tol is None else 0., limit
     info: Dict[str, Any] = dict(method=method, backend=backend, lmin=lmin, lmax=lmax, tol=tol,
                                 generalized=M is not None, times=times, hermitian=hermitian,
@@ -644,7 +648,7 @@ def evsl(A: Any, M: Optional[Any] = None, a: float = 0.0, b: float = 1.0,
     srecs: List[SliceResult] = []
     algorithm = _SliceSolver(method, nev, nev_factor, mlan, max_its, damping, thresh_int,
                              thresh_ext, max_deg, filter_deg, num_poles, pole_pow, rational,
-                             pole_rule, ls_beta, mass)
+                             pole_rule, ls_beta, mass, error)
     if v0 is not None and dscale is not None:
         v0 = scaled_start(v0 / dscale)   # the scaled pencil works with D^{-1} x
     t0 = time.perf_counter()

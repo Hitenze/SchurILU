@@ -132,3 +132,16 @@ def test_copies_with_a_large_tolerance_are_merged():
     np.testing.assert_allclose(lam, [1., 1.2], atol=1e-6)
     np.testing.assert_allclose(X.T @ X, np.eye(2), atol=1e-14)
     assert np.all(res < 1e-3)
+
+
+@pytest.mark.parametrize("mass", [None, 1e4])
+def test_no_eigenvalue_is_lost_between_slices(mass):
+    # The error that tol allows can move an eigenvalue across a cut.
+    for seed in (11, 25):
+        w = np.sort(np.random.default_rng(seed).random(100))
+        a, b = .5*(w[19] + w[20]), .5*(w[79] + w[80])
+        A, M = sp.diags(w), None
+        if mass:
+            A, M = mass*A, mass*sp.identity(100, format="csr")
+        r, warned = solve(A, M, a, b, "PSI", 30, seed=seed, tol=1e-2*np.sqrt(mass or 1.))
+        assert len(r) == 60 and not warned
