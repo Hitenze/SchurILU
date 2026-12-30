@@ -52,9 +52,9 @@ def _cheb_python(A, mu, cc, dd, X):
     return y
 
 
-def cheb_apply(A: sp.csr_matrix, mu: np.ndarray, cc: float, dd: float, X: np.ndarray,
+def cheb_apply(A: sp.spmatrix, mu: np.ndarray, cc: float, dd: float, X: np.ndarray,
                backend: Optional[str] = None) -> np.ndarray:
-    """``sum_j mu[j] T_j((A - cc I) / dd) X`` for a square CSR ``A``.
+    """``sum_j mu[j] T_j((A - cc I) / dd) X`` for a square sparse ``A``.
 
     Chebyshev three-term recurrence; ``X`` is 1-D or 2-D.
     """
@@ -65,7 +65,7 @@ def cheb_apply(A: sp.csr_matrix, mu: np.ndarray, cc: float, dd: float, X: np.nda
         raise ValueError("A must be square")
     if _backend._resolve(backend) == "python":
         return _cheb_python(A, mu, float(cc), float(dd), np.asarray(X, dtype=np.float64))
-    X = _block(X)
+    X, A = _block(X), A.tocsr()
     if X.shape[0] != A.shape[0]:
         raise ValueError(f"X has {X.shape[0]} rows, A has {A.shape[0]}")
     Y = np.empty_like(X)

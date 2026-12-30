@@ -441,8 +441,10 @@ to the shift, replaces `|λ|` where it is smaller, down to `1e-12 |λ|`. EVSL mu
 A given `tol` is absolute in all of them. `info["tol"]` reports the largest
 limit in use. If a slice cannot converge the driver warns and can return a
 partial or empty result. A small residual certifies an individual approximate
-pair. It cannot establish the total multiplicity. The default completeness
-check is a bounded additional search.
+pair. For the total number each slice is searched again orthogonally to the pairs
+found, until a random start vector shows that nothing is left (a wrong claim has a
+probability of about 1e-6). A slice where this search does not finish has
+`converged=False`, and eigenvalues can be missing.
 
 ### Orthogonality across slices
 

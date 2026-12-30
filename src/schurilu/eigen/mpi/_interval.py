@@ -13,8 +13,8 @@ from schurilu.eigen._evsl._dos import lanczos_bounds
 from schurilu.eigen._evsl._operators import _real_output
 from schurilu.eigen._evsl._refine import refine_pairs
 from schurilu.eigen._evsl.solver import (
-    _GENERALIZED, _STANDARD, _merge, _original_pairs, cut_slices, edge_slack, mass_size,
-    residual_limit, slice_limit, spectral_range)
+    _GENERALIZED, _STANDARD, _merge, _original_pairs, cut_slices, drop_copies, edge_slack,
+    mass_size, residual_limit, slice_limit, spectral_range)
 from schurilu.eigen._hermitian import complex_output
 from schurilu.eigen._params import scaled_start
 from schurilu.eigen._result import EigResult
@@ -111,7 +111,7 @@ def solve_rows(dp, root, algorithm, *, a, b, nslices, tol, bounds, dos, dos_deg,
                 slice_groups=np.zeros(nslices, dtype=int), bsolve=[dp.bsolve_mode],
                 dos=dos or opts["dos"], dos_deg=dos_deg or opts["dos_deg"], dos_nvec=0,
                 ecount=0., ecount_stderr=0., slices=np.array([a, b]))
-    slack = edge_slack(a, b, lo, hi)
+    slack = edge_slack(lo, hi)
     if b < lo - slack or a > hi + slack:
         records, vectors = [], []
         if grouped:
@@ -141,6 +141,7 @@ def solve_rows(dp, root, algorithm, *, a, b, nslices, tol, bounds, dos, dos_deg,
     inside = (lam >= a - slack) & (lam <= b + slack)
     lam, X, res = _original_pairs(dp.A, dp.B, lam[inside], X[:, inside], None, tol,
                                   records, slack, a, b, layout)
+    lam, X, res = drop_copies(dp.A, dp.B, lam, X, res, tol, layout)
     lam, X, res, report = refine_pairs(refinement, dp.A, dp.B, lam, X, res, info["slices"],
                                        tol, slack, layout)
     if dp.shift_solver is not None:
@@ -155,7 +156,8 @@ def solve_rows(dp, root, algorithm, *, a, b, nslices, tol, bounds, dos, dos_deg,
                 solves=dp.solves, nconv=len(lam), converged=all(r.converged for r in records))
     for rec in records:
         if not rec.converged:
-            warnings.warn(f"EVSL {method} slice {rec.interval} stopped before convergence",
+            warnings.warn(f"EVSL {method} slice {rec.interval} stopped before convergence, "
+                          "eigenvalues can be missing",
                           RuntimeWarning, stacklevel=3)
     if dp.row_input:
         return RowEigResult(lam, X if eigvecs else None, res, info, layout)
