@@ -505,7 +505,7 @@ M = GeMSLR(A, rank_k=5, block_method=exact, last_method=exact)
 
 Exact factors of 3D blocks fill in. For the 7-point Laplacian on a 64³ grid with
 two levels and `k=8`, the preconditioner stores 43 times the entries of `A`,
-against 2.7 times with the default ILUT, and FGMRES takes 25 steps instead of 49
+against 3.3 times with the default ILUT, and FGMRES takes 25 steps instead of 43
 (`rank_k=20`, relative residual `1e-8`, `restart=50`). A larger `k` makes the blocks smaller:
 with `k=32` the factor is 24 and FGMRES takes 34 steps.
 
