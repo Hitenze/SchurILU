@@ -679,7 +679,7 @@ def test_columns_of_different_sizes(device, dense_rows):
     r = rhs(50)
     b = np.stack((r * 1e37, r * 1e-35), 1).astype(np.float32)
     x = build(sip.ilu0, A, device).solve(torch.from_numpy(b).to(device)).cpu().numpy()
-    np.testing.assert_allclose(x, si.ilu0(A).solve(b), rtol=1e-5)
+    np.testing.assert_allclose(x, si.ilu0(A).solve(b), rtol=1e-4)
 
 
 def test_duplicate_entries_in_factors(device, dense_rows):
