@@ -60,6 +60,48 @@ def test_eigenvalues_close_together_far_from_zero(method, which, offset):
                                    rtol=0., atol=1e-6 + 1e-13*abs(offset))
 
 
+@pytest.mark.parametrize("method", ["trlan", "lobpcg"])
+@pytest.mark.parametrize("which", ["SA", "LA"])
+@pytest.mark.parametrize("offset", [1e10, 1e11, 1e12, -1e13])
+def test_converged_only_up_to_rounding_far_from_zero(method, which, offset):
+    # The spectrum is narrower than 1e-10 |lambda|.
+    d = offset + np.linspace(0., 1., 1001)
+    exact = d.min() if which == "SA" else d.max()
+    for seed in range(3):
+        for maxiter in (2, 400):
+            r = eigen.extreme(sp.diags(d).tocsr(), 1, which=which, method=method, seed=seed,
+                              maxiter=maxiter)
+            assert r.converged or maxiter == 2
+            if r.converged:
+                # A residual cannot tell the end from its neighbor at a distance of 1e-3.
+                error = abs(r.eigenvalues[0] - exact)
+                assert error <= 1.1e-3 + 10 * np.finfo(float).eps * abs(offset)
+
+
+@pytest.mark.parametrize("k", [1, 2])
+@pytest.mark.parametrize("tol", [None, 0.])
+def test_trlan_basis_stays_orthogonal_next_to_rounding(tol, k):
+    # The new directions are about ten rounding errors of a product long.
+    n = 400
+    d = 1e14 + np.r_[np.random.default_rng(0).random(n - 2), -.5, 1.5]
+    r = eigen.extreme(sp.diags(d).tocsr(), k, which="LA", method="trlan", tol=tol, maxiter=60)
+    np.testing.assert_allclose(r.eigenvectors.T @ r.eigenvectors, np.eye(k), atol=1e-13)
+    # Without convergence the rounding errors of 60 cycles add up.
+    np.testing.assert_allclose(r.eigenvalues, np.sort(d)[:-k-1:-1], rtol=0.,
+                               atol=.5 if r.converged else 2.)
+
+
+@pytest.mark.parametrize("method", ["trlan", "lobpcg"])
+@pytest.mark.parametrize("k", [1, 4])
+def test_width_hidden_by_rounding(method, k):
+    q = np.linalg.qr(np.random.default_rng(1).normal(size=(500, 500)))[0]
+    A = (q * 1e12) @ q.T
+    for seed in range(3):
+        r = eigen.extreme(.5*(A + A.T), k, method=method, seed=seed)
+        assert r.converged
+        np.testing.assert_allclose(r.eigenvalues, 1e12, rtol=1e-14)
+
+
 @pytest.mark.parametrize("offset", [0., 1e7])
 def test_pencil_with_a_common_offset(offset):
     rng = np.random.default_rng(2)
