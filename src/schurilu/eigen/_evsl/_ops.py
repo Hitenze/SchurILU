@@ -18,7 +18,7 @@ from schurilu._operators import scale_power2
 from schurilu.eigen._kernels import csr_matvec
 from schurilu.eigen._params import component_maximum
 
-EPS = np.finfo(np.float64).eps
+EPS = float(np.finfo(np.float64).eps)
 # ``x^T B x`` below ``-NEG_TOL * |x| |Bx|`` is not rounding: B is not positive definite.
 NEG_TOL = 1e-10
 REORTH_TOL = 1. / np.sqrt(2.)
@@ -33,6 +33,14 @@ def column_norms(R: np.ndarray) -> np.ndarray:
     peaks = component_maximum(R, axis=0)
     e = np.frexp(np.where(np.isfinite(peaks), peaks, 0.))[1]
     return np.ldexp(np.linalg.norm(scale_power2(R, -e), axis=0), e)
+
+
+def small_tridiagonal(d: np.ndarray, e: np.ndarray, eigvals_only: bool = False) -> Any:
+    try:
+        return sla.eigh_tridiagonal(d, e, eigvals_only=eigvals_only)
+    except np.linalg.LinAlgError:
+        # MRRR in some LAPACK versions fails for many equal eigenvalues.
+        return sla.eigh_tridiagonal(d, e, eigvals_only=eigvals_only, lapack_driver="stev")
 
 
 class NotPositiveDefiniteError(ValueError):
@@ -163,7 +171,7 @@ class Pencil:
         return np.linalg.eigh(G) if H is None else sla.eigh(G, H)
 
     def eigh_tridiagonal(self, d: np.ndarray, e: np.ndarray, eigvals_only: bool = False) -> Any:
-        return sla.eigh_tridiagonal(d, e, eigvals_only=eigvals_only)
+        return small_tridiagonal(d, e, eigvals_only)
 
     def random(self, rng: Any, k: Optional[int] = None) -> np.ndarray:
         """A Gaussian vector, or ``n x k`` block."""

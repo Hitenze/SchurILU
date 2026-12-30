@@ -28,7 +28,7 @@ import scipy.sparse as sp
 from schurilu._operators import scale_power2
 from schurilu.distributed import _messages
 from schurilu.distributed._messages import bcast_buffer, error_text, row_type
-from schurilu.eigen._evsl._ops import SQUARES
+from schurilu.eigen._evsl._ops import SQUARES, small_tridiagonal
 from schurilu.eigen._kernels import csr_matvec
 from schurilu.eigen._params import component_maximum
 
@@ -247,8 +247,8 @@ def root_eigh(comm: Any, G: Optional[np.ndarray], H: Optional[np.ndarray] = None
     def solve() -> Any:
         if tridiag is not None:
             if eigvals_only:
-                return (sla.eigh_tridiagonal(tridiag[0], tridiag[1], eigvals_only=True),)
-            return sla.eigh_tridiagonal(tridiag[0], tridiag[1])
+                return (small_tridiagonal(tridiag[0], tridiag[1], True),)
+            return small_tridiagonal(tridiag[0], tridiag[1])
         assert G is not None
         return np.linalg.eigh(G) if H is None else sla.eigh(G, H)
 
