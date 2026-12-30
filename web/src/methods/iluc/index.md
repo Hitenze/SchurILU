@@ -91,18 +91,20 @@ of the $L$ column, compared before the division by $d_k$:
   $$
   t_L = \tau \lvert d_k \rvert \left(0.1 + \frac{0.9}{\max(1, \lvert \xi_k \rvert)}\right),
   \qquad
-  t_U = 0.1\,\tau \lvert d_k \rvert + \frac{0.9\,\tau}{\max(1, \lvert \eta_k \rvert)}.
+  t_U = \tau \lvert d_k \rvert \left(0.1 + \frac{0.9}{\max(1, \lvert \eta_k \rvert)}\right).
   $$
 
   Here $\xi_k$ is component $k$ of $L^{-1} b$ and $\eta_k$ component $k$
-  of $\bar U^{-T} c$, where $\bar U$ is the upper factor with the pivots on
-  its diagonal. Both are computed step by step as the factors are built,
+  of $\bar U^{-T} c$, where $\bar U$ is the unit upper triangular factor of
+  $A \approx L D \bar U$. Both are computed step by step as the factors are built,
   and estimate $\lVert e_k^T L^{-1} \rVert_\infty$ and the norm of column
   $k$ of $\bar U^{-1}$. The rules differ in the vectors $b$ and $c$ of
   $\pm 1$ entries: rule 2 uses all ones; rule 3 picks the sign at step $k$
   that makes $\lvert \xi_k \rvert$ (or $\lvert \eta_k \rvert$) largest;
   rule 4 picks the sign that makes the updated partial sums of the later
-  components largest.
+  components largest. ITSOL's ILUTC takes $\eta_k$ from $D \bar U$ and leaves
+  $\lvert d_k \rvert$ out of $t_U$, so its threshold depends on the units of
+  $A$.
 - **`drop="matlab"`**, relative to the original matrix:
   $t_U = \tau \lVert A(k, :) \rVert_2$ and $t_L = \tau \lVert A(:, k) \rVert_2$.
 
@@ -131,8 +133,11 @@ compensation (its §4) is not implemented.
   $(10^{-4} + \tau)$ times the sum of the magnitudes of the original
   entries right of and below the diagonal, divided by the number of
   entries in $z$ and $w$ before dropping, and at least the smallest normal
-  number. A nonzero pivot keeps its sign or complex phase. An exact zero
-  becomes positive, or 1 if there are no such entries. The routine warns, and
+  number. If those entries are all zero, it is $0.03$ times the mean
+  magnitude of the other entries of row and column $k$ of $A$, or of all
+  entries of $A$ if these are zero too and the pivot is exactly zero. A
+  nonzero pivot keeps its sign or complex phase. An exact zero becomes
+  positive. The routine warns, and
   replacements are counted in
   `M.n_pivot_replaced` and `M.first_pivot_replaced`.
 - **`symmetrize_pattern=True`** stores an explicit zero at $(j, i)$ for
@@ -201,9 +206,9 @@ for drop, droptol in runs:
 ```text
 drop=0       droptol=0.01  fill=2.46  iterations=21
 drop=1       droptol=0.01  fill=9.18  iterations=8
-drop=2       droptol=0.01  fill=6.63  iterations=13
-drop=3       droptol=0.01  fill=7.12  iterations=12
-drop=4       droptol=0.01  fill=7.12  iterations=12
+drop=2       droptol=0.01  fill=6.58  iterations=13
+drop=3       droptol=0.01  fill=7.07  iterations=12
+drop=4       droptol=0.01  fill=7.08  iterations=12
 drop=matlab  droptol=0.01  fill=1.75  iterations=27
 drop=0       droptol=0.002  fill=7.38  iterations=11
 ```

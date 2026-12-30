@@ -27,7 +27,7 @@ def test_cancelled_pivot_uses_original_row(factor, modified):
         assert M.D[1] == 1 / (5 * np.finfo(float).eps)
     else:
         assert M.D[1] == 1 / (1e-4 * (1 + 2 + 0 + 5) / 4)
-        assert M.D[2] == 1
+        assert M.D[2] == 1 / (.03 * ((2 + 4 + 1 + 2 + 0 + 5) / 6))
 
 
 @pytest.mark.parametrize("factor, modified", LEVELS)
