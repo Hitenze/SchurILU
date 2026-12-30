@@ -5,6 +5,7 @@ from copy import deepcopy
 
 import numpy as np
 import pytest
+import scipy
 from scipy.sparse.linalg import LinearOperator
 
 import schurilu as si
@@ -282,3 +283,40 @@ def test_local_neighborhoods():
             k.local_blocks(bad)
     with pytest.raises(ValueError):
         kernels.matrix(x, x).local_blocks(ids)
+
+
+def test_curvature_beyond_the_working_precision():
+    k = kernels.matrix(np.array([[0.], [1.]], dtype=np.float32), kind="matern", nu=1.01,
+                       amplitude=3e18)
+    with pytest.raises(FloatingPointError, match="working precision"):
+        k.derivative("xy", axis=(0, 0)).diag()
+
+
+@pytest.mark.skipif(np.lib.NumpyVersion(scipy.__version__) < "1.18.0",
+                    reason="SciPy has no batches")
+@pytest.mark.parametrize("engine", ["scipy", "torch"])
+def test_batches_of_vectors_and_matrices(engine):
+    if engine == "torch":
+        pytest.importorskip("torch")
+    rng = np.random.default_rng(0)
+    k = kernels.matrix(rng.random((4, 2)), rng.random((3, 2)), engine=engine)
+    for op in (k, k.cached(max_bytes=10**4), k.derivative("x", axis=1)):
+        a = op.block(slice(None), slice(None))
+        for shape in ((3,), (3, 3), (2, 3), (2, 5, 3), (0, 3)):
+            b = rng.random(shape)
+            np.testing.assert_allclose(op.matvec(b), b @ a.T, atol=1e-13)
+        for shape in ((4,), (4, 4), (2, 4)):
+            b = rng.random(shape)
+            np.testing.assert_allclose(op.rmatvec(b), b @ a, atol=1e-13)
+        for shape in ((3, 2), (3, 3), (2, 3, 4), (2, 1, 3, 4)):
+            b = rng.random(shape)
+            np.testing.assert_allclose(op.matmat(b), a @ b, atol=1e-13)
+        assert op.matmat(np.zeros((2, 3, 0))).shape == (2, 4, 0)
+        b = rng.random((2, 4, 5))
+        np.testing.assert_allclose(op.rmatmat(b), a.T @ b, atol=1e-13)
+    empty = kernels.matrix(rng.random((4, 2)), np.zeros((0, 2)), engine=engine)
+    for op in (empty, empty.cached(max_bytes=100)):
+        np.testing.assert_array_equal(op.matmat(np.zeros((2, 0, 3))), np.zeros((2, 4, 3)))
+        np.testing.assert_array_equal(op.matvec(np.zeros((2, 0))), np.zeros((2, 4)))
+        assert op.rmatmat(np.zeros((2, 4, 3))).shape == (2, 0, 3)
+        assert op.rmatvec(np.zeros((2, 4))).shape == (2, 0)

@@ -11,6 +11,7 @@ import torch
 
 import schurilu as si
 from schurilu import kernels
+from schurilu.kernels import _torch
 
 
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
@@ -441,3 +442,91 @@ def test_large_batches_go_in_parts():
         np.testing.assert_allclose(op.local_blocks(ids, include_noise=True),
                                    op.with_params(engine="scipy").local_blocks(
                                        ids, include_noise=True), atol=1e-13)
+
+
+@pytest.mark.parametrize("name", ["bfloat16", "float16"])
+def test_torch_products_ignore_autocast(name):
+    rng = np.random.default_rng(0)
+    k = kernels.matrix(rng.random((40, 5)).astype(np.float32), engine="torch", direct=False)
+    b = rng.random((40, 2)).astype(np.float32)
+    expected, block, cached = k @ b, k.block(slice(0, 9), slice(9, 20)), k.cached(max_bytes=10**6)
+    with torch.autocast("cpu", dtype=getattr(torch, name)):
+        for got, want in ((k @ b, expected), (cached @ b, expected),
+                          (k.block(slice(0, 9), slice(9, 20)), block)):
+            assert got.dtype == np.float32
+            np.testing.assert_allclose(got, want, rtol=1e-5)
+
+
+@pytest.mark.parametrize("columns", [0, 1])
+def test_torch_accepts_negative_strides(columns):
+    x = np.random.default_rng(0).random((5, 2))
+    k = kernels.matrix(x, engine="torch")
+    b = np.arange(5. * columns).reshape(5, columns)
+    np.testing.assert_allclose(k @ b[:, ::-1], k @ b)
+
+
+def test_torch_neighborhoods_bound_the_coordinates(monkeypatch):
+    x = np.random.default_rng(0).random((30, 200))
+    seen = []
+    evaluate = _torch.TorchEvaluator.local_blocks
+
+    def record(self, ids, *args):
+        seen.append(ids.size * x.shape[1])
+        return evaluate(self, ids, *args)
+
+    monkeypatch.setattr(_torch.TorchEvaluator, "local_blocks", record)
+    k = kernels.matrix(x, engine="torch", block_size=16)
+    ids = np.random.default_rng(1).integers(30, size=(100, 4))
+    got = k.local_blocks(ids)
+    assert max(seen) <= 16 * 16**2
+    np.testing.assert_allclose(got[-1], k.block(ids[-1], ids[-1]), rtol=1e-12)
+
+
+@pytest.mark.parametrize("d", [4, 60, 784, 5000])
+def test_error_of_the_dot_product_identity(d):
+    """The bound that the default uses, also on other processors."""
+    rng = np.random.default_rng(d)
+    # All roundings have the same sign when the coordinates of a point are equal.
+    for x, bound in ((rng.normal(size=(30, d)), max(8, min(d, 16 + d/32))),
+                     (np.repeat(rng.normal(size=(30, 1)), d, axis=1), min(d, 128 + d/32))):
+        x = x / np.linalg.norm(x, axis=1).max()
+        exact = ((x[:, None].astype(np.longdouble) - x[None])**2).sum(axis=2)
+        k = kernels.matrix(x, engine="torch", direct=False)
+        assert not k.direct
+        t = k._torch.x
+        r2 = _torch._distance2(t, t, torch.tensor(1., dtype=torch.float64), False, 0).numpy()
+        radius2 = float((k._torch.x**2).sum(dim=0).max())
+        assert np.abs(r2 - exact).max() <= max(8, bound) * 2.3e-16 * radius2
+
+
+def test_scaled_data_in_many_dimensions_takes_the_matrix_product():
+    x = np.random.default_rng(0).normal(size=(50, 784))
+    assert not kernels.matrix(x, length_scale=28., engine="torch").direct
+    assert kernels.matrix(x, length_scale=10., engine="torch").direct
+
+
+@pytest.mark.parametrize("ard", [False, True])
+def test_small_terms_next_to_a_large_one_in_float32(ard):
+    d = 4096
+    x = np.zeros((3, d), dtype=np.float32)
+    x[1] = 2e-4
+    x[1, 0], x[2, 0] = 1., 500.
+    length = np.ones(d) if ard else 1.
+    exact = kernels.matrix(x.astype(float), length_scale=length).block([0], [1])
+    for direct in (None, True, False):
+        k = kernels.matrix(x, length_scale=length, engine="torch", direct=direct)
+        np.testing.assert_allclose(k.block([0], [1]), exact, rtol=3e-7)
+
+
+def test_custom_kernel_inside_autocast():
+    def fn(x, y, length_scale):
+        return torch.exp(-(x @ y.mT) / length_scale)
+    kernel = kernels.CustomKernel(fn, symmetric=True, dtypes=(np.float32,), engine="torch")
+    x = np.random.default_rng(0).random((20, 3)).astype(np.float32)
+    k = kernels.matrix(x, kind=kernel, dtype=np.float32, engine="torch")
+    calls = [lambda: k.block([0, 1], [2]), k.diag, lambda: k.local_blocks([[0, 3]]),
+             lambda: k.cached(max_bytes=10**4) @ x]
+    expected = [f() for f in calls]
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        for f, want in zip(calls, expected):
+            np.testing.assert_allclose(f(), want, rtol=1e-5)
