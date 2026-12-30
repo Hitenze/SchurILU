@@ -8,7 +8,7 @@ import pytest
 import scipy.linalg as la
 import scipy.sparse as sp
 from scipy.integrate import trapezoid
-from scipy.sparse.linalg import LinearOperator, aslinearoperator, cg, splu
+from scipy.sparse.linalg import LinearOperator, aslinearoperator, splu
 
 import schurilu.eigen as ae
 
@@ -188,22 +188,29 @@ def test_inexact_mass_solves(hermitian):
     K = sp.diags([-1., 2., -1.], [-1, 0, 1], shape=(n, n)).tocsr()
     A = K + 100*M
     w = la.eigh(A.toarray(), M.toarray(), eigvals_only=True)
-
     exact = splu(M.tocsc().astype(complex if hermitian else float))
 
-    def solve(rtol):
-        return dict(hermitian=hermitian, bsolve=lambda x: cg(M, x, rtol=rtol, atol=0.)[0])
+    def solve(steps):
+        def conjugate_gradients(x):
+            y, r, p = 0*x, x, x
+            for _ in range(steps):
+                q = M @ p
+                a = np.vdot(r, r) / np.vdot(p, q)
+                y, last, r = y + a*p, r, r - a*q
+                p = r + np.vdot(r, r) / np.vdot(last, last) * p
+            return y
+        return dict(hermitian=hermitian, bsolve=conjugate_gradients)
 
-    for rtol in (1e-2, 1e-4):
-        lo, hi = ae.spectrum_bounds(A, M, **solve(rtol))
-        assert w[0] - 1000*rtol < lo <= w[0] and w[-1] <= hi < w[-1] + 1000*rtol
+    for steps, error in ((4, 1e-2), (8, 1e-4)):
+        lo, hi = ae.spectrum_bounds(A, M, **solve(steps))
+        assert w[0] - 1000*error < lo <= w[0] and w[-1] <= hi < w[-1] + 1000*error
     for bounds in (None, (99., 113.)):
         # Errors of about 1 hide the spectrum of width 12.
-        d = ae.spectral_density(A, M, method="lanczos", nvec=5, bounds=bounds, **solve(1e-2))
+        d = ae.spectral_density(A, M, method="lanczos", nvec=5, bounds=bounds, **solve(3))
         assert d.count(0., 200.) == n and d.count(0., 50.) == 0
         with pytest.raises(ValueError, match="hide"):
             d.count(101., 104.)
-        count = ae.eigenvalue_count(A, M, 101., 104., bounds=bounds, **solve(1e-4))
+        count = ae.eigenvalue_count(A, M, 101., 104., bounds=bounds, **solve(8))
         assert abs(count - np.count_nonzero((w >= 101) & (w <= 104))) < 6
     with pytest.warns(RuntimeWarning, match="error of bsolve"):
         ae.eigenvalue_count(A, M, 101., 104., method="lanczos", nvec=2, hermitian=hermitian,
