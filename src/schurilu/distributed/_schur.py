@@ -148,15 +148,24 @@ class _Interface:
     """
 
     def __init__(self, partial: Any, solver: Any, off: Any, m: int, arrays: Host, local: Any,
-                 complex_rows: bool):
+                 is_complex: bool, whole: Optional[Local] = None):
         if tuple(partial.S.shape) != (m, m):
             raise ValueError(f"the Schur complement must have shape {(m, m)}, got {tuple(partial.S.shape)}")
         self.partial, self.solver, self.S, self.off, self.m = partial, solver, partial.S, off, m
         self.arrays, self.local = arrays, local
+        self.whole, self.is_complex = whole, is_complex
         self._promoted: Any = (None, None)
         self.dtype = np.result_type(arrays.dtype(partial), solver.dtype)
-        if complex_rows:    # also for real factors
+        if is_complex:    # also for real factors
             self.dtype = np.result_type(self.dtype, np.complex64)
+        self.scale = self._row_scale()
+
+    def _row_scale(self):
+        """A power of two near 1 / size of S_i, so that GMRES weighs all processes alike."""
+        v = self.arrays.like(np.random.default_rng(0).random(self.m).astype(self.dtype))
+        size = float(abs(self._times_S(v, self.dtype)).max())
+        limit = np.finfo(self.dtype).maxexp - 2
+        return float(2.**np.clip(-np.frexp(size)[1], -limit, limit)) if 0 < size < np.inf else 1.
 
     def _finite(self, x):
         if not self.arrays.finite(x):
@@ -165,18 +174,21 @@ class _Interface:
 
     def start(self, r):
         w, g = self.partial.eliminate(r)
-        return w, self._finite(g)
+        return w, self._finite(g) * self.scale
 
     def precondition(self, v, dtype):
-        return self.solver(v, dtype)
+        return self.solver(v / self.scale, dtype)
 
-    def product(self, y, ghosts, dtype):
+    def _times_S(self, y, dtype):
         known, S = self._promoted
         if known is None or known != dtype:    # np.dtype("d") == None is True
             S = self.arrays.promote(self.S, dtype)
             self._promoted = dtype, S
-        x = S @ y
-        return x if self.off is None else x + self.off @ ghosts
+        return S @ y
+
+    def product(self, y, ghosts, dtype):
+        x = self._times_S(y, dtype)
+        return (x if self.off is None else x + self.off @ ghosts) * self.scale
 
     def finish(self, w, y, ghosts, dtype):
         return self._finite(self.partial.back_substitute(w, y))
@@ -191,7 +203,7 @@ class _Scaled:
 
     def __init__(self, whole: Local, off: Any, m: int, is_complex: bool):
         self.whole, self.off, self.m, self.arrays = whole, off, m, whole.arrays
-        self.local = whole.solver
+        self.local, self.is_complex = whole.solver, is_complex
         self.dtype = np.result_type(whole.dtype, np.complex64) if is_complex else whole.dtype
         self._tail = whole.n - m
 
@@ -455,15 +467,22 @@ class Schur(_Preconditioner):
 
 def _join_empty(D, coupled):
     """Add interior unknowns whose row or column in B is zero, such as multipliers, to the interface."""
-    row = np.repeat(np.arange(D.shape[0]), np.diff(D.indptr))[D.data != 0]
-    col = D.indices[D.data != 0]
-    while True:
-        inside = ~(coupled[row] | coupled[col])
-        used = [np.bincount(i[inside], minlength=len(coupled)) > 0 for i in (row, col)]
-        empty = ~(coupled | (used[0] & used[1]))
-        if not empty.any() or not coupled.any():
-            return
-        coupled |= empty
+    if not coupled.any():
+        return
+    P = sp.csr_matrix((D.data != 0, D.indices, D.indptr), shape=D.shape, copy=True)
+    P.eliminate_zeros()
+    interior = (~coupled).astype(np.int64)
+    rows, cols = P @ interior, P.T @ interior    # entries left in B
+    found = np.flatnonzero(~coupled & ((rows == 0) | (cols == 0))).tolist()
+    T = P.tocsc() if found else P
+    while found:
+        i = found.pop()
+        if not coupled[i]:
+            coupled[i] = True
+            for M, left in ((P, cols), (T, rows)):
+                j = M.indices[M.indptr[i]:M.indptr[i + 1]]
+                left[j] -= 1
+                found.extend(j[left[j] == 0].tolist())
 
 
 def _takes_nB(method):
@@ -488,7 +507,7 @@ def _local_rows(method, schur_method, options, D, off, nB, arrays):
     if not nB:
         last = factor(last_method, block, last_options, arrays)
         assert last is not None
-        return _Interface(_NoInterior(block, last.dtype), last, off, m, arrays, last.solver, is_complex)
+        return _Interface(_NoInterior(block, last.dtype), last, off, m, arrays, last.solver, is_complex, last)
     if _takes_nB(method) and "nB" not in options:
         partial = method(block, nB=nB, **options)
         if not hasattr(partial, "eliminate") and arrays.device is None:
@@ -517,7 +536,7 @@ def _local_rows(method, schur_method, options, D, off, nB, arrays):
         return _Scaled(whole, off, m, is_complex)
     for w in caught:
         warnings.warn_explicit(w.message, w.category, w.filename, w.lineno)
-    return _Interface(partial, _Tail(whole, m), off, m, arrays, whole.solver, is_complex)
+    return _Interface(partial, _Tail(whole, m), off, m, arrays, whole.solver, is_complex, whole)
 
 
 def schur(A: Any, method: Callable, *, inner: int = 5, inner_tol: float = 1e-2,
@@ -533,8 +552,8 @@ def schur(A: Any, method: Callable, *, inner: int = 5, inner_tol: float = 1e-2,
     local Schur complement, which `schur_method(S)` or else
     `method(S, **options)` factors. Any other method factors the whole
     diagonal block and its interior part, and the interface equations use
-    solves with both. If the interior part is singular or its factors are
-    much less accurate, they use the whole block only.
+    solves with both. If the interior part of any process is singular or its
+    factors are much less accurate, all processes use the whole block only.
     """
     layout, a, arrays = _local_csr(A)
 
@@ -573,4 +592,7 @@ def schur(A: Any, method: Callable, *, inner: int = 5, inner_tol: float = 1e-2,
         return _local_rows(method, schur_method, options, block, off[p[nB:]], nB, arrays), arrays.like(p)
 
     rows, p = layout.checked("local factorization", factorize)
+    # Equations of both forms have different units, and GMRES would favour one of them.
+    if layout.sum(isinstance(rows, _Scaled)) and getattr(rows, "whole", None) is not None:
+        rows = _Scaled(rows.whole, rows.off, rows.m, rows.is_complex)
     return Schur(layout, rows, a.dtype, arrays, p, exchange, *limits)

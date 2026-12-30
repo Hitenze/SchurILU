@@ -341,6 +341,30 @@ def test_schur_with_singular_interior_blocks(kind, name, dtype, recwarn):
 
 
 @several
+@pytest.mark.parametrize("name", ["superlu", "ilutp", "ilu0"])
+@pytest.mark.parametrize("small", [False, True])
+def test_schur_does_not_depend_on_the_scaling(name, small):
+    A = singular_interior("values").tolil()
+    n = A.shape[0]
+    # Except for ilu0, which needs them all regular, one interior block is singular.
+    regular = np.flatnonzero((np.arange(n) % 6 != 5) & (np.arange(n) >= (0 if name == "ilu0" else 6)))
+    A[regular, regular] = 2.5
+    counts = dict.fromkeys(range(SIZE - 1), 6)
+    if small:    # the last process has interface unknowns only
+        counts[SIZE - 2] = 11
+    rows = layout(n, counts)
+    method, options = (si.ilu0, {}) if name == "ilu0" else EXACT[name]
+    b = np.random.default_rng(0).random(n)
+    x = []
+    owner = np.repeat(np.arange(SIZE), rows.counts)
+    for power in (0 * owner, 0 * owner + 30, 0 * owner - 30, owner % 2 * 30):
+        scale = sp.diags(2.**power)    # last, the rows of every other process
+        M = dist.schur(distribute(sp.csr_matrix(scale @ A), rows), method, inner=2, inner_tol=0, **options)
+        x.append(M.solve(rows.local(scale @ b)))
+    np.testing.assert_allclose(x[1:], [x[0]] * 3, rtol=1e-10)
+
+
+@several
 def test_multipliers_join_the_interface():
     # Without pivoting, full fill is exact only if the zero pivot is not in B.
     A = singular_interior("empty")

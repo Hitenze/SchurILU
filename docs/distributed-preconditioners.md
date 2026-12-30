@@ -55,8 +55,9 @@ usually removes most of the extra iterations of block Jacobi.
 ## Schur complement
 
 An unknown is an interface unknown if it is coupled to another process in
-either direction, or if its own process couples it only to interface unknowns,
-like some multipliers without a diagonal entry. With the interior unknowns first, process `i` has
+either direction. An interior unknown also joins the interface if its row or its
+column has no entry left in `B_i` below, like some multipliers without a diagonal
+entry. With the interior unknowns first, process `i` has
 
 ```text
 A_i = [B_i F_i; E_i C_i],    S_i = C_i - E_i inv(B_i) F_i
@@ -65,7 +66,8 @@ A_i = [B_i F_i; E_i C_i],    S_i = C_i - E_i inv(B_i) F_i
 and the interface unknowns of all processes solve `S_i y_i + sum_j E_ij y_j = g_i`,
 where `E_ij` are entries of `A`. This system takes at most `inner` GMRES
 steps, or fewer once its residual falls by `inner_tol`, with the local `S_i` as
-the preconditioner. The result of GMRES depends nonlinearly on the right-hand
+the preconditioner. Each process first divides its equations by about the size of
+`S_i`, so its coefficients can be much larger than those of the others. The result of GMRES depends nonlinearly on the right-hand
 side, even for a fixed number of steps, so the outer method must be flexible.
 
 `ilu0`, `iluk` and `ilut` form `S_i` by a partial factorization, and factor it
@@ -84,8 +86,8 @@ long as with one factorization, so `ilu0`, `iluk` and `ilut` are cheaper.
 `B_i` can be singular although `A_i` is not, for example in Stokes problems, where
 the pressure inside a process is only determined up to a constant. The setup
 therefore compares one solve with each block. If `B_i` cannot be factored or its solve
-is much less accurate, the process multiplies its equations by `inv(S_i)` and
-uses solves with `A_i` only. `ilu0`, `iluk`, `ilut` and your own partial
+is much less accurate on any process, all processes multiply their equations by
+`inv(S_i)` and use solves with `A_i` only. `ilu0`, `iluk`, `ilut` and your own partial
 factorizations always need a regular `B_i`.
 
 A method with an `nB` argument can also return its own partial factorization,
