@@ -148,7 +148,7 @@ class _Interface:
     """
 
     def __init__(self, partial: Any, solver: Any, off: Any, m: int, arrays: Host, local: Any,
-                 is_complex: bool, whole: Optional[Local] = None):
+                 is_complex: bool, scale: float, whole: Optional[Local] = None):
         if tuple(partial.S.shape) != (m, m):
             raise ValueError(f"the Schur complement must have shape {(m, m)}, got {tuple(partial.S.shape)}")
         self.partial, self.solver, self.S, self.off, self.m = partial, solver, partial.S, off, m
@@ -158,14 +158,8 @@ class _Interface:
         self.dtype = np.result_type(arrays.dtype(partial), solver.dtype)
         if is_complex:    # also for real factors
             self.dtype = np.result_type(self.dtype, np.complex64)
-        self.scale = self._row_scale()
-
-    def _row_scale(self):
-        """A power of two near 1 / size of S_i, so that GMRES weighs all processes alike."""
-        v = self.arrays.like(np.random.default_rng(0).random(self.m).astype(self.dtype))
-        size = float(abs(self._times_S(v, self.dtype)).max())
-        limit = np.finfo(self.dtype).maxexp - 2
-        return float(2.**np.clip(-np.frexp(size)[1], -limit, limit)) if 0 < size < np.inf else 1.
+        limit = 2.**(np.finfo(self.dtype).maxexp - 2)
+        self.scale = min(max(scale, 1 / limit), limit)
 
     def _finite(self, x):
         if not self.arrays.finite(x):
@@ -485,6 +479,16 @@ def _join_empty(D, coupled):
                 found.extend(j[left[j] == 0].tolist())
 
 
+def _row_scale(*rows):
+    """A power of two near 1 / the largest entry, so that GMRES weighs all processes alike.
+
+    Entries of A rather than of S_i, which can be tiny beside the couplings or
+    huge after a small pivot.
+    """
+    size = max((float(abs(a).max()) for a in rows if len(a)), default=0.)
+    return float(np.ldexp(1., np.clip(-np.frexp(size)[1], -1022, 1022))) if size > 0 else 1.
+
+
 def _takes_nB(method):
     try:
         return "nB" in inspect.signature(method).parameters
@@ -503,11 +507,12 @@ def _local_rows(method, schur_method, options, D, off, nB, arrays):
     block = arrays.matrix(D) if n else D
     if not m:
         return _NoInterface(factor(method, block, options, arrays), arrays)
+    scale = _row_scale(D.data[D.indptr[nB]:], off.data)
     off, is_complex = arrays.matrix(off) if off.nnz else None, D.dtype.kind == "c"
     if not nB:
         last = factor(last_method, block, last_options, arrays)
         assert last is not None
-        return _Interface(_NoInterior(block, last.dtype), last, off, m, arrays, last.solver, is_complex, last)
+        return _Interface(_NoInterior(block, last.dtype), last, off, m, arrays, last.solver, is_complex, scale, last)
     if _takes_nB(method) and "nB" not in options:
         partial = method(block, nB=nB, **options)
         if not hasattr(partial, "eliminate") and arrays.device is None:
@@ -517,7 +522,7 @@ def _local_rows(method, schur_method, options, D, off, nB, arrays):
             S = arrays.matrix(partial.S)
             last = factor(last_method, S, last_options, arrays)
             assert last is not None
-            return _Interface(partial, last, off, m, arrays, partial, is_complex)
+            return _Interface(partial, last, off, m, arrays, partial, is_complex, scale)
         if schur_method is not None:
             raise TypeError("schur_method needs factors with eliminate and back_substitute")
     whole = factor(method, block, options, arrays)
@@ -536,17 +541,17 @@ def _local_rows(method, schur_method, options, D, off, nB, arrays):
         return _Scaled(whole, off, m, is_complex)
     for w in caught:
         warnings.warn_explicit(w.message, w.category, w.filename, w.lineno)
-    return _Interface(partial, _Tail(whole, m), off, m, arrays, whole.solver, is_complex, whole)
+    return _Interface(partial, _Tail(whole, m), off, m, arrays, whole.solver, is_complex, scale, whole)
 
 
-def schur(A: Any, method: Callable, *, inner: int = 5, inner_tol: float = 1e-2,
+def schur(A: Any, method: Callable, *, inner: int = 5, inner_tol: float = 0.,
           schur_method: Optional[Callable] = None, **options: Any) -> Schur:
     """Precondition with the Schur complement of the unknowns that couple processes.
 
     Each process eliminates its interior unknowns. All processes then solve for
-    the interface unknowns together, with at most `inner` GMRES steps or until
-    the residual falls by `inner_tol`. The steps are preconditioned by the local
-    Schur complements. Use the result with a flexible method such as FGMRES.
+    the interface unknowns together, with `inner` GMRES steps, or fewer once the
+    residual falls by a positive `inner_tol`. The steps are preconditioned by the
+    local Schur complements. Use the result with a flexible method such as FGMRES.
 
     If `method` has an `nB` argument, `method(block, nB=nB, **options)` forms the
     local Schur complement, which `schur_method(S)` or else

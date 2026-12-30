@@ -27,7 +27,7 @@ for M in (R, S):
 |---|---|---|---|
 | `block_jacobi(A, method)` | Diagonal block of the process | None | [`dist.pcg`](distributed-pcg.md) if the local solver is Hermitian positive definite, otherwise [`si.fgmres`](distributed-fgmres.md), or `si.fgmrez` for complex systems |
 | `ras(A, method, overlap=1)` | Diagonal block and `overlap` layers of neighbouring rows | One | `si.fgmres` or `si.fgmrez` |
-| `schur(A, method, inner=5, inner_tol=1e-2)` | Diagonal block, interior unknowns first | One per inner step, and one more | `si.fgmres` or `si.fgmrez` |
+| `schur(A, method, inner=5, inner_tol=0)` | Diagonal block, interior unknowns first | One per inner step, and one more | `si.fgmres` or `si.fgmrez` |
 
 `method` is `si.ilu0`, `iluk`, `ilut`, `ilutp`, `iluc`, `arms`, `GeMSLR`,
 `superlu`, `fsai0` or the function of the same name in `schurilu.parallel`,
@@ -64,11 +64,18 @@ A_i = [B_i F_i; E_i C_i],    S_i = C_i - E_i inv(B_i) F_i
 ```
 
 and the interface unknowns of all processes solve `S_i y_i + sum_j E_ij y_j = g_i`,
-where `E_ij` are entries of `A`. This system takes at most `inner` GMRES
-steps, or fewer once its residual falls by `inner_tol`, with the local `S_i` as
-the preconditioner. Each process first divides its equations by about the size of
-`S_i`, so its coefficients can be much larger than those of the others. The result of GMRES depends nonlinearly on the right-hand
-side, even for a fixed number of steps, so the outer method must be flexible.
+where `E_ij` are entries of `A`. This system takes `inner` GMRES steps with the
+local `S_i` as the preconditioner. Each process first divides its equations by about
+the largest entry of its interface rows in `A`, so its coefficients can be much larger
+than those of the others.
+The result of GMRES depends nonlinearly on the right-hand side, so the outer method
+must be flexible.
+
+With a positive `inner_tol` the steps stop once the residual of all scaled equations
+together falls by this factor. A process with small coefficients can dominate this
+residual, and the other equations are then solved less accurately. If the coefficients
+of the processes are of similar size, `inner_tol=1e-2` can save steps. ParGeMSLR
+uses this value with at most 5 steps by default, and does not scale the equations.
 
 `ilu0`, `iluk` and `ilut` form `S_i` by a partial factorization, and factor it
 with the same method and options. Set `schur_method` to a function of `S_i` for

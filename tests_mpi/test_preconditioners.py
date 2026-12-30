@@ -365,6 +365,63 @@ def test_schur_does_not_depend_on_the_scaling(name, small):
 
 
 @several
+@pytest.mark.parametrize("name", ["ilut", "superlu"])
+def test_schur_with_small_coefficients_on_one_process(name):
+    m, n = 12, 12 * SIZE    # diffusion on SIZE squares in a row
+    method, options = EXACT[name]
+    rows = layout(m * n)
+    b = rows.local(np.random.default_rng(0).random(m * n))
+    steps = []
+    for small in (1., 1e-6):
+        k = np.ones((n, m))
+        k[-m:] = small
+        i = np.arange(m * n).reshape(n, m)
+        W = sp.csr_matrix((m * n, m * n))
+        for p, q in ((np.s_[1:], np.s_[:-1]), (np.s_[:, 1:], np.s_[:, :-1])):
+            v = 2 * k[p] * k[q] / (k[p] + k[q])
+            W = W + sp.csr_matrix((v.ravel(), (i[p].ravel(), i[q].ravel())), W.shape)
+        W = W + W.T
+        A = sp.csr_matrix(sp.diags(np.asarray(W.sum(1)).ravel() + .01 * k.ravel()) - W)
+        D = distribute(A, rows)
+        steps.append(fgmres(D, b, dist.schur(D, method, **options))[1])
+    assert steps[1] <= steps[0] + 2
+
+
+def saddle_point(m):
+    """Constraints with -1e-6 on the diagonal and couplings of size one after 2 m**2 other unknowns."""
+    T = sp.diags([-1., 2., -1.], [-1, 0, 1], (m, m))
+    d = sp.diags([1., -1.], [0, -1], (m, m))
+    K, G = sp.kronsum(T, T), sp.vstack([sp.kron(sp.eye(m), d), sp.kron(d, sp.eye(m))])
+    return sp.csr_matrix(sp.bmat([[sp.block_diag([K, K]), G], [G.T, -1e-6 * sp.eye(m * m)]]))
+
+
+@several
+@pytest.mark.parametrize("name", ["ilu0", "ilut", "superlu"])
+def test_schur_with_a_process_of_constraints(name):
+    # S_i of the last process is tiny beside its couplings.
+    A = saddle_point(8)
+    rows = layout(192, {0: 128} if SIZE == 2 else {0: 64, 1: 64})
+    D = distribute(A, rows)
+    method, options = METHODS[name] if name == "ilu0" else EXACT[name]
+    b = rows.local(np.random.default_rng(0).random(192))
+    steps = fgmres(D, b, dist.schur(D, method, inner=10, **options), restart=150)[1]
+    assert steps is not None and steps <= 60
+
+
+@several
+def test_schur_with_interleaved_constraints():
+    # Small pivots in B_i make S_i of some processes huge.
+    p = np.arange(108).reshape(3, 36).T.ravel()
+    A = saddle_point(6)[p][:, p]
+    rows = layout(108)
+    D = distribute(A, rows)
+    b = D @ rows.local(np.random.default_rng(0).random(108))
+    M = dist.schur(D, si.ilut, inner=10, droptol=1e-3, lfil=30)
+    steps = fgmres(D, b, M, tol=1e-7, restart=150)[1]
+    assert steps is not None and steps <= 60
+
+
+@several
 def test_multipliers_join_the_interface():
     # Without pivoting, full fill is exact only if the zero pivot is not in B.
     A = singular_interior("empty")
