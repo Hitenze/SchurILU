@@ -10,7 +10,9 @@ from contextlib import contextmanager, nullcontext
 from typing import Any, Optional, Tuple
 
 import numpy as np
+from scipy.sparse import csr_matrix
 
+from schurilu import backend as _backend
 from schurilu._params import check_nB
 
 from ._direct import DirectSolver, csr_tensor, torch, torch_device, unwrap
@@ -246,6 +248,38 @@ def _powers(A, rows, n):
     return torch.where(largest > 0, torch.ldexp(torch.ones_like(largest), shift), 1)
 
 
+def _match_rows(A, nB) -> Optional[torch.Tensor]:
+    """Order the leading nB rows so that the product of the diagonal of B is largest.
+
+    None if every order leaves a zero on the diagonal, if B has the largest product already, or
+    without the compiled kernels.
+    """
+    if _backend._core is None:
+        return None
+    ptr, col, val = (v.cpu().numpy() for v in (
+        A.crow_indices()[:nB + 1], A.col_indices(), A.values().abs().to(torch.float64)))
+    B = csr_matrix((val[:ptr[-1]], col[:ptr[-1]], ptr), shape=(nB, A.shape[0]))[:, :nB]
+    rows = _backend._core.match_rows(B.indptr, B.indices, B.data, nB)
+    if len(rows) == 0:
+        return None
+    old, new = B.diagonal(), B[rows].diagonal()
+    if old.all() and np.log(old).sum() >= np.log(new).sum() - 1e-8 * nB:
+        return None
+    order = np.concatenate((rows, np.arange(nB, A.shape[0])))
+    return torch.from_numpy(order).to(A.device)
+
+
+def _permute_rows(A, order):
+    """The matrix whose row i is row order[i] of A."""
+    ptr, count = A.crow_indices(), A.crow_indices().diff()[order]
+    new = torch.zeros_like(ptr)
+    new[1:] = torch.cumsum(count, 0)
+    entry = torch.arange(A.values().numel(), device=A.device)
+    entry += torch.repeat_interleave(ptr[:-1][order] - new[:-1], count)
+    return torch.sparse_csr_tensor(new, A.col_indices()[entry], A.values()[entry], size=A.shape,
+                                   check_invariants=False)
+
+
 class CuDSSResult(DirectSolver):
     """LU factors of the leading nB rows and columns, and the Schur complement S of the rest."""
 
@@ -257,28 +291,46 @@ class CuDSSResult(DirectSolver):
         self._handle: Optional[_Handle] = None
         self._lib = lib
         self._scales: Any = None
+        self._order: Optional[torch.Tensor] = None
         if nB == 0:
             self.S = A if self.n else None
             return
-        if nB == self.n:
-            self._handle = _factor(lib, A)
-        else:
-            scaled = self._equilibrate(A)
-            schur = np.arange(self.n) >= nB
-            self._handle = _factor(lib, scaled, schur)
-            if self._handle.schur_shape()[1] > _INT32_MAX and self._handle._index == torch.int32:
-                self._handle.release()
-                self._handle = _factor(lib, scaled, schur, wide=True)
-            self.S = self._handle.schur_complement()
-        self.n_pivot_replaced = self._handle.perturbed
+        tolerance = torch.finfo(self._torch_dtype).eps ** 0.5
+        self._factor(A)
+        error = self._trial_error(A) if check_stability else 0.0
+        if nB < self.n and (self.n_pivot_replaced or not error <= tolerance):
+            # In Schur mode cuDSS pivots only within diagonal blocks and cannot match rows itself.
+            self._order = _match_rows(A, nB)
+            if self._order is not None:
+                self._release()
+                self._factor(_permute_rows(A, self._order))
+                error = self._trial_error(A) if check_stability else 0.0
         if self.n_pivot_replaced:
             warnings.warn(f"cudss: replaced {self.n_pivot_replaced} zero or tiny pivot(s)",
                           RuntimeWarning, stacklevel=3)
-        if check_stability:
-            error = self._trial_error(A)
-            if not error <= torch.finfo(self._torch_dtype).eps ** 0.5:
-                warnings.warn(f"cudss: the factors are inaccurate, a trial solve has relative "
-                              f"backward error {error:.1e}", RuntimeWarning, stacklevel=3)
+        if not error <= tolerance:
+            warnings.warn(f"cudss: the factors are inaccurate, a trial solve has relative "
+                          f"backward error {error:.1e}", RuntimeWarning, stacklevel=3)
+
+    def _factor(self, A):
+        lib = self._lib
+        if self.nB == self.n:
+            self._handle = handle = _factor(lib, A)
+        else:
+            scaled = self._equilibrate(A)
+            schur = np.arange(self.n) >= self.nB
+            self._handle = handle = _factor(lib, scaled, schur)
+            if handle.schur_shape()[1] > _INT32_MAX and handle._index == torch.int32:
+                handle.release()
+                self._handle = handle = _factor(lib, scaled, schur, wide=True)
+            self.S = handle.schur_complement()
+        self.n_pivot_replaced = handle.perturbed
+
+    def _release(self):
+        """Free the factors on the card before the next factorization."""
+        assert self._handle is not None
+        self._handle.release()
+        self._handle = self.S = self._scales = None
 
     def _trial_error(self, A) -> float:
         """Componentwise backward error of one solve, and of S if there is one.
@@ -345,7 +397,7 @@ class CuDSSResult(DirectSolver):
     def _forward(self, B):
         if self._handle is None:
             return B
-        B = B.clone()
+        B = B.clone() if self._order is None else B[:, self._order]
         B[:, :self.nB] *= self._scales[0]
         W = torch.empty_like(B)
         phase = self._lib.Phase
@@ -422,8 +474,11 @@ def cudss(A, nB: Optional[int] = None, *, device=None, check_finite: bool = True
     """Factor a sparse matrix exactly on an NVIDIA GPU with cuDSS.
 
     With nB < n, only the leading block B of [B F; E C] is factored, and the result holds
-    S = C - E inv(B) F. The device defaults to that of a tensor or a GPU matrix, and to
-    "cuda" otherwise. With check_stability, one trial solve checks the accuracy and warns.
+    S = C - E inv(B) F. If cuDSS replaces pivots of B or the factors are inaccurate, the rows of B
+    are reordered for a large diagonal and B is factored again. This does not change S.
+
+    The device defaults to that of a tensor or a GPU matrix, and to "cuda" otherwise. With
+    check_stability, one trial solve checks the accuracy and warns.
     """
     A, device = unwrap(A, device)
     device = torch_device("cuda" if device is None else device)

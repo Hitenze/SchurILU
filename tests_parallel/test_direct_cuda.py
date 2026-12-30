@@ -5,6 +5,7 @@ import warnings
 import numpy as np
 import pytest
 import torch
+from pivot_cases import NAMES, backward_error, pivot_case
 from scipy import sparse
 
 import schurilu as si
@@ -115,23 +116,31 @@ def cyclic(n, weak=1e-3):
 
 @pytest.mark.parametrize("dtype", DTYPES)
 def test_zero_diagonal(dtype):
-    """Matching handles it in a whole matrix. Schur mode has no matching and must at least warn."""
-    n = 300
-    A = cyclic(n).astype(dtype)
-    b = rhs(n, 2, dtype)
+    """cuDSS matches the rows of a whole matrix itself."""
+    A = cyclic(300).astype(dtype)
+    b = rhs(300, 2, dtype)
     assert residual(A, quiet(cudss, A).solve(b), b) < 1e4 * np.finfo(dtype).eps
-    P = sparse.block_diag((cyclic(200), matrix(100))) + 0.01 * sparse.random(300, 300, 0.02, random_state=1)
-    P = sparse.csr_matrix(P, dtype=dtype)
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        M = cudss(P, nB=200)
-        try:
-            error = residual(P, M.with_schur_solver(dense_lu(M.S)).solve(b), b)
-        except (RuntimeError, ValueError):  # S is singular or has overflowed
-            error = np.inf
-    print(f"Schur mode, zero diagonal: {M.n_pivot_replaced} pivots replaced, residual {error:.1e}")
-    # The trial solve warns above the square root of the machine precision.
-    assert caught or error < (1e-6 if np.finfo(dtype).eps < 1e-10 else 1e-2)
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize("name", NAMES)
+def test_rows_of_the_leading_block_are_matched(name, dtype):
+    """Schur mode has no matching, so SchurILU orders the rows of B."""
+    A, nB = pivot_case(name, dtype)
+    double = np.finfo(dtype).bits == 64
+    b = rhs(A.shape[0], 2, dtype)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error" if double else "ignore")
+        M = cudss(A, nB=nB)
+        x = M.with_schur_solver(dense_lu(M.S)).solve(b)
+    assert M.S is not None
+    D = A.toarray().astype(np.result_type(dtype, np.float64))
+    S = D[nB:, nB:] - D[nB:, :nB] @ np.linalg.solve(D[:nB, :nB], D[:nB, nB:])
+    np.testing.assert_allclose(M.S.to_dense().cpu().numpy(), S, atol=1e-9 if double else 1e-2)
+    error = backward_error(A, x.cpu().numpy(), b.cpu().numpy())
+    print(f"{name}: rows matched {M._order is not None}, {M.n_pivot_replaced} pivots replaced, "
+          f"backward error {error:.1e}")
+    assert error < (1e-11 if double else 1e-3)
 
 
 def test_weak_diagonal():

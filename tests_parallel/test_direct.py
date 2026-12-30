@@ -9,10 +9,14 @@ import fake_cudss
 import numpy as np
 import pytest
 import torch
+from pivot_cases import NAMES, backward_error, pivot_case
 from scipy import sparse
+from scipy.optimize import linear_sum_assignment
 
 import schurilu as si
 import schurilu.parallel as sip
+from schurilu import _core
+from schurilu import backend as _backend
 from schurilu.gpu import _cudss, _dense, _direct, _gemslr
 from schurilu.utils import fd3d
 
@@ -140,6 +144,117 @@ def test_partial_factorization_ignores_the_scale(scale):
     b = A @ np.ones(40)
     x = M.with_schur_solver(exact_lu(sparse.csr_matrix(M.S.to_dense().numpy()))).solve(b)
     np.testing.assert_allclose(x, 1, atol=1e-10)
+
+
+@pytest.mark.parametrize("index", [np.int32, np.int64])
+def test_match_rows(index):
+    def match(A):
+        A = sparse.csr_matrix(A)
+        return _core.match_rows(A.indptr.astype(index), A.indices.astype(index), abs(A.data), A.shape[0])
+
+    rng = np.random.default_rng(0)
+    singular = 0
+    for trial in range(200):
+        n = int(rng.integers(1, 30))
+        A = sparse.random(n, n, min(1, rng.uniform(1, 6) / n), random_state=rng, format="csr")
+        if trial % 2:
+            A = sparse.csr_matrix(A + sparse.eye(n) * 10.0**rng.integers(-20, 1))[rng.permutation(n)]
+        if trial % 5 == 0:
+            A.data = np.ceil(3 * A.data)  # ties
+        cost = np.full((n, n), 1e6)
+        row = np.repeat(np.arange(n), np.diff(A.indptr))
+        cost[row, A.indices] = -np.log(A.data)
+        best = cost[linear_sum_assignment(cost)].sum()
+        rows = match(A)
+        assert rows.dtype == np.int64
+        if best > 1e5:
+            assert len(rows) == 0
+            singular += 1
+        else:
+            np.testing.assert_array_equal(np.sort(rows), np.arange(n))
+            np.testing.assert_allclose(cost[rows, np.arange(n)].sum(), best, atol=1e-10 * n)
+    assert 20 < singular < 180
+    assert len(match(sparse.csr_matrix((0, 0)))) == 0
+    explicit = sparse.csr_matrix((np.array([0.0, 1, 1]), ([0, 0, 1], [0, 1, 0])), shape=(2, 2))
+    np.testing.assert_array_equal(match(explicit), [1, 0])
+    L = fd3d(24, 24, 24)  # many ties: SciPy's matching takes minutes here
+    p = rng.permutation(L.shape[0])
+    np.testing.assert_array_equal(p[match(L[p])], np.arange(L.shape[0]))
+    for ptr, col in (([0, 1, 3], [0, 1]), ([0, 1, 2], [0, 2]), ([0, 2, 1], [0, 1])):
+        with pytest.raises(ValueError):
+            _core.match_rows(np.array(ptr, index), np.array(col, index), np.ones(2), 2)
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize("name", NAMES)
+def test_rows_of_the_leading_block_are_matched(monkeypatch, name, dtype):
+    A, nB = pivot_case(name, dtype)
+    D = A.toarray().astype(np.result_type(dtype, np.float64))
+    double = np.finfo(dtype).bits == 64
+    factor, held = _cudss._factor, []
+
+    def record(*args, **options):
+        held.append(sum(o["kind"] == "data" for o in fake_cudss.objects.values()))
+        return factor(*args, **options)
+
+    gc.collect()
+    before = len(fake_cudss.objects)
+    monkeypatch.setattr(_cudss, "_factor", record)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error" if double else "ignore")
+        M = fake(A, nB)
+    assert held[0] == held[1] and len(held) == 2  # the first factors are gone by then
+    assert M.n_pivot_replaced == 0
+    S = D[nB:, nB:] - D[nB:, :nB] @ np.linalg.solve(D[:nB, :nB], D[:nB, nB:])
+    np.testing.assert_allclose(M.S.to_dense().numpy(), S, atol=1e-10 if double else 1e-3)
+    b = rhs(A.shape[0], 2, dtype)
+    limit = 1e-13 if double else 1e-5
+    inner = M.solve(b)
+    assert backward_error(A[:nB, :nB], inner[:nB], b[:nB]) < limit
+    np.testing.assert_array_equal(inner[nB:], b[nB:])
+    x = M.with_schur_solver(_dense.dense_lu(M.S)).solve(torch.from_numpy(b))
+    assert backward_error(A, x.numpy(), b) < limit
+    del M
+    gc.collect()
+    assert len(fake_cudss.objects) == before
+
+
+def test_when_rows_are_matched(monkeypatch):
+    calls = []
+
+    def match(A, nB):
+        calls.append(nB)
+
+    A, nB = pivot_case("cyclic", np.float64)
+    monkeypatch.setattr(_cudss, "_match_rows", match)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        fake(matrix(40), 25)
+        fake(A)  # cuDSS matches the rows of a whole matrix itself
+    assert calls == []
+    with pytest.warns(RuntimeWarning, match="replaced"):
+        fake(A, nB, check_stability=False)
+    with pytest.warns(RuntimeWarning, match="inaccurate"):
+        fake(A, nB)
+    assert calls == [nB, nB]
+
+
+def test_rows_that_cannot_be_matched(monkeypatch):
+    match = _cudss._match_rows
+
+    def order(A, nB):
+        return match(_direct.csr_tensor(A, CPU), nB)
+
+    A, nB = pivot_case("cyclic", np.float64)
+    assert order(matrix(40), 25) is None  # the diagonal is the best already
+    np.testing.assert_array_equal(order(A, nB)[nB:], np.arange(nB, A.shape[0]))
+    empty = sparse.lil_matrix(A)
+    empty[3, :nB] = 0
+    assert order(empty.tocsr(), nB) is None
+    with pytest.warns(RuntimeWarning, match="replaced"):
+        fake(empty.tocsr(), nB)
+    monkeypatch.setattr(_backend, "_core", None)
+    assert order(A, nB) is None
 
 
 def test_partial_factorization_of_subnormal_entries():

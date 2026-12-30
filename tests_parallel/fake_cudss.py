@@ -1,10 +1,10 @@
 """The part of nvmath.bindings.cudss that SchurILU calls, on CPU memory with SciPy.
 
 It follows the cuDSS 1.0 documentation: matching with scaling is on by default and excludes Schur
-mode, pivots below an absolute threshold are replaced, the forward solve leaves the reduced
-right-hand side in the last entries, and the other entries are in an internal order. A data object
-keeps the stream of its analysis and accepts no call after an error. The Schur flags and S have the
-integer type of the matrix.
+mode, without it pivots come from the same diagonal block, pivots below an absolute threshold are
+replaced, the forward solve leaves the reduced right-hand side in the last entries, and the other
+entries are in an internal order. A data object keeps the stream of its analysis and accepts no call
+after an error. The Schur flags and S have the integer type of the matrix.
 """
 import ctypes
 import enum
@@ -42,6 +42,7 @@ TYPES = {0: np.float32, 1: np.float64, 4: np.complex64, 5: np.complex128, 10: np
 objects: dict = {}
 fail_next: list = []  # error texts for the next calls of execute
 used_streams: list = []  # the stream of each phase that ran
+BLOCK = 8  # without matching, pivots come from the diagonal block only
 _next = iter(range(1, 10**9))
 
 
@@ -164,6 +165,31 @@ def _block(matrix):
     return rows.reshape(matrix["cols"], matrix["ld"])[:, :matrix["rows"]].T
 
 
+def _lu(B, limit, block):
+    """LU with pivots from the same diagonal block only. Pivots below limit are replaced."""
+    lu, n = B.copy(), len(B)
+    order, replaced = np.arange(n), 0
+    if block >= n:
+        with np.errstate(all="ignore"):
+            lu, swaps = la.lapack.get_lapack_funcs(("getrf",), (B,))[0](B)[:2]
+        for i, j in enumerate(swaps):
+            order[[i, j]] = order[[j, i]]
+        small = np.abs(lu.diagonal()) < limit
+        lu[small, small] = limit
+        return lu, order, int(small.sum())
+    with np.errstate(all="ignore"):
+        for j in range(n):
+            p = j + int(np.argmax(np.abs(lu[j:(j // block + 1) * block, j])))
+            if p != j:
+                lu[[j, p]], order[[j, p]] = lu[[p, j]], order[[p, j]]
+            if not abs(lu[j, j]) >= limit:
+                lu[j, j] = limit
+                replaced += 1
+            lu[j + 1:, j] /= lu[j, j]
+            lu[j + 1:, j + 1:] -= np.outer(lu[j + 1:, j], lu[j, j + 1:])
+    return lu, order, replaced
+
+
 def _factor(data, config, A):
     matching = config["matching"] != MatchingAlg.NONE
     assert not (config["schur"] and matching), "NOT_SUPPORTED"
@@ -185,19 +211,12 @@ def _factor(data, config, A):
         D = r[:, None] * D * c
     BB, F = D[np.ix_(inner, inner)], D[np.ix_(inner, outer)]
     E, C = D[np.ix_(outer, inner)], D[np.ix_(outer, outer)]
-    with np.errstate(all="ignore"):
-        lu, swaps = la.lapack.get_lapack_funcs(("getrf",), (BB,))[0](BB)[:2]
     limit = 1e-5 if np.finfo(D.dtype).bits == 32 else 1e-13
-    diagonal = lu.diagonal().copy()
-    small = np.abs(diagonal) < limit
-    lu[np.diag_indices(len(lu))] = np.where(small, limit, diagonal)
-    order = np.arange(len(inner))
-    for i, j in enumerate(swaps):
-        order[[i, j]] = order[[j, i]]
+    lu, order, npivots = _lu(BB, limit, len(BB) if matching else BLOCK)
     Fw = la.solve_triangular(lu, F[order], lower=True, unit_diagonal=True) if F.size else F
     Ew = la.solve_triangular(lu.T, E.T, lower=True).T if E.size else E
     data.update(lu=lu, order=order, inner=inner, outer=outer, r=r, c=c, Fw=Fw, Ew=Ew, info=0,
-                npivots=int(small.sum()), nnz=np.count_nonzero(lu), index=A["start"].dtype,
+                npivots=npivots, nnz=np.count_nonzero(lu), index=A["start"].dtype,
                 S=sparse.csr_matrix(C - Ew @ Fw))
 
 

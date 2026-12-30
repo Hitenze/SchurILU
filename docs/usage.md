@@ -521,8 +521,10 @@ The solvers also work alone:
   `C - E inv(B) F` as a CSR tensor. `w, g = M.eliminate(b)` gives the right-hand
   side for `S`, and `M.back_substitute(w, y)` the full solution from its solution
   `y`. `M.with_schur_solver(dense_lu(M.S))` combines the steps. Here cuDSS pivots
-  only within diagonal blocks, so a leading block with zeros on its diagonal can
-  need replaced pivots. The trial solve checks the factors and `S`. When the leading
+  only within diagonal blocks. If it replaces pivots, or if the trial solve is
+  inaccurate, SchurILU orders the rows of `B` for the largest product on the
+  diagonal and factors once more. The order is computed on the CPU and does not
+  change `S`. The trial solve checks the factors and `S`. When the leading
   block is close to singular, `S` has large entries and the full solution loses
   digits without a warning.
 - `dense_lu(A)` is a dense LU with partial pivoting, on the CPU or the GPU.
