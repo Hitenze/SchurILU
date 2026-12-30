@@ -488,7 +488,7 @@ def test_error_of_the_dot_product_identity(d):
     rng = np.random.default_rng(d)
     # Equal coordinates round in the same direction, and the errors add up.
     for x, bound in ((rng.normal(size=(30, d)), max(8, min(d, 16 + d/32))),
-                     (np.repeat(rng.normal(size=(30, 1)), d, axis=1), d)):
+                     (np.repeat(rng.normal(size=(30, 1)), d, axis=1), max(d, 64) / 2)):
         x = x / np.linalg.norm(x, axis=1).max()
         exact = ((x[:, None].astype(np.longdouble) - x[None])**2).sum(axis=2)
         k = kernels.matrix(x, engine="torch", direct=False)
@@ -515,7 +515,19 @@ def test_small_terms_next_to_a_large_one_in_float32(ard):
     exact = kernels.matrix(x.astype(float), length_scale=length).block([0], [1])
     for direct in (None, True, False):
         k = kernels.matrix(x, length_scale=length, engine="torch", direct=direct)
-        np.testing.assert_allclose(k.block([0], [1]), exact, rtol=3e-7)
+        # Up to 31 coordinates are added to the large one in float32.
+        np.testing.assert_allclose(k.block([0], [1]), exact, rtol=2e-6 if ard else 3e-7)
+
+
+def test_partials_do_not_depend_on_the_rest_of_the_block():
+    # The coefficient (amplitude / length)² exceeds float32, the partial does not.
+    x, y = np.zeros((1, 1), "f"), np.array([[1.5e-14], [1e-34]], "f")
+    k = kernels.matrix(x, y, length_scale=1e-15, amplitude=1e10, engine="torch")
+    d = k.derivative("xy", axis=(0, 0))
+    np.testing.assert_allclose(d.block([0], [0]), [[-3105.42]], rtol=1e-3)
+    k = kernels.matrix(x, y[:1], length_scale=1e-15, amplitude=1e10, engine="torch")
+    np.testing.assert_allclose(k.derivative("xy", axis=(0, 0)) @ np.ones(1, "f"), [-3105.42],
+                               rtol=1e-3)
 
 
 def test_custom_kernel_inside_autocast():
