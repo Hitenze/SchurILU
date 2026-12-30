@@ -504,12 +504,20 @@ class KernelOperator(_ParameterSnapshot, LinearOperator):
 def matrix(X, Y=None, *, kind: Union[str, CustomKernel] = "gaussian", length_scale: Any = 1.,
            amplitude: float = 1., noise: float = 0., nu: Optional[float] = None, dtype=None,
            block_size: int = 512, engine: str = "scipy", compile: bool = False,
-           direct: Optional[bool] = None) -> KernelOperator:
+           direct: Optional[bool] = None, layout=None, exchange: str = "ring") -> Any:
     """Kernel matrix of the points X, or cross-covariance of X and Y.
 
     X and Y have shape (points, coordinates). The options are those of
-    KernelOperator.
+    KernelOperator. With a RowLayout, X holds the points of the calling
+    process and the result is a RowOperator. A cross-covariance takes
+    layout=(rows of X, rows of Y).
     """
-    return KernelOperator(X, Y, kind=kind, length_scale=length_scale, amplitude=amplitude,
-                          noise=noise, nu=nu, dtype=dtype, block_size=block_size,
-                          engine=engine, compile=compile, direct=direct)
+    options: Any = dict(kind=kind, length_scale=length_scale, amplitude=amplitude,
+                        noise=noise, nu=nu, dtype=dtype, block_size=block_size,
+                        engine=engine, compile=compile, direct=direct)
+    if layout is None:
+        if exchange != "ring":
+            raise ValueError("exchange applies only with a layout")
+        return KernelOperator(X, Y, **options)
+    from ._distributed import DistributedKernel
+    return DistributedKernel(X, Y, layout=layout, exchange=exchange, **options)
