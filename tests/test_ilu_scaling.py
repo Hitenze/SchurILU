@@ -1,7 +1,9 @@
 import numpy as np
 import pytest
+from scipy import sparse
 
-from schurilu import backend, ilu0, iluc, iluk, ilut, ilutp
+from schurilu import GeMSLR, arms, backend, factor_nnz, ilu0, iluc, iluk, ilut, ilutp
+from schurilu.utils import fd3d
 
 
 BACKENDS = ["python"] + (["cpp"] if backend.compiled_available() else [])
@@ -152,3 +154,75 @@ def test_ilutp_pivot_diagnostics(name):
     result = ilutp(np.diag([2., 0., 0.]), backend=name)
     assert result.n_pivot_replaced == result.nzero_pivots == 2
     assert result.first_pivot_replaced == 1
+
+
+def _unsymmetric(n, dtype, seed=3):
+    rng = np.random.default_rng(seed)
+    A = sparse.random(n, n, density=.1, random_state=rng, data_rvs=rng.standard_normal).toarray()
+    if np.dtype(dtype).kind == "c":
+        A = A + 1j * A[::-1]
+    A += np.diag(2. + rng.random(n))
+    return (A * 10**rng.uniform(-1, 1, (n, 1)) * 10**rng.uniform(-1, 1, n)).astype(dtype)
+
+
+_THRESHOLD_RULES = [
+    (ilut, {}), (ilut, {"row_scale": "l2"}), (ilut, {"drop_lower": "multiplier"}),
+    (ilut, {"drop_fill": False}), (ilut, {"drop_row": False}), (ilut, {"modified": True}),
+    (ilut, {"nB": 25}), (ilut, {"nB": 25, "drop_lower": "multiplier"}), (ilutp, {}),
+    *((iluc, {"drop": drop}) for drop in (0, 1, 2, 3, 4, "matlab")),
+]
+
+
+@pytest.mark.parametrize("name", BACKENDS)
+@pytest.mark.parametrize("dtype", [np.float32, np.float64, np.complex64, np.complex128])
+@pytest.mark.parametrize("factor, options", _THRESHOLD_RULES)
+def test_drop_rules_do_not_depend_on_units(name, dtype, factor, options):
+    A = _unsymmetric(40, dtype)
+    M = factor(A, droptol=.05, lfil=6, backend=name, **options)
+    assert 0 < M.L.nnz and 0 < M.U.nnz
+    for exponent in (-30, 30):
+        c = np.finfo(dtype).dtype.type(2.)**exponent
+        N = factor(c * A, droptol=.05, lfil=6, backend=name, **options)
+        pairs = [(N.L, M.L), (N.U, c * M.U)]
+        if M.S is not None:
+            pairs.append((N.S, c * M.S))
+        for X, Y in pairs:
+            np.testing.assert_array_equal(X.toarray(), Y.toarray())
+        np.testing.assert_array_equal(N.D[:M.nB] * c, M.D[:M.nB])
+
+
+@pytest.mark.parametrize("name", BACKENDS)
+@pytest.mark.parametrize("build", [
+    GeMSLR, lambda A: arms(A, variant="armsc"), lambda A: arms(A, variant="armsc", last="ilut"),
+], ids=["gemslr", "armsc", "armsc-ilut"])
+def test_multilevel_ilut_does_not_depend_on_units(name, build):
+    A = fd3d(8, 8, 8).tocsr()
+    b = np.random.default_rng(0).standard_normal(A.shape[0])
+    with backend.use_backend(name):
+        M = build(A)
+        x = M.solve(b)
+        for c in (2.**-20, 2.**20):
+            N = build(c * A)
+            assert factor_nnz(N) == factor_nnz(M)
+            np.testing.assert_allclose(c * N.solve(b), x, rtol=1e-12)
+
+
+@pytest.mark.parametrize("name", BACKENDS)
+def test_default_ilut_does_not_depend_on_row_scaling(name):
+    A = _unsymmetric(40, float)
+    d = 2.**np.random.default_rng(1).integers(-20, 21, 40)
+    M = ilut(A, droptol=.05, lfil=40, backend=name)
+    N = ilut(d[:, None] * A, droptol=.05, lfil=40, backend=name)
+    np.testing.assert_array_equal(N.L.toarray(), d[:, None] * M.L.toarray() / d)
+    np.testing.assert_array_equal(N.U.toarray(), d[:, None] * M.U.toarray())
+
+
+@pytest.mark.parametrize("name", BACKENDS)
+@pytest.mark.parametrize("nB, tol", [(2, .1), (1, [.9, .1, .9])])
+def test_multiplier_is_compared_with_the_tolerance(name, nB, tol):
+    for multiplier, kept in [(.125, True), (.0625, False)]:
+        A = np.array([[8., 1.], [8 * multiplier, 100.]])
+        M = ilut(A, droptol=tol, nB=nB, drop_lower="multiplier", backend=name)
+        assert (M.L[1, 0] != 0) == kept
+        M = ilut(A, droptol=tol, nB=nB, backend=name)
+        assert M.L[1, 0] == 0

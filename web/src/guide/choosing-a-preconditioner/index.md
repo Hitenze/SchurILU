@@ -78,7 +78,7 @@ n=4096  nnz=36100
 none            fill=0.00  iterations=663  info=0
 ilu0            fill=1.00  iterations=113  info=0
 iluk(2)         fill=1.86  iterations= 43  info=0
-ilut(1e-2, 10)  fill=2.25  iterations= 13  info=0
+ilut(1e-2, 10)  fill=2.26  iterations= 13  info=0
 iluc(1e-2, 10)  fill=2.04  iterations= 14  info=0
 ```
 
@@ -149,8 +149,8 @@ print(f"residual of the original system: {residual:.0e}")
 
 <!-- output -->
 ```text
-natural  ILU(0): fill=1.00 iterations=113   ILUT: fill=2.25 iterations= 13
-rcm      ILU(0): fill=1.00 iterations= 14   ILUT: fill=0.86 iterations= 13
+natural  ILU(0): fill=1.00 iterations=113   ILUT: fill=2.26 iterations= 13
+rcm      ILU(0): fill=1.00 iterations= 14   ILUT: fill=0.87 iterations= 13
 amd      ILU(0): fill=1.00 iterations=147   ILUT: fill=1.74 iterations= 35
 nd       ILU(0): fill=1.00 iterations=141   ILUT: fill=1.75 iterations= 35
 residual of the original system: 8e-09

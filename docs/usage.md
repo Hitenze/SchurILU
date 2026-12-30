@@ -258,16 +258,17 @@ entries. They also support partial factorization through `nB`. The default
   scale zero. By default, ILUT drops small fill as it is created and filters
   the completed row. With `drop_row=False`, the threshold only screens new
   fill, as in hypre. With `drop_fill=False`, small fill can contribute to
-  later updates before the row is filtered. To reproduce the threshold
-  convention in 0.1.3, use `row_scale="l2", drop_fill=False`. The fill
-  limits for the factor, coupling and Schur blocks apply independently of
-  these choices, even at `droptol=0`.
+  later updates before the row is filtered. The fill limits for the factor,
+  coupling and Schur blocks apply independently of these choices, even at
+  `droptol=0`.
 
-  The completed row filter compares lower multipliers to the threshold by
-  default. For a threshold in the original matrix units, use
-  `drop_lower="coefficient"`. This compares each lower entry before division
-  by its pivot, so uniform rescaling preserves the drop decision. The fill
-  limit still ranks the surviving multipliers by magnitude.
+  The completed row filter compares each lower entry with the threshold
+  before division by its pivot (`drop_lower="coefficient"`), as MATLAB's
+  `ilu` does. Multiplying the matrix or one of its rows by a constant does
+  not change which entries fall below the threshold.
+  `drop_lower="multiplier"` drops multipliers below `droptol` itself, as
+  SPARSKIT and ILUTP do. The fill limit ranks the surviving multipliers by
+  magnitude.
 - **Crout ILU** uses the pivot-based rule `drop=0` (alias `"itsol"`).
   Rule `1` uses row and column averages. Rules `2`, `3` and `4` use inverse
   norm estimates. Use `drop="matlab", lfil=None` for original row and column
@@ -285,16 +286,18 @@ its value, an entry is dropped when its magnitude is below:
 
 | Method | Entry of L | Entry of U |
 |---|---|---|
-| `ilut` | `t * row_mean` | `t * row_mean` |
-| `ilut`, `row_scale="l2"` | `t * row_norm` | `t * row_norm` |
+| `ilut` | `t * row_mean / abs(pivot)` | `t * row_mean` |
+| `ilut`, `row_scale="l2"` | `t * row_norm / abs(pivot)` | `t * row_norm` |
+| `ilut`, `drop_lower="multiplier"` | `t` | `t * row_mean` |
 | `iluc`, `drop=0` | `0.9 * t` | `0.9 * t * abs(pivot)` |
 | `iluc`, `drop=1` | `0.9 * t * column_mean / abs(pivot)` | `0.9 * t * row_mean` |
 | `iluc`, `drop="matlab"` | `t * column_norm / abs(pivot)` | `t * row_norm` |
 | `ilutp` | `t` | `t * row_mean` |
 
-L holds multipliers, that is, entries after division by the pivot. The means
-and 2-norms are those of the original row or column. Only `iluc` with
-`drop=1` takes them from the working row and column, with the pivot included.
+L holds multipliers, that is, entries after division by the pivot of their
+column. The means and 2-norms are those of the original row or column. Only
+`iluc` with `drop=1` takes them from the working row and column, with the
+pivot included.
 Rules `2`, `3` and `4` tighten rule `0` where the inverse factors are large.
 
 ### Pivot handling

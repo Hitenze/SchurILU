@@ -72,6 +72,19 @@ def test_factor_and_solve(name, ordering, dtype, partial):
 
 
 @pytest.mark.usefixtures("two_threads")
+@pytest.mark.parametrize("ordering", ["wavefront", "multicolor", "nd"])
+@pytest.mark.parametrize("drop_lower", ["coefficient", "multiplier"])
+def test_ilut_does_not_depend_on_units(ordering, drop_lower):
+    A = poisson(60)
+    M = parallel.ilut(A, ordering=ordering, drop_lower=drop_lower)
+    for c in (2.**-20, 2.**20):
+        N = parallel.ilut(c * A, ordering=ordering, drop_lower=drop_lower)
+        assert_csr(N.factor.L, M.factor.L)
+        assert_csr(N.factor.U, c * M.factor.U)
+        np.testing.assert_array_equal(c * N.factor.D, M.factor.D)
+
+
+@pytest.mark.usefixtures("two_threads")
 @pytest.mark.parametrize("method", ["iluk", "ilut"])
 def test_fill_creates_a_new_predecessor(method):
     block = sparse.csr_matrix([[4., 2., 0.], [1., 3., 1.], [2., 0., 4.]])

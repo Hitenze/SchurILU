@@ -370,7 +370,9 @@ template <class T> struct ThresholdWork {
             keep_entries(cols.data(), idx_t(cols.size()), row, drop_row ? threshold : R(0),
                          limit, kept, false, nullptr, weight);
         };
-        keep_entries(lower.data(), idx_t(lower.size()), row, drop_row ? left : R(0),
+        // A multiplier has no unit, so it is compared with the tolerance itself.
+        const R lower_tol = lower_magnitude.empty() ? R(i < nB ? tolB : tolEF) * weight : left;
+        keep_entries(lower.data(), idx_t(lower.size()), row, drop_row ? lower_tol : R(0),
                      i < nB ? fillB : fillEF, kept_l, false,
                      lower_magnitude.empty() ? nullptr : lower_magnitude.data(), weight);
         if (i >= nB) {
@@ -424,7 +426,7 @@ template <class T, class I>
 Factor<T> ilut(idx_t n, idx_t nB, const I *ptr, const I *col, const T *val,
                double tolB, double tolEF, double tolS, idx_t fillB,
                idx_t fillEF, idx_t fillS, bool modified, bool drop_fill = true,
-               bool drop_row = true, bool l2 = false, bool coefficient = false) {
+               bool drop_row = true, bool l2 = false, bool coefficient = true) {
     const idx_t nnz = ptr[n];
     const idx_t estimate = nB * fillB + (n - nB) * fillEF;
     Factor<T> f(n, nB, std::clamp(estimate, nnz, 4 * nnz + n));

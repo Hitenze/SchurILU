@@ -36,10 +36,11 @@ the stored entries of row $i$ of $A$ (or its 2-norm with `row_scale="l2"`):
 1. every multiplier $w_k = w_k / u_{kk}$ updates the row, but an update
    $w_k u_{kj}$ smaller than $\tau_i$ that would create a new entry
    (column $j$ not yet in $w$) is not created, and
-2. when the row is complete, entries smaller than $\tau_i$, small
-   multipliers included, are dropped and only the `lfil` largest entries
-   of the $L$ part and of the $U$ part are kept. The diagonal is always
-   kept.
+2. when the row is complete, small entries are dropped and only the `lfil`
+   largest entries of the $L$ part and of the $U$ part are kept. An entry
+   $u_{ij}$ is small when $\lvert u_{ij} \rvert < \tau_i$, and a multiplier
+   when $\lvert w_k u_{kk} \rvert < \tau_i$, that is, when the entry was below
+   $\tau_i$ before the division by the pivot. The diagonal is always kept.
 
 ```text
 for i = 1, …, n
@@ -48,7 +49,7 @@ for i = 1, …, n
     for k = 1, …, i−1 with w(k) ≠ 0, in increasing order
         w(k) ← w(k) / u(k, k)
         w ← w − w(k) · u(k, :)            # skip new fill smaller than τ
-    drop entries of w smaller than τ
+    drop w(k) with |w(k) · u(k, k)| < τ for k < i, and w(j) with |w(j)| < τ for j > i
     keep the lfil largest of w(1 : i−1) as l(i, :)
     keep u(i, i) and the lfil largest of w(i+1 : n) as u(i, :)
 ```
@@ -67,10 +68,16 @@ SchurILU's details:
   (rule 1 above). With `drop_fill=False`, small fill takes part in later
   updates and is filtered only at the end of the row. With
   `drop_row=False`, the threshold only screens new fill, as in hypre.
-- **Lower entries.** The final filter compares lower multipliers
-  $l_{ik}$ to $\tau_i$. `drop_lower="coefficient"` compares the entry
-  before division by its pivot, so that rescaling $A$ uniformly does not
-  change which entries are dropped.
+- **Lower entries.** By default (`drop_lower="coefficient"`) the final
+  filter compares a lower entry with $\tau_i$ before the division by its
+  pivot, as MATLAB's `ilu` does with column norms. Both sides then have the
+  units of row $i$, so multiplying $A$ or one of its rows by a constant does
+  not change which entries fall below the threshold.
+  `drop_lower="multiplier"` drops $l_{ik}$ when
+  $\lvert l_{ik} \rvert < \texttt{droptol}$, as SPARSKIT, ITSOL and
+  [ILUTP](/methods/ilutp/) do. This rule does not change when $A$ or one of
+  its columns is multiplied by a constant. The fill limit ranks the
+  multipliers $l_{ik}$ with either rule.
 - **Modified ILUT.** `modified=True` adds the dropped entries of each row
   to its diagonal, so that $LU$ preserves the row sums of $A$
   ([MILU](/methods/ilu0/#milu-0)).
@@ -115,10 +122,10 @@ for droptol, lfil in [(1e-1, 5), (1e-2, 10), (1e-3, 20), (1e-4, 40)]:
 
 <!-- output -->
 ```text
-droptol=0.1  lfil= 5  fill=1.21  iterations=34
-droptol=0.01  lfil=10  fill=2.34  iterations=18
-droptol=0.001  lfil=20  fill=5.59  iterations=12
-droptol=0.0001  lfil=40  fill=11.51  iterations=9
+droptol=0.1  lfil= 5  fill=1.50  iterations=22
+droptol=0.01  lfil=10  fill=2.88  iterations=16
+droptol=0.001  lfil=20  fill=5.87  iterations=12
+droptol=0.0001  lfil=40  fill=11.67  iterations=9
 ```
 
 Each step (tolerance ÷10, `lfil` ×2) roughly doubles the stored entries
@@ -141,14 +148,13 @@ and saves fewer iterations than the previous step: the usual trade-off.
 | `drop_fill` | `True` | Drop small fill as it is created. |
 | `drop_row` | `True` | Filter the completed row by the threshold. |
 | `row_scale` | `"mean"` | Row scale $s_i$: `"mean"` magnitude or `"l2"` norm. |
-| `drop_lower` | `"multiplier"` | Compare lower entries after (`"multiplier"`) or before (`"coefficient"`) division by the pivot. |
+| `drop_lower` | `"coefficient"` | Compare a lower entry with the row threshold before division by the pivot, or the multiplier with `droptol` (`"multiplier"`). |
 | `dtype` | input type | Working precision: `float32`, `float64`, `complex64` or `complex128`. |
 | `backend` | current default | `"auto"`, `"python"` or `"cpp"`; see [kernels](/guide/backends/). |
 | `check_finite`, `check_stability` | `True` | Check `A` for NaN and Inf, and the factors by a trial solve; see [skipping the checks](/guide/backends/#skipping-the-checks). |
 
 With `droptol=0` and `lfil=A.shape[0]`, ILUT reproduces the LU
-factorization without pivoting. To reproduce the threshold convention of
-SchurILU 0.1.3, use `row_scale="l2", drop_fill=False`.
+factorization without pivoting.
 
 ### Pivot handling
 
