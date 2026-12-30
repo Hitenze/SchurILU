@@ -29,6 +29,7 @@ import scipy.sparse as sp
 from scipy.sparse.linalg import aslinearoperator
 
 from schurilu import backend as _backend
+from schurilu.distributed import _messages
 from schurilu.eigen._evsl._dos import (ProbeCounts, kpm_dos, lanczos_bounds, lanczos_dos,
                                       slice_interval)
 from schurilu.eigen._evsl._filter import RatFilter, find_pol
@@ -296,6 +297,18 @@ class _SliceSolver:
         return rec, out.eigenvectors
 
 
+def _gram_eigh(X: np.ndarray, Y: np.ndarray, layout: Any = None) -> Tuple[np.ndarray, np.ndarray]:
+    """The eigenpairs of the Hermitian part of ``X^H Y``, the same on all ranks."""
+    G = X.conj().T @ Y if layout is None else layout.dot(X, Y)
+    G = 0.5 * (G + G.conj().T)
+    if layout is None:
+        w, U = np.linalg.eigh(G)
+        return w, U
+    pair = layout.checked("slice merge", lambda: tuple(np.linalg.eigh(G))
+                          if layout.rank == 0 else None)
+    return _messages.bcast(layout.comm, pair)
+
+
 def _merge(A: Any, bmul: Callable[[np.ndarray], np.ndarray], lams: List[np.ndarray],
            vecs: List[np.ndarray], n: int, spectral_scale: float,
            layout: Any = None) -> Tuple[np.ndarray, np.ndarray]:
@@ -311,14 +324,6 @@ def _merge(A: Any, bmul: Callable[[np.ndarray], np.ndarray], lams: List[np.ndarr
     ``2`` and ``0``, two different eigenvectors give ``1`` and ``1``) is how
     many pairs are kept, rebuilt by Rayleigh-Ritz inside the group.
     """
-    def eigh(X, Y):
-        if layout is None:
-            return np.linalg.eigh(0.5 * (X.conj().T @ Y + Y.conj().T @ X))
-        G = layout.dot(X, Y)
-        pair = layout.checked("slice merge", lambda: np.linalg.eigh(0.5 * (G + G.conj().T))
-                              if layout.rank == 0 else None)
-        return layout.comm.bcast(pair, root=0)
-
     if not lams:
         return np.zeros(0), np.zeros((n, 0), dtype=A.dtype)
     lam = np.concatenate(lams)
@@ -343,11 +348,11 @@ def _merge(A: Any, bmul: Callable[[np.ndarray], np.ndarray], lams: List[np.ndarr
             continue
         Xg = X[:, g]
         BXg = bmul(Xg)
-        w, U = eigh(Xg, BXg)
+        w, U = _gram_eigh(Xg, BXg, layout)
         keep = w > 0.5
         Y = (Xg @ U[:, keep]) / np.sqrt(w[keep])
         AY = A @ Y
-        mu, Z = eigh(Y, AY)
+        mu, Z = _gram_eigh(Y, AY, layout)
         out_l.append(mu)
         out_x.append(Y @ Z)
     return np.concatenate(out_l), np.hstack(out_x)
@@ -416,19 +421,12 @@ def drop_copies(A: Any, M: Any, lam: np.ndarray, X: np.ndarray, res: np.ndarray,
     if len(lam) < 2:
         return lam, X, res
 
-    def dot(Y: np.ndarray, Z: np.ndarray) -> np.ndarray:
-        return Y.conj().T @ Z if layout is None else layout.dot(Y, Z)
-
-    def eigh(G: np.ndarray) -> Any:
-        pair = np.linalg.eigh(0.5 * (G + G.conj().T)) if layout is None or not layout.rank else None
-        return pair if layout is None else layout.comm.bcast(pair, root=0)
-
-    w, U = eigh(dot(X, X if M is None else M @ X))
+    w, U = _gram_eigh(X, X if M is None else M @ X, layout)
     if w[0] > 0.25:
         return lam, X, res
     keep = w > 0.25
     Y = (X @ U[:, keep]) / np.sqrt(w[keep])
-    mu, Z = eigh(dot(Y, A @ Y))
+    mu, Z = _gram_eigh(Y, A @ Y, layout)
     Y = Y @ Z
     R = A @ Y - (Y if M is None else M @ Y) * mu
     new = column_norms(R) if layout is None else layout.column_norms(R)
