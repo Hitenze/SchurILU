@@ -15,7 +15,7 @@ from scipy.sparse.linalg import LinearOperator
 
 from schurilu._operator_checks import real_product
 from schurilu._operators import takes_blocks
-from schurilu.eigen._evsl._dos import lanczos_bounds
+from schurilu.eigen._evsl._dos import bounds_or_point
 from schurilu.eigen._evsl._mass import (PROBE_TOL, apply_series, check_probe, factor_probe,
                                         interpolate_power, positive_bounds)
 from schurilu.eigen._evsl._ops import Pencil, _factor_spd
@@ -119,7 +119,8 @@ class PolyFunction:
 
     def __init__(self, B: Any, exponent: float, *, tol: float, max_deg: int,
                  rng: np.random.Generator):
-        lo, hi = positive_bounds(lanczos_bounds(OperatorPencil(B), tol=1e-10, rng=rng), exponent)
+        ends = bounds_or_point(OperatorPencil(B), lanm=100, rng=rng)
+        lo, hi = positive_bounds(ends, exponent)
         self.B = B
         self.c, self.cc, self.dd, self.err = interpolate_power(lo, hi, exponent, tol, max_deg,
                                                                strict=False)

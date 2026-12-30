@@ -40,7 +40,10 @@ by entry and operators with two random vectors.
 |---|---|
 | `"lu"` (default) | Sparse LU of an explicit `M` |
 | `"poly"` | Chebyshev polynomial in `M` with relative error at most `bsolve_tol` and degree at most `bsolve_deg`. It raises `ValueError` if the error is larger |
-| function | `x -> M⁻¹ x`. Its relative error is measured and moves the bounds outwards. A count raises `ValueError` if that error hides the eigenvalues |
+| function | `x -> M⁻¹ x`. Its relative error is measured by a few Lanczos steps and moves the bounds outwards. An error of 0.5 or more raises `ValueError`, and so does a count or slice if the error hides the eigenvalues |
+
+The inverse of a lumped mass matrix is not `M⁻¹`. Pass the lumped matrix as `M`
+to get the spectrum of that pencil.
 
 ## Bounds
 
@@ -65,12 +68,16 @@ run finds them. A real operator with a block product receives up to
 16 vectors at a time.
 
 For a pencil the random vectors are `W g` with `W Wᴴ = M⁻¹` and Gaussian `g`.
-`bsqrt` can supply `x -> W x`. The default is a polynomial for `M^(-1/2)` or the
+`bsqrt` can supply `x -> W x`, for example `L⁻ᴴ x` with `M = L Lᴴ`. A wrong `W`
+raises `ValueError`. The default is a polynomial for `M^(-1/2)` or the
 factors of `M`.
 
-The density integrates to one over `[lmin, lmax]`: Gaussians are cut at these
-ends and rescaled, and the KPM curve is reflected there. `count(a, b)` multiplies
-its integral by `n`. `count_stderr(a, b)` is the standard error over the random
+The density integrates to one over `[lmin, lmax]`, by default the extreme Ritz
+values: Gaussians are cut at these ends and rescaled, and the KPM curve is
+reflected there. So `count(0., b)` holds all zero eigenvalues of a positive
+semidefinite matrix. Pass tight `bounds` if you pass any. Peaks at repeated
+eigenvalues can be narrower than the spacing of `density.x`, use `count` instead of
+summing `density.y`. `count(a, b)` multiplies the integral by `n`. `count_stderr(a, b)` is the standard error over the random
 vectors. It leaves out the smoothing, which counts eigenvalues within about
 `sigma` (or `(lmax - lmin)/deg` for KPM) of `a` or `b` only in part.
 

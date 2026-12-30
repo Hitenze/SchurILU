@@ -162,13 +162,23 @@ def borth(Q: np.ndarray, BQ: np.ndarray, x: np.ndarray, pencil: Pencil,
 
 
 def random_bunit(pencil: Pencil, rng: np.random.Generator,
-                 W: Optional[Callable] = None) -> Tuple[np.ndarray, np.ndarray]:
-    """A random vector ``x``, or ``W x``, with ``x^H B x = 1``, and ``B x``."""
+                 W: Optional[Callable] = None,
+                 light: bool = False) -> Tuple[np.ndarray, np.ndarray]:
+    """A random vector ``x``, or ``W x``, with ``x^H B x = 1``, and ``B x``.
+
+    A Gaussian vector has hardly any components of small mass and ``B^{-1}`` times it
+    hardly any others. ``light`` adds both.
+    """
+    def unit(x):
+        Bx = pencil.bmul(x)
+        nrm = pencil.sqrt_bnorm(pencil.dot(x, Bx), x, Bx)
+        if not (np.isfinite(nrm) and nrm > 0):
+            raise ValueError("M must be positive definite and finite")
+        return x / nrm, Bx / nrm
+
     x = pencil.random(rng)
     if W is not None:
         x = W(x)
-    Bx = pencil.bmul(x)
-    nrm = pencil.sqrt_bnorm(pencil.dot(x, Bx), x, Bx)
-    if not (np.isfinite(nrm) and nrm > 0):
-        raise ValueError("M must be positive definite and finite")
-    return x / nrm, Bx / nrm
+    elif light and pencil.B is not None:
+        return unit(unit(x)[0] + unit(pencil.solve(x))[0])
+    return unit(x)
