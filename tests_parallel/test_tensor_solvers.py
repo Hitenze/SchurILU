@@ -204,12 +204,14 @@ def test_modules_with_parameters():
 def test_block_preconditioner_in_another_precision():
     A, B = system(np.float32, True)
 
-    def M(R):
-        return R.double() / 6
+    class M:
+        accepts_blocks = True
 
-    M.accepts_blocks = True
+        def solve(self, R):
+            return R.double() / 6
+
     for solver in (si.fgmres, si.pcg):
-        X, info = solver(Matrix(A), torch.from_numpy(B), M=M, tol=1e-4)
+        X, info = solver(Matrix(A), torch.from_numpy(B), M=M(), tol=1e-4)
         assert not info.any() and X.dtype == torch.float32
 
 
