@@ -176,6 +176,50 @@ def test_preconditioner_with_a_product_uses_solve():
     np.testing.assert_allclose(op @ X, b, atol=1.e-11)
 
 
+@pytest.mark.parametrize("dtype", [np.float32, np.float64, np.complex128])
+def test_preconditioner_that_is_not_symmetric(dtype):
+    """It is rejected if it says so. Otherwise convergence still means a small residual."""
+    class Triangle:
+        is_symmetric = is_hermitian = False
+
+        def __init__(self, T):
+            self.T = T
+
+        def solve(self, x):
+            return np.linalg.solve(self.T, x) if len(x) else x
+
+        __call__ = solve
+
+    n = 24
+    rows = RowLayout.from_global_size(n)
+    A = (2.05 * np.eye(n) - np.eye(n, k=1) - np.eye(n, k=-1)).astype(dtype)
+    op = RowOperator.from_local_matrix(rows, rows.local(A))
+    rng = np.random.default_rng(4)
+    B = rng.standard_normal((n, 3)).astype(dtype)
+    single = np.finfo(dtype).eps > 1e-8
+    solved = 0
+    for weight in (.3, 1., 3., 30.):
+        T = np.tril(rows.local(A)[:, rows.start:rows.start + rows.nloc])
+        T += weight * np.tril(np.random.default_rng(rows.rank).random(T.shape), -1).astype(dtype)
+        M = Triangle(T)
+        for method in ("pseudo", "block"):
+            for P in (M, M.solve, M.__call__):
+                with pytest.raises(ValueError, match="Hermitian positive definite precond"):
+                    pcg(op, rows.local(B), M=P, method=method)
+            for tol in (1e-2, 1e-5 if single else 1e-10):
+                history = []
+                X, info = pcg(op, rows.local(B), M=lambda x: M.solve(x), method=method,
+                              tol=tol, maxiter=60, callback=history.append)
+                full = rows.allgather(X)
+                assert np.isfinite(full).all()
+                residual = np.linalg.norm(A.astype(complex) @ full - B, axis=0)
+                good = info == 0
+                assert np.all(residual[good] <= 1.001 * tol * np.linalg.norm(B, axis=0)[good])
+                np.testing.assert_allclose(history[-1][good], residual[good], rtol=1e-3)
+                solved += good.sum()
+    assert solved
+
+
 def test_callback_cannot_change_expected_shape_in_place():
     rows = RowLayout.from_local_size(2)
 

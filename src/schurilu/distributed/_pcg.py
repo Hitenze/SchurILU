@@ -42,6 +42,9 @@ def pcg(A: Any, b: Any, x0: Any = None, M: Any = None, tol: Any = 1e-6,
 
 
 def _require_hermitian(A, dtype, message):
+    owner = getattr(A, "__self__", None)
+    if owner is not None and getattr(A, "__name__", None) in ("solve", "matvec", "__call__"):
+        A = owner    # M=P.solve is the same as M=P
     markers = ("is_hermitian",) if dtype.kind == "c" else ("is_symmetric", "is_hermitian")
     for marker in markers:
         declared = getattr(A, marker, None)
