@@ -111,7 +111,7 @@ With sparse LU it converges in **29 iterations**, before the first restart.
 | [Smallest or largest eigenpairs](https://github.com/Hitenze/SchurILU/blob/main/docs/extreme.md) of a symmetric or Hermitian operator or pencil | `eigen.extreme`, `eigen.trlan` |
 | [Selected eigenpairs](https://github.com/Hitenze/SchurILU/blob/main/docs/eigs.md) of a general matrix or operator | `eigen.eigs` |
 | [Lanczos quadrature](https://github.com/Hitenze/SchurILU/blob/main/docs/lanczos.md) and [selected PCG iterates](https://github.com/Hitenze/SchurILU/blob/main/docs/pcg-snapshots.md) | `lanczos_tridiagonal`, `pcg_snapshots` |
-| [MPI row distributions](https://github.com/Hitenze/SchurILU/blob/main/docs/distributed.md) | `distributed.RowLayout`, `distributed.RowOperator`, `distributed.pcg` |
+| [MPI row distributions](https://github.com/Hitenze/SchurILU/blob/main/docs/distributed.md), with [FGMRES](https://github.com/Hitenze/SchurILU/blob/main/docs/distributed-fgmres.md) and [PCG](https://github.com/Hitenze/SchurILU/blob/main/docs/distributed-pcg.md) | `distributed.RowLayout`, `distributed.RowOperator`, `fgmres`, `pcg` |
 | [Reordering](https://github.com/Hitenze/SchurILU/blob/main/docs/usage.md#reordering-utilities) | `ddpq`, `rcm`, `amd`, `nested_dissection`, `permute` |
 
 ## Examples and tests
