@@ -1,4 +1,6 @@
 """General fixed-rank Nyström differentials, including the discarded subspace."""
+import warnings
+
 import numpy as np
 import pytest
 
@@ -53,3 +55,30 @@ def test_invalid_derivatives():
         P.derivative("noise", axis=0)
     with pytest.raises(ValueError):
         P.derivative("amplitude") @ np.ones(7)
+
+
+def test_eigenvalue_on_the_cutoff():
+    # W has the eigenvalues 0, 1 and 2.
+    K = kernels.matrix(np.array([[0.], [0.], [99.], [98.]]), noise=.1)
+    P = kernels.nystrom(K, landmarks=[0, 1, 2], rtol=.5)
+    assert P.effective_rank == 1
+    with pytest.raises(ValueError, match="threshold"):
+        P.derivative("length_scale")
+
+
+def test_landmarks_close_together():
+    # Reference values from 60 digits with the same number of eigenvalues.
+    X = np.linspace(.05, .95, 12)[:, None]**1.3
+    X[1] = X[0] + 3e-8
+    K = kernels.matrix(X, length_scale=.2, noise=.1)
+    ids = [0, 1, 5, 9]
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        P = kernels.nystrom(K, landmarks=ids)
+        assert P.effective_rank == 3
+        np.testing.assert_allclose(P.gradient_trace("length_scale"), 2.6772507854246133,
+                                   rtol=1e-10)
+    P = kernels.nystrom(K, landmarks=ids, rtol=0.)
+    assert P.effective_rank == 4
+    with pytest.warns(RuntimeWarning, match="correct digit"):
+        P.derivative("length_scale")    # -3.47 exactly, about -4.2 here

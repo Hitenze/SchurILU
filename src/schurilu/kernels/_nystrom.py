@@ -1,10 +1,12 @@
 """Landmark Nyström with small replicated factors and local low-rank rows."""
 from __future__ import annotations
 
+import warnings
 from typing import Any, Optional
 
 import numpy as np
 from scipy.linalg import eigh
+from scipy.sparse.linalg import LinearOperator
 
 from schurilu._params import check_int, check_real
 import schurilu
@@ -55,10 +57,11 @@ def _selection(K, rank, landmarks, seed, jitter, rtol):
             raise ValueError("landmarks must be distinct global sample indices")
         if rank is not None and rank != ids.size:
             raise ValueError("rank must match the number of landmarks")
-    cutoff = (len(ids) * np.finfo(K.dtype).eps if rtol is None else check_real(rtol, "rtol"))
-    if cutoff >= 1.:
-        raise ValueError("rtol must be smaller than one")
-    return np.array(ids, dtype=np.intp, copy=True), check_real(jitter, "jitter"), float(cutoff)
+    if rtol is not None:
+        rtol = float(check_real(rtol, "rtol"))
+        if rtol >= 1.:
+            raise ValueError("rtol must be smaller than one")
+    return np.array(ids, dtype=np.intp, copy=True), check_real(jitter, "jitter"), rtol
 
 
 def _symmetric(matrix):
@@ -101,35 +104,96 @@ def _thin_svd(layout, U):
     result = _checked(layout, "Nyström orthogonalization", reduce)
     if layout is None:
         pieces, sigma, right = result
-        return q @ pieces[0], sigma*sigma, right
+        return q @ pieces[0], sigma, right
     rows, shared = (None, None) if result is None else (result[0], result[1:])
     sigma, right = messages.bcast(comm, shared)
     piece = messages.scatter(comm, rows)
-    return q @ piece, sigma*sigma, right
+    return _checked(layout, "Nyström orthogonalization", lambda: q @ piece), sigma, right
 
 
-def _rhs(layout, nloc, b, dtype):
+def _rhs(layout, nloc, b, dtype, stage):
+    """The input, the dtype of the result, and the columns in double precision."""
     def convert():
         x = np.asarray(b)
         if x.ndim not in (1, 2) or x.shape[0] != nloc:
             raise ValueError(f"expected {nloc} rows in a vector or block")
         if x.dtype.kind not in "fiuc" or not np.isfinite(x).all():
             raise ValueError("expected a finite numeric right-hand side")
-        return x, np.result_type(dtype, x.dtype)
-    x, result_dtype = _checked(layout, "preconditioner input", convert)
-    _same(layout, (x.shape[1:], result_dtype.str), "preconditioner RHS")
-    return x, result_dtype
+        X = x if x.ndim == 2 else x[:, None]
+        with np.errstate(over="ignore"):
+            X = X.astype(complex if x.dtype.kind == "c" else float, copy=False)
+        return x, np.result_type(dtype, x.dtype), X
+    x, result_dtype, X = _checked(layout, "preconditioner input", convert)
+    _same(layout, (x.shape[1:], result_dtype.str, stage), "preconditioner input")
+    return x, result_dtype, X
 
 
-class Nystrom:
+class _Solver:
+    """What the solve methods of the kernel factorizations share."""
+
+    accepts_blocks = True
+    layout: Any
+    shape: Any
+    dtype: Any
+
+    def __call__(self, B):
+        return self.solve(B)
+
+    def solve(self, B):
+        raise NotImplementedError
+
+    def to_linear_operator(self) -> LinearOperator:
+        """The inverse for SciPy solvers, on one process."""
+        if self.layout is not None:
+            raise ValueError("SciPy solvers need all rows in one process, use schurilu.pcg")
+        return LinearOperator(self.shape, matvec=self.solve, matmat=self.solve,
+                              rmatvec=self.solve, dtype=self.dtype)
+
+
+class _Preconditioner(_Solver):
+    """A factorization that can be differentiated."""
+
+    noise: float
+    effective_rank: int
+
+    def derivative(self, name: str, *, axis=None):
+        raise NotImplementedError
+
+    def gradient_trace(self, name: str, *, axis=None) -> float:
+        """Compute tr(P^-1 dP), the derivative of log det P."""
+        return self.derivative(name, axis=axis).logdet_derivative()
+
+
+def _cutoff(K, W, values, rtol):
+    """The eigenvalues of W up to the first number are dropped. The second is their error."""
+    m, eps = len(values), np.finfo(K.dtype).eps
+    largest = max(values[-1], 0.)
+    # Squared distances from products of coordinates are accurate to about 1e-14.
+    entry = max(eps, 2e-15) * np.abs(W.diagonal()).max()
+    error = 2*(m**.5 * entry + np.finfo(float).eps * largest)
+    if rtol is None:
+        # An eigenvalue just above its error has few correct digits, which the
+        # derivative divides by. Drop more where the noise hides the difference.
+        cutoff = max(error, min(1e3*error, 1e-9*K.noise))
+    else:
+        cutoff = rtol * largest
+    # A negative eigenvalue shows how large the errors really are.
+    negative = max(-values[0], 0.)
+    if negative <= 100*m*eps * abs(values[-1]):
+        cutoff = max(cutoff, negative)
+    elif negative > cutoff:
+        raise ValueError("landmark covariance is indefinite. For compressed kernels, "
+                         "use the original signal operator or specify landmark jitter")
+    return cutoff, max(error, negative)
+
+
+class Nystrom(_Preconditioner):
     """P = s I + C (W + jitter I)^+ C.T for the signal columns C.
 
     `solve` applies the inverse. `factor` applies the symmetric
     square root or its inverse. `@` applies P itself. All are collective
     when K uses a RowLayout. Indices are global and independent of rank count.
     """
-
-    accepts_blocks = True
 
     def __init__(self, K: Any, rank: Optional[int] = None, *, landmarks=None, seed: int = 0,
                  jitter: float = 0., rtol: Optional[float] = None):
@@ -144,78 +208,81 @@ class Nystrom:
         self.rank = len(ids)
         self.landmarks = np.frombuffer(ids.tobytes(), dtype=ids.dtype)
         self._rows = slice(None) if layout is None else layout.rows
-        W = np.array(K.block(ids, ids, include_noise=False), dtype=float, copy=True)
-        W.flat[::len(ids) + 1] += self.jitter
+        block = K.block(ids, ids, include_noise=False)
+
+        def landmark_block():
+            W = np.array(block, dtype=float, copy=True)
+            W.flat[::len(ids) + 1] += self.jitter
+            return W
+        W = _checked(layout, "landmark covariance", landmark_block)
         values, V = _eigh(layout, W)
-        cutoff = self.rtol * max(values[-1], 0.)
-        # A negative eigenvalue shows how large the errors of the entries are.
-        error = max(-values[0], 0.)
-        if error <= 100*len(ids)*np.finfo(K.dtype).eps * abs(values[-1]):
-            cutoff = max(cutoff, error)
-        elif error > cutoff:
-            raise ValueError("landmark covariance is indefinite. For compressed kernels, "
-                             "use the original signal operator or specify landmark jitter")
-        keep = values > cutoff
+        self._cutoff, self._error = _cutoff(K, W, values, self.rtol)
+        keep = values > self._cutoff
         self.effective_rank = int(keep.sum())
-        self._cutoff = cutoff
-        self._eigenvalues = values
-        # Use FP64 for both small factorizations and the cancellation in P^-1.
-        whitening = V[:, keep] / np.sqrt(values[keep])
+        self._eigenvalues, self._vectors = values, V
         C = K.block(self._rows, ids, include_noise=False)
-        # The derivative of a truncated inverse includes rotations between
-        # retained and discarded eigenspaces. Only keep these when needed.
-        self._truncation: Any = None
-        if 0 < self.effective_rank < self.rank:
-            self._truncation = (V, _checked(layout, "discarded columns", lambda: C @ V[:, ~keep]))
-        U = _checked(layout, "Nyström columns", lambda: C @ whitening)
+
+        def columns(C):
+            # Use FP64 for both small factorizations and the cancellation in P^-1.
+            whitening = V[:, keep] / np.sqrt(values[keep])
+            # The derivative of a truncated inverse includes rotations between
+            # retained and discarded eigenspaces. Only keep these when needed.
+            dropped = C @ V[:, ~keep] if 0 < self.effective_rank < self.rank else None
+            return whitening, C @ whitening, dropped
+        whitening, U, dropped = _checked(layout, "Nyström columns", columns, C)
+        del C
+        self._dropped: Any = dropped
         # Orthonormal columns keep both parts of P^-1 accurate when the noise
         # is far below the signal, where Woodbury subtracts equal numbers.
-        self._u, self._spectrum, right = _thin_svd(layout, U)
-        self._weights = (whitening @ right) * np.sqrt(self._spectrum)
+        self._u, sigma, right = _thin_svd(layout, U)
+        self._spectrum = sigma*sigma
+        self._weights = _checked(layout, "Nyström weights", lambda: (whitening @ right) * sigma)
         # One projection leaves eps ||b|| in the span, which the noise divides.
         self._project_twice = bool(self.noise < 1.e-4 * self._spectrum.max(initial=0.))
+
+    def __repr__(self) -> str:
+        return (f"Nystrom(n={self.shape[0]}, rank={self.rank}, "
+                f"effective_rank={self.effective_rank}, dtype={self.dtype})")
 
     @property
     def factor_bytes(self) -> int:
         """Bytes of local numerical factors, excluding K and temporary arrays."""
-        data = (self._u, self._weights, self._spectrum, self.landmarks, self._eigenvalues)
-        return sum(a.nbytes for a in data + (self._truncation or ()))
+        data = (self._u, self._weights, self._spectrum, self.landmarks, self._eigenvalues,
+                self._vectors, self._dropped)
+        return sum(a.nbytes for a in data if a is not None)
 
     def _apply(self, b, mode):
-        x, dtype = _rhs(self.layout, self._u.shape[0], b, self.dtype)
-        _same(self.layout, mode, "Nyström action")
+        layout, u, s, d = self.layout, self._u, self.noise, self._spectrum[:, None]
+        x, dtype, X = _rhs(layout, u.shape[0], b, self.dtype, mode)
+        inverse = mode in ("solve", "inverse")
+        rest = None if inverse and self.effective_rank == self.shape[0] else X
+        small = _sum(layout, _checked(layout, "Nyström projection", lambda: u.T @ X))
+        if inverse and rest is not None:
+            def complement():
+                w = X - u @ small
+                return w, u.T @ w if self._project_twice else None
+            rest, again = _checked(layout, "Nyström projection", complement)
+            if self._project_twice:
+                again = _sum(layout, again)
 
-        def project():
-            # Multiplying a Python scalar by a low-precision array can
-            # overflow before the FP64 term is added.
-            block = x[:, None] if x.ndim == 1 else x
-            X = block.astype(np.result_type(dtype, float), copy=False)
-            return X, self._u.T @ X
-
-        x2, local = _checked(self.layout, "Nyström projection", project)
-        small = _sum(self.layout, local)
-        s, d = self.noise, self._spectrum[:, None]
-        with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
-            t = np.sqrt(d + s)
-            if mode == "product":
-                out = s * x2 + self._u @ (small * d)
-            elif mode == "factor":
-                # The increment sqrt(s + d) - sqrt(s), rationalized to avoid cancellation.
-                out = np.sqrt(s) * x2 + self._u @ (small * (d / (np.sqrt(s) + t)))
-            else:
-                scale, rest = (d + s, s) if mode == "solve" else (t, np.sqrt(s))
-                out = self._u @ (small / scale)
-                if self.effective_rank < self.shape[0]:
-                    w = x2 - self._u @ small
-                    if self._project_twice:
-                        w -= self._u @ _sum(self.layout, self._u.T @ w)
-                    out += w / rest
-            y = np.asarray(out, dtype=dtype)
         def finish():
+            with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+                t = np.sqrt(d + s)
+                if inverse:
+                    scale, noise = (d + s, s) if mode == "solve" else (t, np.sqrt(s))
+                    out = u @ (small / scale)
+                    if rest is not None:
+                        out += (rest - u @ again if self._project_twice else rest) / noise
+                elif mode == "product":
+                    out = s * X + u @ (small * d)
+                else:
+                    # The increment sqrt(s + d) - sqrt(s), rationalized to avoid cancellation.
+                    out = np.sqrt(s) * X + u @ (small * (d / (np.sqrt(s) + t)))
+                y = np.asarray(out, dtype=dtype)
             if not np.isfinite(y).all():
                 raise FloatingPointError("Nyström action overflowed the working precision")
             return y[:, 0] if x.ndim == 1 else y
-        return _checked(self.layout, "Nyström output", finish)
+        return _checked(layout, "Nyström output", finish)
 
     def __matmul__(self, b):
         return self._apply(b, "product")
@@ -237,13 +304,11 @@ class Nystrom:
         """Return the differential of P at fixed landmarks, jitter and retained rank."""
         return NystromDerivative(self, name, axis)
 
-    def gradient_trace(self, name: str, *, axis=None) -> float:
-        """Compute tr(P^-1 dP), the derivative of the approximate log determinant."""
-        return self.derivative(name, axis=axis).logdet_derivative()
-
 
 class NystromDerivative:
     """A reusable dP represented as two thin factors, or the identity for noise."""
+
+    accepts_blocks = True
 
     def __init__(self, P: Nystrom, name: str, axis=None):
         K, ids, layout = P.kernel, P.landmarks, P.layout
@@ -260,52 +325,68 @@ class NystromDerivative:
                                 + np.sum(1 / (P.noise + P._spectrum)))
             return
         dK = K.derivative(name) if axis is None else K.derivative(name, axis=axis)
-        dW = dK.block(ids, ids, include_noise=False).astype(float)
-        dC = dK.block(P._rows, ids, include_noise=False).astype(float)
-        eigen = P._eigenvalues
-        # The relative hard cutoff is discontinuous at a crossing. Exact
-        # structural zeros below the default roundoff threshold are fine.
-        if P._cutoff > 0 and np.any(np.abs(eigen - P._cutoff) <= 4*np.spacing(P._cutoff)):
-            raise ValueError("landmark eigenvalue lies on the truncation threshold")
+        dW = dK.block(ids, ids, include_noise=False)
+        dC = dK.block(P._rows, ids, include_noise=False)
+        eigen, split, cutoff = P._eigenvalues, P.rank - P.effective_rank, P._cutoff
 
-        def factors():
+        def factors(dW, dC):
+            # The hard cutoff is discontinuous at a crossing.
+            if cutoff > 0 and np.any(np.abs(eigen - cutoff) <= 4*np.spacing(cutoff)):
+                raise ValueError("landmark eigenvalue lies on the truncation threshold")
+            dW = np.asarray(dW, dtype=float)
             Z = P._u @ P._weights.T
             B = dC - .5 * (Z @ dW)
-            if P._truncation is not None:
-                V, residual = P._truncation
-                split = P.rank - P.effective_rank
-                lo, hi = V[:, :split], V[:, split:]
+            if P._dropped is not None:
+                lo, hi = P._vectors[:, :split], P._vectors[:, split:]
                 gap = eigen[None, split:] - eigen[:split, None]
                 mixing = (lo.T @ dW @ hi) / gap
-                B += residual @ (mixing @ hi.T)
+                B += P._dropped @ (mixing @ hi.T)
             # P^-1 Z uses the orthogonalized low-rank columns directly.
             iZ = (P._u / (P.noise + P._spectrum)) @ P._weights.T
-            return Z, B, 2*float(np.sum(iZ*B))
+            return Z, B, iZ
 
-        self._Z, self._B, partial = _checked(layout, "Nyström differential", factors)
-        self._trace = float(_sum(layout, partial))
+        self._Z, self._B, iZ = _checked(layout, "Nyström differential", factors, dW, dC)
+
+        def projections():
+            return np.stack([iZ.T @ self._B, iZ.T @ self._Z])
+
+        H, A = _sum(layout, _checked(layout, "Nyström log determinant", projections))
+        self._trace = 2*float(np.trace(H))
         if not np.isfinite(self._trace):
             raise FloatingPointError("Nyström log determinant derivative overflowed")
+
+        def sensitivity(dW):
+            # To first order, a change E of W changes the trace by sum(E * S).
+            hi = P._vectors[:, split:]
+            pinv = (hi / eigen[split:]) @ hi.T
+            S = 2*_symmetric(H @ A - (H - .5*A @ dW) @ pinv)
+            terms = 2*np.einsum("ij,ij->j", hi, H @ hi)
+            error = P._error / len(eigen)**.5 * np.linalg.norm(S)
+            return eigen[split] < P._error or error > .03*np.abs(terms).sum()
+        if split < P.rank and _checked(layout, "Nyström log determinant", sensitivity, dW):
+            warnings.warn("The derivative of the Nyström preconditioner can have less than one "
+                          "correct digit, since landmarks almost coincide in this precision. "
+                          "A larger rtol drops them.", RuntimeWarning, stacklevel=3)
 
     def logdet_derivative(self) -> float:
         """Analytic tr(P^-1 dP) at the same parameter value."""
         return self._trace
 
     def __matmul__(self, b):
-        x, dtype = _rhs(self.layout, self._nloc, b, self.dtype)
+        layout = self.layout
+        x, dtype, X = _rhs(layout, self._nloc, b, self.dtype, "derivative")
         if self._identity:
-            return x.astype(dtype, copy=True)
-        X = x if x.ndim == 2 else x[:, None]
-        small = _checked(self.layout, "dP projection",
+            return _checked(layout, "dP action", x.astype, dtype)
+        small = _checked(layout, "dP projection",
                          lambda: np.stack([self._Z.T @ X, self._B.T @ X]))
-        u, v = _sum(self.layout, small)
+        u, v = _sum(layout, small)
 
         def finish():
             result = np.asarray(self._B @ u + self._Z @ v, dtype=dtype)
             if not np.isfinite(result).all():
                 raise FloatingPointError("Nyström derivative overflowed")
             return result if x.ndim == 2 else result[:, 0]
-        return _checked(self.layout, "dP action", finish)
+        return _checked(layout, "dP action", finish)
 
 
 def nystrom(K: Any, rank: Optional[int] = None, *, landmarks=None, seed: int = 0,

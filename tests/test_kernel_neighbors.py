@@ -78,7 +78,7 @@ def test_reject_bad_inputs():
     np.testing.assert_array_equal(kernels.neighbor_pattern(K, landmarks=np.arange(10)).counts, 0)
 
 
-@pytest.mark.parametrize("build", [kernels.fsai, kernels.afn])
+@pytest.mark.parametrize("build", [kernels.fsai, kernels.AFN])
 def test_default_neighbors_follow_the_length_scales(build):
     rng = np.random.default_rng(3)
     K = kernels.matrix(rng.random((600, 2)), kind="matern32", length_scale=[1., .05], noise=1e-2)
@@ -91,3 +91,24 @@ def test_default_neighbors_follow_the_length_scales(build):
         assert info == 0
         steps.append(len(norms))
     assert 2*steps[0] < steps[1]
+
+
+@pytest.mark.parametrize("build", [kernels.fsai, kernels.AFN, kernels.afn])
+def test_reject_the_pattern_of_other_points(build):
+    X = np.random.default_rng(4).random((30, 2))
+    K = kernels.matrix(X, noise=.1, length_scale=.2)
+    pattern = kernels.neighbor_pattern(K, 4, landmarks=None if build is kernels.fsai else [3, 7])
+    build(K.with_params(noise=.2), pattern=pattern)
+    with pytest.raises(ValueError, match="coordinates"):
+        build(kernels.matrix(X[::-1], noise=.1, length_scale=.2), pattern=pattern)
+
+
+def test_batches_shrink_with_many_neighbors():
+    X = np.random.default_rng(4).random((300, 2))
+    K = kernels.matrix(X, noise=.1, length_scale=.2)
+    b = np.ones(300)
+    for k in (5, 299):
+        P = kernels.fsai(K, k)
+        np.testing.assert_allclose(P.solve(b), kernels.fsai(K, k, batch_size=9).solve(b),
+                                   rtol=1e-10)
+    np.testing.assert_allclose(K @ P.solve(b), b, atol=1e-10)

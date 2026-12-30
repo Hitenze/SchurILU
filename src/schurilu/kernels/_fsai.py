@@ -7,7 +7,7 @@ import numpy as np
 
 from schurilu._params import check_int, check_real
 from ._neighbors import NeighborPattern
-from ._nystrom import _checked, _rhs, _same, _sum, _symmetric
+from ._nystrom import _checked, _Preconditioner, _rhs, _same, _sum, _symmetric
 from ._triangular import _Lower
 
 
@@ -38,16 +38,23 @@ def _build_pattern(K, neighbors, pattern, metric, workers, landmarks=None):
                            metric="scaled" if metric is None else metric, workers=workers)
 
 
-def _batches(pattern, batch_size):
+def _batches(pattern, batch_size, rank=0):
     rows = pattern.layout
     last = len(pattern.X) if rows is None else max(rows.counts)
-    for start in range(0, last, batch_size):
+    if batch_size is None:
+        # About 32 MB for the dense blocks of a batch.
+        width = pattern.indices.shape[1]
+        batch_size = min(64, max(1, 2**22 // (width * max(width, rank))))
+
+    def neighborhoods(start):
         end = min(len(pattern.X), start+batch_size)
         active = np.flatnonzero(pattern.counts[start:end]) + start
         indices = pattern.indices[active]
         valid = indices >= 0
-        padded = np.where(valid, indices, indices[:, -1:])
-        yield active, padded, valid
+        return active, np.where(valid, indices, indices[:, -1:]), valid
+
+    for start in range(0, last, batch_size):
+        yield _checked(rows, "neighborhood indices", neighborhoods, start)
 
 
 def _block_shift(K, jitter):
@@ -60,10 +67,14 @@ def _block_shift(K, jitter):
 
 def _blocks(K, ids, jitter):
     include_noise, shift = _block_shift(K, jitter)
-    blocks = K.local_blocks(ids, include_noise=include_noise).astype(np.float64, copy=True)
-    m = blocks.shape[-1]
-    blocks[:, np.arange(m), np.arange(m)] += shift
-    return blocks
+    values = K.local_blocks(ids, include_noise=include_noise)
+
+    def shifted():
+        blocks = values.astype(np.float64, copy=True)
+        m = blocks.shape[-1]
+        blocks[:, np.arange(m), np.arange(m)] += shift
+        return blocks
+    return _checked(getattr(K, "layout", None), "neighborhood covariance", shifted)
 
 
 def _complete(blocks, mask, *, derivative=False):
@@ -92,13 +103,11 @@ def _normalize(blocks):
     return G
 
 
-class KernelFSAI:
+class KernelFSAI(_Preconditioner):
     """A triangular inverse factor G defining P^-1 = G.T G on all ranks."""
 
-    accepts_blocks = True
-
     def __init__(self, K: Any, neighbors: Optional[int] = None, *, pattern=None,
-                 metric=None, workers=1, batch_size=64, jitter=0.):
+                 metric=None, workers=1, batch_size=None, jitter=0.):
         pat = _build_pattern(K, neighbors, pattern, metric, workers)
         self._setup(K, pat, batch_size, jitter)
         self._assemble()
@@ -110,8 +119,13 @@ class KernelFSAI:
         self.pattern = pattern
         self.batch_size, self.jitter = _checked(
             self.layout, "FSAI options", lambda: (
-                check_int(batch_size, "batch_size", 1), check_real(jitter, "jitter")))
+                None if batch_size is None else check_int(batch_size, "batch_size", 1),
+                check_real(jitter, "jitter")))
         _same(self.layout, (self.batch_size, self.jitter), "FSAI options")
+
+    def __repr__(self) -> str:
+        return (f"KernelFSAI(n={self.shape[0]}, neighbors={self.pattern.neighbors}, "
+                f"dtype={self.dtype})")
 
     def _neighborhoods(self, ids, valid, active):
         return _blocks(self.kernel, ids, self.jitter)
@@ -119,7 +133,8 @@ class KernelFSAI:
     def _assemble(self):
         rows = self.layout
         values = _checked(rows, "FSAI allocation", np.zeros, self.pattern.indices.shape)
-        for active, ids, valid in _batches(self.pattern, self.batch_size):
+        for active, ids, valid in _batches(self.pattern, self.batch_size,
+                                          getattr(self, "rank", 0)):
             blocks = self._neighborhoods(ids, valid, active)
 
             def compute():
@@ -144,23 +159,24 @@ class KernelFSAI:
         return self._G.previous
 
     def _run(self, X, mode):
+        """All communication of an action. The function it returns does the local rest."""
         G = self._G
         if mode == "solve":
-            return G.multiply(G.multiply(X), transpose=True)
-        if mode == "product":
-            return G.substitute(G.substitute(X, transpose=True))
-        if mode == "factor":
-            return G.substitute(X)
-        return G.multiply(X, transpose=True)
+            z = G.multiply(G.multiply(X), transpose=True)
+        elif mode == "product":
+            z = G.substitute(G.substitute(X, transpose=True))
+        elif mode == "factor":
+            z = G.substitute(X)
+        else:
+            z = G.multiply(X, transpose=True)
+        return lambda: z
 
     def _action(self, B, mode):
-        b, dtype = _rhs(self.layout, self._G.nloc, B, self.dtype)
-        _same(self.layout, mode, "inverse factor action")
-        X = (b if b.ndim == 2 else b[:, None]).astype(np.result_type(dtype, float))
-        result = self._run(X, mode)
+        b, dtype, X = _rhs(self.layout, self._G.nloc, B, self.dtype, mode)
+        finish = self._run(X, mode)
 
         def cast():
-            values = np.asarray(result, dtype=dtype)
+            values = np.asarray(finish(), dtype=dtype)
             if not np.isfinite(values).all():
                 raise FloatingPointError("inverse factor action overflowed")
             return values if b.ndim == 2 else values[:, 0]
@@ -179,20 +195,19 @@ class KernelFSAI:
 
     def logdet(self) -> float:
         """Compute log det P from the positive diagonal of the inverse factor."""
-        return -2.*float(_sum(self.layout, np.log(self._G.diagonal).sum()))
+        total = _checked(self.layout, "log determinant",
+                         lambda: np.log(self._G.diagonal).sum())
+        return -2.*float(_sum(self.layout, total))
 
     def derivative(self, name: str, *, axis=None):
         """Differentiate P with geometry, landmark order and jitter fixed."""
         from ._fsai_grad import SparseFactorDerivative
         return SparseFactorDerivative(self, name, axis)
 
-    def gradient_trace(self, name: str, *, axis=None) -> float:
-        """Compute tr(P^-1 dP) for the chosen parameter."""
-        return self.derivative(name, axis=axis).logdet_derivative()
-
 
 def fsai(K: Any, neighbors: Optional[int] = None, *, pattern=None,
-         metric=None, workers: int = 1, batch_size: int = 64, jitter=0.) -> KernelFSAI:
+         metric=None, workers: int = 1, batch_size: Optional[int] = None,
+         jitter=0.) -> KernelFSAI:
     """Build a geometric FSAI, optionally reusing an existing neighbor pattern."""
     return KernelFSAI(K, neighbors, pattern=pattern, metric=metric, workers=workers,
                       batch_size=batch_size, jitter=jitter)

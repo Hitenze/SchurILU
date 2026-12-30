@@ -7,7 +7,10 @@ New after version 0.3.0. These preconditioners approximate a
 |---|---|---|
 | `kernels.nystrom(K, rank)` | Low rank plus noise | Long length scales |
 | `kernels.fsai(K, neighbors)` | Sparse inverse factor from the nearest points | Short length scales |
-| `kernels.afn(K, rank, neighbors=)` | Low rank, then a sparse inverse factor for the rest | Both |
+| `kernels.afn(K, rank, neighbors=)` | Low rank, then a sparse inverse factor for the rest if it is needed | Any length scale |
+
+At long length scales `fsai` can take several times as many steps as no
+preconditioner at all, while `nystrom` often needs fewer than five.
 
 ```python
 import numpy as np
@@ -27,14 +30,16 @@ All three have the same methods:
 
 | Method | Result |
 |---|---|
-| `P.solve(B)` | `P⁻¹ B`, used by PCG |
+| `P.solve(B)`, `P(B)` | `P⁻¹ B`, used by PCG |
+| `P.to_linear_operator()` | `P⁻¹` for SciPy solvers, on one process |
 | `P @ B` | `P B` |
 | `P.factor(B)` | `F B` with `P = F Fᵀ`, and `F⁻ᵀ B` with `inverse_transpose=True` |
 | `P.logdet()` | `log det P` |
 | `P.derivative(name)` | The derivative of `P` with respect to a parameter of `K` |
+| `P.gradient_trace(name)` | `tr(P⁻¹ dP)`, the derivative of `log det P` |
 | `P.factor_bytes` | Bytes in the factors on this process |
 
-A new length scale, amplitude or noise needs new factors.
+`P.kernel` keeps `K` alive, with the blocks that `K.cached()` stored. A new length scale, amplitude or noise needs new factors.
 
 ## Nyström
 
@@ -42,8 +47,9 @@ For `rank` landmark points with columns `C` and landmark matrix `W`,
 `P = s I + C (W + jitter I)⁺ Cᵀ` where `s` is the noise, which must be positive.
 `seed` selects the landmarks at random, or `landmarks` lists them. Eigenvalues
 of `W` below `rtol` times the largest are dropped, and `P.effective_rank` is the
-number that remains. By default `rtol` is the rank times the machine epsilon,
-or more when rounding makes an eigenvalue of `W` negative.
+number that remains. By default the cutoff is the size of the rounding errors in
+`W`, or up to 1000 times that where it stays below `1e-9 s`. A `float32` matrix
+then takes about as many steps as a `float64` one.
 
 A noise far below the signal costs no accuracy beyond the condition number
 of `P`, because the inverse treats the low-rank part and its complement
@@ -54,7 +60,8 @@ separately.
 `G` is sparse and lower triangular, and `P⁻¹ = Gᵀ G`. Row `i` uses point `i` and
 its `neighbors` nearest predecessors, 16 by default. It comes from the Cholesky
 factor of the small covariance matrix of these points, so `diag(G K Gᵀ) = 1`.
-With all predecessors `P` equals `K`.
+With all predecessors `P` equals `K`. Points in random order often need fewer
+steps than points sorted by a coordinate.
 
 Distances are measured after dividing each coordinate by its length scale.
 `metric="euclidean"` ignores the length scales, and takes many more
@@ -87,6 +94,13 @@ FSAI factor of the Schur complement of the remaining points. Vectors stay in
 the order of `X`. `seed`, `landmarks`, `neighbors`, `pattern` and `jitter` have
 the meaning above.
 
+When the landmarks alone describe `K` well, the sparse factor only costs steps.
+So `kernels.afn` first computes the Nyström residual at up to 512 random points,
+and returns the `Nystrom` preconditioner of the same landmarks if the mean is
+below a tenth of the noise. Zhao et al. choose between the two by an estimate of
+the rank. `kernels.AFN` takes the same arguments and always builds the sparse
+factor. Landmarks are drawn uniformly in any dimension.
+
 ## Derivatives
 
 ```python
@@ -95,11 +109,17 @@ D @ B                   # dP B
 D.logdet_derivative()   # tr(P⁻¹ dP)
 ```
 
+With one length scale per coordinate, `axis` selects one of them:
+`P.derivative("length_scale", axis=0)`.
+
 Landmarks, neighbors and jitter are held fixed. `-P.solve(D @ P.solve(B))` is
 the derivative of `P.solve(B)`. A truncated Nyström factor has no derivative
 when an eigenvalue lies exactly on the cutoff, and raises a `ValueError` there.
-Landmarks that almost coincide can leave only 4 correct digits in the Nyström
-derivative, and `rtol=1e-10` restores at least 6.
+
+The Nyström derivative divides by the eigenvalues that remain. Landmarks that
+almost coincide give small ones with few correct digits. The default cutoff drops
+most of these. A `RuntimeWarning` appears when the estimated error of the
+derivative is large, and a larger `rtol` then helps.
 
 ## MPI
 

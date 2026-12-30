@@ -43,7 +43,7 @@ def test_duplicate_points_on_uneven_owners(landmarks):
     K = kernels.matrix(X[rows.rows], layout=rows, **opts)
     A = kernels.matrix(X, **opts)
     P = (kernels.fsai(K, batch_size=2) if landmarks is None
-         else kernels.afn(K, landmarks=landmarks, batch_size=2))
+         else kernels.AFN(K, landmarks=landmarks, batch_size=2))
 
     # Full predecessor support recovers the promoted signal plus noise.
     I = np.eye(len(X))

@@ -308,18 +308,20 @@ class RowLayout:
         # behind identical result shapes. Check both in the same exchange.
         self.require_same((a.shape, a.dtype.str, operand_shapes), name)
         dtype = a.dtype
-        if name == "max":
-            if dtype.kind == "c":
-                raise TypeError("max requires real inputs")
-            if dtype.kind == "b":
+        if name == "max" and dtype.kind == "c":
+            raise TypeError("max requires real inputs")
+
+        def buffers(a):
+            if name != "max":
+                a = np.asarray(np.sum(a, axis=()))    # in the dtype of np.sum
+            elif dtype.kind == "b":
                 a = a.astype(np.uint8)
             elif dtype.kind == "f":
                 # MPI leaves the maximum with a NaN undefined.
                 nan = np.isnan(a)
                 a = np.stack([np.where(nan, -np.inf, a).astype(dtype), nan])
-        else:
-            a = np.asarray(np.sum(a, axis=()))    # in the dtype of np.sum
-        out = self.checked("reduction allocation", np.empty_like, a)
+            return a, np.empty_like(a)
+        a, out = self.checked("reduction allocation", buffers, a)
         self.comm.Allreduce(a, out, op=op)
         if name == "max" and dtype.kind == "f":
             out = np.where(out[1] > 0, np.nan, out[0])

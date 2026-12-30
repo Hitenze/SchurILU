@@ -23,7 +23,7 @@ def test_fixed_support_derivatives(mode, name, axis):
         else:
             key = key.copy()
             key[axis] += h
-        fn = kernels.fsai if mode == "fsai" else kernels.afn
+        fn = kernels.fsai if mode == "fsai" else kernels.AFN
         return fn(K.with_params(**{name:key}), pattern=pattern, jitter=.02, batch_size=3)
 
     P, h = setup(0.), 1.e-5
@@ -56,7 +56,7 @@ def test_fp32_noise_survives_factorization(landmarks):
     # The signal diagonal rounds 1 + noise back to 1 in single precision.
     noise = 1.e-8
     K = kernels.matrix(np.zeros((2, 1), dtype=np.float32), noise=noise)
-    P = kernels.fsai(K) if landmarks is None else kernels.afn(K, landmarks=landmarks)
+    P = kernels.fsai(K) if landmarks is None else kernels.AFN(K, landmarks=landmarks)
     contrast = np.array([1., -1.])
     np.testing.assert_allclose(P.solve(contrast), contrast / noise, rtol=3.e-8)
     np.testing.assert_allclose(P.logdet(), np.log(noise * (2. + noise)), atol=3.e-8)
@@ -70,6 +70,6 @@ def test_representable_extreme_diagonals(amplitude, noise):
     scale = amplitude**2 + noise
     x = np.array([1., -1.])
     with np.errstate(over="raise", invalid="raise"):
-        for P in (kernels.fsai(K), kernels.afn(K, landmarks=[0]), kernels.nystrom(K, rank=2)):
+        for P in (kernels.fsai(K), kernels.AFN(K, landmarks=[0]), kernels.nystrom(K, rank=2)):
             np.testing.assert_allclose(P.solve(scale * x), x, rtol=1.e-13)
             np.testing.assert_allclose(P.logdet(), 2.*np.log(scale), atol=1.e-12)

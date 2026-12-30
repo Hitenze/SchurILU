@@ -2,6 +2,7 @@ import numpy as np
 import pytest
 from numpy.testing import assert_allclose
 from scipy.linalg import solve
+from scipy.sparse.linalg import cg
 
 import schurilu as si
 from schurilu import kernels
@@ -129,3 +130,61 @@ def test_landmarks_closer_than_the_kernel_error(nu):
         P = si.kernels.nystrom(K, rank=3)
         assert_allclose(P @ I, K @ I, atol=1e-13)
         assert_allclose(P.solve(K @ I), I, atol=1e-11)
+
+
+def test_many_landmarks_in_single_precision():
+    rng = np.random.default_rng(0)
+    X, b = rng.random((800, 2)).astype(np.float32), rng.normal(size=800)
+    K, single = [kernels.matrix(X.astype(t), kind="matern32", noise=1e-3)
+                 for t in (np.float64, np.float32)]
+
+    def steps(P):
+        norms = []
+        _, info = si.pcg(K, b, M=P, tol=1e-6, callback=norms.append)
+        assert info == 0
+        return len(norms)
+    few, many = [steps(kernels.nystrom(single, rank)) for rank in (50, 500)]
+    assert 2*many < few
+    assert many <= steps(kernels.nystrom(K, 500)) + 3
+
+
+def test_indefinite_landmarks():
+    kind = kernels.CustomKernel(lambda x, y, length_scale: 1. - (x - y.T)**2, symmetric=True)
+    K = kernels.matrix(np.arange(4.)[:, None], kind=kind, noise=.1)
+    with pytest.raises(ValueError, match="indefinite"):
+        kernels.nystrom(K, landmarks=[0, 1, 2])
+
+
+@pytest.mark.parametrize("build", [lambda K: kernels.nystrom(K, 8), lambda K: kernels.fsai(K, 5),
+                                   lambda K: kernels.AFN(K, 8, neighbors=5)])
+def test_solver_interface(build):
+    rng = np.random.default_rng(7)
+    X, b = rng.random((60, 2)), rng.normal(size=60)
+    K = kernels.matrix(X, length_scale=.3, noise=.05)
+    P = build(K)
+    assert_allclose(P(b), P.solve(b), rtol=0)
+    M = P.to_linear_operator()
+    assert_allclose(M @ X, P.solve(X), rtol=0)
+    assert_allclose(M.T @ b, P.solve(b), rtol=0)
+    x, info = cg(K, b, M=M, maxiter=60)
+    assert info == 0 and np.linalg.norm(K @ x - b) < 1e-4*np.linalg.norm(b)
+    assert "n=60" in repr(P)
+    wide = b.astype(np.longdouble)
+    for got, ref in [(P @ wide, P @ b), (P.factor(wide), P.factor(b)), (P.solve(wide), P.solve(b))]:
+        assert got.dtype == np.longdouble
+        assert_allclose(got, ref, rtol=1e-12)
+    assert P.derivative("length_scale").accepts_blocks
+
+
+@pytest.mark.parametrize("kind", ["gaussian", "matern52"])
+def test_all_landmarks_or_neighbors_take_one_step(kind):
+    rng = np.random.default_rng(0)
+    X, b = rng.random((60, 2)), rng.normal(size=60)
+    X[1] = X[0] + 1e-7
+    for length in (.1, 1.):
+        K = kernels.matrix(X, kind=kind, length_scale=length, noise=1e-3)
+        for P in (kernels.nystrom(K, 60), kernels.afn(K, 60), kernels.afn(K, 5, neighbors=60),
+                  kernels.fsai(K, 60)):
+            norms = []
+            _, info = si.pcg(K, b, M=P, tol=1e-8, callback=norms.append)
+            assert info == 0 and len(norms) == 1

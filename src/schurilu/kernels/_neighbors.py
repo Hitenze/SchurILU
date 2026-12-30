@@ -189,10 +189,12 @@ class NeighborPattern:
         high, low = np.frexp(bounds)[1]
         power = min(int(high), int(low) + 450)
         fallback = not np.isfinite(bounds[0]) or high - power > 480
-        points = self.X if fallback else np.ldexp(points, -power)
-        best, closest, visit = _checked(rows, "local neighborhoods", _search,
-                                        points[ids-self.start], ids, k, workers,
-                                        scales if fallback else None)
+
+        def nearest():
+            units = self.X if fallback else np.ldexp(points, -power)
+            return (units,) + _search(units[ids-self.start], ids, k, workers,
+                                      scales if fallback else None)
+        points, best, closest, visit = _checked(rows, "local neighborhoods", nearest)
         if rows is not None and k:
             from ._distributed import _ring
 

@@ -1,15 +1,15 @@
 """Adaptive-factorized Nyström preconditioning using Schur complement neighborhoods."""
 from __future__ import annotations
 
-from typing import Any, Optional
+from typing import Any, Optional, Union
 
 import numpy as np
 from scipy.linalg import solve_triangular
 
-from schurilu._params import check_int
+from schurilu._params import check_int, check_real
 from ._fsai import KernelFSAI, _block_shift, _blocks, _build_pattern
-from ._neighbors import NeighborPattern
-from ._nystrom import _checked, _same, _sum, _symmetric
+from ._neighbors import NeighborPattern, _options
+from ._nystrom import Nystrom, _checked, _cutoff, _same, _sum, _symmetric
 
 
 def _choose(K, rank, landmarks, seed, pattern):
@@ -59,7 +59,7 @@ class AFN(KernelFSAI):
 
     def __init__(self, K: Any, rank: Optional[int] = None, *, landmarks=None, seed: int = 0,
                  neighbors: Optional[int] = None, pattern=None, metric=None,
-                 workers: int = 1, batch_size: int = 64, jitter=0.):
+                 workers: int = 1, batch_size: Optional[int] = None, jitter=0.):
         rows = getattr(K, "layout", None)
         ids = _checked(rows, "AFN landmarks", _choose, K, rank, landmarks, seed, pattern)
         _same(rows, ids, "AFN landmarks")
@@ -71,10 +71,11 @@ class AFN(KernelFSAI):
         self._index = np.flatnonzero((ids >= start) & (ids < start + len(K.X)))
         self._local = ids[self._index] - start
         include_noise, shift = _block_shift(K, self.jitter)
-        D = K.block(ids, ids, include_noise=include_noise).astype(float)
-        D.flat[::len(ids)+1] += shift
+        block = K.block(ids, ids, include_noise=include_noise)
 
         def small_cholesky():
+            D = block.astype(float)
+            D.flat[::len(ids)+1] += shift
             try:
                 return np.linalg.cholesky(_symmetric(D))
             except np.linalg.LinAlgError as exc:
@@ -84,16 +85,22 @@ class AFN(KernelFSAI):
         self._L = _checked(rows, "landmark Cholesky", small_cholesky)
         E = self._cross(K)
 
-        def whiten():
-            return self._tri(E.T).T.copy()
-        self._V = _checked(rows, "AFN coupling", whiten)
+        self._V = _checked(rows, "AFN coupling", lambda: self._tri(E.T).T.copy())
         self._assemble()
+
+    def __repr__(self) -> str:
+        return (f"AFN(n={self.shape[0]}, rank={self.rank}, "
+                f"neighbors={self.pattern.neighbors}, dtype={self.dtype})")
 
     def _cross(self, K):
         local = slice(None) if self.layout is None else self.layout.rows
-        E = K.block(local, self.landmarks, include_noise=False).astype(float)
-        E[self._local] = 0.
-        return E
+        block = K.block(local, self.landmarks, include_noise=False)
+
+        def coupling():
+            E = block.astype(float)
+            E[self._local] = 0.
+            return E
+        return _checked(self.layout, "AFN coupling", coupling)
 
     def _tri(self, B, transpose=False):
         if not B.size:
@@ -128,21 +135,39 @@ class AFN(KernelFSAI):
         b, c = self._split(X)
         V, L, G = self._V, self._L, self._G
         if mode == "solve":
-            y = self._tri(b)
-            z = G.multiply(G.multiply(c - V @ y), transpose=True)
-            w = self._tri(y - self._project(V, z), True)
+            def residual():
+                y = self._tri(b)
+                return y, c - V @ y
+            y, r = _checked(self.layout, "AFN residual", residual)
+            z = G.multiply(G.multiply(r), transpose=True)
+            t = self._project(V, z)
+
+            def finish():
+                return z, self._tri(y - t, True)
         elif mode == "product":
-            y = L.T @ b + self._project(V, c)
-            w = L @ y
-            z = V @ y + G.substitute(G.substitute(c, transpose=True))
+            t = self._project(V, c)
+            z = G.substitute(G.substitute(c, transpose=True))
+
+            def finish():
+                y = L.T @ b + t
+                return V @ y + z, L @ y
         elif mode == "factor":
-            w = L @ b
-            z = V @ b + G.substitute(c)
+            z = G.substitute(c)
+
+            def finish():
+                return V @ b + z, L @ b
         else:
             z = G.multiply(c, transpose=True)
-            w = self._tri(b - self._project(V, z), True)
-        z[self._local] = w[self._index]
-        return z
+            t = self._project(V, z)
+
+            def finish():
+                return z, self._tri(b - t, True)
+
+        def merged():
+            out, w = finish()
+            out[self._local] = w[self._index]
+            return out
+        return merged
 
     def solve(self, B):
         """Apply the block inverse, including both cross-coupling terms."""
@@ -157,10 +182,56 @@ class AFN(KernelFSAI):
         return 2.*float(np.log(self._L.diagonal()).sum()) + super().logdet()
 
 
+def _low_rank(K, ids, seed):
+    """Whether the landmarks alone describe K up to a tenth of its noise.
+
+    Compares the mean Nyström residual of up to 512 random points with the noise.
+    """
+    if K.derivative_name is not None or not K.noise > 0:
+        return False
+    rows, n = getattr(K, "layout", None), K.shape[0]
+    points = _checked(rows, "AFN rank estimate", lambda: np.random.default_rng(seed).choice(
+        n, min(n, 512), replace=False)[:, None])
+    W = K.block(ids, ids, include_noise=False)
+    C = K.block(points[:, 0], ids, include_noise=False)
+    diagonal = K.local_blocks(points, include_noise=False)
+
+    def residual():
+        values, V = np.linalg.eigh(_symmetric(W.astype(float)))
+        try:
+            keep = values > _cutoff(K, W, values, None)[0]
+        except ValueError:    # an indefinite W has no Nyström approximation
+            return np.inf
+        U = C @ (V[:, keep] / np.sqrt(values[keep]))
+        return float(np.mean(diagonal[:, 0, 0] - np.sum(U*U, axis=1)))
+    mean = _checked(rows, "AFN rank estimate", residual)
+    return bool((mean if rows is None else rows.max(mean)) < .1*K.noise)
+
+
 def afn(K: Any, rank: Optional[int] = None, *, landmarks=None, seed: int = 0,
-        neighbors: Optional[int] = None, pattern=None, metric=None,
-        workers: int = 1, batch_size: int = 64, jitter=0.) -> AFN:
-    """Build an AFN preconditioner in original sample order. See `AFN`."""
-    return AFN(K, rank, landmarks=landmarks, seed=seed, neighbors=neighbors,
-               pattern=pattern, metric=metric, workers=workers, batch_size=batch_size,
-               jitter=jitter)
+        neighbors: Optional[int] = None, pattern=None, metric=None, workers: int = 1,
+        batch_size: Optional[int] = None, jitter=0.) -> Union[AFN, Nystrom]:
+    """Build `AFN`, or `Nystrom` when the same landmarks already suffice.
+
+    Without a sparse factor to correct, Nyström takes fewer steps and less
+    memory. `AFN` itself always builds the sparse factor.
+    """
+    rows = getattr(K, "layout", None)
+    ids = _checked(rows, "AFN landmarks", _choose, K, rank, landmarks, seed, pattern)
+    _same(rows, ids, "AFN landmarks")
+    if pattern is not None:
+        _build_pattern(K, neighbors, pattern, metric, workers, ids)
+
+    def options():
+        k, m = 16 if neighbors is None else neighbors, "scaled" if metric is None else metric
+        return (_options(K, k, ids, m, workers)[0], m, workers,
+                None if batch_size is None else check_int(batch_size, "batch_size", 1),
+                check_real(jitter, "jitter"))
+    checked = _checked(rows, "AFN options", options)
+    _same(rows, checked, "AFN options")
+    # With all neighbors AFN equals K.
+    k = checked[0] if pattern is None else pattern.neighbors
+    if k < K.shape[0] - len(ids) - 1 and _low_rank(K, ids, seed):
+        return Nystrom(K, landmarks=ids)
+    return AFN(K, landmarks=ids, neighbors=neighbors, pattern=pattern, metric=metric,
+               workers=workers, batch_size=batch_size, jitter=jitter)
