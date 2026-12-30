@@ -11,14 +11,14 @@ from scipy.special import ndtri
 from schurilu import backend as _backend
 from schurilu.distributed import RowOperator
 from schurilu.distributed._layout import _checked_same
-from schurilu.eigen._evsl._dos import _trlan_end, lanczos_bounds
+from schurilu.eigen._evsl._dos import check_callback, lanczos_bounds
 from schurilu.eigen._evsl._filter import RatFilter
 from schurilu.eigen._evsl._hermitian import complex_norm, norm_estimate
 from schurilu.eigen._evsl._lsrat import LSRatFilter
 from schurilu.eigen._evsl._mass import (_mass_options, check_probe, factor_probe,
                                         mass_series, positive_bounds)
 from schurilu.eigen._evsl._operators import _columnwise
-from schurilu.eigen._evsl._ops import NEG_TOL, _factor_spd
+from schurilu.eigen._evsl._ops import _factor_spd
 from schurilu.eigen._params import check_int, check_positive
 from schurilu.eigen._shift import ShiftSolver
 from schurilu.eigen.mpi._evsl_comm import root_call
@@ -94,6 +94,7 @@ class RowPencil(DPencil):
         self._factor: Any = None
         self._exact = False
         self._size: Optional[float] = None
+        self.solve_error = 0.
         self.stats: Dict[str, Any] = {}
 
     def setup_mass(self, root, bsolve, bsqrt, tol, cap):
@@ -116,13 +117,9 @@ class RowPencil(DPencil):
             self._exact = bool(self.comm.bcast(bsqrt is None, root=0))
         elif self.bsolve_mode == "user":
             self._solve = self._callback(bsolve)
-            # No factorization or polynomial has looked at M yet.
-            mass = RowPencil(self.B, None, self.seed)
-            rng = np.random.default_rng([self.seed, 10])
-            x = mass.random(rng)
-            low = _trlan_end(mass, "SA", 30, 1, 1e-8, rng)[0]
-            if low < -NEG_TOL * self.peak(self.B @ x) / self.peak(x):
-                raise ValueError(f"M must be positive definite, it has a Ritz value {low:.3g}")
+            check_callback(self, RowPencil(self.B, None, self.seed),
+                           np.random.default_rng([self.seed, 10]))
+            self.matvecs = self.solves = 0
         if sqrt_mode == "user":
             self._sqrt = self._callback(bsqrt)
 
@@ -184,6 +181,7 @@ class RowPencil(DPencil):
         self.solves += 1
         if self._solve is None:
             self._solve = self._polynomial("bsolve", -1.0)
+            self.solve_error = self.stats["bsolve_err"]
         return self._solve(X)
 
     def apply_filter(self, f: Any, X: np.ndarray) -> np.ndarray:

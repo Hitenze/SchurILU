@@ -33,19 +33,21 @@ KPM moments of a probe are divided by its squared norm.  The default Gaussian wi
 
 from __future__ import annotations
 
+import warnings
 from dataclasses import dataclass, field
+from functools import partial
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import numpy as np
 
-from schurilu.eigen._evsl._dos import (_trlan_end, bounds_or_point, count_stderr, gauss_curves,
-                                      kpm_batches, kpm_curve, kpm_interval, kpm_weights,
-                                      lanczos_bounds, slice_interval)
+from schurilu.eigen._evsl._dos import (BoundsError, bounds_or_point, check_callback,
+                                      count_stderr, gauss_curves, kpm_batches, kpm_curve,
+                                      kpm_interval, kpm_weights, lanczos_bounds, slice_interval)
 from schurilu.eigen._evsl._filter import damping_factors
 from schurilu.eigen._evsl._hermitian import HermitianPencil
 from schurilu.eigen._hermitian import check_products, hermitian_mode, hermitian_pencil
 from schurilu.eigen._evsl._operators import OperatorPencil
-from schurilu.eigen._evsl._ops import EPS, NEG_TOL, Pencil, borth, random_bunit
+from schurilu.eigen._evsl._ops import EPS, Pencil, borth, random_bunit
 from schurilu.eigen._params import (check_int, check_interval, check_positive, check_real,
                                    component_maximum)
 
@@ -84,8 +86,12 @@ class SpectralDensity:
     def count(self, a: float, b: float) -> float:
         if "point" in self.info:
             lo, hi = self.info["point"]
+            if (a <= hi and lo <= b and not (a <= lo and hi <= b)
+                    and hi - lo > 1e3 * EPS * max(abs(lo), abs(hi))):
+                raise ValueError(f"errors of the products or of bsolve hide where the eigenvalues lie "
+                                 f"in [{lo:.10g}, {hi:.10g}]")
             return float(self.info["mass"] if a <= hi and lo <= b else 0)
-        if b <= a or b < self.lmin or a > self.lmax:
+        if b <= a:
             return 0.0
         c = self.cumulative(np.array([a, b], dtype=np.float64))
         return float(c[1] - c[0])
@@ -97,7 +103,7 @@ class SpectralDensity:
         errors in the estimated spectral bounds can still bias the count.
         A single random probe gives NaN. Exact and point spectra give zero.
         """
-        if (self._probes is None or b <= a or b < self.lmin or a > self.lmax):
+        if self._probes is None or b <= a:
             return 0.0
         return count_stderr(self._probes(a, b))
 
@@ -135,11 +141,8 @@ def _pencil(A: Any, M: Any, n: Optional[int], bsolve: Any, bsqrt: Any,
             raise ValueError("M^-1 A x leaves the range of float64, multiply A and M by "
                              "the same factor")
         if callable(bsolve):
-            # No factorization or polynomial has looked at M yet.
-            mass = HermitianPencil(P.B) if hermitian else OperatorPencil(P.B)
-            low = _trlan_end(mass, "SA", 30, 1, 1e-8, np.random.default_rng(seed))[0]
-            if low < -NEG_TOL * component_maximum(P.bmul(x)) / component_maximum(x):
-                raise ValueError(f"M must be positive definite, it has a Ritz value {low:.3g}")
+            kind: Any = type(P)
+            check_callback(P, kind(P.B), np.random.default_rng(seed))
         P.matvecs = P.solves = 0
     return P
 
@@ -157,8 +160,8 @@ def spectrum_bounds(A: Any, M: Any = None, *, lanm: int = 50, maxit: int = 200,
 
     ``tol`` limits each residual relative to the eigenvalue, or to 1e-4 times
     the spectral radius for an end closer to zero, and to the width of the
-    spectrum if that is smaller.  Rounding and the error of ``bsolve`` can leave
-    a larger residual, which widens the bounds.  A warning reports bounds
+    spectrum if that is smaller.  Rounding and the error of ``bsolve`` widen
+    the bounds.  A warning reports bounds
     that have not converged after ``maxit`` restarts.
     """
     lanm, maxit = check_int(lanm, "lanm", 2), check_int(maxit, "maxit", 1)
@@ -207,6 +210,7 @@ def _point_density(lmin: float, lmax: float, n: int, mass: int, method: str,
     """Display a single spectral atom, known up to ``[lmin, lmax]``, and count it exactly."""
     point = 0.5 * lmin + 0.5 * lmax
     sig = max(1e-8 * max(abs(point), 1.0), lmax - lmin) if sigma is None else float(sigma)
+    sig = max(sig, np.spacing(abs(point)))
     lo, hi = point - 8 * sig, point + 8 * sig
     density, cumulative, _ = gauss_curves(np.array([point]), np.array([mass / n]), sig, n, lo, hi)
     a, b = (lo, hi) if interval is None else interval
@@ -285,10 +289,13 @@ def _moments(P, lmin, lmax, deg, nvec, rng):
 def _density(P, rng, quadrature, moments, *, method, interval, npts, msteps, nvec, deg,
              damping, sigma, bounds, seed) -> SpectralDensity:
     """Shared DOS normalization and per-probe statistics for serial and MPI."""
-    lmin, lmax, point = bounds_or_point(P, rng=rng) if bounds is None else (*bounds, False)
-    if bounds is not None and lmax - lmin <= 1e-4 * max(abs(lmin), abs(lmax)):
-        # Rounding errors can be larger than such a narrow interval.
-        lo, hi, point = bounds_or_point(P, rng=np.random.default_rng(seed))
+    # The residual widens the bounds, so a small part of the width is accurate enough.
+    find = partial(bounds_or_point, P, tol=1e-4, coarse=True)
+    lmin, lmax, point = find(rng=rng) if bounds is None else (*bounds, False)
+    # Rounding errors or those of bsolve can be larger than a narrow interval.
+    narrow = max(1e-4, 20 * P.solve_error) * max(abs(lmin), abs(lmax))
+    if bounds is not None and lmax - lmin <= narrow:
+        lo, hi, point = find(rng=np.random.default_rng(seed))
         if (lo > lmax or hi < lmin) if point else lmin == lmax:
             raise ValueError(f"bounds [{lmin:g}, {lmax:g}] do not enclose the spectrum")
         if point:
@@ -297,6 +304,26 @@ def _density(P, rng, quadrature, moments, *, method, interval, npts, msteps, nve
         result = _point_density(lmin, lmax, P.n, P.n, method, interval, npts, sigma)
         result.info.update(matvecs=P.matvecs, seed=seed, nvec=0)
         return result
+    shift = P.solve_error * max(abs(lmin), abs(lmax))
+    if shift > 0.02 * (lmax - lmin):
+        warnings.warn(f"the error of bsolve moves the eigenvalues by up to {shift:.2g}, the "
+                      f"spectrum has width {lmax - lmin:.2g}", RuntimeWarning, stacklevel=3)
+    if method == "kpm":
+        cc, dd = kpm_interval(lmin, lmax, deg)
+        try:
+            per_probe = moments(P, cc - dd, cc + dd, deg, nvec, rng)
+        except BoundsError:
+            if bounds is not None:
+                raise
+            # The short run missed an end of the spectrum.
+            lmin, lmax, _ = bounds_or_point(P, rng=rng)
+            cc, dd = kpm_interval(lmin, lmax, deg)
+            per_probe = moments(P, cc - dd, cc + dd, deg, nvec, rng)
+    else:
+        quad = quadrature(P, msteps, nvec, rng)
+        nodes = np.concatenate([q[1] for q in quad])
+        if bounds is None:
+            lmin, lmax = min(lmin, float(nodes.min())), max(lmax, float(nodes.max()))
     a, b = (lmin, lmax) if interval is None else (float(interval[0]), float(interval[1]))
     aa, bb = max(a, lmin), min(b, lmax)
     if not bb > aa:
@@ -306,8 +333,6 @@ def _density(P, rng, quadrature, moments, *, method, interval, npts, msteps, nve
     info: Dict[str, Any] = dict(seed=seed, nvec=nvec)
     if method == "lanczos":
         sig = default_sigma(lmin, lmax, msteps) if sigma is None else float(sigma)
-        quad = quadrature(P, msteps, nvec, rng)
-        nodes = np.concatenate([q[1] for q in quad])
         weights = np.concatenate([q[2] for q in quad]) / nvec
         starts = np.cumsum([0] + [len(q[1]) for q in quad[:-1]])
         density, cumulative, share = gauss_curves(nodes, weights, sig, nn, lmin, lmax)
@@ -318,8 +343,6 @@ def _density(P, rng, quadrature, moments, *, method, interval, npts, msteps, nve
 
         probes = gauss_probes
     else:
-        cc, dd = kpm_interval(lmin, lmax, deg)
-        per_probe = moments(P, cc - dd, cc + dd, deg, nvec, rng)
         # g / |g| is independent of |g|, so this ratio has no bias and less variance.
         per_probe *= damping_factors(deg, damping) / per_probe[:, :1]
         c = per_probe.mean(axis=0)

@@ -6,7 +6,7 @@ For the standard problem ``B = I`` and every B product is skipped.
 
 from __future__ import annotations
 
-from typing import Any, Optional, Tuple
+from typing import Any, Callable, Optional, Tuple
 
 import numpy as np
 import scipy.sparse as sp
@@ -92,6 +92,8 @@ def _factor_spd(B: sp.csr_matrix):
 class Pencil:
     shift_solver: Any = None
     dtype: Any = np.dtype(np.float64)
+    # Relative error of a polynomial or callback for B^{-1}.
+    solve_error = 0.
     # Original residual = D^{-1} times the residual of (D A D, D B D).
     residual_scale: Optional[np.ndarray] = None
 
@@ -219,10 +221,13 @@ def borth(Q: np.ndarray, BQ: np.ndarray, x: np.ndarray, pencil: Any,
 
 
 def random_bunit(pencil: Any, rng: Any, Q: Optional[np.ndarray] = None,
-                 BQ: Optional[np.ndarray] = None) -> Tuple[np.ndarray, np.ndarray]:
-    """A random B-unit vector, B-orthogonal to ``Q`` when given."""
+                 BQ: Optional[np.ndarray] = None,
+                 W: Optional[Callable] = None) -> Tuple[np.ndarray, np.ndarray]:
+    """A random B-unit vector, B-orthogonal to ``Q`` when given, or ``W`` times one."""
     for _ in range(5):
         x = pencil.random(rng)
+        if W is not None:
+            x = W(x)
         if Q is not None and Q.shape[1]:
             x, Bx, _, before, nrm = borth(Q, pencil.bmul(Q) if BQ is None else BQ, x, pencil)
         else:

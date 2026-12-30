@@ -95,6 +95,26 @@ def test_offsets_and_point_spectra(n, explicit):
                                    bounds=(0., 1.9), **options)
 
 
+def test_inexact_mass_callback():
+    n = 240
+    layout = RowLayout.from_global_size(n)
+    rng = np.random.default_rng(5)
+    d, w = np.linspace(1., 3., n), 100. + 12.*np.linspace(0., 1., n)
+    A, M, error = _diag(layout, d*w), _diag(layout, d), layout.local(rng.uniform(-1., 1., n))
+
+    def solve(size):
+        return dict(bsolve=lambda x: x*(1. + size*error)/layout.local(d))
+
+    lo, hi = eigen.mpi.spectrum_bounds(A, M, **solve(1e-3))
+    assert 99. < lo <= w[0] and w[-1] <= hi < 113.
+    q = eigen.mpi.spectral_density(A, M, nvec=3, **solve(.2))
+    assert q.count(0., 300.) == n
+    with pytest.raises(ValueError, match="hide"):
+        q.count(103., 109.)
+    with pytest.raises(ValueError, match="bsolve does not apply"):
+        eigen.mpi.spectrum_bounds(A, M, bsolve=lambda x: 3*x)
+
+
 def test_collective_mass_errors():
     layout = RowLayout.from_global_size(12)
     d = np.arange(1., 13.)

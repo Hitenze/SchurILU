@@ -167,6 +167,8 @@ class DPencil:
     """
 
     dtype = np.dtype(np.float64)
+    # Relative error of a polynomial or callback for B^{-1}.
+    solve_error = 0.
 
     def __init__(self, As: sp.csr_matrix, Bs: Optional[sp.csr_matrix], comm: Any,
                  backend: str) -> None:

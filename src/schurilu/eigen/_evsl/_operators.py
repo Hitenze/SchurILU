@@ -250,6 +250,7 @@ class OperatorPencil(Pencil):
                              rng=self._rng, backend=self.backend)
             self.bpoly = p
             self._solve = p
+            self.solve_error = p.err
             self.bsolve_kind = "poly"
         elif callable(bsolve):
             self._solve = _columnwise(bsolve)
@@ -263,10 +264,7 @@ class OperatorPencil(Pencil):
         """``B^{-1} A x`` (``A x`` for the standard problem)."""
         self.matvecs += 1
         y = self.A @ x
-        if self._solve is None:
-            return y
-        self.solves += 1
-        return self._solve(y)
+        return self.bsolve(y)
 
     def bsolve(self, x: np.ndarray) -> np.ndarray:
         if self._solve is None:

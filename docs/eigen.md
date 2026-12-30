@@ -220,6 +220,10 @@ the scalar path. The seed still selects individual probes. Reported KPM
 product and solve counts measure vectors even when the operator sees a
 block. Floating-point summation order can change with the block width.
 
+An inexact mass solve widens the bounds. The relative error of a `bsolve`
+function is measured. If it hides where the eigenvalues lie, a count of a part
+of the spectrum raises `ValueError`.
+
 For an EVSL solve, inspect `info["ecount"]`, `info["ecount_stderr"]`,
 `info["seed"]`, `info["dos_deg"]` and `info["dos_nvec"]`. These refer to
 the probe estimate over the target clipped to the spectral bounds. The
