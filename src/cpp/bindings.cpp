@@ -47,7 +47,7 @@ template <class T, class I> static void bind_type(nb::module_ &m) {
           nb::arg("nB"), nb::arg("drolb"), nb::arg("drolef"), nb::arg("drols"),
           nb::arg("lfilb"), nb::arg("lfilef"), nb::arg("lfils"), nb::arg("modified"),
           nb::arg("drop_fill") = true, nb::arg("drop_row") = true, nb::arg("l2") = false,
-          nb::arg("coefficient") = false);
+          nb::arg("coefficient") = true);
     m.def("iluc",
           [](In1<I> Ap, In1<I> Aj, In1<T> Aa, idx_t n, double droptol, idx_t lfil,
              int drop, double largest) {

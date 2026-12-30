@@ -20,7 +20,7 @@ def _mpi():
     try:
         from mpi4py import MPI
     except ImportError as exc:
-        raise ImportError("Row layouts require MPI and 'pip install schurilu[distributed]'") from exc
+        raise ImportError("schurilu.distributed requires MPI and 'pip install schurilu[distributed]'") from exc
     return MPI
 
 

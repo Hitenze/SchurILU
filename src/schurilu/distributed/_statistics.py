@@ -19,6 +19,12 @@ from ._operator import as_row_operator
 from ._pcg import _normalized, _pcg, _powers, _preconditioner_signature, _require_hermitian
 
 
+def _needs_arrays(op, name):
+    if op.device is not None:
+        raise NotImplementedError(f"{name} needs a matrix that takes NumPy arrays, "
+                                  f"got one on {op.device}")
+
+
 def pcg_snapshots(A, b, M=None, *, base: int, maxiter: int, depths=None,
                   probabilities=None, nsamples: int = 1, seed: int = 0,
                   tol=None, atol=0., backend: Optional[str] = None, comm=None) -> PCGSnapshots:
@@ -27,6 +33,7 @@ def pcg_snapshots(A, b, M=None, *, base: int, maxiter: int, depths=None,
     rows = op.layout
 
     def prepare():
+        _needs_arrays(op, "pcg_snapshots")
         B = block_rhs(b)
         if len(B) != rows.nloc or not rows.n or (B.ndim == 2 and not B.shape[1]):
             raise ValueError("b must have local rows of a nonempty problem")
@@ -135,6 +142,7 @@ def lanczos_tridiagonal(A, v0, M=None, m: int = 50, *, reorth: Optional[int] = N
     rows = op.layout
 
     def prepare():
+        _needs_arrays(op, "lanczos_tridiagonal")
         v = rhs(v0)
         if len(v) != rows.nloc or rows.n < 1:
             raise ValueError("v0 must have the local rows of a nonempty vector")
