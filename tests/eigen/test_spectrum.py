@@ -8,7 +8,7 @@ import pytest
 import scipy.linalg as la
 import scipy.sparse as sp
 from scipy.integrate import trapezoid
-from scipy.sparse.linalg import LinearOperator, aslinearoperator
+from scipy.sparse.linalg import LinearOperator, aslinearoperator, cg, splu
 
 import schurilu.eigen as ae
 
@@ -181,11 +181,51 @@ def test_matrix_proportional_to_an_ill_conditioned_mass(n, complex_, cond):
                                           hermitian=complex_) == pytest.approx(n)
 
 
+@pytest.mark.parametrize("hermitian", [False, True])
+def test_inexact_mass_solves(hermitian):
+    n = 100
+    M = sp.diags([1/6, 4/6, 1/6], [-1, 0, 1], shape=(n, n)).tocsr()
+    K = sp.diags([-1., 2., -1.], [-1, 0, 1], shape=(n, n)).tocsr()
+    A = K + 100*M
+    w = la.eigh(A.toarray(), M.toarray(), eigvals_only=True)
+
+    exact = splu(M.tocsc().astype(complex if hermitian else float))
+
+    def solve(rtol):
+        return dict(hermitian=hermitian, bsolve=lambda x: cg(M, x, rtol=rtol, atol=0.)[0])
+
+    for rtol in (1e-2, 1e-4):
+        lo, hi = ae.spectrum_bounds(A, M, **solve(rtol))
+        assert w[0] - 1000*rtol < lo <= w[0] and w[-1] <= hi < w[-1] + 1000*rtol
+    for bounds in (None, (99., 113.)):
+        # Errors of about 1 hide the spectrum of width 12.
+        d = ae.spectral_density(A, M, method="lanczos", nvec=5, bounds=bounds, **solve(1e-2))
+        assert d.count(0., 200.) == n and d.count(0., 50.) == 0
+        with pytest.raises(ValueError, match="hide"):
+            d.count(101., 104.)
+        count = ae.eigenvalue_count(A, M, 101., 104., bounds=bounds, **solve(1e-4))
+        assert abs(count - np.count_nonzero((w >= 101) & (w <= 104))) < 6
+    with pytest.warns(RuntimeWarning, match="error of bsolve"):
+        ae.eigenvalue_count(A, M, 101., 104., method="lanczos", nvec=2, hermitian=hermitian,
+                               bsolve=lambda x: 1.003*exact.solve(x))
+    with pytest.raises(ValueError, match="bsolve does not apply"):
+        ae.spectrum_bounds(A, M, bsolve=lambda x: 3*x, hermitian=hermitian)
+
+
+@pytest.mark.parametrize("hermitian", [False, True])
+@pytest.mark.parametrize("offset", [0., 1e6])
+def test_bounds_include_the_error_of_a_mass_polynomial(offset, hermitian):
+    m, w = np.linspace(1., 10., 200), offset + np.linspace(0., 10., 200)
+    lo, hi = ae.spectrum_bounds(sp.diags(m*w), sp.diags(m), bsolve="poly", hermitian=hermitian)
+    assert w[0] - 2e-6*offset - 1e-3 < lo <= w[0] and w[-1] <= hi < w[-1] + 2e-6*offset + 1e-3
+
+
 def test_given_bounds_of_one_point():
     I = sp.identity(80, format="csr")
     for M in (None, I):
         assert ae.eigenvalue_count(3*I, M, 2., 4., bounds=(3., 3.)) == 80
         assert ae.eigenvalue_count(3*I, M, 3.5, 4., bounds=(3., 3.)) == 0
+        assert ae.eigenvalue_count(3*I, M, 2., 4., sigma=1e-20) == 80
         with pytest.raises(ValueError, match="do not enclose"):
             ae.eigenvalue_count(3*I, M, 2., 4., bounds=(2., 2.))
     with pytest.raises(ValueError, match="do not enclose"):
@@ -235,6 +275,44 @@ def test_unconverged_bounds_warn():
         ae.spectrum_bounds(A, lanm=2)
     with pytest.warns(RuntimeWarning, match="not converged"):
         ae.spectrum_bounds(A + 1e6*sp.identity(400), lanm=2, maxit=1)
+
+
+def test_density_finds_its_bounds_with_few_products():
+    calls = []
+    for d in (np.linspace(0, 1, 1000)**2, np.logspace(-12, 0, 2000)):
+        op = LinearOperator((len(d), len(d)), matvec=lambda x: calls.append(1) or d*x, dtype=float)
+        ae.spectral_density(op, method="kpm", nvec=1, deg=10)
+    assert len(calls) < 2500
+
+
+@pytest.mark.parametrize("method", ["kpm", "lanczos"])
+def test_default_bounds_with_an_uneven_mass(method):
+    r = np.random.default_rng(1)
+    w, m = np.sort(r.random(300)), 10.**r.uniform(-7, 0, 300)
+    for seed in range(4):
+        d = ae.spectral_density(sp.diags(w*m), sp.diags(m), method=method, seed=seed, nvec=10)
+        assert abs(d.lmin - w[0]) < 1e-3 and abs(d.lmax - w[-1]) < 1e-3
+        assert abs(d.count(.3, .6) - np.count_nonzero((w >= .3) & (w <= .6))) < 25
+
+
+@pytest.mark.parametrize("nslices", [2, 8, 60])
+def test_slices_of_a_clustered_spectrum(nslices):
+    d = ae.spectral_density(sp.diags(np.linspace(0, 1, 1000)**4), method="kpm", deg=1000)
+    s = ae.slice_spectrum(d, 0., 1., nslices)
+    assert s[0] == 0. and s[-1] == 1. and np.all(np.diff(s) > 0)
+    counts = [d.count(a, b) for a, b in zip(s, s[1:])]
+    np.testing.assert_allclose(counts, np.mean(counts), rtol=.05)
+
+
+@pytest.mark.parametrize("method", ["lanczos", "exact"])
+def test_counts_outside_the_given_bounds(method):
+    w = np.linspace(0, 1, 1000)
+    if method == "exact":
+        d = ae.exact_density(w, (.2, .8), sigma=.005)
+    else:
+        d = ae.spectral_density(sp.diags(w), bounds=(.2, .8), method=method, sigma=.005)
+    assert abs(d.count(.85, .95) - 100) < 10
+    assert d.count(.85, .95) == pytest.approx(d.cumulative(.95) - d.cumulative(.85))
 
 
 def test_polynomials_that_miss_the_tolerance():

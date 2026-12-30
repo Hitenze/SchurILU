@@ -107,6 +107,7 @@ class HermitianPencil(Pencil):
             return x
         if self._solve is None:
             self._solve = self._polynomial("bsolve", -1.)
+            self.solve_error = self.stats["bsolve_err"]
         self.solves += 1
         return self._solve(x)
 

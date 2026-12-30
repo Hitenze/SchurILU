@@ -186,6 +186,19 @@ def residual_limits(w: Any, size: Any, mass: Any = 1., floor: float = 1e-12,
     return np.maximum(1e-8 * np.clip(spread, 1e-4 * w, w) * mass, floor * np.asarray(size))
 
 
+def extreme_limits(w: Any, size: Any, mass: Any = 1., spread: Any = np.inf,
+                   least: float = 10.) -> np.ndarray:
+    """:func:`residual_limits` for the extreme eigenvalues of a Hermitian pencil.
+
+    There ``spread`` also bounds the second term, by ``1e-4 spread ||M x||`` or
+    ``least`` rounding errors of a product.
+    """
+    size = np.asarray(size)
+    rounding = np.maximum(1e-4 * spread * mass, least * np.finfo(np.float64).eps * size)
+    return np.maximum(1e-8 * np.minimum(spread, np.abs(w)) * mass,
+                      np.minimum(rounding, EXTREME_FLOOR * size))
+
+
 def check_tol(tol: Optional[float]) -> Optional[float]:
     """An absolute residual limit, or None for residual_limits. Zero selects eps."""
     return None if tol is None else check_nonneg(tol, "tol") or float(np.finfo(np.float64).eps)

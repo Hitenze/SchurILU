@@ -12,7 +12,7 @@ import scipy.linalg as la
 import scipy.sparse as sp
 
 from ._block_space import BlockMap, BlockSpace, _dtype
-from ._params import EXTREME_FLOOR, check_int, check_tol, residual_limits
+from ._params import check_int, check_tol, extreme_limits
 
 _EPS = np.finfo(float).eps
 
@@ -348,15 +348,15 @@ def lobpcg(A, k, *, which, M, preconditioner, constraints, tol, m, maxiter, v0,
             projected = space.norms(R)
             if tol is None:
                 op.size = max(op.size, _growth(space, X, AX))
-                limit = residual_limits(w, op.size * space.norms(X), space.norms(MX),
-                                        EXTREME_FLOOR, high - low)
+                limit = extreme_limits(w, op.size * space.norms(X), space.norms(MX),
+                                       high - low)
             else:
                 limit = np.full(width, tol)
             small = projected <= limit
             if tol is None and mass is not None and small.any():
                 dual = _dual_norms(space, B, R[:, small], inverse)
-                small[small] = dual <= residual_limits(w[small], max(abs(low), abs(high)),
-                                                       floor=EXTREME_FLOOR, spread=high - low)
+                small[small] = dual <= extreme_limits(w[small], max(abs(low), abs(high)),
+                                                      spread=high - low)
             ready = bool(small[:target].all())
             if not (ready or step == maxiter or stalled or (step and step % 20 == 0)):
                 break

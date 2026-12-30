@@ -23,24 +23,58 @@ import numpy as np
 from scipy.special import erf
 
 from schurilu import backend as _backend
+from schurilu._operators import scale_power2
 from schurilu.eigen._evsl._filter import damping_factors
-from schurilu.eigen._evsl._ops import EPS, Pencil, borth, random_bunit
+from schurilu.eigen._evsl._ops import EPS, NEG_TOL, Pencil, borth, random_bunit
 from schurilu.eigen._kernels import cheb_apply
+
+
+class BoundsError(ValueError):
+    """Chebyshev moments beyond the values possible inside the bounds."""
 
 
 # -- extreme eigenvalues -------------------------------------------------------
 def _residual(pencil: Any, theta: float, x: np.ndarray) -> float:
-    """``|B^{-1} A x - theta x|`` in the B norm. An eigenvalue lies within it of ``theta``."""
+    """``|A x - theta B x|`` in the ``B^{-1}`` norm. An eigenvalue lies within it of ``theta``.
+
+    Unlike ``B^{-1} A x - theta x`` it does not hide the error of an inexact ``B^{-1}``.
+    """
+    pencil.matvecs += 1
+    r = pencil.A @ x - theta * pencil.bmul(x)
+    peak = pencil.peak(r)
+    if not 0. < peak < np.inf:
+        return peak
+    e = int(np.frexp(peak)[1])
+    r = scale_power2(r, -e)
+    q = pencil.dot(r, pencil.bsolve(r))
+    return float(np.ldexp(np.sqrt(abs(q)), e))
+
+
+def check_callback(pencil: Any, mass: Any, rng: Any) -> None:
+    """Look for a negative eigenvalue of ``B`` and measure the relative error of ``B^{-1}``.
+
+    ``mass`` is the pencil ``(B, I)``. A factorization or a polynomial does this by itself.
+    """
+    x, Bx = random_bunit(mass, rng)
+    low = _trlan_end(mass, "SA", 30, 1, 1e-8, rng)[0]
+    if low < -NEG_TOL * mass.peak(Bx) / mass.peak(x):
+        raise ValueError(f"M must be positive definite, it has a Ritz value {low:.3g}")
     empty = np.zeros((len(x), 0))
-    return borth(empty, empty, pencil.op(x) - theta * x, pencil)[4]
+    for _ in range(3):
+        x, Bx = random_bunit(pencil, rng)
+        error = borth(empty, empty, pencil.bsolve(Bx) - x, pencil)[4]
+        pencil.solve_error = max(pencil.solve_error, error)
+    if not pencil.solve_error < 0.5:
+        raise ValueError(f"bsolve does not apply M^-1, its relative error is {pencil.solve_error:.2g}")
 
 
 def _trlan_end(pencil: Any, which: str, m: int, maxit: int, tol: float,
-               rng: Any) -> Tuple[float, float, bool]:
+               rng: Any, coarse: bool = False) -> Tuple[float, float, bool]:
     """One extreme eigenvalue of ``B^{-1}A``, its residual norm and whether it converged.
 
     ``tol`` is relative to the eigenvalue, or to 1e-4 times the largest Ritz
-    value for an end closer to zero, but at most to the width of the spectrum.
+    value for an end closer to zero, but at most to the width of the spectrum,
+    or to the width alone if ``coarse``.
     The search also ends when rounding or an inexact solve with ``B`` dominates
     the residual. ``pencil`` is the sequential ``Pencil`` or the parallel
     ``DPencil`` (see :mod:`schurilu.eigen._evsl._solvers` for the operations used).
@@ -50,7 +84,8 @@ def _trlan_end(pencil: Any, which: str, m: int, maxit: int, tol: float,
     V = np.zeros((pencil.nloc, m + 1), dtype=pencil.dtype)
     BV = np.zeros((pencil.nloc, m + 1), dtype=pencil.dtype)
     H = np.zeros((m, m), dtype=pencil.dtype)
-    V[:, 0], BV[:, 0] = random_bunit(pencil, rng)
+    # A loose tolerance needs a start that sees all eigenvectors alike.
+    V[:, 0], BV[:, 0] = random_bunit(pencil, rng, W=pencil.inv_sqrt if coarse else None)
     start = 0
     theta = res = 0.0
     for _ in range(maxit):
@@ -84,7 +119,8 @@ def _trlan_end(pencil: Any, which: str, m: int, maxit: int, tol: float,
         x = V[:, :size] @ S[:, i]
         estimate, res = beta * abs(S[-1, i]), _residual(pencil, theta, x)
         peak = max(abs(shift + values[0]), abs(shift + values[-1]))
-        limit = max(tol * min(max(abs(theta), 1e-4 * peak), width), 2 * EPS * peak)
+        scale = width if coarse else min(max(abs(theta), 1e-4 * peak), width)
+        limit = max(tol * scale, 2 * EPS * peak)
         if estimate <= max(limit, 0.7 * res) or size == n:
             return theta, max(res, estimate), True
         # Restart with the wanted Ritz vector and a few neighbours.
@@ -100,8 +136,9 @@ def _trlan_end(pencil: Any, which: str, m: int, maxit: int, tol: float,
 
 
 def bounds_or_point(pencil: Any, *, lanm: int = 50, maxit: int = 200, tol: float = 1e-8,
-                    rng: Optional[np.random.Generator] = None) -> Tuple[float, float, bool]:
-    """:func:`lanczos_bounds` and whether rounding hides the width of the spectrum."""
+                    rng: Optional[np.random.Generator] = None,
+                    coarse: bool = False) -> Tuple[float, float, bool]:
+    """:func:`lanczos_bounds` and whether errors of the products hide the width of the spectrum."""
     rng = rng if rng is not None else np.random.default_rng(0)
     if pencil.n <= max(lanm, 2) and not getattr(pencil, "matrix_free", False):
         ends, X = pencil.dense_ends()
@@ -109,8 +146,8 @@ def bounds_or_point(pencil: Any, *, lanm: int = 50, maxit: int = 200, tol: float
         rlo, rhi = _residual(pencil, lo, X[:, 0]), _residual(pencil, hi, X[:, 1])
         done = True
     else:
-        lo, rlo, first = _trlan_end(pencil, "SA", lanm, maxit, tol, rng)
-        hi, rhi, second = _trlan_end(pencil, "LA", lanm, maxit, tol, rng)
+        lo, rlo, first = _trlan_end(pencil, "SA", lanm, maxit, tol, rng, coarse)
+        hi, rhi, second = _trlan_end(pencil, "LA", lanm, maxit, tol, rng, coarse)
         done = first and second
     with np.errstate(over="ignore"):
         width, peak = hi - lo, max(abs(lo), abs(hi))
@@ -119,7 +156,10 @@ def bounds_or_point(pencil: Any, *, lanm: int = 50, maxit: int = 200, tol: float
                       "increase lanm or maxit", RuntimeWarning, stacklevel=3)
     if not np.isfinite([lo, hi, rlo, rhi]).all():
         raise ValueError("the spectrum leaves the range of float64, scale the matrix")
-    point = done and width <= 8 * (rlo + rhi) + 32 * EPS * peak
+    # An error of B^{-1} changes each eigenvalue by at most about this relative amount.
+    elo, ehi = pencil.solve_error * abs(lo), pencil.solve_error * abs(hi)
+    point = done and width <= 8 * (max(rlo, elo) + max(rhi, ehi)) + 32 * EPS * peak
+    rlo, rhi = rlo + elo, rhi + ehi
     return float(min(lo - rlo, hi - rhi)), float(max(lo + rlo, hi + rhi)), bool(point)
 
 
@@ -223,7 +263,7 @@ def kpm_curve(c: np.ndarray, first: float, last: float) -> Callable[[np.ndarray]
 def kpm_weights(a: float, b: float, lmin: float, lmax: float, cc: float, dd: float,
                 deg: int) -> np.ndarray:
     """Weights of the moments in the change of :func:`kpm_curve` from ``a`` to ``b``."""
-    a, b = max(a, lmin), min(b, lmax)
+    a, b = min(max(a, lmin), lmax), max(min(b, lmax), lmin)
     w = kpm_integral(a, b, cc, dd, deg)
     for end in (lmin, lmax):
         w = w + kpm_integral(end - (b - end), end - (a - end), cc, dd, deg)
@@ -307,8 +347,8 @@ def _check_moments(moments: np.ndarray, cc: float, dd: float) -> None:
         raise ValueError("the density needs finite nonzero probes, check bsqrt and M")
     rounding = min(8 * moments.shape[1] * EPS * (abs(cc) / dd + 1.), 0.1)
     if not np.all(np.abs(moments) <= (1.01 + rounding) * moments[:, :1]):
-        raise ValueError(f"bounds [{cc - dd:g}, {cc + dd:g}] do not enclose the spectrum, "
-                         "or rounding errors are too large for method='kpm'")
+        raise BoundsError(f"bounds [{cc - dd:g}, {cc + dd:g}] do not enclose the spectrum, "
+                          "or rounding errors are too large for method='kpm'")
 
 
 def kpm_batches(pencil: Any, lmin: float, lmax: float, deg: int, probes: Sequence[int],
@@ -465,22 +505,19 @@ def slice_interval(dos: Any, a: float, b: float, nslices: int, npts: int) -> np.
     """
     if nslices == 1:
         return np.array([a, b])
-    npts = max(int(npts), 2 * nslices + 1)
-    x = np.linspace(a, b, npts)
-    F = np.maximum.accumulate(dos.cumulative(x))
-    F = F - F[0]
-    total = F[-1]
-    if total <= 0:
+    x = np.linspace(a, b, max(int(npts), 2 * nslices + 1))
+    F = dos.cumulative(x)
+    target = np.linspace(F[0], np.max(F), nslices + 1)[1:-1]
+    if not F[0] < target[0]:
         return np.linspace(a, b, nslices + 1)
-    s = np.empty(nslices + 1)
-    s[0], s[-1] = a, b
-    for k in range(1, nslices):
-        target = total * k / nslices
-        i = int(np.searchsorted(F, target))
-        i = min(max(i, 1), npts - 1)
-        f0, f1 = F[i - 1], F[i]
-        t = 0.0 if f1 == f0 else (target - f0) / (f1 - f0)
-        s[k] = x[i - 1] + t * (x[i] - x[i - 1])
+    # Bisect between the first grid point that reaches a target and the one before.
+    i = np.argmax(F >= target[:, None], axis=1)
+    lo, hi = x[i - 1], x[i]
+    for _ in range(60):
+        mid = 0.5 * lo + 0.5 * hi
+        below = dos.cumulative(mid) < target
+        lo, hi = np.where(below, mid, lo), np.where(below, hi, mid)
+    s = np.r_[a, hi, b]
     for k in range(1, nslices):              # keep the slices strictly increasing
         s[k] = max(s[k], s[k - 1] + (b - a) * 1e-12, np.nextafter(s[k - 1], np.inf))
     if not np.all(np.diff(s) > 0):

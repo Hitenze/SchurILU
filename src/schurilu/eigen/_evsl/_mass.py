@@ -79,7 +79,7 @@ def mass_series(lo, hi, exponent, tol, cap, fallback=True):
 def check_probe(err):
     if err > .05:
         warnings.warn(f"the density of states is approximate, its polynomial for M^(-1/2) has "
-                      f"relative error {err:.2g}, pass bsqrt or an explicit M",
+                      f"relative error {err:.2g}, pass bsqrt, or an explicit M with bsolve='lu'",
                       RuntimeWarning, stacklevel=2)
 
 
