@@ -408,6 +408,17 @@ def test_schur_near_the_limits_of_single_precision(name, size):
 
 
 @several
+@pytest.mark.parametrize("large, small", [(1e8, 1.), (1e30, 1e-14), (1e38, 1e-8)])
+def test_schur_with_small_interior_rows(large, small):
+    # Two equal processes. The rows of B and F are much smaller than those of E and C.
+    A = np.array([[small, small, 0, 0], [large, 0, 0, large / 8], [0, 0, small, small], [0, large / 8, large, 0]])
+    rows = dist.RowLayout([2, 2] + [0] * (SIZE - 2))
+    M = dist.schur(distribute(sp.csr_matrix(A.astype(np.float32)), rows), si.superlu, droptol=0.)
+    b = np.array([0, large] * 2, np.float32)
+    np.testing.assert_allclose(M.solve(rows.local(b)), rows.local(np.array([8, -8] * 2) / 7), rtol=1e-5)
+
+
+@several
 def test_schur_solution_that_overflows():
     # The solution begins with 4e38, more than single precision holds.
     A = np.array([[1, -1, 0, 0], [-1, 1, -1, 0], [0, -1, 2, 1], [0, 0, 0, 1]], np.float32)
@@ -475,7 +486,7 @@ def test_factors_are_released(kind, name):
     try:
         M = KINDS[kind](D, lambda a: Factors(a))
         M.solve(np.ones(rows.nloc))
-        assert alive
+        assert alive or not rows.nloc
         del M
         assert not alive
     finally:

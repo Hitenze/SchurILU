@@ -78,9 +78,13 @@ class _TwoFactors:
     def S(self):    # an attribute would be a reference cycle, which keeps the factors alive
         return self
 
+    def times(self, y, scale):
+        """scale * S @ y. F and B can be much smaller than the scaled E and C."""
+        w = self.B(self.F @ y, self.arrays.dtype(y))
+        return self.C @ (y * scale) - self.E @ (w * scale)
+
     def __matmul__(self, y):
-        dtype = self.arrays.dtype(y)
-        return self.C @ y - self.E @ self.B(self.F @ y, dtype)
+        return self.times(y, 1.)
 
     def eliminate(self, b):
         k = self.B.n
@@ -176,17 +180,17 @@ class _Interface:
     def precondition(self, v, dtype):
         return self.solver(v / self.scale, dtype)
 
-    def _times_S(self, y, dtype):
+    def _times_S(self, y, scale, dtype):
         known, S = self._promoted
         if known is None or known != dtype:    # np.dtype("d") == None is True
             S = self.arrays.promote(self.S, dtype)
             self._promoted = dtype, S
-        return S @ y
+        return S.times(y, scale) if isinstance(S, _TwoFactors) else S @ (y * scale)
 
     def product(self, y, ghosts, dtype):
         # Large rows can overflow before they are scaled, small ones can make large vectors overflow.
         before, after = min(self.scale, 1.), max(self.scale, 1.)
-        x = self._times_S(y * before, dtype)
+        x = self._times_S(y, before, dtype)
         return (x if self.off is None else x + self.off @ (ghosts * before)) * after
 
     def finish(self, w, y, ghosts, dtype):
