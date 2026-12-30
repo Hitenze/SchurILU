@@ -35,8 +35,8 @@ from schurilu.eigen._evsl._dos import ProbeCounts, moment_dos
 from schurilu.eigen._evsl._refine import check_refinement, refine_pairs
 from schurilu.eigen._evsl.solver import (_GENERALIZED, _STANDARD, _check_options, _merge,
                                       _method_name, _original_pairs, _SliceSolver, cut_slices,
-                                      edge_slack, mass_size, residual_limit, slice_limit,
-                                      spectral_range)
+                                      drop_copies, edge_slack, mass_size, residual_limit,
+                                      slice_limit, spectral_range)
 from schurilu.eigen._params import check_int, check_interval, check_pencil, check_positive
 from schurilu.eigen._result import EigResult
 from schurilu.eigen._shift import ShiftSolver, shift_options
@@ -103,7 +103,7 @@ def evsl(A: Any, M: Optional[Any] = None, a: float = 0.0, b: float = 1.0,
          max_its: Optional[int] = None, damping: Optional[int] = None,
          thresh_int: Optional[float] = None, thresh_ext: Optional[float] = None,
          max_deg: int = 10000, filter_deg: int = 0, num_poles: int = 1, pole_pow: int = 2,
-         diag_scale: bool = True, complete: bool = True, eigvecs: bool = True,
+         diag_scale: bool = True, eigvecs: bool = True,
          seed: int = 0, verbose: int = 0,
          backend: Optional[str] = None, refinement: str = "none",
          rational: str = "power", pole_rule: str = "midpoint", ls_beta: float = 0.01,
@@ -201,7 +201,7 @@ def evsl(A: Any, M: Optional[Any] = None, a: float = 0.0, b: float = 1.0,
                                               num_poles, pole_pow)
         algorithm = _SliceSolver(method, nev, nev_factor, mlan, max_its, damping, thresh_int,
                                  thresh_ext, max_deg, filter_deg, num_poles, pole_pow, rational,
-                                 pole_rule, ls_beta, complete)
+                                 pole_rule, ls_beta)
         seed = check_int(seed, "seed", 0)
         backend = _backend._resolve(backend)
     except Exception as error:
@@ -332,7 +332,7 @@ def evsl(A: Any, M: Optional[Any] = None, a: float = 0.0, b: float = 1.0,
             info["shift_solver"] = dict(application="group_root", shifts=[],
                                         method="callback" if solve_shift is not None else "sparse_lu",
                                         tolerance=shift_tol)
-        slack = edge_slack(a, b, lmin, lmax)
+        slack = edge_slack(lmin, lmax)
         if b < lmin - slack or a > lmax + slack:
             info.update(ecount=0.0, slices=np.array([a, b]), slice_results=[], dos=dos,
                         matvecs=int(allsum(comm, dp.matvecs if lay.is_leader else 0)),
@@ -437,6 +437,7 @@ def evsl(A: Any, M: Optional[Any] = None, a: float = 0.0, b: float = 1.0,
                 inside = (lam >= a - slack) & (lam <= b + slack)
                 lam, X, res = _original_pairs(A, M, lam[inside], X[:, inside], dscale,
                                               tol, srecs, slack, a, b)
+                lam, X, res = drop_copies(A, M, lam, X, res, tol)
                 lam, X, res, report = refine_pairs(refinement, A, M, lam, X, res, slices,
                                                     tol, slack)
                 payload = (srecs, report, tol)
@@ -454,8 +455,9 @@ def evsl(A: Any, M: Optional[Any] = None, a: float = 0.0, b: float = 1.0,
         times["total"] = time.perf_counter() - t_all
         for rec in srecs:
             if not rec.converged:
-                warnings.warn(f"EVSL {method}: slice [{rec.interval[0]:g}, {rec.interval[1]:g}] "
-                              "stopped before convergence", RuntimeWarning, stacklevel=2)
+                warnings.warn(f"EVSL {method}: slice [{rec.interval[0]!r}, {rec.interval[1]!r}] "
+                              "stopped before convergence, eigenvalues can be missing",
+                              RuntimeWarning, stacklevel=2)
         info.update(slice_results=srecs, matvecs=matvecs, solves=solves)
         return EigResult(lam, X, res, info)
     finally:

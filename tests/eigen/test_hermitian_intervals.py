@@ -105,8 +105,7 @@ def test_standard_hermitian_thick_restart(method):
     _, _, w, Q = pencil(52)
     A = (Q * w) @ Q.conj().T
     r = eigen.solve(A, (14, 17), hermitian=True, method=method, dos_nvec=2, dos_deg=5,
-                    refinement="ritz", mlan=16, nev=4, max_its=140, tol=1e-8,
-                    complete=False)
+                    refinement="ritz", mlan=16, nev=4, max_its=140, tol=1e-8)
     np.testing.assert_allclose(r.eigenvalues, w[14:18], atol=1e-10)
     assert max(r.residuals) < 1e-8
     assert r.info["slice_results"][0].matvecs > 18

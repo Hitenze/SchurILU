@@ -156,9 +156,9 @@ def spectral_range(lmin: float, lmax: float, a: float, b: float) -> Tuple[float,
     return (lmin - width, lmax + width) if lmax - lmin < width else (lmin, lmax)
 
 
-def edge_slack(a: float, b: float, lmin: float, lmax: float) -> float:
-    """Rounding error allowed to an eigenvalue on an end of ``[a, b]``."""
-    return 1e3 * float(np.finfo(np.float64).eps) * max(abs(a), abs(b), abs(lmin), abs(lmax))
+def edge_slack(lmin: float, lmax: float) -> float:
+    """Rounding error allowed to an eigenvalue on an end of the interval."""
+    return 1e3 * EPS * max(abs(lmin), abs(lmax))
 
 
 def mass_size(M: Any, x: np.ndarray, dot: Callable[[Any, Any], Any] = np.vdot) -> float:
@@ -224,7 +224,6 @@ class _SliceSolver:
     rational: str
     pole_rule: str
     ls_beta: float
-    complete: bool
     mass: float = 0.    # see slice_limit
 
     def run(self, pencil, i, slices, lmin, lmax, D_, ecount, rng, tol, v0=None):
@@ -277,16 +276,18 @@ class _SliceSolver:
             out = lanczos_tr(pencil, f, fa, fb, nev=k, mlan=ml, max_its=mi, tol=tol, rng=srng)
         else:
             mi = opts["max_its"] if self.max_its is None else self.max_its
-            out = subspace_iteration(pencil, f, fa, fb, nev=k, max_its=mi, tol=tol, rng=srng,
-                                     stall=50 if self.complete else None)
-        if self.complete and getattr(f, "kind", 0) != 3:
+            out = subspace_iteration(pencil, f, fa, fb, nev=k, max_its=mi, tol=tol, rng=srng)
+        if v0 is not None:
+            # Only a random start vector shows that nothing is left.
+            out.empty = getattr(f, "kind", 0) == 3 and out.empty
+        if getattr(f, "kind", 0) != 3:
             # Second pass for pairs the first one missed (repeated eigenvalues,
             # early stops). It can only add pairs, B-orthogonal to those found.
             cl = min(max(ml, 2 * len(out.eigenvalues) + 60, 100), n)
             # Budget: about the filter applications of the main solve.
             applies = out.steps * (k if self.method == "PSI" else 1)
             out = complete_slice(pencil, f, fa, fb, out, tol=tol, rng=rng, mlan=cl,
-                                 budget=max(applies, 200))
+                                 budget=max(applies, 4 * cl))
         rec = SliceResult((sa, sb), out.eigenvalues, out.residuals, k,
                           int(getattr(f, "deg", 0)), out.steps, out.converged)
         return rec, out.eigenvectors
@@ -393,7 +394,7 @@ def _original_pairs(A: Any, M: Any, lam: np.ndarray, X: np.ndarray,
     away = np.maximum(a - lam, lam - b)
     if np.any(away > 0.):
         near = away <= 10. * (_residual_errors(M, R, res, dscale, layout)
-                              + float(np.finfo(np.float64).eps) * max(abs(a), abs(b)))
+                              + EPS * np.abs(lam))
         lam, X, res = lam[near], X[:, near], res[near]
     ok = res < tol
     if not ok.all():
@@ -406,6 +407,32 @@ def _original_pairs(A: Any, M: Any, lam: np.ndarray, X: np.ndarray,
     return lam, X, res
 
 
+def drop_copies(A: Any, M: Any, lam: np.ndarray, X: np.ndarray, res: np.ndarray, tol: float,
+                layout: Any = None) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Merge pairs that two slices found, if a large ``tol`` hid that from :func:`_merge`."""
+    if len(lam) < 2:
+        return lam, X, res
+
+    def dot(Y: np.ndarray, Z: np.ndarray) -> np.ndarray:
+        return Y.conj().T @ Z if layout is None else layout.dot(Y, Z)
+
+    def eigh(G: np.ndarray) -> Any:
+        pair = np.linalg.eigh(0.5 * (G + G.conj().T)) if layout is None or not layout.rank else None
+        return pair if layout is None else layout.comm.bcast(pair, root=0)
+
+    w, U = eigh(dot(X, X if M is None else M @ X))
+    if w[0] > 0.25:
+        return lam, X, res
+    keep = w > 0.25
+    Y = (X @ U[:, keep]) / np.sqrt(w[keep])
+    mu, Z = eigh(dot(Y, A @ Y))
+    Y = Y @ Z
+    R = A @ Y - (Y if M is None else M @ Y) * mu
+    new = column_norms(R) if layout is None else layout.column_norms(R)
+    ok = new < tol
+    return mu[ok], Y[:, ok], new[ok]
+
+
 def evsl(A: Any, M: Optional[Any] = None, a: float = 0.0, b: float = 1.0,
          method: str = "PLanN", nslices: int = 1, *, tol: Optional[float] = None,
          bounds: Optional[Tuple[float, float]] = None, dos: Optional[str] = None,
@@ -414,10 +441,10 @@ def evsl(A: Any, M: Optional[Any] = None, a: float = 0.0, b: float = 1.0,
          max_its: Optional[int] = None, damping: Optional[int] = None,
          thresh_int: Optional[float] = None, thresh_ext: Optional[float] = None,
          max_deg: int = 10000, filter_deg: int = 0, num_poles: int = 1, pole_pow: int = 2,
-         diag_scale: bool = True, complete: bool = True, eigvecs: bool = True,
+         diag_scale: bool = True, eigvecs: bool = True,
          seed: int = 0, verbose: int = 0, backend: Optional[str] = None,
          bsolve: Any = "lu", bsqrt: Any = None, bsolve_tol: Optional[float] = None,
-         bsolve_deg: int = 200, n: Optional[int] = None,
+         bsolve_deg: int = 500, n: Optional[int] = None,
          v0: Optional[Any] = None, rational: str = "power", pole_rule: str = "midpoint",
          ls_beta: float = 0.01, refinement: str = "none", solve_shift: Any = None,
          shift_tol: Optional[float] = None, hermitian: bool = False) -> EigResult:
@@ -430,10 +457,11 @@ def evsl(A: Any, M: Optional[Any] = None, a: float = 0.0, b: float = 1.0,
     is the number of spectrum slices.  Options left as ``None`` take the
     defaults of the matching EVSL test driver (docs/eigen.md).
 
-    ``complete=True`` (default) adds a check to every slice that EVSL does not
-    have: a short Lanczos run with the same filter, B-orthogonal to the
-    eigenvectors found, which picks up pairs the main solver missed (extra
-    copies of repeated eigenvalues, early stops). It never removes pairs.
+    Unlike EVSL, each slice is searched again with the same filter, B-orthogonal to
+    the eigenvectors found, until a random start vector shows that no eigenvalue is
+    left. This adds pairs the main solver missed (extra copies of repeated
+    eigenvalues, early stops). A slice where the search does not get that far
+    raises a ``RuntimeWarning`` and has ``converged=False``.
 
     Matrix-free use (EVSL ``SetAMatvec``/``SetBMatvec``/``SetBSol``/``SetLTSol``):
     ``A`` and ``M`` may also be ``scipy.sparse.linalg.LinearOperator`` objects
@@ -468,7 +496,7 @@ def evsl(A: Any, M: Optional[Any] = None, a: float = 0.0, b: float = 1.0,
 
     Set ``hermitian=True`` for complex Hermitian A and Hermitian positive
     definite M. This uses complex128 arithmetic in original coordinates,
-    with ``bsolve_tol=1e-12`` (1e-6 in real mode). Rational filters apply
+    with ``bsolve_tol=1e-12``. Rational filters apply
     both conjugate poles and check both solves, including direct LU.
     """
     hermitian = hermitian_mode(hermitian)
@@ -511,7 +539,8 @@ def evsl(A: Any, M: Optional[Any] = None, a: float = 0.0, b: float = 1.0,
      num_poles, pole_pow) = _check_options(nev, nev_factor, mlan, max_its, damping, thresh_int,
                                            thresh_ext, max_deg, filter_deg, num_poles, pole_pow)
     if bsolve_tol is None:
-        bsolve_tol = 1e-12 if hermitian else 1e-6
+        # Errors of the solves go into the residuals.
+        bsolve_tol = 1e-12
     bsolve_tol = check_positive(bsolve_tol, "bsolve_tol")
     bsolve_deg = check_int(bsolve_deg, "bsolve_deg", 1)
     ls_beta = check_positive(ls_beta, "ls_beta")
@@ -581,7 +610,7 @@ def evsl(A: Any, M: Optional[Any] = None, a: float = 0.0, b: float = 1.0,
         info.update(pencil.stats)
     elif getattr(pencil, "bsolve_kind", "") == "poly":
         info.update(bsolve_deg=pencil.bpoly.deg, bsolve_err=pencil.bpoly.err)
-    slack = edge_slack(a, b, lmin, lmax)
+    slack = edge_slack(lmin, lmax)
     if b < lmin - slack or a > lmax + slack:
         if shift_tol is not None:
             info["shift_solver"] = pencil.shift_solver.report()
@@ -615,7 +644,7 @@ def evsl(A: Any, M: Optional[Any] = None, a: float = 0.0, b: float = 1.0,
     srecs: List[SliceResult] = []
     algorithm = _SliceSolver(method, nev, nev_factor, mlan, max_its, damping, thresh_int,
                              thresh_ext, max_deg, filter_deg, num_poles, pole_pow, rational,
-                             pole_rule, ls_beta, complete, mass)
+                             pole_rule, ls_beta, mass)
     if v0 is not None and dscale is not None:
         v0 = scaled_start(v0 / dscale)   # the scaled pencil works with D^{-1} x
     t0 = time.perf_counter()
@@ -638,13 +667,15 @@ def evsl(A: Any, M: Optional[Any] = None, a: float = 0.0, b: float = 1.0,
     inside = (lam >= a - slack) & (lam <= b + slack)
     lam, X, res = _original_pairs(A, M, lam[inside], X[:, inside], dscale, tol, srecs, slack,
                                   a, b)
+    if nslices > 1:
+        lam, X, res = drop_copies(A, M, lam, X, res, tol)
     lam, X, res, info["refinement"] = refine_pairs(refinement, A, M, lam, X, res, slices,
                                                     tol, slack)
     for rec in srecs:
         if not rec.converged:
             sa, sb = rec.interval
-            warnings.warn(f"EVSL {method}: slice [{sa:g}, {sb:g}] stopped before convergence",
-                          RuntimeWarning, stacklevel=2)
+            warnings.warn(f"EVSL {method}: slice [{sa!r}, {sb!r}] stopped before convergence, "
+                          "eigenvalues can be missing", RuntimeWarning, stacklevel=2)
     info.update(slice_results=srecs, matvecs=pencil.matvecs, solves=pencil.solves)
     if hermitian:
         info.update(pencil.stats)

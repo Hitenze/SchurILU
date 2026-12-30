@@ -121,7 +121,7 @@ def test_restart_honours_the_iteration_limit(method):
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", RuntimeWarning)
         r = ae.evsl(A, a=1., b=20., method=method, nev=4, mlan=20,
-                    max_its=1, complete=False, dos_nvec=2, dos_deg=10)
+                    max_its=1, dos_nvec=2, dos_deg=10)
     assert r.info["slice_results"][0].matvecs <= 1
 
 

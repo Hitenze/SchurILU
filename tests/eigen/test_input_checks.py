@@ -101,7 +101,7 @@ def test_negative_B_norm_raises():
 
 
 # -- parameters -----------------------------------------------------------------
-@pytest.mark.parametrize("kw", [dict(mlan=0, complete=False), dict(mlan=-3),
+@pytest.mark.parametrize("kw", [dict(mlan=0), dict(mlan=-3),
                                 dict(method="PSI", max_its=0), dict(nev=0),
                                 dict(method="RLanR", num_poles=0),
                                 dict(method="RLanR", pole_pow=0), dict(nev_factor=-1.0),
