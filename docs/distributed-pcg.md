@@ -40,13 +40,14 @@ scalar or an array of global residual norms, keeping the final values for
 finished columns. Recurrence norms are used between direct residual checks.
 
 In single precision, the direct check multiplies the local rows of
-`RowOperator.from_local_matrix` in double precision, as the serial solver
-does. The products of your own callback are rounded to the dtype of the
-operator. With a single-precision callback the residual is only known up to
-this rounding, so choose `tol` well above `eps * norm(A) * norm(x) / norm(b)`.
+`dist.matrix` and `RowOperator.from_local_matrix` in double precision, as
+the serial solver does. The products of your own callback are rounded to the
+dtype of the operator. With a single-precision callback the residual is only
+known up to this rounding, so choose `tol` well above
+`eps * norm(A) * norm(x) / norm(b)`.
 
-Rows from `from_local_matrix` with entries near the smallest or largest
-floating point numbers are scaled by a power of two during the iteration.
+Explicit rows with entries near the smallest or largest floating point
+numbers are scaled by a power of two during the iteration.
 A callback has to return products within the range of its dtype.
 
 ## Choosing a block method

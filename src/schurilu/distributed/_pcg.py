@@ -16,7 +16,7 @@ from schurilu.krylov._common import (
 
 from ._block_pcg import BlockCG, _Breakdown
 from ._layout import _mpi
-from ._operator import RowOperator, as_row_operator
+from ._operator import as_row_operator
 
 
 def pcg(A: Any, b: Any, x0: Any = None, M: Any = None, tol: Any = 1e-6,
@@ -210,7 +210,7 @@ def _iteration_operator(op, dtype):
         return op, 0
     with np.errstate(all="ignore"):
         scaled = rows.checked("PCG matrix scale", _scaled_matrix, X, dtype, shift)
-    return RowOperator.from_local_matrix(rows, scaled), shift
+    return op._with_rows(scaled), shift
 
 
 def _precondition(rows, solve, blocks, R, grouped):

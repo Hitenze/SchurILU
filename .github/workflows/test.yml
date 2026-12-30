@@ -100,6 +100,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y openmpi-bin libopenmpi-dev
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu torch
           python -m pip install ".[dev,distributed]"
       - name: Test on 1, 2 and 4 ranks
         run: |
