@@ -199,7 +199,7 @@ class _Handle:
         self.stream.synchronize()
         S = torch.sparse_csr_tensor(ptr, col, val, size=(m, m), device=self.device,
                                     check_invariants=False)
-        return csr_tensor(S, self.device, False)
+        return csr_tensor(S, self.device, False, copy=False)
 
 
 def _factor(lib, A, schur=None, wide=False) -> _Handle:

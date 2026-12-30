@@ -488,6 +488,40 @@ def test_tensors_with_strides_and_duplicates():
         np.testing.assert_array_equal(M.solve(np.ones(2)), [0.5, 1])
 
 
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_sorted_csr_tensors_are_not_sorted_again(monkeypatch, dtype):
+    """Sorting takes several times the memory of the matrix, too much for a dense S on a GPU."""
+    A = matrix(30, dtype)
+    T = torch.from_numpy(A.toarray()).to_sparse_csr()
+    expected = fake(A, 12).S
+
+    def sort(*args, **kwargs):
+        raise AssertionError("sorted the entries")
+
+    monkeypatch.setattr(torch, "sparse_coo_tensor", sort)
+    M = fake(T, 12)
+    assert expected is not None and M.S is not None
+    np.testing.assert_allclose(M.S.to_dense(), expected.to_dense(), rtol=tolerance(dtype))
+    x = M.with_schur_solver(_dense.dense_lu(M.S)).solve(np.ones(30))
+    whole = fake(T)
+    T.values().zero_()  # the factors keep their own copy
+    assert whole._handle is not None and whole._handle._arrays[2].all()
+    np.testing.assert_allclose(whole.solve(np.ones(30)), x, atol=tolerance(dtype))
+
+
+def test_csr_tensors_in_any_order():
+    ptr, col = torch.tensor([0, 0, 2, 4, 5, 8]), torch.tensor([3, 1, 2, 2, 0, 0, 2, 4])
+    values = torch.tensor([1.0, 2, 3, 4, 5, 6, 7, 8])
+    T = _direct.csr_tensor(torch.sparse_csr_tensor(ptr, col, values, (5, 5), check_invariants=False), CPU)
+    assert T.crow_indices().tolist() == [0, 0, 2, 3, 4, 7]
+    assert T.col_indices().tolist() == [1, 3, 2, 0, 0, 2, 4]
+    assert T.values().tolist() == [2, 1, 7, 5, 6, 7, 8]
+    for columns, increasing in (([1, 3, 0, 2, 4, 0, 2, 4], True), ([1, 1, 0, 2, 4, 0, 2, 4], False),
+                                ([1, 3, 0, 2, 4, 0, 4, 2], False)):
+        assert _direct._increasing(ptr, torch.tensor(columns)) == increasing
+    assert _direct._increasing(torch.zeros(4, dtype=torch.int32), torch.zeros(0, dtype=torch.int32))
+
+
 @pytest.mark.filterwarnings("ignore:ComplexHalf")
 def test_half_precision_matrices():
     values = torch.tensor([[2, 1j], [0, 4]], dtype=torch.complex64)
@@ -795,8 +829,9 @@ def test_gemslr_checks_the_methods(cpu_as_gpu):
         si.GeMSLR(A, block_method=lambda B: exact_lu(sparse.identity(3, format="csr")))
     with pytest.raises(ValueError, match="last_method must return a solver whose device is cpu"):
         si.GeMSLR(A, device="cuda", last_method=lambda C: exact_lu(C._matrix))
-    with pytest.raises(TypeError, match="superlu factors and solves on the CPU only"):
-        si.GeMSLR(A, device="cuda", last_method=exact_lu)
+    for method in (exact_lu, si.ilut, si.iluk, si.fsai0):
+        with pytest.raises(TypeError, match="expected a matrix on the CPU, got one on cpu"):
+            si.GeMSLR(A, device="cuda", last_method=method)
     with pytest.raises(TypeError) as caught:
         si.GeMSLR(A, device="cuda", block_method=np.asarray)
     assert "Factor it with a method for the GPU" in str(caught.value)
