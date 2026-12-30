@@ -307,10 +307,11 @@ class CuDSSResult(DirectSolver):
             matching = _match_rows(A, nB)
             if matching is not None:
                 order, scales = matching
-                first = self._compared_error(A, scales[1])
+                known = error if check_stability else float("inf")
+                first = self._compared_error(A, scales[1], known)
                 self._factor_matched(A, order, scales)
                 error = self._compared_error(A, scales[1])
-                if not (error <= tolerance or error < 0.1 * first):  # not a clear gain
+                if not (error <= tolerance or error < 0.5 * first):  # not a clear gain
                     self._release()
                     self._order, error = None, first
                     self._factor(A)
@@ -332,14 +333,14 @@ class CuDSSResult(DirectSolver):
         except RuntimeError:  # the new order can have more fill than the card can hold
             self._release()
 
-    def _compared_error(self, A, columns) -> float:
-        """The trial error in the units of the matching, infinite without factors or memory."""
+    def _compared_error(self, A, columns, known=float("inf")) -> float:
+        """The trial error in the units of the matching, or known if there is no memory for it."""
         if self._handle is None:
             return float("inf")
         try:
             return self._trial_error(A, columns)
         except RuntimeError:
-            return float("inf")
+            return known
 
     def _factor(self, A, scales=None):
         lib = self._lib

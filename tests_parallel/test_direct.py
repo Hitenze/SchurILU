@@ -315,6 +315,34 @@ def test_no_memory_for_the_trial_solves(monkeypatch):
     assert M._order is None and M.S is not None
 
 
+def test_no_memory_for_the_comparison(monkeypatch):
+    """The warning then has the error that is already known."""
+    trial = _cudss.CuDSSResult._trial_error
+    known = []
+
+    def once(self, A, columns=None):
+        if columns is not None:
+            raise torch.cuda.OutOfMemoryError("card full")
+        known.append(trial(self, A))
+        return known[-1]
+
+    A, nB = pivot_case("cyclic", np.float64)
+    monkeypatch.setattr(_cudss.CuDSSResult, "_trial_error", once)
+    with pytest.warns(RuntimeWarning) as caught:
+        M = fake(A, nB)
+    assert M._order is None and len(known) == 1
+    assert f"backward error {known[0]:.1e}" in str(caught[-1].message)
+
+
+@pytest.mark.parametrize("error, kept", [(0.4, True), (0.6, False), (float("inf"), False)])
+def test_matched_factors_stay_when_they_halve_the_error(monkeypatch, error, kept):
+    errors = [1.0, error]
+    monkeypatch.setattr(_cudss.CuDSSResult, "_compared_error", lambda self, *args: errors.pop(0))
+    A, nB = pivot_case("cyclic", np.float64)
+    with pytest.warns(RuntimeWarning, match=r"error 4.0e-01" if kept else r"error 1.0e\+00"):
+        assert (fake(A, nB)._order is not None) == kept
+
+
 def test_when_rows_are_matched(monkeypatch):
     calls = []
 
