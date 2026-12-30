@@ -12,7 +12,7 @@ of ``1/(1 + x^(2 num))`` scaled so it equals 1/2 at both interval ends.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, List
+from typing import Any, List, Tuple
 
 import numpy as np
 from scipy.fft import dct
@@ -180,35 +180,38 @@ def find_pol(a: float, b: float, lmin: float, lmax: float, *, damping: int = 2,
     # theta-width is much larger, and a t-based start overshoots: the peak
     # becomes narrower than the slice and the filter dips below ``bar``
     # inside it, so eigenvalues there are never wanted.
-    dmin = max(min_deg, int(2 + 0.5 / (tha - thb)))
-    dmin = min(dmin, (max_deg + 1) // 2)
-    d = int(deg) if deg else dmin
-    while True:
+    low = min(max(min_deg, int(2 + 0.5 / (tha - thb))), (max_deg + 1) // 2)
+
+    def build(d: int) -> Tuple[ChebFilter, bool]:
+        """The filter of degree ``d`` and whether it is small enough at both ends."""
         g = damping_factors(d, damping)
         g[0] *= 0.5
         j = np.arange(d + 1)
         vj = g * (np.cos(j * thb) - np.cos(j * tha))
 
-        def balance(th, vj=vj, j=j):
+        def balance(th: float) -> float:
             return float(np.cos(j * th) @ vj)
 
-        fa, fb = balance(thb), balance(tha)
-        if fa * fb >= 0 and not deg and d < max_deg:
-            d += 1          # cannot balance at this degree: try a higher one
-            continue
-        if fa * fb < 0:
-            thc = brentq(balance, thb, tha, xtol=1e-14)
-        else:
-            thc = 0.5 * (tha + thb)
+        # Without a sign change no peak gives both ends the same value.
+        balanced = balance(thb) * balance(tha) < 0
+        thc = brentq(balance, thb, tha, xtol=1e-14) if balanced else 0.5 * (tha + thb)
         mu = g * np.cos(j * thc)
         gam = float(np.cos(thc))
-        t = float(cheb_eval(mu, gam))
-        pa = float(cheb_eval(mu, aa))
-        pb = float(cheb_eval(mu, bb))
-        if deg or (pa <= thresh_int * t and pb <= thresh_int * t) or d >= max_deg:
-            mu = mu / t
-            return _safe_bar(ChebFilter(mu, cc, dd, min(pa, pb) / t, gam, 0), aa, bb)
-        d += 1
+        mu = mu / float(cheb_eval(mu, gam))
+        bar, top = np.sort(cheb_eval(mu, np.array([aa, bb])))
+        return ChebFilter(mu, cc, dd, float(bar), gam, 0), balanced and top <= thresh_int
+
+    if deg:
+        return _safe_bar(build(int(deg))[0], aa, bb)
+    d, (f, good) = low, build(low)
+    while not good and d < max_deg:
+        low, d = d, min(d + max(1, d // 16), max_deg)
+        f, good = build(d)
+    while good and d - low > 1:
+        mid = (low + d) // 2
+        g, small = build(mid)
+        low, d, f = (low, mid, g) if small else (mid, d, f)
+    return _safe_bar(f, aa, bb)
 
 
 @dataclass

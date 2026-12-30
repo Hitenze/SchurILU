@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import time
 import warnings
+from dataclasses import replace
 
 import numpy as np
 
@@ -13,7 +14,7 @@ from schurilu.eigen._evsl._operators import _real_output
 from schurilu.eigen._evsl._refine import refine_pairs
 from schurilu.eigen._evsl.solver import (
     _GENERALIZED, _STANDARD, _merge, _original_pairs, cut_slices, edge_slack, mass_size,
-    residual_limit, spectral_range)
+    residual_limit, slice_limit, spectral_range)
 from schurilu.eigen._hermitian import complex_output
 from schurilu.eigen._params import scaled_start
 from schurilu.eigen._result import EigResult
@@ -98,7 +99,9 @@ def solve_rows(dp, root, algorithm, *, a, b, nslices, tol, bounds, dos, dos_deg,
         bounds = lanczos_bounds(dp, rng=np.random.default_rng([dp.seed, 0]))
     lo, hi = spectral_range(bounds[0], bounds[1], a, b)
     size = mass_size(dp.B, layout.random(dp.seed) - .5, layout.dot)
-    tol = residual_limit(tol, opts["tol"], a, b, lo, hi, size)
+    limit = residual_limit(tol, opts["tol"], a, b, lo, hi, size)
+    size, tol = size if tol is None else 0., limit
+    algorithm = replace(algorithm, mass=size)
     times = dict(bounds=time.perf_counter() - start, dos=0., slices=0.)
     info = dict(method=method, backend=dp.backend, lmin=lo, lmax=hi, tol=tol,
                 hermitian=dp.dtype.kind == "c", dtype=dp.dtype.name,
@@ -131,6 +134,8 @@ def solve_rows(dp, root, algorithm, *, a, b, nslices, tol, bounds, dos, dos_deg,
         times["slices"] = time.perf_counter() - t
 
     t = time.perf_counter()
+    info["tol"] = tol = max([tol] + [slice_limit(tol, size, r.filter_degree, r.interval, lo, hi)
+                                     for r in records])
     lam, X = _merge(dp.A, dp.bmul, [r.eigenvalues for r in records], vectors, dp.nloc,
                     max(abs(lo), abs(hi)), layout)
     inside = (lam >= a - slack) & (lam <= b + slack)

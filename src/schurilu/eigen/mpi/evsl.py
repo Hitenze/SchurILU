@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import time
 import warnings
+from dataclasses import replace
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 import numpy as np
@@ -34,7 +35,8 @@ from schurilu.eigen._evsl._dos import ProbeCounts, moment_dos
 from schurilu.eigen._evsl._refine import check_refinement, refine_pairs
 from schurilu.eigen._evsl.solver import (_GENERALIZED, _STANDARD, _check_options, _merge,
                                       _method_name, _original_pairs, _SliceSolver, cut_slices,
-                                      edge_slack, mass_size, residual_limit, spectral_range)
+                                      edge_slack, mass_size, residual_limit, slice_limit,
+                                      spectral_range)
 from schurilu.eigen._params import check_int, check_interval, check_pencil, check_positive
 from schurilu.eigen._result import EigResult
 from schurilu.eigen._shift import ShiftSolver, shift_options
@@ -312,7 +314,10 @@ def evsl(A: Any, M: Optional[Any] = None, a: float = 0.0, b: float = 1.0,
         lmin, lmax = spectral_range(lmin, lmax, a, b)
         times["bounds"] = time.perf_counter() - t0
         mass = mass_size(M, np.random.default_rng([seed, 5]).standard_normal(n))
-        tol = residual_limit(tol, opts["tol"], a, b, lmin, lmax, comm.bcast(mass, root=0))
+        mass = comm.bcast(mass, root=0)
+        limit = residual_limit(tol, opts["tol"], a, b, lmin, lmax, mass)
+        mass, tol = mass if tol is None else 0., limit
+        algorithm = replace(algorithm, mass=mass)
         info: Dict[str, Any] = dict(method=method, backend=backend, lmin=lmin, lmax=lmax,
                                     tol=tol, generalized=M is not None, times=times,
                                     dtype="float64", hermitian=False, seed=seed,
@@ -424,6 +429,8 @@ def evsl(A: Any, M: Optional[Any] = None, a: float = 0.0, b: float = 1.0,
             try:
                 got = sorted((p for part in parts for p in part), key=lambda t: t[0])
                 srecs = [g[3] for g in got]
+                tol = max(slice_limit(tol, mass, rec.filter_degree, rec.interval, lmin, lmax)
+                          for rec in srecs)
                 lam, X = _merge(As, (lambda Y: Y) if Ms is None else (lambda Y: Ms @ Y),
                                 [g[1] for g in got], [g[2] for g in got], n,
                                 max(abs(lmin), abs(lmax)))
@@ -432,14 +439,14 @@ def evsl(A: Any, M: Optional[Any] = None, a: float = 0.0, b: float = 1.0,
                                               tol, srecs, slack, a, b)
                 lam, X, res, report = refine_pairs(refinement, A, M, lam, X, res, slices,
                                                     tol, slack)
-                payload = (srecs, report)
+                payload = (srecs, report, tol)
                 arrays = [np.ascontiguousarray(lam), np.ascontiguousarray(res)]
                 if eigvecs:
                     arrays.append(np.ascontiguousarray(X))
             except Exception as e:  # noqa: BLE001 - re-raised on every process
                 exc = e
         _sync(comm, exc)
-        srecs, info["refinement"] = comm.bcast(payload, root=0)
+        srecs, info["refinement"], info["tol"] = comm.bcast(payload, root=0)
         lam = bcast_array(comm, arrays[0] if rank == 0 else None)
         res = bcast_array(comm, arrays[1] if rank == 0 else None)
         X = bcast_array(comm, arrays[2] if rank == 0 else None) if eigvecs else None

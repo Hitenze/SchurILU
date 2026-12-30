@@ -28,7 +28,7 @@ one-process case.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Optional
+from typing import Any, Optional, Tuple
 
 import numpy as np
 
@@ -65,17 +65,27 @@ def _rayleigh_ritz(pencil: Any, Y: np.ndarray, a: float, b: float, tol: float) -
         good = w > max(1e-10 * w[-1], -w[0])
         return _rayleigh_ritz(pencil, _borthonormalize(pencil, Y @ (U[:, good] / np.sqrt(w[good]))),
                               a, b, tol)
-    AY = pencil.A @ Y
-    G = pencil.dot(Y, AY)
-    G = 0.5 * (G + G.conj().T)
-    lam, Z = pencil.eigh(G, H)
-    X = Y @ Z
-    R = AY @ Z - (BY @ Z) * lam
-    res = pencil.colnorms(R)
-    slack = 10 * EPS * max(abs(a), abs(b), 1.0)
+    lam, Z, R = project(pencil, Y, BY, H)
+    X, res = Y @ Z, pencil.colnorms(R)
+    slack = 10 * EPS * max(abs(a), abs(b))
     inside = (lam >= a - slack) & (lam <= b + slack)
     ok = inside & (res < tol)
     return SliceSolve(lam[ok], X[:, ok], res[ok], 0, True, int(inside.sum()))
+
+
+def project(pencil: Any, Y: np.ndarray, BY: np.ndarray, H: np.ndarray
+            ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Ritz values, coefficients and residuals in span(Y) with ``Y^H B Y = H``.
+
+    ``A - c B`` is projected, since the errors of the small eigenproblem would grow
+    with an offset ``c`` that all eigenvalues share.
+    """
+    AY = pencil.A @ Y
+    c = float(np.real(pencil.dot(Y[:, 0], AY[:, 0])) / H[0, 0].real)
+    AY = AY - c * BY
+    G = np.atleast_2d(pencil.dot(Y, AY))
+    mu, Z = pencil.eigh(0.5 * (G + G.conj().T), H)
+    return mu + c, Z, AY @ Z - (BY @ Z) * mu
 
 
 def lanczos_nr(pencil: Any, f: Any, a: float, b: float, *, mlan: int, tol: float,
@@ -307,7 +317,7 @@ def subspace_iteration(pencil: Any, f: Any, a: float, b: float, *, nev: int, max
     k = min(max(nev, 1) + max(5, nev // 2), n)
     X = _borthonormalize(pencil, pencil.random(rng, k))
     full_band = getattr(f, "kind", 0) == 3
-    best, best_it = -1, 0
+    best, best_it, grown = -1, 0, 0
     max_its = max(1, int(max_its))      # at least one filtered step
     for it in range(1, max_its + 1):
         # Lanczos uses the linear map for an all-pass filter. Applying it
@@ -320,20 +330,17 @@ def subspace_iteration(pencil: Any, f: Any, a: float, b: float, *, nev: int, max
             extra = min(n - X.shape[1], max(1, X.shape[1] // 2))
             X = _borthonormalize(pencil, np.hstack([X, pencil.random(rng, extra)]))
             continue
-        AX = pencil.A @ X
-        BX = pencil.bmul(X)
-        G = 0.5 * (pencil.dot(X, AX) + pencil.dot(AX, X))
-        lam, Z = pencil.eigh(G)
-        X = X @ Z
-        R = AX @ Z - (BX @ Z) * lam
-        res = pencil.colnorms(R)
-        slack = 10 * EPS * max(abs(a), abs(b), 1.0)
+        lam, Z, R = project(pencil, X, pencil.bmul(X), np.eye(X.shape[1]))
+        X, res = X @ Z, pencil.colnorms(R)
+        slack = 10 * EPS * max(abs(a), abs(b))
         inside = (lam >= a - slack) & (lam <= b + slack)
         if np.all(res[inside] < tol):
-            if (full_band or inside.sum() >= X.shape[1]) and X.shape[1] < n:
-                # Every vector of the block is inside: there may be more eigenvalues.
+            if (full_band or inside.sum() >= X.shape[1]) and grown < X.shape[1] < n:
+                # Every vector of the block is inside, so there may be more eigenvalues.
+                # The filter removes the new vectors if there are none.
                 if it == max_its:
                     break
+                grown = X.shape[1]
                 extra = max(1, X.shape[1] // 2)
                 X = _borthonormalize(pencil, np.hstack([X, pencil.random(rng, extra)]))
                 continue

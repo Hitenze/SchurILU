@@ -35,7 +35,7 @@ from schurilu.eigen._evsl._filter import RatFilter, find_pol
 from schurilu.eigen._evsl._hermitian import HermitianPencil
 from schurilu.eigen._evsl._lsrat import LSRatFilter
 from schurilu.eigen._evsl._operators import OperatorPencil, _real_output, as_operator
-from schurilu.eigen._evsl._ops import Pencil, column_norms
+from schurilu.eigen._evsl._ops import EPS, Pencil, column_norms
 from schurilu.eigen._evsl._refine import check_refinement, refine_pairs
 from schurilu.eigen._evsl._solvers import (complete_slice, lanczos_nr, lanczos_tr,
                                          subspace_iteration)
@@ -168,15 +168,29 @@ def mass_size(M: Any, x: np.ndarray, dot: Callable[[Any, Any], Any] = np.vdot) -
 
 def residual_limit(tol: Optional[float], default: float, a: float, b: float, lmin: float,
                    lmax: float, mass: float) -> float:
-    """An absolute ``tol``, or ``default`` relative to ``max(|a|, |b|) ||M x||``.
+    """An absolute ``tol``, or ``default * ||M x||`` relative to the eigenvalues.
 
-    A residual far below the rounding level of the spectrum can never be reached.
+    That is relative to ``max(|a|, |b|)`` or the width of the spectrum, whichever
+    is smaller. A residual far below the rounding level can never be reached.
     """
-    size = max(abs(lmin), abs(lmax))
-    floor = 1e3 * float(np.finfo(np.float64).eps) * size
+    size, width = max(abs(lmin), abs(lmax)), lmax - lmin
+    floor = 1e3 * EPS * size
+    if width > _RESOLUTION * size:
+        floor = max(min(floor, 1e-6 * width), 10. * EPS * size)
+        size = min(size, width)
     if tol is None:
         return max(default * min(max(abs(a), abs(b)), size), floor) * mass
     return max(tol, floor * min(mass, 1.))
+
+
+def slice_limit(tol: float, mass: float, deg: int, interval: Tuple[float, float], lmin: float,
+                lmax: float) -> float:
+    """``tol``, raised to the rounding errors of a filter, which grow with its degree.
+
+    ``mass`` is the size of ``||M x||``. Zero keeps ``tol``.
+    """
+    size = max(abs(lmin), abs(lmax))
+    return max(tol, 2. * mass * min(EPS * deg * size, 1e-2 * (interval[1] - interval[0])))
 
 
 def cut_slices(density: Any, a: float, b: float, lmin: float, lmax: float, nslices: int,
@@ -211,6 +225,7 @@ class _SliceSolver:
     pole_rule: str
     ls_beta: float
     complete: bool
+    mass: float = 0.    # see slice_limit
 
     def run(self, pencil, i, slices, lmin, lmax, D_, ecount, rng, tol, v0=None):
         n, nslices = pencil.n, len(slices) - 1
@@ -247,6 +262,8 @@ class _SliceSolver:
                             pole_rule=self.pole_rule, beta=self.ls_beta)
         else:
             f = RatFilter(fa, fb, num=self.num_poles, pw=self.pole_pow)
+        # The merge can add the residuals of two copies.
+        tol = 0.5 * slice_limit(tol, self.mass, int(getattr(f, "deg", 0)), (sa, sb), lmin, lmax)
         if opts["mlan"] is not None:
             fac, floor = opts["mlan"]
             ml = min(max(fac * k, floor), n) if self.mlan is None else min(self.mlan, n)
@@ -552,8 +569,9 @@ def evsl(A: Any, M: Optional[Any] = None, a: float = 0.0, b: float = 1.0,
         lmin, lmax = bounds
     lmin, lmax = spectral_range(lmin, lmax, a, b)
     times["bounds"] = time.perf_counter() - t0
-    tol = residual_limit(tol, opts["tol"], a, b, lmin, lmax,
-                         mass_size(M, np.random.default_rng([seed, 5]).standard_normal(n)))
+    mass = mass_size(M, np.random.default_rng([seed, 5]).standard_normal(n))
+    limit = residual_limit(tol, opts["tol"], a, b, lmin, lmax, mass)
+    mass, tol = mass if tol is None else 0., limit
     info: Dict[str, Any] = dict(method=method, backend=backend, lmin=lmin, lmax=lmax, tol=tol,
                                 generalized=M is not None, times=times, hermitian=hermitian,
                                 dtype=pencil.dtype.name, seed=seed, dos_deg=dos_deg,
@@ -597,7 +615,7 @@ def evsl(A: Any, M: Optional[Any] = None, a: float = 0.0, b: float = 1.0,
     srecs: List[SliceResult] = []
     algorithm = _SliceSolver(method, nev, nev_factor, mlan, max_its, damping, thresh_int,
                              thresh_ext, max_deg, filter_deg, num_poles, pole_pow, rational,
-                             pole_rule, ls_beta, complete)
+                             pole_rule, ls_beta, complete, mass)
     if v0 is not None and dscale is not None:
         v0 = scaled_start(v0 / dscale)   # the scaled pencil works with D^{-1} x
     t0 = time.perf_counter()
@@ -612,6 +630,8 @@ def evsl(A: Any, M: Optional[Any] = None, a: float = 0.0, b: float = 1.0,
                   f"{rec.filter_degree}, {len(rec.eigenvalues)} eigenvalues, "
                   f"{rec.matvecs} steps")
     times["slices"] = time.perf_counter() - t0
+    info["tol"] = tol = max(slice_limit(tol, mass, rec.filter_degree, rec.interval, lmin, lmax)
+                            for rec in srecs)
     lam, X = _merge(pencil.A, pencil.bmul, lams, vecs, n, max(abs(lmin), abs(lmax)))
     # Accept eigenvalues on the interval ends up to rounding: a pair whose
     # exact eigenvalue equals a or b must not be lost to a last-bit error.
