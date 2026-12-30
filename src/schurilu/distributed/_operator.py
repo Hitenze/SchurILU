@@ -189,9 +189,11 @@ class RowOperator:
             return self.H
 
         def conjugate(fn):
-            if fn is not None:
-                return lambda x: fn(x.conj()).conj()
-            return None
+            if fn is None:
+                return None
+            if self.device is None:
+                return lambda x: np.conj(fn(np.conj(x)))
+            return lambda x: fn(x.conj().resolve_conj()).conj()
 
         return RowOperator(self.column_layout, conjugate(self._rmv), matmat=conjugate(self._rmm),
                            rmatvec=conjugate(self._mv), rmatmat=conjugate(self._mm),
