@@ -237,11 +237,11 @@ for name, p in orderings.items():
 <!-- output -->
 ```text
 ordering  ILUT(1e-2,10)  ILUT(1e-3,50)  LU fill
-natural    2.57   20      4.77    9    50.53
-grid       2.14   20      4.76   10    16.13
-rcm        2.26   15      4.00    8    11.28
-amd        2.30   21      3.91    8     5.38
-nd         2.28   20      3.97    9     6.02
+natural    2.63   20      5.02    9    50.53
+grid       2.51   18      5.10   10    16.13
+rcm        2.45   13      4.26    8    11.28
+amd        2.31   21      3.98    8     5.38
+nd         2.31   20      4.00    9     6.02
 ```
 
 Three things stand out:
@@ -250,12 +250,12 @@ Three things stand out:
   stores 50 times the entries of $A$; AMD and nested dissection store
   about 5 to 6 times.
 - **Loose ILUT** (`droptol=1e-2`, `lfil=10`) stores about the same amount
-  under every ordering; the grid numbering stores the least. The
-  iteration count differs: RCM needs 15 iterations and the others 20
-  or 21.
+  under every ordering; AMD and nested dissection store the least. The
+  iteration count differs: RCM needs 13 iterations and the others 18
+  to 21.
 - **Tighter ILUT** (`droptol=1e-3`, `lfil=50`) behaves more like a direct
-  method: RCM, AMD and nested dissection store about 4.0 times `A.nnz`
-  against 4.8 for the natural and grid orderings, with the same number
+  method: RCM, AMD and nested dissection store 4.0 to 4.3 times `A.nnz`
+  against 5.0 or 5.1 for the natural and grid orderings, with the same number
   of iterations or up to two fewer.
 
 This matches the general experience reported in the literature (below):

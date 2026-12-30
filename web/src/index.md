@@ -53,7 +53,7 @@ print(f"info={info}, relative residual={residual:.1e}")
 
 <!-- output -->
 ```text
-info=0, relative residual=4.9e-11
+info=0, relative residual=3.5e-11
 ```
 
 `info == 0` means FGMRES converged. The [getting started](/guide/getting-started/)

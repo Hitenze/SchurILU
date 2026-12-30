@@ -234,10 +234,10 @@ for name in ["natural", "rcm", "amd", "nd"]:
 <!-- output -->
 ```text
 ordering      ILU(0)      ILUT(1e-2)      ILUT(1e-3)
-natural    27 / 1.00       18 / 2.34       12 / 5.59    solved=True
-rcm        27 / 1.00       16 / 2.45       10 / 5.48    solved=True
-amd        41 / 1.00       26 / 1.98       15 / 3.23    solved=True
-nd         42 / 1.00       25 / 2.02       15 / 3.40    solved=True
+natural    27 / 1.00       16 / 2.88       12 / 5.87    solved=True
+rcm        27 / 1.00       15 / 2.90       10 / 5.74    solved=True
+amd        41 / 1.00       26 / 1.98       15 / 3.24    solved=True
+nd         42 / 1.00       25 / 2.04       15 / 3.42    solved=True
 ```
 
 ILU(0) has the same fill under every ordering, yet AMD and ND need half
