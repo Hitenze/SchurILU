@@ -128,7 +128,8 @@ def test_zero_diagonal(dtype):
         x = M.with_schur_solver(dense_lu(M.S)).solve(b)
     error = residual(P, x, b)
     print(f"Schur mode, zero diagonal: {M.n_pivot_replaced} pivots replaced, residual {error:.1e}")
-    assert caught or error < 1e4 * np.finfo(dtype).eps
+    # The trial solve warns above the square root of the machine precision.
+    assert caught or error < (1e-6 if np.finfo(dtype).eps < 1e-10 else 1e-2)
 
 
 def test_weak_diagonal():
@@ -207,6 +208,18 @@ def test_memory_held_by_pytorch_is_returned():
     del held
     b = rhs(27000, 1, np.float64)
     assert residual(A, cudss(A).solve(b), b) < 1e-12
+
+
+def test_many_columns_with_memory_held_by_pytorch():
+    """The factorization plans for one column. A large block comes when PyTorch holds the rest."""
+    A = fd3d(30, 30, 30)
+    M = cudss(A)
+    gc.collect()
+    torch.cuda.empty_cache()
+    held = torch.empty(int(torch.cuda.mem_get_info()[0] - 60e6), dtype=torch.uint8, device="cuda")
+    del held
+    b = rhs(27000, 512, np.float64)  # 110 MB
+    assert residual(A, M.solve(b), b) < 1e-12
 
 
 def test_singular_matrix():

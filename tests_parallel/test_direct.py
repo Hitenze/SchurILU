@@ -426,6 +426,25 @@ def test_parallel_gemslr_with_exact_blocks(two_threads, dtype):
         sip.GeMSLR(A, block_method=exact_lu, **options())
 
 
+def test_parallel_gemslr_rejects_a_gpu(monkeypatch):
+    A = fd3d(5, 5)
+    b = np.ones(25)
+    assert np.array_equal(sip.GeMSLR(A, device="cpu").solve(b), sip.GeMSLR(A).solve(b))
+
+    class OnGPU:
+        tensors = True
+        device = torch.device("cuda", 0)
+
+    def build(*args, **options):
+        raise AssertionError("the setup ran")
+
+    monkeypatch.setattr(si, "GeMSLR", build)
+    for args, options in ((A, {"device": "cuda"}), (A, {"device": torch.device("cuda", 1)}),
+                          (OnGPU(), {})):
+        with pytest.raises(ValueError, match="use schurilu.GeMSLR for cuda"):
+            sip.GeMSLR(args, **options)
+
+
 def test_gemslr_with_empty_levels(cpu_as_gpu):
     A = fd3d(6, 6)
     p = np.arange(36)

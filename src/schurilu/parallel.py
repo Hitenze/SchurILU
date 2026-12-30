@@ -462,6 +462,11 @@ def arms(A: _Matrix, nlev: int | None = None, *, readonly: bool = True,
 class GeMSLR(Prepared):
     @_no_backend
     def __init__(self, A: _Matrix, *args: Any, readonly: bool = True, **options: Any) -> None:
+        device = options.pop("device", None)
+        if device is None and getattr(A, "tensors", False):
+            device = getattr(A, "device", None)
+        if device is not None and str(device).partition(":")[0] != "cpu":
+            raise ValueError(f"schurilu.parallel runs on the CPU; use schurilu.GeMSLR for {device}")
         setup = _Setup()
         factor = setup.build(si.GeMSLR, _array(A, matrix=True), *args, **options)
         super().__init__(factor, widths=setup.widths, readonly=readonly)
