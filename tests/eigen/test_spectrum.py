@@ -596,6 +596,38 @@ def test_callback_for_a_mass_with_few_small_entries(hermitian):
 
 
 @pytest.mark.parametrize("hermitian", [False, True])
+def test_callback_for_masses_of_both_signs_and_very_different_sizes(hermitian):
+    for size, unit in ((1e6, 1.), (1e9, 1.), (1e12, 1.), (1e9, 1e-250), (1e9, 1e250)):
+        for seed in range(4):
+            rng = np.random.default_rng(seed)
+            m, i = np.full(80, size), rng.permutation(80)[:6]
+            m[i] = .01    # these hide the negative one in most random vectors
+            m[i[0]] = -1.
+            m *= unit
+            A, M = sp.diags(rng.random(80)*m), sp.diags(m)
+            options = dict(bsolve=lambda x: (x.T/m).T, hermitian=hermitian)
+            with pytest.raises(ValueError, match="positive definite"):
+                eigen.spectrum_bounds(A, M, **options)
+            with pytest.raises(ValueError, match="positive definite"):
+                eigen.eigenvalue_count(A, M, .3, .5, **options)
+
+
+@pytest.mark.parametrize("hermitian", [False, True])
+def test_callback_with_the_errors_of_an_ill_conditioned_factorization(hermitian):
+    # Solves with M = L L^T of condition 1e10 have errors far above the unit roundoff.
+    for seed in range(4):
+        rng = np.random.default_rng(seed)
+        Q, w = np.linalg.qr(rng.standard_normal((120, 120)))[0], rng.random(120)
+        L = Q * np.sqrt(np.geomspace(1e-10, 1., 120))
+        M, A = L @ L.T, (L * w) @ L.T
+        M, A = .5*(M + M.T), .5*(A + A.T)
+        factor = la.cho_factor(M)
+        lo, hi = eigen.spectrum_bounds(A, M, bsolve=lambda x: la.cho_solve(factor, x),
+                                       hermitian=hermitian)
+        assert lo <= w.min() + 1e-5 and hi >= w.max() - 1e-5 and hi - lo < 1.1
+
+
+@pytest.mark.parametrize("hermitian", [False, True])
 def test_operators_are_checked(hermitian):
     A, M, _ = pencil(complex_=hermitian)
     name = "Hermitian" if hermitian else "symmetric"

@@ -12,18 +12,8 @@ from schurilu.eigen._evsl._dos import Ends, bounds_or_point
 from schurilu.eigen._evsl._mass import (_mass_options, apply_series, check_probe, factor_probe,
                                         mass_series, positive_bounds)
 from schurilu.eigen._evsl._operators import _columnwise
-from schurilu.eigen._evsl._ops import EPS, NEG_TOL, NotPositiveDefiniteError, Pencil, _factor_spd
-
-
-def norm_estimate(M, x):
-    """Euclidean norm of ``M`` from below, by a few power steps."""
-    size = 0.
-    for _ in range(10):
-        x = M @ (x / np.linalg.norm(x))
-        size = max(size, float(np.linalg.norm(x)))
-        if not size or not np.isfinite(size):
-            break
-    return size
+from schurilu.eigen._evsl._ops import (EPS, NEG_TOL, NotPositiveDefiniteError, Pencil, _factor_spd,
+                                      norm_estimate)
 
 
 def complex_norm(q, x, Bx, n, size):

@@ -33,6 +33,18 @@ def column_norms(R: np.ndarray) -> np.ndarray:
     return np.ldexp(np.linalg.norm(scale_power2(R, -e), axis=0), e)
 
 
+def norm_estimate(M, x):
+    """Euclidean norm of ``M`` from below, by a few power steps."""
+    size, norm = 0., column_norms(x[:, None])[0]
+    for _ in range(10):
+        x = M @ (x / norm)
+        norm = float(column_norms(x[:, None])[0])
+        size = max(size, norm)
+        if not norm or not np.isfinite(norm):
+            break
+    return size
+
+
 class NotPositiveDefiniteError(ValueError):
     """``B`` (the mass matrix ``M``) turned out not to be positive definite."""
 

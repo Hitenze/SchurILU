@@ -703,3 +703,21 @@ def test_basis_that_rounding_keeps_from_being_orthonormal():
                 r = eigen.evsl(sp.csr_matrix(.5 * (A + A.T)), sp.csr_matrix(.5 * (M + M.T)), a, b,
                                method, seed=seed, max_deg=300)
             assert len(r) == 5 or caught
+
+
+@pytest.mark.parametrize("hermitian", [False, True])
+def test_warning_for_a_mass_near_singular_after_scaling(hermitian):
+    rng = np.random.default_rng(3)
+    Q, w = np.linalg.qr(rng.standard_normal((60, 60)))[0], np.linspace(0., 1., 60)
+
+    def problem(cond):
+        L = Q * np.sqrt(np.geomspace(1./cond, 1., 60))
+        A, M = (L * w) @ L.T, L @ L.T
+        return .5*(A + A.T), .5*(M + M.T)
+
+    with pytest.warns(RuntimeWarning, match="condition number of about"):
+        eigen.evsl(*problem(3e14), .4, .5, max_deg=200, hermitian=hermitian)
+    solve(*problem(1e8), .4, .5, hermitian=hermitian)
+    # Different masses alone do no harm.
+    m = 10. ** rng.uniform(0., 15., 60)
+    assert len(solve(sp.diags(w*m), sp.diags(m), .395, .5, hermitian=hermitian)) == 6

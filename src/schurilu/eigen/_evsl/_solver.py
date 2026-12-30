@@ -18,13 +18,13 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import numpy as np
 import scipy.sparse as sp
-from scipy.sparse.linalg import aslinearoperator
+from scipy.sparse.linalg import LinearOperator, aslinearoperator
 
 from schurilu import backend as _backend
 from schurilu.eigen._evsl._dos import BoundsError, bounds_or_point, lanczos_bounds, slice_interval
 from schurilu.eigen._evsl._filter import ChebFilter, find_pol
 from schurilu.eigen._evsl._operators import as_operator
-from schurilu.eigen._evsl._ops import EPS, Pencil, column_norms, random_bunit
+from schurilu.eigen._evsl._ops import EPS, Pencil, column_norms, norm_estimate, random_bunit
 from schurilu.eigen._evsl._solvers import (SliceSolve, complete_slice, lanczos_nr, lanczos_tr,
                                           project, subspace_iteration)
 from schurilu.eigen._params import check_int, check_interval, check_positive
@@ -78,6 +78,15 @@ def _mass_size(pencil: Pencil, seed: int) -> float:
     """``||M x||`` for a random ``x`` with ``x^H M x = 1``."""
     Mx = random_bunit(pencil, np.random.default_rng([seed, 5]), light=True)[1]
     return float(pencil.residual_norms(Mx[:, None])[0])
+
+
+def _mass_condition(pencil: Pencil, seed: int) -> float:
+    """Condition number of ``M`` scaled to a unit diagonal, estimated from below."""
+    d = 1. / np.sqrt(pencil.B.diagonal().real)
+    x = pencil.random(np.random.default_rng([seed, 7]))
+    size, inverse = (norm_estimate(LinearOperator(pencil.B.shape, matvec=f, dtype=pencil.dtype), x)
+                     for f in (lambda v: d * pencil.bmul(d * v), lambda v: pencil.solve(v / d) / d))
+    return size * inverse
 
 
 def residual_limit(pencil: Pencil, default: float, a: float, b: float, lmin: float,
@@ -401,6 +410,14 @@ def evsl(A: Any, M: Any = None, a: float = 0.0, b: float = 1.0, method: str = "P
     else:
         pencil.residual_scale = 1.0 / dscale
     pencil.backend = _backend._resolve(backend)
+    # A polynomial for the inverse reports a large condition number by itself.
+    if (sp.issparse(pencil.B) and not (isinstance(bsolve, str) and bsolve == "poly")
+            and np.all(pencil.B.diagonal().real > 0.)):
+        condition = _mass_condition(pencil, seed)
+        if not condition * EPS < .01:
+            warnings.warn(f"eigen.evsl: M has a condition number of about {condition:.0e} after "
+                          "scaling its diagonal to 1, eigenvalues can be missing",
+                          RuntimeWarning, stacklevel=2)
 
     times: Dict[str, float] = {}
     start = time.perf_counter()

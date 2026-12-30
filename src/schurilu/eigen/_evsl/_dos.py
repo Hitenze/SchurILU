@@ -20,7 +20,7 @@ import numpy as np
 from scipy.special import erf
 
 from schurilu._operators import scale_power2
-from schurilu.eigen._evsl._ops import EPS, NEG_TOL, Pencil, borth, random_bunit
+from schurilu.eigen._evsl._ops import EPS, Pencil, borth, norm_estimate, random_bunit
 from schurilu.eigen._params import component_maximum
 
 
@@ -64,7 +64,8 @@ def check_callback(pencil: Pencil, rng: np.random.Generator) -> None:
     mass = kind(pencil.B)
     x = random_bunit(mass, rng)[0]
     low = _trlan_end(mass, "SA", 30, 1, 1e-8, rng)[0]
-    if low < -NEG_TOL * component_maximum(pencil.bmul(x)) / component_maximum(x):
+    # Rounding errors of the products move the Ritz values by less than this.
+    if low < 0. and low < -8 * EPS * np.sqrt(pencil.n) * norm_estimate(pencil.B, x):
         raise ValueError(f"M must be positive definite, it has a Ritz value {low:.3g}")
     pencil.solve_error = _solve_error(pencil, rng)
     if not pencil.solve_error < 0.5:
