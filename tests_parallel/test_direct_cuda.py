@@ -202,7 +202,7 @@ def test_wide_right_hand_sides_stay_in_range(dtype):
     size = torch.tensor([1e200, 1e-200, 1], dtype=torch.float64, device="cuda")
     partial = cudss(A, nB=200)
     for M in (dense_lu(A, device="cuda"), cudss(A), partial.with_schur_solver(dense_lu(partial.S))):
-        torch.testing.assert_close(M.solve(b * size) / size, M.solve(b), rtol=1e-4, atol=1e-6)
+        torch.testing.assert_close(M.solve(b * size) / size, M.solve(b), rtol=0, atol=1e-4)
 
 
 def test_tensors_on_the_device():
