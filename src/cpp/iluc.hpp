@@ -83,7 +83,7 @@ Factor<T> iluc(idx_t n, const I *Ap, const I *Aj, const T *Aa, double droptol,
     upat.reserve(n);
     lpat.reserve(n);
     std::vector<KeepEntry<T>> ukeep, lkeep;
-    const R typical = typical_size(Aa, nnz);
+    TypicalSize<T> typical(Aa, nnz);
     const R smallest = R(1) / largest;  // smaller pivots have no finite reciprocal
 
     for (idx_t k = 0; k < n; ++k) {
@@ -167,7 +167,7 @@ Factor<T> iluc(idx_t n, const I *Ap, const I *Aj, const T *Aa, double droptol,
                 for (idx_t p = cs; p < ce; ++p)
                     if (Ci[p] != k) lower += absval(Ca[p]), ++count;
             }
-            const R alone = pivot == T(0) ? typical : R(0);
+            const R alone = pivot == T(0) ? typical.get() : R(0);
             const R mean = upper + lower > R(0) ? (upper + lower) / R(count) : alone;
             const R size = factor * mean;
             pivot = replacement_pivot(pivot, size, largest);

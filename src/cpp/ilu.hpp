@@ -66,9 +66,9 @@ template <bool WithLevels, class T> struct FixedWork {
     std::vector<idx_t> level, lower, upper;
     std::vector<std::pair<idx_t, T>> kept_entries;
     PivotQueue pending;
-    real_t<T> typical;
+    TypicalSize<T> typical;
 
-    FixedWork(idx_t n, real_t<T> typical) : row(n), level(n, -1), typical(typical) {}
+    FixedWork(idx_t n, TypicalSize<T> typical) : row(n), level(n, -1), typical(typical) {}
 
     // Retry an overflowing MILU sum with room for every dropped product.
     template <class Output> T scaled_diagonal(idx_t i, const Output &out) {
@@ -216,7 +216,7 @@ Factor<T> fixed_pattern(idx_t n, idx_t nB, const I *ptr, const I *col, const T *
     SerialRows<T> out(f);
     out.size_for(nB, modified, WithLevels);
     if constexpr (WithLevels) out.levels.reserve(f.U.idx.capacity());
-    FixedWork<WithLevels, T> work(n, typical_size(val, ptr[n]));
+    FixedWork<WithLevels, T> work(n, {val, idx_t(ptr[n])});
     for (idx_t i = 0; i < n; ++i)
         work.factor(i, nB, ptr, col, val, fillB, fillEF, fillS, modified, out);
     return f;
@@ -304,9 +304,9 @@ template <class T> struct ThresholdWork {
     std::vector<idx_t> mark, lower, upper, interior, coupling;
     std::vector<KeepEntry<T>> kept_l, kept_u, kept_f;
     PivotSet pending;
-    R typical;
+    TypicalSize<T> typical;
 
-    ThresholdWork(idx_t n, idx_t nB, bool track_magnitude, R typical)
+    ThresholdWork(idx_t n, idx_t nB, bool track_magnitude, TypicalSize<T> typical)
         : row(n), lower_magnitude(track_magnitude ? nB : 0), mark(n, -1), pending(nB),
           typical(typical) {}
 
@@ -434,7 +434,7 @@ Factor<T> ilut(idx_t n, idx_t nB, const I *ptr, const I *col, const T *val,
     const idx_t estimate = nB * fillB + (n - nB) * fillEF;
     Factor<T> f(n, nB, std::clamp(estimate, nnz, 4 * nnz + n));
     SerialRows<T> out(f);
-    ThresholdWork<T> work(n, nB, drop_row && coefficient, typical_size(val, nnz));
+    ThresholdWork<T> work(n, nB, drop_row && coefficient, {val, nnz});
     std::vector<T> upper_sum(modified ? nB : 0);
     for (idx_t i = 0; i < n; ++i)
         work.factor(i, n, nB, ptr, col, val, tolB, tolEF, tolS, fillB, fillEF, fillS,

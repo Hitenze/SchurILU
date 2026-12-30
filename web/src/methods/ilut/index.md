@@ -83,10 +83,8 @@ SchurILU's details:
   mean, so columns of very different size, such as unknowns in different
   units, weaken the factorization. Scale the columns first: with
   $D = \operatorname{diag}(1 / \max_i \lvert a_{ij} \rvert)$, solve
-  $(AD)\,y = b$ and set $x = Dy$. For the SuiteSparse matrix `orsirr_1` with
-  its columns multiplied by random numbers between $10^{-2}$ and $10^2$,
-  FGMRES(50) with `droptol=1e-2` takes 289 steps, and 28 after this
-  scaling.
+  $(AD)\,y = b$ and set $x = Dy$; see the
+  [example](/methods/ilut/#columns-of-different-size).
 - **Modified ILUT.** `modified=True` adds the dropped entries of each row
   to its diagonal, so that $LU$ preserves the row sums of $A$
   ([MILU](/methods/ilu0/#milu-0)).
@@ -145,6 +143,36 @@ and saves fewer iterations than the previous step: the usual trade-off.
 `M(b)`) applies $(LU)^{-1}$; `M.L` and `M.U` hold the strict triangles and
 `M.D` the reciprocal pivots. For SciPy solvers use
 `M.to_linear_operator()`.
+
+### Columns of different size
+
+Multiply the columns of a grid Laplacian by random numbers between $10^{-2}$
+and $10^2$, then scale them to maximum 1:
+
+```python
+import numpy as np
+import schurilu as si
+from scipy.sparse import diags
+from schurilu.utils import fd3d
+
+rng = np.random.default_rng(0)
+A = fd3d(60, 60)
+b = rng.standard_normal(A.shape[0])
+A_bad = A @ diags(10 ** rng.uniform(-2, 2, A.shape[0]))
+D = diags(1 / abs(A_bad).max(axis=0).toarray().ravel())
+for name, B in [("A", A), ("columns of different size", A_bad), ("scaled", A_bad @ D)]:
+    history = []
+    y, info = si.fgmres(B, b, M=si.ilut(B), tol=1e-8, restart=50, callback=history.append)
+    print(f"{name:25s}  iterations={len(history)}")
+x = D @ y  # solves A_bad x = b
+```
+
+<!-- output -->
+```text
+A                          iterations=25
+columns of different size  iterations=96
+scaled                     iterations=25
+```
 
 ### Parameters
 

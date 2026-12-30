@@ -287,3 +287,38 @@ def test_saddle_point_does_not_depend_on_units(name, build, steps):
         x, info = fgmres(A, b, M=M, tol=1e-8, restart=steps, maxiter=steps)
     assert info == 0
     assert np.linalg.norm(A @ x - b) <= 1.01e-8 * np.linalg.norm(b)
+
+
+@pytest.mark.parametrize("name", BACKENDS)
+@pytest.mark.parametrize("ilu_type", ["ilut", "iluk"])
+@pytest.mark.parametrize("dtype", [np.float32, np.float64, np.complex128])
+def test_gemslr_zero_block_does_not_depend_on_units(name, ilu_type, dtype):
+    A = _saddle_point(12, 30, .1).astype(dtype)
+    options = dict(p=np.arange(174), lev_ptr=[0, 144, 174], rank_k=0, ilu_type=ilu_type)
+    b = np.random.default_rng(0).standard_normal(174).astype(dtype)
+    with backend.use_backend(name):
+        with pytest.warns(RuntimeWarning, match=f"{ilu_type}: replaced 30 zero or tiny pivot"):
+            M = GeMSLR(A, **options)
+        zero = M.levels[-1]["ilu_C"]
+        assert (zero.n_pivot_replaced, zero.first_pivot_replaced) == (30, 0)
+        np.testing.assert_allclose(1 / zero.D, .03 * abs(A.data).mean(), rtol=1e-5)
+        assert zero.D.dtype == dtype
+        x = M.solve(b)
+        for exponent in (-20, 20):
+            c = np.finfo(dtype).dtype.type(2.)**exponent
+            with pytest.warns(RuntimeWarning, match="zero or tiny pivot"):
+                N = GeMSLR(c * A, **options)
+            np.testing.assert_array_equal(c * N.solve(b), x)
+
+
+@pytest.mark.filterwarnings("ignore:.*zero or tiny pivot")
+@pytest.mark.parametrize("name", BACKENDS)
+def test_armsc_dropped_schur_complement_does_not_depend_on_units(name):
+    A = _saddle_point(12, 30, .1)
+    options = dict(variant="armsc", last="ilut", tol_ind=.6, droptol=.1, droptol_last=.1)
+    b = np.random.default_rng(0).standard_normal(174)
+    with backend.use_backend(name):
+        M = arms(A, **options)
+        assert M.n_pivot_replaced == 30
+        for c in (2.**-20, 2.**20):
+            np.testing.assert_array_equal(c * arms(c * A, **options).solve(b), M.solve(b))

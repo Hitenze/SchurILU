@@ -6,7 +6,7 @@ from typing import Any, Optional, Tuple
 import numpy as np
 import numpy.typing as npt
 from scipy import sparse
-from scipy.sparse import csr_matrix, diags
+from scipy.sparse import csr_matrix, diags, identity
 from scipy.sparse.linalg import LinearOperator
 
 from schurilu import backend as _backend
@@ -169,6 +169,21 @@ def _warn_replaced_pivots(count: int, first: int, name: str) -> None:
             RuntimeWarning,
             stacklevel=3,
         )
+
+
+def _factor_block(method, block, values, **options):
+    """ILU of a block of a matrix with the given values.
+
+    An all-zero block has no size of its own, so its pivots follow the size of these values.
+    """
+    n = block.shape[0]
+    if n == 0 or block.data.any():
+        return method(block, **options)
+    size = block.dtype.type(_ZERO_ROW_PIVOT * _typical_size(values))
+    M = method(identity(n, dtype=block.dtype, format="csr") * size, **options)
+    M.n_pivot_replaced, M.first_pivot_replaced = n, 0
+    _warn_replaced_pivots(n, 0, method.__name__)
+    return M
 
 
 def _warn_unstable_solve(result, name: str) -> None:
