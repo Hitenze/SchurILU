@@ -7,6 +7,7 @@ import re
 import threading
 import warnings
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from types import SimpleNamespace
 from typing import Any
 
@@ -239,6 +240,7 @@ def test_default_dtype_does_not_matter(device, dtype):
     b = torch.from_numpy(rhs(81)).to(device)
     methods: list[Any] = [si.fsai0, si.ilu0]
     expected = [f(GpuMatrix(A, device=device))(b) for f in methods]
+    before = torch.get_default_dtype()
     torch.set_default_dtype(dtype)
     try:
         for f, x in zip(methods, expected):
@@ -247,7 +249,7 @@ def test_default_dtype_does_not_matter(device, dtype):
                 torch.testing.assert_close(y, x)
         assert not _fsai._is_definite(GpuMatrix(star(150, 1 / 3), device=device))
     finally:
-        torch.set_default_dtype(torch.float32)
+        torch.set_default_dtype(before)
 
 
 def test_inference_mode(device):
@@ -1199,7 +1201,7 @@ def test_threads_share_an_operator(device, name):
     expected = make()(b)
 
     def work(M, start):
-        with torch.cuda.stream(torch.cuda.Stream() if device == "cuda" else None):
+        with torch.cuda.stream(torch.cuda.Stream()) if device == "cuda" else nullcontext():
             start.wait(60)
             x = M(b)
             if device == "cuda":
