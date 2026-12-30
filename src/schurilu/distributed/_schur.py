@@ -15,6 +15,7 @@ where E_ij are entries of A. A few GMRES steps solve this system together.
 from __future__ import annotations
 
 import inspect
+import warnings
 from typing import Any, Callable, Optional
 
 import numpy as np
@@ -179,6 +180,45 @@ class _Interface:
 
     def finish(self, w, y, ghosts, dtype):
         return self._finite(self.partial.back_substitute(w, y))
+
+
+class _Scaled:
+    """The interface rows of a process times inv(S_i), using solves with all of A_i only.
+
+    The interface part of inv(A_i) [0; v] is inv(S_i) v. This needs no factors
+    of B, but loses accuracy if A_i is nearly singular.
+    """
+
+    def __init__(self, whole: Local, off: Any, m: int, is_complex: bool):
+        self.whole, self.off, self.m, self.arrays = whole, off, m, whole.arrays
+        self.local = whole.solver
+        self.dtype = np.result_type(whole.dtype, np.complex64) if is_complex else whole.dtype
+        self._tail = whole.n - m
+
+    def _coupled(self, ghosts, dtype):
+        b = self.arrays.zeros((self.whole.n, *ghosts.shape[1:]), dtype)
+        b[self._tail:] = self.off @ ghosts
+        return self.whole(b, dtype)
+
+    def start(self, r):
+        x = self.whole(r, self.arrays.dtype(r))
+        return x, x[self._tail:]
+
+    def precondition(self, v, dtype):
+        return v
+
+    def product(self, y, ghosts, dtype):
+        return y if self.off is None else y + self._coupled(ghosts, dtype)[self._tail:]
+
+    def finish(self, x, y, ghosts, dtype):
+        return x if self.off is None else x - self._coupled(ghosts, dtype)
+
+
+def _miss(solver: Local, A: Any, size: float) -> float:
+    """Residual of a solve with random entries in [0, 1), plus the rounding error of the product."""
+    b = solver.arrays.like(np.random.default_rng(0).random(solver.n).astype(solver.dtype))
+    x = solver(b, solver.dtype)
+    return float(abs(A @ x - b).max()) + float(abs(x).max()) * size * float(np.finfo(solver.dtype).eps)
 
 
 class _Agreement:
@@ -413,6 +453,19 @@ class Schur(_Preconditioner):
             return layout.checked("Schur local solve", result, finish)
 
 
+def _join_empty(D, coupled):
+    """Add interior unknowns whose row or column in B is zero, such as multipliers, to the interface."""
+    row = np.repeat(np.arange(D.shape[0]), np.diff(D.indptr))[D.data != 0]
+    col = D.indices[D.data != 0]
+    while True:
+        inside = ~(coupled[row] | coupled[col])
+        used = [np.bincount(i[inside], minlength=len(coupled)) > 0 for i in (row, col)]
+        empty = ~(coupled | (used[0] & used[1]))
+        if not empty.any() or not coupled.any():
+            return
+        coupled |= empty
+
+
 def _takes_nB(method):
     try:
         return "nB" in inspect.signature(method).parameters
@@ -450,8 +503,21 @@ def _local_rows(method, schur_method, options, D, off, nB, arrays):
             raise TypeError("schur_method needs factors with eliminate and back_substitute")
     whole = factor(method, block, options, arrays)
     assert whole is not None
-    return _Interface(_TwoFactors(D, nB, method, options, arrays), _Tail(whole, m), off, m, arrays,
-                      whole.solver, is_complex)
+    # B can be singular although A_i is not, as in saddle point problems.
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        try:
+            partial = _TwoFactors(D, nB, method, options, arrays)
+            size = float(abs(D.data).max())
+            B = arrays.matrix(D[:nB, :nB].tocsr())
+            accurate = _miss(partial.B, B, size) <= 3 * _miss(whole, block, size)
+        except Exception:
+            accurate = False
+    if not accurate:
+        return _Scaled(whole, off, m, is_complex)
+    for w in caught:
+        warnings.warn_explicit(w.message, w.category, w.filename, w.lineno)
+    return _Interface(partial, _Tail(whole, m), off, m, arrays, whole.solver, is_complex)
 
 
 def schur(A: Any, method: Callable, *, inner: int = 5, inner_tol: float = 1e-2,
@@ -467,7 +533,8 @@ def schur(A: Any, method: Callable, *, inner: int = 5, inner_tol: float = 1e-2,
     local Schur complement, which `schur_method(S)` or else
     `method(S, **options)` factors. Any other method factors the whole
     diagonal block and its interior part, and the interface equations use
-    solves with both.
+    solves with both. If the interior part is singular or its factors are
+    much less accurate, they use the whole block only.
     """
     layout, a, arrays = _local_csr(A)
 
@@ -494,6 +561,7 @@ def schur(A: Any, method: Callable, *, inner: int = 5, inner_tol: float = 1e-2,
     def factorize():
         coupled = np.diff(off.indptr) > 0
         coupled[exchange.halo.positions] = True
+        _join_empty(D, coupled)
         p = np.concatenate((np.flatnonzero(~coupled), np.flatnonzero(coupled)))
         nB = int(layout.nloc - coupled.sum())
         position = np.empty(layout.nloc, np.int64)

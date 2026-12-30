@@ -55,7 +55,8 @@ usually removes most of the extra iterations of block Jacobi.
 ## Schur complement
 
 An unknown is an interface unknown if it is coupled to another process in
-either direction. With the interior unknowns first, process `i` has
+either direction, or if its own process couples it only to interface unknowns,
+like some multipliers without a diagonal entry. With the interior unknowns first, process `i` has
 
 ```text
 A_i = [B_i F_i; E_i C_i],    S_i = C_i - E_i inv(B_i) F_i
@@ -77,7 +78,15 @@ S = dist.schur(A, si.ilut, droptol=1e-3, schur_method=lambda C: si.iluk(C, 1))
 
 The other methods factor both `B_i` and `A_i`. An inner step multiplies by `S_i`
 with one solve with `B_i`. The interface part of a solve with `A_i` is a solve
-with `S_i` and preconditions the step.
+with `S_i` and preconditions the step. The setup and a solve take up to twice as
+long as with one factorization, so `ilu0`, `iluk` and `ilut` are cheaper.
+
+`B_i` can be singular although `A_i` is not, for example in Stokes problems, where
+the pressure inside a process is only determined up to a constant. The setup
+therefore compares one solve with each block. If `B_i` cannot be factored or its solve
+is much less accurate, the process multiplies its equations by `inv(S_i)` and
+uses solves with `A_i` only. `ilu0`, `iluk`, `ilut` and your own partial
+factorizations always need a regular `B_i`.
 
 A method with an `nB` argument can also return its own partial factorization,
 for example from a direct solver. It is called as `method(A_i, nB=nB, **options)`
@@ -92,7 +101,7 @@ block without interface unknowns when it is called without `nB`.
 
 ## Choosing one
 
-FGMRES(50) iterations to a relative residual of `1e-8`, with
+FGMRES(50) iterations to a relative residual of `1e-8` for a normally distributed `b`, with
 `ilut(droptol=1e-2, lfil=20)` on 1, 2 and 4 processes. The rows are in their
 original order and scaled by their largest entry, except for the grid. The grid
 matrix is `fd3d(40, 40, 40)`, whose entries -1 at column minus row 1, -1, 40 and
@@ -110,7 +119,9 @@ processes a Schur solve with five inner steps takes two to three times as long
 as a RAS solve. With a few thousand unknowns the reductions of the inner steps
 dominate, and the factor is about ten. Schur pays off when the coupling between
 processes is strong. If it needs more iterations than RAS or does not converge,
-raise `inner`. Saddle point problems can need 20 to 40 inner steps.
+try `inner=20`. If that does not help, the factors of `B_i` or `S_i` are poor, and RAS is
+the better choice. This is common for saddle point problems with `ilu0`, `iluk` or
+`ilut`.
 
 A partition that keeps neighbours together helps all three: with
 `schurilu.reordering.kway_partition` on four processes, sherman3 takes 103, 49

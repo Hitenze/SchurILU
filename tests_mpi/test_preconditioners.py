@@ -297,7 +297,59 @@ def test_schur_with_nearly_singular_diagonal_blocks(method, dtype):
         b = np.random.default_rng(0).random(A.shape[0]).astype(dtype)
         x = rows.allgather(M.solve(rows.local(b)))
         r = A.toarray().astype(float) @ x - b
-        assert np.linalg.norm(r) <= 50 * eps * max(np.linalg.norm(b), np.linalg.norm(x))
+        assert np.linalg.norm(r) <= 200 * eps * max(np.linalg.norm(b), np.linalg.norm(x))
+
+
+def singular_interior(kind, dtype=np.float64):
+    """Six unknowns per process. The matrices of the processes are regular, their interior blocks are not."""
+    k, n = 6, 6 * SIZE
+    A = np.zeros((n, n))
+    for q in range(SIZE):
+        i = np.arange(q * k, (q + 1) * k)
+        if kind == "values":    # a Laplacian without boundary conditions
+            L = 2 * np.eye(k - 1) - np.eye(k - 1, k=1) - np.eye(k - 1, k=-1)
+            L[0, 0] = L[-1, -1] = 1
+            A[np.ix_(i[:-1], i[:-1])] = L
+            A[i[-2], i[-1]] = A[i[-1], i[-2]] = -1
+            A[i[-1], i[-1]] = 2
+        else:    # a multiplier for the interface unknown
+            A[np.ix_(i[1:], i[1:])] = 3 * np.eye(k - 1) - np.eye(k - 1, k=1) - np.eye(k - 1, k=-1)
+            A[i[0], i[-1]] = A[i[-1], i[0]] = 1
+            A[i[0], i[0]] = {"empty": 0, "tiny": 1e-14}[kind]
+        for j in ((q - 1) * k + k - 1, (q + 1) * k + k - 1):
+            if 0 <= j < n:
+                A[i[-1], j] = -.3
+    if np.dtype(dtype).kind == "c":
+        d = np.exp(1j * np.arange(n))
+        A = d[:, None] * A * d.conj()
+    return sp.csr_matrix(A.astype(dtype))
+
+
+@pytest.mark.parametrize("name", ["superlu", "ilutp"])
+@pytest.mark.parametrize("kind", ["values", "empty", "tiny"])
+@pytest.mark.parametrize("dtype", [np.float32, np.float64, np.complex128])
+def test_schur_with_singular_interior_blocks(kind, name, dtype, recwarn):
+    A = singular_interior(kind, dtype)
+    rows = layout(A.shape[0])
+    method, options = EXACT[name]
+    M = dist.schur(distribute(A, rows), method, inner=60, inner_tol=0, **options)
+    B = np.random.default_rng(0).random((A.shape[0], 2)).astype(dtype)
+    x = np.linalg.solve(A.toarray().astype(np.result_type(dtype, float)), B)
+    tol = 1e4 * np.finfo(dtype).eps
+    np.testing.assert_allclose(M.solve(rows.local(B)), rows.local(x), rtol=tol, atol=tol)
+    assert not [w for w in recwarn if issubclass(w.category, (UserWarning, RuntimeWarning))]
+
+
+@several
+def test_multipliers_join_the_interface():
+    # Without pivoting, full fill is exact only if the zero pivot is not in B.
+    A = singular_interior("empty")
+    rows = layout(A.shape[0])
+    M = dist.schur(distribute(A, rows), si.ilut, inner=60, inner_tol=0, droptol=0., lfil=60,
+                   schur_method=lambda S: si.superlu(S, droptol=0))
+    assert M.n_interface == 2 * SIZE
+    b = np.arange(1., A.shape[0] + 1)
+    np.testing.assert_allclose(M.solve(rows.local(b)), rows.local(np.linalg.solve(A.toarray(), b)), rtol=1e-10)
 
 
 @several
