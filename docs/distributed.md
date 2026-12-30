@@ -89,10 +89,6 @@ Processes times threads should not exceed the number of cores.
 `dist.device(comm)` gives each process one of the visible CUDA devices of its
 machine in turn, for example `"cuda:1"`. Start one process per GPU.
 
-The vectors of a GPU matrix pass through host memory on their way to other
-processes. If your MPI library is built with CUDA support,
-`dist.matrix(A_local, comm, gpu_aware=True)` hands them to MPI directly.
-
 ## Ownership
 
 Use `RowLayout.from_local_size(len(local_points), comm)` when each rank

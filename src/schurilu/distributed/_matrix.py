@@ -17,10 +17,12 @@ from ._operator import RowOperator
 def _host_rows(A):
     """CSR storage that later changes of A do not reach, in a floating-point dtype."""
     source = getattr(A, "_matrix", None)
+    # The matrices of this package already own a copy.
+    own = source is not None and type(A).__module__.startswith("schurilu.")
     if source is None and not sp.issparse(A) and not isinstance(A, (np.ndarray, list, tuple)):
         raise TypeError("A_local must be a sparse matrix, an array or a SpMV of the local rows")
     csr = sp.csr_matrix(ensure_csr(A if source is None else source, finite=True),
-                        copy=source is None)
+                        copy=not own)
     if csr.dtype.kind not in "biufc":
         raise TypeError("matrix must be numeric")
     return csr if csr.dtype.kind in "fc" else csr.astype(np.float64)
@@ -162,8 +164,14 @@ class DistributedMatrix(RowOperator):
                     x.index_add_(0, halo.index[a:b], extra[a:b])
         return x
 
-    _mv = _mm = product
-    _rmv = _rmm = _adjoint_product
+    # Look the products up at each call, since a subclass may override them.
+    def _mv(self, x):
+        return self.product(x)
+
+    def _rmv(self, y):
+        return self._adjoint_product(y)
+
+    _mm, _rmm = _mv, _rmv
 
     def exchange(self, x: Any) -> Any:
         """The ghost rows of x, in the order of `ghosts` and the dtype of x. Collective."""
@@ -207,12 +215,8 @@ def matrix(A_local: Any, comm: Any = None, *, layout: Optional[RowLayout] = None
     to MPI directly, which the MPI library has to support. For a CPU matrix
     the option changes nothing.
     """
-    if isinstance(layout, RowLayout):
-        group = layout.comm
-    elif comm is None and isinstance(column_layout, RowLayout):
-        group = column_layout.comm
-    else:
-        group = _comm(comm)
+    given = [v.comm for v in (layout, column_layout) if isinstance(v, RowLayout)]
+    group = given[0] if comm is None and given else _comm(comm)
 
     def check():
         for value, name in ((layout, "layout"), (column_layout, "column_layout")):
@@ -220,8 +224,6 @@ def matrix(A_local: Any, comm: Any = None, *, layout: Optional[RowLayout] = None
                 raise TypeError(f"{name} must be a RowLayout")
             if value is not None and value.comm != group:
                 raise ValueError(f"{name} must use the communicator of the matrix")
-        if comm is not None and comm != group:
-            raise ValueError("comm must match the layout")
         if not isinstance(gpu_aware, (bool, np.bool_)):
             raise TypeError("gpu_aware must be True or False")
         shape = getattr(A_local, "shape", None)
