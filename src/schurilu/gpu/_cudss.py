@@ -7,13 +7,15 @@ import sys
 import warnings
 import weakref
 from contextlib import contextmanager, nullcontext
-from typing import Any, Optional, Tuple
+from typing import Any, NamedTuple, Optional, Tuple
 
 import numpy as np
 
 from schurilu._params import check_nB
 
-from ._direct import DirectSolver, csr_tensor, torch, torch_device, unwrap
+from ._direct import (
+    Columns, DirectSolver, csr_tensor, current_stream, record, torch, torch_device, unwrap,
+)
 
 # cudaDataType_t
 _CUDA_TYPES = {
@@ -58,28 +60,6 @@ def _scope(device):
     return torch.cuda.device(device) if device.type == "cuda" else nullcontext()
 
 
-class _HostStream:
-    """In place of a CUDA stream where the vectors are on the CPU."""
-
-    cuda_stream = 0
-
-    def synchronize(self) -> None:
-        pass
-
-
-_host_stream = _HostStream()
-
-
-def _current_stream(device) -> Any:
-    return torch.cuda.current_stream(device) if device.type == "cuda" else _host_stream
-
-
-def _record(stream, *tensors) -> None:
-    """Keep the memory of tensors until the work now on stream is done."""
-    for tensor in tensors:
-        tensor.record_stream(stream)
-
-
 class _Handle:
     """cuDSS objects for one matrix. They are destroyed together with this object."""
 
@@ -97,16 +77,21 @@ class _Handle:
         # cuDSS reads these arrays again in later phases.
         self._arrays = (A.crow_indices().to(self._index), A.col_indices().to(self._index), A.values())
         # A cuDSS data object runs all its phases on the stream of its analysis.
-        self.stream = _current_stream(self.device)
-        matrices: list[int] = []
-        self._matrices = matrices
-        with _scope(self.device):
-            self.handle = lib.create()
-            self.config = lib.config_create()
-            self.data = lib.data_create(self.handle)
-            self.release = weakref.finalize(
-                self, _destroy, lib, self.device, self.stream, self.handle, self.config, self.data,
-                matrices)
+        self.stream = current_stream(self.device)
+        self._created: list[tuple] = []
+        self.release = weakref.finalize(self, _destroy, self.device, self.stream, self._created)
+        try:
+            self._setup(schur, wide)
+        except BaseException:
+            self.release()
+            raise
+
+    def _setup(self, schur, wide) -> None:
+        lib = self.lib
+        with _scope(self.device), self._errors("to set up the matrix"):
+            self.handle = self._keep(lib.create(), lib.destroy)
+            self.config = self._keep(lib.config_create(), lib.config_destroy)
+            self.data = self._keep(lib.data_create(self.handle), lib.data_destroy, self.handle)
             lib.set_stream(self.handle, self.stream.cuda_stream)
             if self.device.type == "cuda":
                 threads = _threading_library()
@@ -122,18 +107,19 @@ class _Handle:
                              flags.ctypes.data, flags.nbytes)
                 self._flags = flags
         x, b = torch.zeros((2, 1, self.n), dtype=self.dtype, device=self.device).unbind()
-        try:
-            self.execute(lib.Phase.ANALYSIS, x, b)
-            self.execute(lib.Phase.FACTORIZATION, x, b)
-        except RuntimeError:
-            self.release()
-            raise
+        self.execute(lib.Phase.ANALYSIS, x, b)
+        self.execute(lib.Phase.FACTORIZATION, x, b)
         self.stream.synchronize()
         info = int(self.get(lib.DataParam.INFO, np.int32)[0])
         if info != 0:
             raise RuntimeError(f"cuDSS could not factor the matrix (info={info})")
         self.perturbed = int(self.get(lib.DataParam.NPIVOTS, np.int64 if wide else np.int32)[0])
         self.lu_nnz = int(self.get(lib.DataParam.LU_NNZ, np.int64)[0])
+
+    def _keep(self, item, destroy, *owner):
+        """Note how to destroy a new cuDSS object."""
+        self._created.append((destroy, *owner, item))
+        return item
 
     @contextmanager
     def _errors(self, what):
@@ -152,8 +138,7 @@ class _Handle:
             n, n, val.numel(), ptr.data_ptr(), 0, col.data_ptr(), val.data_ptr(),
             _CUDA_TYPES[self._index], _CUDA_TYPES[self._index], _CUDA_TYPES[self.dtype],
             int(lib.MatrixType.GENERAL), int(lib.MatrixViewType.FULL), int(lib.IndexBase.ZERO))
-        self._matrices.append(matrix)
-        return matrix
+        return self._keep(matrix, lib.matrix_destroy)
 
     def _configure(self, name, value):
         setting = np.array([value], dtype=np.int32)
@@ -172,28 +157,27 @@ class _Handle:
         lib, k = self.lib, b.shape[0]
         if self._failed:
             raise RuntimeError("cuDSS failed in an earlier solve; factor the matrix again")
-        current = _current_stream(self.device)
-        with _scope(self.device):
+        current = current_stream(self.device)
+        with _scope(self.device), self._errors(f"in phase {int(phase)}"):
             if k in self._vectors:
                 xd, bd = self._vectors[k]
                 lib.matrix_set_values(xd, x.data_ptr())
                 lib.matrix_set_values(bd, b.data_ptr())
             else:
                 kind = _CUDA_TYPES[self.dtype], int(lib.Layout.COL_MAJOR)
-                xd = lib.matrix_create_dn(self.n, k, self.n, x.data_ptr(), *kind)
-                self._matrices.append(xd)
-                bd = lib.matrix_create_dn(self.n, k, self.n, b.data_ptr(), *kind)
-                self._matrices.append(bd)
+                xd = self._keep(lib.matrix_create_dn(self.n, k, self.n, x.data_ptr(), *kind),
+                                lib.matrix_destroy)
+                bd = self._keep(lib.matrix_create_dn(self.n, k, self.n, b.data_ptr(), *kind),
+                                lib.matrix_destroy)
                 self._vectors[k] = xd, bd
             if current != self.stream:
                 self.stream.wait_stream(current)
             try:
-                with self._errors(f"in phase {int(phase)}"):
-                    lib.execute(self.handle, int(phase), self.config, self.data, self.matrix, xd, bd)
+                lib.execute(self.handle, int(phase), self.config, self.data, self.matrix, xd, bd)
             finally:
                 if current != self.stream:
                     current.wait_stream(self.stream)
-                    _record(self.stream, x, b)
+                    record(self.stream, x, b)
 
     def schur_shape(self) -> Tuple[int, int]:
         m, _, nnz = (int(v) for v in self.get(self.lib.DataParam.SCHUR_SHAPE, np.int64, 3))
@@ -211,7 +195,8 @@ class _Handle:
             lib.data_get(self.handle, self.data, int(lib.DataParam.SCHUR_MATRIX),
                          target.ctypes.data, target.nbytes, written.ctypes.data)
         self.stream.synchronize()
-        S = torch.sparse_csr_tensor(ptr, col, val, size=(m, m), check_invariants=False)
+        S = torch.sparse_csr_tensor(ptr, col, val, size=(m, m), device=self.device,
+                                    check_invariants=False)
         return csr_tensor(S, self.device, False)
 
 
@@ -226,14 +211,12 @@ def _factor(lib, A, schur=None, wide=False) -> _Handle:
     return _Handle(lib, A, schur, wide)
 
 
-def _destroy(lib, device, stream, handle, config, data, matrices):
+def _destroy(device, stream, created):
     with _scope(device):
         stream.synchronize()
-        for matrix in matrices:
-            lib.matrix_destroy(matrix)
-        lib.data_destroy(handle, data)
-        lib.config_destroy(config)
-        lib.destroy(handle)
+        while created:
+            destroy, *args = created.pop()
+            destroy(*args)
 
 
 def _powers(A, rows, n):
@@ -244,6 +227,14 @@ def _powers(A, rows, n):
     shift = -torch.frexp(largest)[1]
     shift = shift.clamp(max=int(np.frexp(torch.finfo(largest.dtype).max)[1]) - 1)
     return torch.where(largest > 0, torch.ldexp(torch.ones_like(largest), shift), 1)
+
+
+class Eliminated(NamedTuple):
+    """The state between CuDSSResult.eliminate and back_substitute."""
+
+    owner: Any
+    rows: torch.Tensor
+    like: Columns
 
 
 class CuDSSResult(DirectSolver):
@@ -296,7 +287,8 @@ class CuDSSResult(DirectSolver):
         else:
             b = b * size
         magnitudes = torch.sparse_csr_tensor(A.crow_indices(), A.col_indices(), A.values().abs(),
-                                             size=A.shape, check_invariants=False)
+                                             size=A.shape, device=self.device,
+                                             check_invariants=False)
         if self.S is None:
             x = self.solve(b)
             target, scale = b, b.abs()
@@ -305,7 +297,8 @@ class CuDSSResult(DirectSolver):
             x = self.back_substitute(w, y)
             S = self.S
             grown = torch.sparse_csr_tensor(S.crow_indices(), S.col_indices(), S.values().abs(),
-                                            size=S.shape, check_invariants=False)
+                                            size=S.shape, device=self.device,
+                                            check_invariants=False)
             target = torch.cat((b[:nB], S @ y + b[nB:] - g))
             scale = torch.cat((b[:nB].abs(), grown @ y.abs() + b[nB:].abs() + g.abs()))
         scale = scale + magnitudes @ x.abs()
@@ -323,12 +316,16 @@ class CuDSSResult(DirectSolver):
         c = _powers(val * r[row] * leading, col, n)
         self._scales = r[:nB], c[:nB]
         return torch.sparse_csr_tensor(ptr, A.col_indices(), val * r[row] * c[col], size=A.shape,
-                                       check_invariants=False)
+                                       device=self.device, check_invariants=False)
 
     @property
     def nnz(self) -> int:
-        """Entries in the LU factors."""
-        return 0 if self._handle is None else self._handle.lu_nnz
+        """Entries in the LU factors and S."""
+        factors = 0 if self._handle is None else self._handle.lu_nnz
+        return factors + (0 if self.S is None else self.S.values().numel())
+
+    def _tensors(self):
+        return () if self._scales is None else self._scales
 
     def _solve(self, B):
         if self._handle is not None and self.nB == self.n:
@@ -372,16 +369,18 @@ class CuDSSResult(DirectSolver):
         """Return (w, g), where g = b_C - E inv(B) b_B is the right-hand side for S."""
         self._check_partial()
         rows, like = self._enter(b)
+        self._visit()
         W = self._forward(rows) if rows.numel() else rows
-        return (W, like), self._leave(W[:, self.nB:].clone(), like)
+        return Eliminated(self, W, like), self._leave(W[:, self.nB:].clone(), like)
 
     def back_substitute(self, w, y) -> Any:
         """Return [inv(B) (b_B - F y); y] for the w from eliminate(b)."""
         self._check_partial()
-        W, like = w
-        Y, like_y = self._enter(y, self.n - self.nB)
-        if like_y[1] != like[1] or like_y[3] != like[3]:
-            raise ValueError("y must have the columns and the kind (real or complex) of b")
+        if not isinstance(w, Eliminated) or w.owner is not self:
+            raise ValueError("w must come from eliminate of the same factorization")
+        W, like = w.rows, w.like
+        Y, _ = self._enter(y, self.n - self.nB, like)
+        self._visit()
         return self._leave(self._back(W, Y) if W.numel() else W, like)
 
     def with_schur_solver(self, solver) -> "TwoLevelSolver":
@@ -409,6 +408,14 @@ class TwoLevelSolver:
         self.n, self.shape = factors.n, factors.shape
         self.dtype, self.device = factors.dtype, factors.device
         self._apply = getattr(solver, "solve", solver)
+
+    @property
+    def nnz(self) -> int:
+        """Entries in the factors of the leading block and of S."""
+        from schurilu.preconditioners._storage import factor_nnz
+
+        S: Any = self.factors.S
+        return self.factors.nnz - S.values().numel() + factor_nnz(self.schur_solver)
 
     def solve(self, b) -> Any:
         w, g = self.factors.eliminate(b)

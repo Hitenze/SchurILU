@@ -474,8 +474,8 @@ print(info, M.partition, M.nlev, M.fill_factor())
 `block_method` and `last_method` replace the ILU of the interior blocks and of
 the last level. Each is a function that takes a sparse block and returns an
 object with `solve`. The ILU options then apply only to the levels that still
-use ILU. With exact factors everywhere and `rank_k` at least as large as the
-interface, the preconditioner is an exact inverse.
+use ILU. With exact factors everywhere, and `rank_k` and `arnoldi_maxiter` at
+least as large as the interface, the preconditioner is an exact inverse.
 
 ```python
 from functools import partial
@@ -491,7 +491,7 @@ M = GeMSLR(A, rank_k=5, block_method=exact, last_method=exact)
 Exact factors of 3D blocks fill in. For the 7-point Laplacian on a 64³ grid with
 two levels and `k=8`, the preconditioner stores 43 times the entries of `A`,
 against 2.7 times with the default ILUT, and FGMRES takes 25 steps instead of 49
-(`rank_k=20`, relative residual `1e-8`). A larger `k` makes the blocks smaller:
+(`rank_k=20`, relative residual `1e-8`, `restart=50`). A larger `k` makes the blocks smaller:
 with `k=32` the factor is 24 and FGMRES takes 34 steps.
 
 ### GeMSLR on an NVIDIA GPU
@@ -500,16 +500,29 @@ with `k=32` the factor is 24 and FGMRES takes 34 steps.
 GPU and solves there. Right-hand sides are tensors on that device, of shape `(n,)`
 or `(n, k)`. Interior blocks use cuDSS. The last level uses dense LU up to order
 4096 and cuDSS above it. `ilu_type`, `droptol`, `lfil` and `level_k` have no effect
-on a GPU. The solve runs in the precision of `A`.
+on a GPU. The solve runs in the precision of `A`. `A` can also be a dense, CSR or
+COO tensor, and a tensor on a GPU needs no `device`.
+
+`M.solve(b)` applies the preconditioner once. To solve a system, give FGMRES a
+function that moves the vector to the GPU and back:
 
 ```python
 import torch
+from schurilu import fgmres
 from schurilu.gpu import dense_lu
 
-b = torch.ones(A.shape[0], dtype=torch.float64, device="cuda")
 M = GeMSLR(A, rank_k=20, device="cuda", last_method=dense_lu)
-x = M.solve(b)
+
+def apply(v):
+    return M.solve(torch.from_numpy(v).cuda()).cpu().numpy()
+
+x, info = fgmres(A, b, M=apply, tol=1e-8)
 ```
+
+A `block_method` or `last_method` of your own gets a block with `shape`, `dtype`,
+`device` and `tensor`, the block as a CSR tensor on the GPU. It returns an object
+whose `device` is that of the block and whose `solve` takes and returns tensors of
+shape `(m, k)` there.
 
 The solvers also work alone:
 
@@ -520,11 +533,11 @@ The solvers also work alone:
 - `cudss(A, nB=nB)` factors only the leading block of `[B F; E C]`. `M.S` is
   `C - E inv(B) F` as a CSR tensor. `w, g = M.eliminate(b)` gives the right-hand
   side for `S`, and `M.back_substitute(w, y)` the full solution from its solution
-  `y`. `M.with_schur_solver(dense_lu(M.S))` combines the steps. Here cuDSS pivots
-  only within diagonal blocks, so a leading block with zeros on its diagonal can
-  need replaced pivots. The trial solve checks the factors and `S`. When the leading
-  block is close to singular, `S` has large entries and the full solution loses
-  digits without a warning.
+  `y`. Pass `w` on as it is, to the same `M`. `M.with_schur_solver(dense_lu(M.S))`
+  combines the steps. Here cuDSS pivots only within diagonal blocks, so a leading
+  block with zeros on its diagonal can need replaced pivots. The trial solve
+  checks the factors and `S`. When the leading block is close to singular, `S` has
+  large entries and the full solution loses digits without a warning.
 - `dense_lu(A)` is a dense LU with partial pivoting, on the CPU or the GPU.
 
 A solve can run on any `torch.cuda.Stream`. Call the solvers from one host thread at

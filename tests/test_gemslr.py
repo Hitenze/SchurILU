@@ -2,6 +2,7 @@ import numpy as np
 import pytest
 from scipy import sparse
 from scipy.sparse import csr_matrix, diags
+from scipy.sparse.linalg import splu
 
 from schurilu import (
     GeMSLR, ILUResult, SuperLUResult, backend, factor_nnz, fgmres, fgmrez, ilut,
@@ -573,6 +574,39 @@ def test_methods_replace_the_ilu():
     direct = GeMSLR(A, block_method=_direct, last_method=_direct, **options)
     np.testing.assert_array_equal(bare.solve(b), direct.solve(b))
     assert "nnz_ilu" in repr(direct) and "nnz_ilu" not in repr(bare)
+
+
+@pytest.mark.parametrize("backend_name", ["python", "cpp"])
+@pytest.mark.parametrize("dtype", [np.float32, np.float64, np.complex64])
+def test_solvers_that_overwrite_their_input(backend_name, dtype):
+    """A method can work in place, return the same storage again or be SciPy's splu."""
+    if backend_name == "cpp" and not backend.compiled_available():
+        pytest.skip("needs the compiled extension")
+    A = sparse.csr_matrix(fd3d(8, 8), dtype=dtype)
+
+    class InPlace:
+        def __init__(self, block):
+            self.inverse = np.linalg.inv(block.toarray())
+            self.out = np.empty(block.shape[0], dtype=np.result_type(dtype, np.complex128))
+
+        def solve(self, x):
+            self.out[:] = self.inverse @ x
+            x[:] = 0
+            return self.out if np.iscomplexobj(self.inverse) or np.iscomplexobj(x) else self.out.real
+
+    options = dict(rank_k=64, nlev=3, k=2, partition="spectral", backend=backend_name)
+    limit = 1e3 * np.finfo(dtype).eps
+    for method in (InPlace, lambda block: splu(block.tocsc())):
+        M = GeMSLR(A, block_method=method, last_method=method, **options)
+        for kind in (dtype, np.complex128):
+            b = np.random.default_rng(1).standard_normal((64, 2)).astype(kind)
+            if np.iscomplexobj(b):
+                b += 1j
+            keep = b.copy()
+            x = M.solve(b)
+            np.testing.assert_array_equal(b, keep)
+            assert np.linalg.norm(A @ x - b) < limit * np.linalg.norm(b)
+            np.testing.assert_allclose(M.solve(b[:, 0]), x[:, 0], rtol=limit, atol=limit)
 
 
 def test_singular_block_in_a_direct_method():

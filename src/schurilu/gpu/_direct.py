@@ -2,9 +2,10 @@
 from __future__ import annotations
 
 import warnings
-from typing import Any, Optional, Tuple
+from typing import Any, NamedTuple, Optional, Tuple
 
 import numpy as np
+from scipy.sparse import csr_matrix
 
 from schurilu.utils._helpers import _NONFINITE, _check_finite, ensure_csr
 
@@ -60,23 +61,41 @@ def unwrap(A, device) -> Tuple[Any, Any]:
     return A, own if device is None else device
 
 
+def _csr_from_tensor(A, device, check_finite) -> torch.Tensor:
+    if A.requires_grad:
+        raise ValueError("autograd is unsupported; pass a detached tensor")
+    if A.ndim != 2 or (A.layout != torch.strided and A.dense_dim()):
+        raise ValueError("expected a 2-D matrix")
+    wide = torch.complex128 if A.is_complex() else torch.float64
+    dtype = A.dtype if A.dtype in DTYPES else wide
+    if A.layout == torch.strided:
+        A = A.to(device, dtype).resolve_conj().resolve_neg().to_sparse_coo().coalesce()
+    else:
+        # Sum duplicates in double precision, as for SciPy matrices. A CSR tensor can hold them too.
+        A = A.to_sparse_coo()
+        values = A._values().to(device, wide).resolve_conj().resolve_neg()
+        A = torch.sparse_coo_tensor(A._indices().to(device), values, size=A.shape, device=device,
+                                    check_invariants=False).coalesce()
+    values = A.values().to(dtype).contiguous()
+    if check_finite and not bool(torch.isfinite(values).all()):
+        raise ValueError(_NONFINITE)
+    A = A.to_sparse_csr()
+    # The entries can be views with a stride, and cuDSS reads the memory.
+    return torch.sparse_csr_tensor(A.crow_indices().contiguous(), A.col_indices().contiguous(),
+                                   values, size=A.shape, device=device, check_invariants=False)
+
+
+def host_csr(A: torch.Tensor, check_finite=True) -> csr_matrix:
+    """A tensor as a SciPy matrix."""
+    A = _csr_from_tensor(A, torch.device("cpu"), check_finite)
+    return csr_matrix((A.values().numpy(), A.col_indices().numpy(), A.crow_indices().numpy()),
+                      shape=tuple(A.shape))
+
+
 def csr_tensor(A, device, check_finite=True) -> torch.Tensor:
     """A as a CSR tensor on device, with sorted columns and no duplicates."""
     if isinstance(A, torch.Tensor):
-        if A.requires_grad:
-            raise ValueError("autograd is unsupported; pass a detached tensor")
-        if A.ndim != 2:
-            raise ValueError("expected a 2-D matrix")
-        if A.layout == torch.strided:
-            A = A.resolve_conj().resolve_neg()
-        if A.layout != torch.sparse_coo:
-            A = A.to_sparse_coo()
-        A = A.to(device).coalesce()
-        if A.dtype not in DTYPES:
-            A = A.to(torch.float64)
-        if check_finite and not bool(torch.isfinite(A.values()).all()):
-            raise ValueError(_NONFINITE)
-        return A.to_sparse_csr()
+        return _csr_from_tensor(A, device, check_finite)
     A = ensure_csr(A, finite=check_finite)
     if A.ndim != 2:
         raise ValueError("expected a 2-D matrix")
@@ -87,7 +106,62 @@ def csr_tensor(A, device, check_finite=True) -> torch.Tensor:
         if check_finite:
             _check_finite(A.data, dtype)
     ptr, col, val = (torch.from_numpy(np.array(v)).to(device) for v in (A.indptr, A.indices, A.data))
-    return torch.sparse_csr_tensor(ptr, col, val, size=A.shape, check_invariants=False)
+    return torch.sparse_csr_tensor(ptr, col, val, size=A.shape, device=device,
+                                   check_invariants=False)
+
+
+class HostStream:
+    """In place of a CUDA stream where the vectors are on the CPU."""
+
+    cuda_stream = 0
+
+    def synchronize(self) -> None:
+        pass
+
+
+_host_stream = HostStream()
+
+
+def current_stream(device) -> Any:
+    return torch.cuda.current_stream(device) if device.type == "cuda" else _host_stream
+
+
+def record(stream, *tensors) -> None:
+    """Keep the memory of tensors until the work now on stream is done."""
+    for tensor in tensors:
+        parts: Tuple[torch.Tensor, ...] = (tensor,)
+        if tensor.layout == torch.sparse_csr:
+            parts = (tensor.crow_indices(), tensor.col_indices(), tensor.values())
+        for part in parts:
+            part.record_stream(stream)
+
+
+class Columns(NamedTuple):
+    """What DirectSolver._leave needs to undo _enter."""
+
+    array: bool
+    tail: tuple
+    dtype: torch.dtype
+    split: bool  # real and imaginary parts are separate rows
+    scale: Any  # powers of two taken out of each row
+
+
+def _row_scale(rows):
+    """Exponents that bring the largest entry in each row to about 1, in two halves."""
+    if not rows.numel():
+        return None
+    parts = torch.view_as_real(rows.resolve_conj()).flatten(1) if rows.is_complex() else rows
+    exponent = torch.frexp(parts.abs().amax(dim=1, keepdim=True))[1]
+    # One factor 2**exponent could overflow for subnormal entries.
+    half = torch.div(exponent, 2, rounding_mode="floor")
+    return half, exponent - half
+
+
+def _scaled(rows, scale, sign):
+    """Scale in double precision, where the powers of two are exact."""
+    for exponent in scale:
+        rows = rows * torch.ldexp(torch.ones_like(exponent, dtype=torch.float64), sign * exponent)
+    return rows
 
 
 class DirectSolver:
@@ -105,13 +179,30 @@ class DirectSolver:
         self.dtype = DTYPES[dtype]
         self.device = device
         self._torch_dtype = dtype
+        self._home = current_stream(device)
+
+    def _tensors(self) -> Tuple[torch.Tensor, ...]:
+        """The tensors on the device that a solve reads."""
+        return ()
+
+    def _visit(self) -> None:
+        """Order a solve on another stream after the setup, and keep the factors until it is done."""
+        stream = current_stream(self.device)
+        if stream != self._home:
+            stream.wait_stream(self._home)
+            record(stream, *self._tensors())
 
     def _solve(self, B: torch.Tensor) -> torch.Tensor:
         """Solve for the rows of B, a (k, n) tensor in the dtype of the factors."""
         raise NotImplementedError
 
-    def _enter(self, b, n: Optional[int] = None) -> Tuple[torch.Tensor, Any]:
-        """The columns of b as the rows of a tensor, and what _leave needs to undo it."""
+    def _enter(self, b, n: Optional[int] = None,
+               like: Optional[Columns] = None) -> Tuple[torch.Tensor, Columns]:
+        """The columns of b as the rows of a tensor, and what _leave needs to undo it.
+
+        A b in a wider type can be out of range for the factors, so its columns are scaled.
+        With like, b must have the columns of an earlier one and is scaled as that was.
+        """
         n = self.n if n is None else n
         array = not isinstance(b, torch.Tensor)
         if array:
@@ -134,22 +225,33 @@ class DirectSolver:
         rows = b.reshape(n, 1 if b.ndim == 1 else b.shape[1]).T
         if split:
             rows = torch.cat((rows.real, rows.imag))
+        scale = None
+        if like is not None:
+            if tuple(b.shape[1:]) != like.tail or split != like.split:
+                raise ValueError("y must have the columns and the kind (real or complex) of b")
+            scale = like.scale
+        elif torch.finfo(b.dtype).max > torch.finfo(self._torch_dtype).max:
+            scale = _row_scale(rows)
+        if scale is not None:
+            rows = _scaled(rows, scale, -1)
         # cuDSS reads the memory, which a lazy conjugate or negative view does not describe.
         rows = rows.to(self._torch_dtype).resolve_conj().resolve_neg().contiguous()
-        return rows, (array, tuple(b.shape[1:]), dtype, split)
+        return rows, Columns(array, tuple(b.shape[1:]), dtype, split, scale)
 
-    def _leave(self, X: torch.Tensor, like) -> Any:
-        array, tail, dtype, split = like
-        if split:
+    def _leave(self, X: torch.Tensor, like: Columns) -> Any:
+        if like.scale is not None:
+            X = _scaled(X, like.scale, 1)
+        if like.split:
             re, im = X.chunk(2)
             X = torch.complex(re, im)
-        x = X.T.reshape(X.shape[1], *tail).to(dtype).contiguous()
-        return x.numpy() if array else x
+        x = X.T.reshape(X.shape[1], *like.tail).to(like.dtype).contiguous()
+        return x.numpy() if like.array else x
 
     def solve(self, b) -> Any:
         rows, like = self._enter(b)
         if not rows.numel():
             return self._leave(rows.clone(), like)
+        self._visit()
         return self._leave(self._solve(rows), like)
 
     def __call__(self, b) -> Any:

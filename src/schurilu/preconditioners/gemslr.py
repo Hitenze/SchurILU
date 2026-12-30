@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import sys
 import warnings
 from typing import Any, Callable, Dict, List, Optional, Union
 
@@ -11,7 +12,9 @@ from scipy.sparse.linalg import LinearOperator
 
 from schurilu import backend as _backend
 from schurilu._arith import _axpy, _dot, _mul
-from schurilu._operators import apply_native, csr, native, permutation, solve_columns, vectors
+from schurilu._operators import (
+    apply_native, checked, csr, native, permutation, solve_columns, vectors,
+)
 from schurilu._params import (
     check_droptols,
     check_fill_limits,
@@ -72,7 +75,7 @@ class _SchurError:
         level = self.parent.levels[self.index]
         cx = self.parent._solve_level(x, self.index + 1)
         residual = x - level["C"] @ cx
-        interior = level["ilu_B"].solve(level["F"] @ cx)
+        interior = self.parent._apply(level["ilu_B"], self.parent.block_method, level["F"] @ cx)
         return residual + level["E"] @ interior
 
     def _native(self, dtype):
@@ -120,12 +123,19 @@ class GeMSLR:
         device: Any = None,
     ) -> None:
         self.device = None
-        if getattr(A, "tensors", False) or (
-                device is not None and str(device).partition(":")[0] != "cpu"):
+        torch = sys.modules.get("torch")
+        tensor: Any = A if torch is not None and isinstance(A, torch.Tensor) else None
+        on_cpu = device is None or str(device).partition(":")[0] == "cpu"
+        if not on_cpu or getattr(A, "tensors", False) or (
+                tensor is not None and tensor.device.type != "cpu"):
             from schurilu.gpu._direct import torch_device, unwrap
 
             A, device = unwrap(A, device)
             self.device = torch_device(device)
+        if tensor is not None:
+            from schurilu.gpu._direct import host_csr
+
+            A = host_csr(tensor, check_finite)
         for name, method in (("block_method", block_method), ("last_method", last_method)):
             if method is not None and not callable(method):
                 raise TypeError(f"{name} must be a function that factors a sparse matrix")
@@ -237,8 +247,12 @@ class GeMSLR:
         if (getattr(solver, "shape", block.shape) != block.shape
                 or getattr(solver, "n", block.shape[0]) != block.shape[0]):
             raise ValueError(f"{name} must return a solver of shape {block.shape}")
-        if self.device is not None and str(getattr(solver, "device", None)) != str(self.device):
-            raise ValueError(f"{name} must return a solver on {self.device}")
+        if self.device is not None:
+            from schurilu.gpu._direct import torch_device
+
+            own = getattr(solver, "device", None)
+            if own is None or torch_device(own) != self.device:
+                raise ValueError(f"{name} must return a solver whose device is {self.device}")
         return solver
 
     def _setup(self, blocks) -> None:
@@ -390,6 +404,12 @@ class GeMSLR:
             raise TypeError(f"this GeMSLR is on {self.device} and takes tensors only")
         return ("permute", self.p, self.p, self._native_level(0, dtype))
 
+    def _apply(self, solver, method, x):
+        if method is None:
+            return solver.solve(x)
+        # A user's solver can overwrite its input or return the same storage again.
+        return checked(solver, len(x), np.result_type(self.A_orig.dtype, x.dtype))(x)
+
     def _solve_level(self, x: npt.NDArray[Any], levi: int) -> npt.NDArray[Any]:
         if levi >= self.nlev:
             return x
@@ -397,20 +417,20 @@ class GeMSLR:
         level = self.levels[levi]
 
         if levi == self.nlev - 1:
-            return level["ilu_C"].solve(x)
+            return self._apply(level["ilu_C"], self.last_method, x)
 
         nB = level["nB"]
 
         xB = x[:nB]
         xC = x[nB:]
 
-        zB = level["ilu_B"].solve(xB)
+        zB = self._apply(level["ilu_B"], self.block_method, xB)
         zC = xC - level["E"] @ zB
 
         corrected = self._correct(level, zC)
 
         yC = self._solve_level(corrected, levi + 1)
-        yB = zB - level["ilu_B"].solve(level["F"] @ yC)
+        yB = zB - self._apply(level["ilu_B"], self.block_method, level["F"] @ yC)
 
         return np.concatenate([yB, yC])
 
@@ -460,6 +480,8 @@ class GeMSLR:
         return self.solve(b)
 
     def to_linear_operator(self) -> LinearOperator:
+        if self.device is not None:
+            raise TypeError(f"this GeMSLR is on {self.device} and takes tensors only")
         return LinearOperator(
             shape=(self.n, self.n),
             matvec=self.solve,

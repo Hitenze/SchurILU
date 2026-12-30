@@ -1,6 +1,7 @@
 """cuDSS, dense LU and GeMSLR on a real GPU."""
 import gc
 import warnings
+from typing import Any
 
 import numpy as np
 import pytest
@@ -169,6 +170,73 @@ def test_streams():
     with torch.cuda.stream(torch.cuda.Stream()):
         inside = cudss(A)
     torch.testing.assert_close(inside.solve(b), whole.solve(b), rtol=1e-10, atol=1e-10)
+
+
+def test_delete_factors_after_a_solve_on_another_stream():
+    """Their memory must not be used again before that stream has read them."""
+    A = matrix(3000)
+    b = rhs(3000, 1, np.float64)[:, 0]
+    slow = torch.rand(6000, 6000, device="cuda")
+    methods: Any = dict(device="cuda", block_method=dense_lu, last_method=dense_lu, rank_k=20)
+    for build in (lambda: dense_lu(A, device="cuda"), lambda: cudss(A), lambda: si.GeMSLR(A, **methods)):
+        M = build()
+        expected = M.solve(b)
+        stream = torch.cuda.Stream()
+        with torch.cuda.stream(stream):
+            stream.wait_stream(torch.cuda.default_stream())
+            for _ in range(5):
+                slow @ slow
+            x = M.solve(b)
+        del M
+        gc.collect()
+        for _ in range(8):  # write over memory that is free on the first stream
+            torch.full((3000, 3000), float("nan"), dtype=torch.float64, device="cuda")
+        stream.synchronize()
+        torch.testing.assert_close(x, expected, rtol=1e-9, atol=1e-9)
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.complex64])
+def test_wide_right_hand_sides_stay_in_range(dtype):
+    A = matrix(300, dtype)
+    b = rhs(300, 3, np.complex128 if np.dtype(dtype).kind == "c" else np.float64)
+    size = torch.tensor([1e200, 1e-200, 1], dtype=torch.float64, device="cuda")
+    partial = cudss(A, nB=200)
+    for M in (dense_lu(A, device="cuda"), cudss(A), partial.with_schur_solver(dense_lu(partial.S))):
+        torch.testing.assert_close(M.solve(b * size) / size, M.solve(b), rtol=1e-4, atol=1e-6)
+
+
+def test_tensors_on_the_device():
+    """CSR entries with a stride, a COO matrix with duplicates, and GeMSLR from a tensor."""
+    A = matrix(300)
+    twice = torch.from_numpy(np.repeat(A.data, 2)).cuda()
+    ptr, col = (torch.from_numpy(v).cuda() for v in (A.indptr, A.indices))
+    T = torch.sparse_csr_tensor(ptr, col, twice[::2], size=A.shape, check_invariants=True)
+    b = rhs(300, 2, np.float64)
+    for solver in (cudss, dense_lu):
+        assert residual(A, solver(T).solve(b), b) < 1e-12
+    index = torch.tensor([[0, 0, 0, 1], [0, 0, 0, 1]])
+    values = torch.tensor([1e8, 2, -1e8, 1], dtype=torch.float32)
+    sums = cudss(torch.sparse_coo_tensor(index, values, (2, 2), check_invariants=True).cuda())
+    np.testing.assert_allclose(sums.solve(torch.ones(2, device="cuda")).cpu(), [0.5, 1])
+    M = si.GeMSLR(T, rank_k=300)
+    assert M.device == b.device
+    assert residual(A, M.solve(b), b) < 1e-10
+
+
+def test_users_solver_on_the_device():
+    A = fd3d(8, 8)
+
+    class Inverse:
+        def __init__(self, block):
+            self.device = block.device
+            self.inverse = torch.linalg.inv(block.tensor.to_dense())
+
+        def solve(self, b):
+            return b.copy_(self.inverse @ b)
+
+    M = si.GeMSLR(A, rank_k=64, device="cuda", block_method=Inverse, last_method=Inverse)
+    b = rhs(64, 2, np.float64)
+    assert residual(A, M.solve(b), b) < 1e-10
 
 
 def test_empty_blocks():

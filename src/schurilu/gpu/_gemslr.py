@@ -1,20 +1,25 @@
 """The GeMSLR hierarchy on a torch device. GeMSLR builds it when device is given."""
 from __future__ import annotations
 
+from functools import cached_property
+
 import numpy as np
 
 from ._cudss import cudss
 from ._dense import dense_lu
-from ._direct import DirectSolver, csr_tensor, torch
+from ._direct import DTYPES, DirectSolver, csr_tensor, torch
 
 # A dense factor of this order takes 128 MB in double precision.
 DENSE_LIMIT = 4096
 
-_TORCH_TYPES = {"f": torch.float32, "d": torch.float64, "F": torch.complex64, "D": torch.complex128}
+_TORCH_TYPES = {dtype: kind for kind, dtype in DTYPES.items()}
 
 
 class Block:
-    """A block of the matrix for a method that factors it on the device."""
+    """A block of the matrix for a method that factors it on the device.
+
+    tensor holds it as a torch CSR tensor there.
+    """
 
     tensors = True
 
@@ -23,6 +28,14 @@ class Block:
         self.device = device
         self.shape = A.shape
         self.dtype = A.dtype
+
+    @cached_property
+    def tensor(self) -> torch.Tensor:
+        return csr_tensor(self._matrix, self.device, False)
+
+    def __array__(self, dtype=None, copy=None):
+        raise TypeError(f"this block is on {self.device}. Factor it with a method for the GPU, "
+                        "such as schurilu.gpu.cudss or dense_lu")
 
 
 def factor(A, device, method, last, check_stability=True):
@@ -39,7 +52,7 @@ class Hierarchy(DirectSolver):
     """Levels on one device. Vectors are (k, n) tensors with one right-hand side per row."""
 
     def __init__(self, p, dtype, device, shift) -> None:
-        super().__init__(len(p), _TORCH_TYPES[dtype.char], device)
+        super().__init__(len(p), _TORCH_TYPES[dtype], device)
         self._p = torch.from_numpy(np.array(p)).to(device)
         self._shift = shift
         self._levels: list = []
@@ -59,6 +72,10 @@ class Hierarchy(DirectSolver):
             Z=torch.from_numpy(np.ascontiguousarray(Z)).to(self.device, self._torch_dtype),
             G=torch.from_numpy(np.ascontiguousarray(G)).to(self.device, self._torch_dtype))
 
+    def _tensors(self):
+        return (self._p, *(value for level in self._levels for value in level.values()
+                           if isinstance(value, torch.Tensor)))
+
     @staticmethod
     def _times(A, X):
         return (A @ X.T).T
@@ -66,7 +83,18 @@ class Hierarchy(DirectSolver):
     def _factor_solve(self, level, X):
         if not X.numel():
             return X
-        return level["solver"].solve(X.T).T
+        solver = level["solver"]
+        if isinstance(solver, DirectSolver):
+            return solver.solve(X.T).T
+        # A user's solver can overwrite its input and return the same storage again.
+        B = X.T.clone()
+        Y = solver.solve(B)
+        if not isinstance(Y, torch.Tensor) or Y.shape != X.T.shape or Y.device != self.device:
+            raise TypeError(f"a solver of a GeMSLR block must return a tensor of shape "
+                            f"{tuple(X.T.shape)} on {self.device}")
+        if Y.is_complex() and not X.is_complex():
+            raise TypeError("a solver of a GeMSLR block returned complex values for real ones")
+        return Y.to(self._torch_dtype, copy=True).T
 
     def _solve(self, B):
         X = torch.empty_like(B)
