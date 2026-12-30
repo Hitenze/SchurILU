@@ -323,7 +323,7 @@ def test_device_errors(monkeypatch):
         for call in (_dense.dense_lu, _cudss.cudss, si.GeMSLR):
             with pytest.raises(RuntimeError, match="no CUDA support|no usable NVIDIA GPU"):
                 call(A, device="cuda")
-    monkeypatch.setitem(sys.modules, "nvmath", None)
+    monkeypatch.setitem(sys.modules, "nvmath.bindings", None)  # also if it is loaded
     if sys.version_info < (3, 11):
         with pytest.raises(ImportError, match="Python 3.11"):
             _cudss._load()
