@@ -164,6 +164,27 @@ def test_breakdown_and_singular_systems(wrap):
     assert info == 30 and np.isfinite(np.asarray(x)).all()
 
 
+@KINDS
+def test_unsolved_column_returns_its_best_iterate(wrap):
+    """The first is solvable. For the second A is singular, and later cycles are rounding errors."""
+    n = 20
+    A = np.triu(np.random.default_rng(3).standard_normal((n, n)), 1)
+    B = np.random.default_rng(4).standard_normal((n, 2))
+    B[:, 0] = A[:, 1]
+    rows = RowLayout.from_global_size(n)
+    op, to = wrap(rows, sp.csr_matrix(A)[rows.rows])
+    history = []
+    X, info = si.fgmres(op, to(rows.local(B)), tol=1e-9, restart=n, maxiter=60,
+                        callback=history.append)
+    norms = rows.column_norms(rows.local(B) - np.asarray(op @ X))
+    start = np.linalg.norm(B, axis=0)
+    assert info[1] == 60 and norms[1] <= start[1] * (1 + 1e-12)
+    assert max(h[1] for h in history) > start[1]
+    X, same = si.fgmres(op, to(rows.local(B)), tol=1e-9, restart=n, maxiter=60)
+    np.testing.assert_array_equal(info, same)
+    assert rows.column_norms(rows.local(B) - np.asarray(op @ X))[1] <= start[1] * (1 + 1e-12)
+
+
 @pytest.mark.parametrize("dtype,power", [(np.float64, -290), (np.float64, 290),
                                          (np.complex128, 250), (np.float32, 30)])
 def test_products_near_the_limits_of_the_dtype(dtype, power):
@@ -298,11 +319,12 @@ def test_failure_of_packing_is_raised_on_all(solver, columns, monkeypatch):
     assert not np.any(si.solve(op, b, solver=solver, **options)[1])
 
 
-@pytest.mark.parametrize("columns", [None, 2])
-@pytest.mark.parametrize("solver", ["fgmres", "pcg"])
+@pytest.mark.parametrize("columns,solver,method", [
+    (None, "fgmres", "pseudo"), (2, "fgmres", "pseudo"),
+    (None, "pcg", "pseudo"), (2, "pcg", "pseudo"), (4, "pcg", "block")])
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
 @pytest.mark.parametrize("lasting", [False, True])
-def test_failure_of_any_vector_operation(solver, columns, dtype, lasting, monkeypatch):
+def test_failure_of_any_vector_operation(solver, method, columns, dtype, lasting, monkeypatch):
     """One rank runs out of memory in one operation, or from there on.
 
     All ranks still make the same calls, with the same dtype.
@@ -312,6 +334,9 @@ def test_failure_of_any_vector_operation(solver, columns, dtype, lasting, monkey
     rows = RowLayout.from_global_size(A.shape[0])
     op = dist.matrix(A[rows.rows])
     b, x0 = (rows.random(seed, columns).astype(dtype) for seed in (1, 2))
+    if method == "block":    # dependent residuals
+        b[:, 1], x0[:, 1] = b[:, 0], x0[:, 0]
+        b[:, 2], x0[:, 2] = 1e-3 * b[:, 3] + b[:, 0], 1e-3 * x0[:, 3] + x0[:, 0]
     given = b.copy()
     calls, fail, kinds = [], [0], set()
 
@@ -323,21 +348,29 @@ def test_failure_of_any_vector_operation(solver, columns, dtype, lasting, monkey
     M = SimpleNamespace(layout=rows, solve=scale)
 
     def counted(plain):
-        def operation(*args):
+        def operation(*args, **kwargs):
             calls.append(1)
             if len(calls) == fail[0] or lasting and 0 < fail[0] < len(calls):
                 raise MemoryError("on purpose")
-            return plain(*args)
-        return staticmethod(operation)
+            return plain(*args, **kwargs)
+        return operation
+
+    attempt = Vectors.attempt
+
+    def attempted(self, func, *args, default=None):
+        local = func.__name__ not in ("user", "call")    # A and M complete their messages
+        return attempt(self, counted(func) if local else func, *args, default=default)
+
+    monkeypatch.setattr(Vectors, "attempt", attempted)
 
     for name in ("add_scaled", "assign", "cast", "columns", "combine", "copy", "dots", "factors",
                  "finite", "host", "largest", "products", "put", "scale", "square", "squares",
                  "stack", "take", "zeros_like"):
-        monkeypatch.setattr(Vectors, name, counted(getattr(Vectors, name)))
+        monkeypatch.setattr(Vectors, name, staticmethod(counted(getattr(Vectors, name))))
 
     def solve():
         calls.clear()
-        return si.solve(op, b, x0, M=M, solver=solver, method="pseudo", tol=1e-3, maxiter=3)[0]
+        return si.solve(op, b, x0, M=M, solver=solver, method=method, tol=1e-3, maxiter=3)[0]
 
     x = solve()
     total = rows.max(len(calls))
@@ -451,6 +484,43 @@ def test_preconditioners_get_blocks():
     X, info = si.fgmres(op, B, M=M, tol=1e-10, callback=history.append)
     np.testing.assert_array_equal(info, 0)
     assert len(history) == 1
+
+
+@KINDS
+def test_more_than_eight_columns(wrap):
+    """Without a callback 8 columns advance together. The solutions are the same."""
+    A = convection()
+    rows = RowLayout.from_global_size(A.shape[0])
+    op, to = wrap(rows, A[rows.rows])
+    B = to(rows.random(4, 10))
+    widths = []
+
+    def solve(X):
+        widths.append(X.shape[1])
+        return X / 6
+
+    M = SimpleNamespace(accepts_blocks=True, solve=solve)
+    X, info = si.fgmres(op, B, M=M, tol=1e-8, maxiter=100)
+    np.testing.assert_array_equal(info, 0)
+    assert widths[0] == 8 and widths[-1] <= 2
+    widths.clear()
+    Y, info = si.fgmres(op, B, M=M, tol=1e-8, maxiter=100, callback=lambda norms: None)
+    np.testing.assert_array_equal(info, 0)
+    assert widths[0] == 10
+    np.testing.assert_allclose(np.asarray(X), np.asarray(Y), atol=1e-12)
+
+
+def test_local_preconditioners_of_different_kinds():
+    """A rank can have a factor that takes blocks and another one a function."""
+    A = convection()
+    rows = RowLayout.from_global_size(A.shape[0])
+    op = dist.matrix(A[rows.rows], layout=rows)
+    B = rows.random(8, 3)
+    block = A[rows.rows][:, rows.rows]
+    factor = si.ilut(block, 0., A.shape[0])
+    X, info = si.fgmres(op, B, M=factor if rows.rank % 2 else factor.solve, tol=1e-10)
+    np.testing.assert_array_equal(info, 0)
+    assert (rows.column_norms(op @ X - B) <= 1e-9 * rows.column_norms(B)).all()
 
 
 def test_reductions_per_step(monkeypatch):

@@ -580,7 +580,9 @@ class TensorOperator:
         self.layout = v.rows
         self.matrix = A
         # A stored matrix can be applied in double precision for the residuals.
-        self._local_rows = A if isinstance(A, v.torch.Tensor) else getattr(A, "_matrix", None)
+        own = type(A).__module__.startswith("schurilu.")
+        self._local_rows = A if isinstance(A, v.torch.Tensor) else (
+            getattr(A, "_matrix", None) if own else None)
 
     def scaled(self, dtype):
         """This operator divided by 2**shift, and shift, if entries are near the limits of dtype."""
@@ -599,7 +601,7 @@ class TensorOperator:
             return TensorOperator(v, values.reshape(A.shape) if dense else torch.sparse_csr_tensor(
                 A.crow_indices(), A.col_indices(), values[:, 0], size=A.shape)), shift
         rows = self._local_rows
-        if rows is None or not type(A).__module__.startswith("schurilu."):
+        if rows is None:
             return self, 0
         peak = int(Vectors(v.rows).powers(rows.data.reshape(-1, 1))[0])
         shift = limit_shift(peak, self.shape[0], dtype)

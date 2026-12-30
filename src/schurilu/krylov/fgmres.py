@@ -89,7 +89,8 @@ def fgmres(
     ``accepts_blocks``.
 
     A can also be a RowOperator of schurilu.distributed, with the local rows of b, or a matrix
-    on a PyTorch device, with b as a tensor there. x has the kind of b. These run "pseudo" only.
+    on a PyTorch device, with b as a tensor there. x is a tensor if A takes tensors. These run
+    "pseudo" only, and a column that does not converge returns its best iterate.
 
     Parameters that matter only for k >= 2:
 

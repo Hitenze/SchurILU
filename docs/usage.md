@@ -567,7 +567,10 @@ solver itself, and an option that the solver does not have raises `TypeError`.
 where they are. `A` is then a dense or sparse CSR tensor, or an object that maps
 tensors to tensors and has `shape`, `dtype`, `device` and `tensors = True`. `b`
 and `x0` are tensors on the same device, and so is `x`. `M` is a function or an
-object with `solve` that takes and returns such tensors.
+object with `solve` that takes and returns such tensors. `pcg` works in the widest
+dtype of `A`, `M`, `b` and `x0`, and `fgmres` in that of `b` and `x0`, complex if
+`A` or `M` is. Functions get their vectors in this dtype, and `A` also gets
+complex ones in `fgmrez`.
 
 ```python
 import torch
@@ -586,7 +589,8 @@ The iteration is that of [FGMRES over distributed rows](distributed-fgmres.md) o
 one process, and the iteration counts are those of the serial solvers up to
 rounding. Vectors stay on the device, and only inner products and norms reach the
 host. For several right-hand sides these solvers have `method="pseudo"` only,
-which is also what `"auto"` selects. For a tensor `A` in single precision the
+which is also what `"auto"` selects. `fgmres` solves 8 columns at a time, and with
+a callback all at once. A column needs up to `2 * restart + 1` vectors of memory. For a tensor `A` in single precision the
 solvers keep a copy of its values in double precision, for the residuals. Tensors
 and the matrices of schurilu are scaled when their entries are near the limits of
 the dtype, other objects are used as they are. A SciPy matrix, a NumPy array or a CPU plan of

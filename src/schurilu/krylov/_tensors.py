@@ -20,7 +20,9 @@ def _setup(A, b, M, backend):
     if layout_of(M) is not None:
         raise TypeError("M is distributed, but A is not")
     if isinstance(A, torch.Tensor) or getattr(A, "tensors", False):
-        device = A.device
+        device = getattr(A, "device", None)
+        if device is None:
+            raise TypeError("a matrix with tensors = True needs an attribute device")
     elif isinstance(A, np.ndarray) or type(A).__module__.startswith(("scipy.", "schurilu.")):
         raise TypeError(f"b is on {b.device}, but A takes NumPy arrays")
     else:

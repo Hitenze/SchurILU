@@ -26,6 +26,9 @@ with a `layout` may communicate, and must then do so on all ranks.
 `si.pcg` takes a `RowOperator` too and calls
 [`distributed.pcg`](distributed-pcg.md).
 
+With a matrix on a PyTorch device, `b`, `x0`, `x` and the vectors of `M` are
+tensors on this device, see [Tensors](usage.md#tensors).
+
 ## Iteration
 
 Tolerances, `maxiter`, `restart`, `info` and the callback have the meaning of the
@@ -38,15 +41,21 @@ the second pass still removes much of the vector. The serial solver uses
 modified Gram-Schmidt, which would need one sum per basis vector. The projected
 problem is solved in double precision on every rank.
 
+A column that does not converge returns the best of its iterates at the ends of
+the cycles. The last one can be much worse if `A` is singular and `b` is outside
+its range, or if `M` is far from an inverse.
+
 An exception in `M` on one rank travels with the next sum, and all ranks raise an
 exception of the same type, as described for [collective calls](distributed.md#collective-calls).
 
 ## Several right-hand sides
 
 For `b` of shape `(n_local, k)` each column has its own recurrence and takes the
-steps of a separate solve. The columns share the products and the global sums, so
-the number of sums per step does not grow with `k`. `M` gets the columns as one
-block if it has `accepts_blocks = True` or is a SchurILU factor.
+steps of a separate solve. Up to 8 columns advance together and share the products
+and the global sums, and the next group follows. `M` gets the columns of a group as one
+block if it has `accepts_blocks = True` or is a SchurILU factor. A column stores
+`restart + 1` vectors, and `restart` more with `M`. With a callback all `k`
+columns advance together, as in the serial solver, and all bases are stored at once.
 
 `method="auto"` and `method="pseudo"` select this solver. `method="block"` and
 the options `block_size` and `deflation` raise `NotImplementedError` for two or

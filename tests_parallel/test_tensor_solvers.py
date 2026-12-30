@@ -1,4 +1,6 @@
 """FGMRES and PCG on tensors. CPU tensors under the rules of a card stand in for a GPU."""
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 import scipy.sparse as sp
@@ -133,6 +135,19 @@ def test_blocks_share_products():
             solver(G, torch.from_numpy(B), method="block")
 
 
+def test_products_of_unfinished_columns_only():
+    """The check of a finished column does not multiply the others."""
+    A, B = system(np.float64, True)
+    G = Matrix(A)
+    G.__class__ = type("Blocks", (Matrix,), {"accepts_blocks": True})
+    X, info = si.pcg(G, torch.from_numpy(B), tol=[1e-1, 1e-5, 1e-10])
+    np.testing.assert_array_equal(info, 0)
+    widths = G.widths
+    assert widths.count(3) < widths.count(1)
+    norms = np.linalg.norm(A @ np.asarray(X) - B, axis=0) / np.linalg.norm(B, axis=0)
+    assert (norms <= [1e-1, 1e-5, 1e-10]).all()
+
+
 def test_host_matrices_keep_the_serial_solvers(monkeypatch):
     """An imported PyTorch, CPU tensors for b and the `device` of NumPy arrays change nothing."""
     monkeypatch.undo()    # also tensors in host memory
@@ -179,6 +194,12 @@ def test_input_errors(monkeypatch):
             solver(G, b, M=lambda v: v * 1j)
         with pytest.raises(ValueError, match="backend"):
             solver(G, b, backend="gpu")
+        nowhere = SimpleNamespace(tensors=True, shape=A.shape, dtype=A.dtype)
+        with pytest.raises(TypeError, match="needs an attribute device"):
+            solver(nowhere, b)
+        own = Matrix(A)
+        own._matrix = "a name that this class uses for something else"
+        assert solver(own, b, maxiter=2)[1] == 2
     with pytest.raises(ValueError, match="deflation"):
         si.fgmres(G, b, deflation="all")
 

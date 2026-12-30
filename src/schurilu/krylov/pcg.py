@@ -47,8 +47,8 @@ def pcg(
     ``accepts_blocks``.
 
     A can also be a RowOperator of schurilu.distributed, with the local rows of b, or a matrix
-    on a PyTorch device, with b as a tensor there. x has the kind of b. On a device only
-    "pseudo" is available.
+    on a PyTorch device, with b as a tensor there. x is a tensor if A takes tensors. On a
+    device only "pseudo" is available.
 
     Parameters that matter only for k >= 2:
 

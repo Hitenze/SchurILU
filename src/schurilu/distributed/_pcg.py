@@ -113,8 +113,6 @@ def _prepare(v, A, op, b, x0, M, tol, maxiter, atol, callback, method, block_siz
     for fn in (callback, observe):
         if fn is not None and not callable(fn):
             raise TypeError("callback must be callable")
-    if observe is not None and v.device is not None:
-        raise NotImplementedError("PCG snapshots need a matrix that takes NumPy arrays")
     maxiter = iteration_limit(maxiter, "maxiter", 0)
     b, x0, preconditioner = _local_inputs(v, A, op, b, x0, M)
     kinds = [v.dtype_of(x) for x in (b, op, M, x0) if getattr(x, "dtype", None) is not None]
@@ -196,7 +194,15 @@ def _group(v, product, X, ids, R, powers, limit, precondition, finish, fresh):
         Z = precondition(V)
         if scale is None:
             scale = int(v.powers(Z).max())
-        return v.scale(Z, -scale)
+        return v.attempt(v.scale, Z, -scale, default=Z)
+
+    def advance(start, D, delta, exponent, base):
+        """Add an update. Return the sum of the updates and the solutions with it."""
+        D = D + scale_power2(delta, exponent).astype(D.dtype)
+        candidate = np.empty_like(D)
+        for j in range(D.shape[1]):
+            candidate[:, j] = add_scaled(start[:, j], D[:, j], base[j])
+        return D, candidate
 
     def direction_product(S):
         # A common exponent preserves Hermitian symmetry of Sᴴ A S.
@@ -209,33 +215,32 @@ def _group(v, product, X, ids, R, powers, limit, precondition, finish, fresh):
             with np.errstate(all="ignore"):
                 if state is None:
                     shift = v.powers(R)
-                    R, powers = v.scale(R, -shift), powers + shift
-                    state = BlockCG(v.rows, psolve, R)
+                    R, powers = v.attempt(v.scale, R, -shift, default=R), powers + shift
+                    state = BlockCG(v, psolve, R)
                     base = powers
                     # Add up the updates first. After a restart they are small, and
                     # so are their rounding errors.
-                    start, D, unit = X[:, ids], np.zeros_like(R), None
+                    start, D, unit = v.pick(X, ids), v.attempt(np.zeros_like, R, default=R), None
                     # A column that fails the check of its true residual stays in the
                     # block until the others are done. A restart would slow them down.
                     pending = np.zeros(len(ids), dtype=bool)
                 delta, a_shift, residual = state.step(direction_product)
                 unit = a_shift if unit is None else unit
-                D = D + scale_power2(delta, unit - a_shift).astype(D.dtype)
-                candidate = np.empty_like(R)
-                for j in range(len(ids)):
-                    candidate[:, j] = add_scaled(start[:, j], D[:, j], base[j] - unit)
+                D, candidate = v.attempt(advance, start, D, delta, unit - a_shift, base - unit,
+                                         default=(D, start))
                 norms = np.sqrt(v.square_norms(residual, candidate))
             if not np.isfinite(norms).all():
                 raise _Breakdown
-            X[:, ids], R, powers = candidate, residual, base.copy()
+            v.attempt(v.put, X, ids, candidate)
+            R, powers = residual, base.copy()
             positive = np.ones(len(ids), dtype=bool)
             keep, check = finish(step, ids, R, powers, positive, norms, pending)
             if step == limit or not keep.any():
                 return
             step += 1
-            ids, R, powers = ids[keep], R[:, keep], powers[keep]
+            ids, R, powers = ids[keep], v.pick(R, keep), powers[keep]
             base, pending = base[keep], (pending | check)[keep]
-            start, D = start[:, keep], D[:, keep]
+            start, D = v.pick(start, keep), v.pick(D, keep)
             if check[keep].all():
                 state = None    # R holds the true residuals
                 continue

@@ -101,6 +101,17 @@ def test_normalization_with_underflow_traps(dtype, large, small):
         np.testing.assert_allclose(result.d, [1.], rtol=5*np.finfo(dtype).eps)
 
 
+def test_operator_on_a_device():
+    torch = pytest.importorskip("torch")
+    rows = dist.RowLayout.from_global_size(6)
+    op = dist.RowOperator(rows, lambda x: 2 * x, device="cpu")
+    b = torch.ones(rows.nloc, dtype=torch.float64)
+    with pytest.raises(NotImplementedError, match="lanczos_tridiagonal needs a matrix"):
+        dist.lanczos_tridiagonal(op, b)
+    with pytest.raises(NotImplementedError, match="pcg_snapshots needs a matrix"):
+        dist.pcg_snapshots(op, b, base=1, maxiter=2)
+
+
 def test_bad_inputs_collective():
     r, a, op, b = problem(6)
     v = r.local(b)

@@ -34,7 +34,8 @@ def _prepare(v, A, op, b, x0, M, tol, maxiter, restart, atol, callback, complex_
     # The factors and solvers of this package take blocks without saying so.
     blocks = blocks or type(M).__module__.startswith("schurilu.") and hasattr(M, "solve")
     signature = (scalar, B.shape[1], dtype.str, maxiter, restart, rt.tolist(), at.tolist(),
-                 x0 is None, preconditioner, blocks, callback is None, method, resolved,
+                 x0 is None, preconditioner, blocks and preconditioner != "local",
+                 callback is None, method, resolved,
                  v.device is None)
     return (B, X, rt, at, scalar, maxiter, restart, solve, blocks, callback, x0 is None), signature
 

@@ -54,8 +54,8 @@ def true_residual(v, op, B, X, zero_guess=False, width=0):
         if getattr(op, "_local_rows", None) is not None:
             X = v.checked("residual", v.cast, X, wide)    # A needs one dtype on all ranks
         if width and X.shape[1] > width:
-            AX = widened(np.column_stack([apply(v, op, X[:, i:i+width])
-                                          for i in range(0, X.shape[1], width)]))
+            parts = [apply(v, op, X[:, i:i+width]) for i in range(0, X.shape[1], width)]
+            AX = widened(v.attempt(np.column_stack, parts, default=X))
         else:
             AX = widened(apply(v, op, X))
         with np.errstate(all="ignore"):
@@ -76,8 +76,9 @@ def verify_block(v, op, B, X, selected, width):
     rounding errors. A borderline single-precision result can pass an
     isolated vector check yet fail when applied as a block.
     """
-    # Pseudo-CG has no block_size cap. Verify against the full input block.
-    if width == 1:
+    # Pseudo-CG has no block_size cap. Verify against the full input block, except on a
+    # device, where the products of finished columns would cost most of the time.
+    if width == 1 or v.device is not None:
         return true_residual(v, op, v.pick(B, selected), v.pick(X, selected))
     if not width or width >= X.shape[1]:
         R, exp = true_residual(v, op, B, X)
@@ -90,9 +91,10 @@ def verify_block(v, op, B, X, selected, width):
         cols = slice(start, start+width)
         ids = selected[(selected >= start) & (selected < start+width)] - start
         R, exp = true_residual(v, op, B[:, cols], X[:, cols])
-        pieces.append(R[:, ids])
+        pieces.append(v.pick(R, ids))
         powers.append(exp[ids])
-    return np.column_stack(pieces), np.concatenate(powers)
+    return (v.attempt(np.column_stack, pieces, default=X[:, :len(selected)]),
+            np.concatenate(powers))
 
 
 class Goal:
@@ -409,7 +411,8 @@ def fgmres(v, op, B, X, tol, atol, scalar, limit, restart, solve, blocks, callba
            scaled):
     """Overwrite the start X by the solutions. Return the status of each column.
 
-    Every column takes the steps of a separate solve. The columns advance together.
+    Every column takes the steps of a separate solve. Up to 8 columns advance together, or
+    all of them with a callback, which reports every column after each step.
     """
     settings = np.geterr()
 
@@ -417,9 +420,15 @@ def fgmres(v, op, B, X, tol, atol, scalar, limit, restart, solve, blocks, callba
         with np.errstate(**settings):
             return func(*args)
 
+    k = B.shape[1]
+    width = 8 if callback is None else max(k, 1)
+    info = np.zeros(k, dtype=np.int64)
     with np.errstate(all="ignore"):
-        return _fgmres(v, op, B, X, tol, atol, scalar, limit, restart, solve, blocks, callback,
-                       zero_guess, scaled, user)
+        for start in range(0, k, width):
+            part = slice(start, start + width)
+            info[part] = _fgmres(v, op, B[:, part], X[:, part], tol[part], atol[part], scalar,
+                                 limit, restart, solve, blocks, callback, zero_guess, scaled, user)
+    return info
 
 
 def _fgmres(v, op, B, X, tol, atol, scalar, limit, restart, solve, blocks, callback, zero_guess,
@@ -428,8 +437,6 @@ def _fgmres(v, op, B, X, tol, atol, scalar, limit, restart, solve, blocks, callb
     k = B.shape[1]
     dtype = v.dtype_of(B)
     info = np.full(k, max(1, limit), dtype=np.int64)
-    if not k:
-        return info
     goal = Goal(v, B, tol, atol)
     R, powers = user(true_residual, v, op, B, X, zero_guess)
     norms = np.sqrt(v.square_norms(R))
@@ -473,10 +480,31 @@ def _fgmres(v, op, B, X, tol, atol, scalar, limit, restart, solve, blocks, callb
         W = v.cast(W, dtype)
         return [W] if W.ndim == 1 else v.columns(W)
 
+    best: dict = {}    # solutions with a smaller residual than a later one, by column
+
+    def below(x, y):
+        return x[0] < np.ldexp(y[0], y[1] - x[1])
+
+    def keep(columns, before, start, now):
+        """Remember the solution from before if a cycle made the residual grow.
+
+        In exact arithmetic none does. Rounding errors take over if A is singular and b is
+        outside its range, or if M is far from an inverse.
+        """
+        for i, j in enumerate(columns):
+            old, new = ((norm[i], power[i]) for norm, power in (start, now))
+            if below(old, new) and (j not in best or below(old, best[j][1])):
+                best[j] = v.attempt(lambda: v.copy(before[:, i])), old
+            elif j in best and not below(best[j][1], new):
+                del best[j]
+
     def update():
+        """Add the corrections of finished cycles. Keep the solutions before them."""
+        before = v.take(X, ids[ended])
         for i in np.flatnonzero(ended):
             j = ids[i]
             X[:, j] = v.add_scaled(X[:, j], cycles[i].correction(), powers[i] - matrix_shift)
+        return before
 
     # dist.matrix can leave its error checks to the next reduction.
     own = type(work).__module__.startswith("schurilu.")
@@ -497,11 +525,13 @@ def _fgmres(v, op, B, X, tol, atol, scalar, limit, restart, solve, blocks, callb
         ended = np.array([c.ended for c in cycles]) | goal.met(ids, norms, powers)
         done = np.zeros_like(ended)
         if ended.any():
-            v.checked("FGMRES update", update)
             chosen = ids[ended]
+            start = np.array([c.beta for c in cycles])[ended], powers[ended].copy()
+            before = v.checked("FGMRES update", update)
             R, powers[ended] = user(true_residual, v, op, v.pick(B, chosen),
                                      v.pick(X, chosen))
             norms[ended] = np.sqrt(v.square_norms(R))
+            keep(chosen, before, start, (norms[ended], powers[ended]))
             done[ended] = goal.met(chosen, norms[ended], powers[ended])
             info[chosen] = np.where(done[ended], 0, step)
             for i, r in zip(np.flatnonzero(ended), v.attempt(
@@ -516,4 +546,7 @@ def _fgmres(v, op, B, X, tol, atol, scalar, limit, restart, solve, blocks, callb
             cycles = [c for c, stop in zip(cycles, done) if not stop]
         if not len(ids):
             break
+    left = [j for j in ids if j in best]
+    if left:
+        v.checked("FGMRES update", lambda: [v.assign(X, j, best[j][0]) for j in left])
     return info
