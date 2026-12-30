@@ -2,16 +2,20 @@
 from __future__ import annotations
 
 import functools
-from typing import Optional
+from typing import Any, Optional
 
 import numpy as np
 
 from schurilu._params import check_int, check_nB
 from schurilu.preconditioners._base import _factor_input
+from schurilu.preconditioners.ilu0 import _factor as _host_factor
 
-from ._csr import TORCH_DTYPES, Csr, as_gpu_matrix, pointers, rows_of, tensor, torch
+from ._csr import TORCH_DTYPES, Csr, as_gpu_matrix, pointers, rows_of, settle, tensor, torch
+from ._prepare import from_factor
 from ._trisolve import LU, Triangle, by_level, levels
 
+# With fewer rows per level on average, the factorization runs on the CPU.
+_NARROW = 32
 # Updates that are looked up in one batch.
 _BATCH_UPDATES = 2**24
 # A pivot row is long if it has this many times the entries that it can update.
@@ -60,21 +64,23 @@ def _reciprocal(z: torch.Tensor) -> torch.Tensor:
 
 
 def _row_sizes(rows, val, n):
-    """Half the largest and the mean magnitude of each row."""
+    """Half the largest and the mean magnitude of each row. The first is NaN for rows of zeros."""
     size = (val * .5).abs()    # the magnitude of a finite complex number can overflow
     count = torch.bincount(rows, minlength=n).clamp(min=1).to(size.dtype)
-    largest = torch.zeros(n, dtype=size.dtype, device=size.device).scatter_reduce_(0, rows, size, "amax")
+    zeros = torch.zeros(n, dtype=size.dtype, device=size.device)
+    largest = zeros.scatter_reduce(0, rows, size, "amax")
+    nonzero = zeros.scatter_reduce(0, rows, (val != 0).to(size.dtype), "amax")
     total = torch.zeros_like(largest).index_add_(0, rows, size)
     scaled = torch.zeros_like(largest).index_add_(0, rows, size / count[rows])
     # Divide the sum as the CPU does, which keeps exact zeros in matrices of integers.
     mean = torch.where(torch.isfinite(total), total / count, scaled)
-    return largest, 2 * mean
+    return torch.where(nonzero > 0, largest, torch.nan), 2 * mean
 
 
 def _pivot_sizes(largest, mean, floor_only):
     """The magnitude below which a pivot is replaced, and that of its replacement."""
     limits = torch.finfo(largest.dtype)
-    floor = torch.where(largest > 0, 2 * limits.eps * largest, limits.eps).clamp(min=limits.tiny)
+    floor = torch.where(largest.isnan(), limits.eps, 2 * limits.eps * largest).clamp(min=limits.tiny)
     if floor_only:
         return floor, floor
     size = 1e-4 * mean
@@ -92,6 +98,42 @@ def _inverse_pivots(pivot, floor, size):
         phase = pivot / scale
     phase = torch.where(magnitude > 0, phase, 1)
     return _reciprocal(torch.where(small, phase * size, pivot)), small
+
+
+class _Dropped:
+    """The sums of the updates outside the pattern, which the modified variant puts on the diagonal.
+
+    A second, scaled sum has room for all of them. It counts where the first one overflows.
+    """
+
+    def __init__(self, n: int, val: torch.Tensor) -> None:
+        self.sums = val.new_zeros((2, n))
+        exponent = 128 if torch.finfo(val.dtype).max < 1e39 else 1024
+        self.room = 2.**-(n.bit_length() + 1)    # for the sum of one row
+        scale = exponent + 2 * n.bit_length() + 2
+        self.a, self.b = 2.**-(scale // 2), 2.**-(scale - scale // 2)
+
+    def subtract(self, rows, multiplier, u) -> None:
+        self._add(rows, multiplier * u, (multiplier * self.b) * (u * self.a))
+
+    def subtract_rows(self, rows, multiplier, total, kept) -> None:
+        """Subtract multiples of whole rows but for the entries that are kept.
+
+        `total` and `kept` hold the sums over the entries and over the entries times `room`.
+        """
+        plain, scaled = total - kept
+        fits = torch.isfinite(plain)
+        self._add(rows, torch.where(fits, multiplier * plain, multiplier * scaled / self.room),
+                  multiplier * self.b * torch.where(fits, plain * self.a, scaled * self.a / self.room))
+
+    def _add(self, rows, plain, scaled) -> None:
+        self.sums[0].index_add_(0, rows, plain, alpha=-1)
+        self.sums[1].index_add_(0, rows, scaled, alpha=-1)
+
+    def add_to(self, diagonal, part: slice):
+        plain, scaled = self.sums[:, part]
+        return torch.where(torch.isfinite(plain), diagonal + plain,
+                           (diagonal * self.a * self.b + scaled) / self.a / self.b)
 
 
 class ILU0(LU):
@@ -143,6 +185,7 @@ def factor(A: Csr, nB: int, order, level_ptr, modified: bool = False) -> ILU0:
     end_list = ends.tolist()
 
     val = torch.cat((val, val.new_zeros(1)))    # updates outside the pattern go to the end
+    dropped = _Dropped(n, val) if modified else None
     D = val.new_zeros(nB)
     small = torch.zeros(nB, dtype=torch.bool, device=device)
 
@@ -157,18 +200,14 @@ def factor(A: Csr, nB: int, order, level_ptr, modified: bool = False) -> ILU0:
 
     k = 0
     for level, (a, b) in enumerate(zip(level_ptr[:-1].tolist(), level_ptr[1:].tolist())):
+        if dropped:
+            val[diagonal[a:b]] = dropped.add_to(val[diagonal[a:b]], slice(a, b))
         D[a:b], small[a:b] = _inverse_pivots(val[diagonal[a:b]], floor[a:b], size[a:b])
         start, middle, end = end_list[2 * level:2 * level + 3]
         entries = lower[start:end]
         val[entries] *= D[cols[entries]]
-        if modified and middle < end:
-            # What a long row drops is its sum minus the entries that are found below.
-            long = lower[middle:end]
-            i = torch.repeat_interleave(torch.arange(b - a, device=device), upper[a:b])
-            first = diagonal[a:b] + 1 - upper[a:b].cumsum(0) + upper[a:b]
-            row_sum = val.new_zeros(b - a).index_add_(
-                0, i, val[first[i] + torch.arange(len(i), device=device)])
-            val.index_add_(0, diagonal[rows[long]], val[long] * row_sum[cols[long] - a], alpha=-1)
+        long = lower[middle:end]
+        kept = val.new_zeros((2, len(long)))
         while cut_list[k] < end:
             batch = slice(cut_list[k], cut_list[k + 1])
             entries, sizes = lower[batch], count[batch]
@@ -179,15 +218,25 @@ def factor(A: Csr, nB: int, order, level_ptr, modified: bool = False) -> ILU0:
             row, pivot = rows[entries], cols[entries]
             if batch.start < middle:
                 source, target, hit, spread = look_up(diagonal[pivot] + 1, sizes, total, row)
-                miss = spread(diagonal[row]) if modified else nnz
-                update = spread(val[entries]) * val[source]
-                val.index_add_(0, torch.where(hit, target, miss), update, alpha=-1)
+                multiplier, u = spread(val[entries]), val[source]
+                val.index_add_(0, torch.where(hit, target, nnz), multiplier * u, alpha=-1)
+                if dropped:
+                    dropped.subtract(spread(row), multiplier, torch.where(hit, 0, u))
             else:
                 target, source, hit, spread = look_up(entries + 1, sizes, total, pivot)
-                update = torch.where(hit, spread(val[entries]) * val[source], 0)
-                val.index_add_(0, target, update, alpha=-1)
-                if modified:
-                    val.index_add_(0, spread(diagonal[row]), update)
+                u = torch.where(hit, val[source], 0)
+                val.index_add_(0, target, spread(val[entries]) * u, alpha=-1)
+                if dropped:
+                    i = spread(torch.arange(batch.start - middle, batch.stop - middle, device=device))
+                    kept.index_add_(1, i, torch.stack((u, u * dropped.room)))
+        if dropped and len(long):
+            i = torch.repeat_interleave(torch.arange(b - a, device=device), upper[a:b])
+            first = diagonal[a:b] + 1 - upper[a:b].cumsum(0) + upper[a:b]
+            u = val[first[i] + torch.arange(len(i), device=device)]
+            sums = val.new_zeros((2, b - a)).index_add_(1, i, torch.stack((u, u * dropped.room)))
+            dropped.subtract_rows(rows[long], val[long], sums[:, cols[long] - a], kept)
+    if dropped:
+        val[diagonal[nB:]] = dropped.add_to(val[diagonal[nB:]], slice(nB, n))
     val = val[:-1]
 
     leading, left = rows < nB, cols < nB
@@ -197,19 +246,19 @@ def factor(A: Csr, nB: int, order, level_ptr, modified: bool = False) -> ILU0:
     backwards = torch.arange(nB - 1, -1, -1, device=device)
     mask = leading & left & (cols > rows)
     i, j = rows[mask], cols[mask]
-    U = Csr.from_entries(nB - 1 - i, nB - 1 - j, val[mask] * D[i], (nB, nB))
+    U = Csr.from_entries(nB - 1 - i, nB - 1 - j, val[mask], (nB, nB))
     E = F = S = None
     if nB < n:
         m = n - nB
         mask = ~leading & left
         E = Csr(pointers(rows[mask] - nB, m), cols[mask], val[mask], (m, nB))
         mask = leading & ~left
-        i = rows[mask]
-        F = Csr.from_entries(nB - 1 - i, cols[mask] - nB, val[mask] * D[i], (nB, m))
+        F = Csr.from_entries(nB - 1 - rows[mask], cols[mask] - nB, val[mask], (nB, m))
         mask = ~leading & ~left
         S = Csr(pointers(rows[mask] - nB, m), cols[mask] - nB, val[mask], (m, m))
-    M = ILU0(n, nB, Triangle(L, level_ptr, D.abs().rsqrt()),
-             Triangle(U, nB - level_ptr[::-1], D.abs().sqrt().flip(0)), D.flip(0),
+    scale = D.abs().rsqrt()
+    M = ILU0(n, nB, Triangle(L, level_ptr, scale),
+             Triangle(U, nB - level_ptr[::-1], scale.flip(0), D.flip(0)), D.flip(0),
              p[:nB], p[:nB].flip(0), backwards, E, F, S)
     M.p = p
     if nB:
@@ -219,9 +268,26 @@ def factor(A: Csr, nB: int, order, level_ptr, modified: bool = False) -> ILU0:
     return M
 
 
+def _factor_on_host(A, nB: int, order, modified: bool, dtype, device) -> ILU0:
+    from schurilu.parallel import _permute
+
+    p = np.concatenate((order, np.arange(nB, A.shape[0], dtype=np.int64)))
+    F = _host_factor(_permute(A, p), nB, modified, dtype)
+    M: Any = from_factor(F, device, order, ILU0)
+    M.p = tensor(p, device)
+    if F.n_pivot_replaced:
+        M.first_pivot_replaced = int(p[F.first_pivot_replaced])
+    settle(device)
+    return M
+
+
 def ilu0(A, nB: Optional[int] = None, modified: bool = False, dtype=None, *,
-         ordering: str = "multicolor", leaf_size: int = 64, check_finite: bool = True) -> ILU0:
-    """ILU(0) of a matrix on a GPU. Only the ordering is computed on the CPU."""
+         ordering: str = "wavefront", leaf_size: int = 64, check_finite: bool = True) -> ILU0:
+    """ILU(0) of a matrix on a GPU.
+
+    The ordering is computed on the CPU, and so are the factors if the levels are small. Each
+    level takes several calls to the GPU, so narrow ones are faster on the CPU.
+    """
     G = as_gpu_matrix(A, check_finite)
     host, dtype = _factor_input(G._matrix, dtype, check_finite=check_finite and dtype is not None)
     n = host.shape[0]
@@ -230,6 +296,10 @@ def ilu0(A, nB: Optional[int] = None, modified: bool = False, dtype=None, *,
     order, level_ptr = order_rows(host, nB, ordering, leaf_size)
     if dtype not in TORCH_DTYPES:
         raise TypeError(f"unsupported dtype {dtype} on a GPU")
+    if _NARROW * (len(level_ptr) - 1) > nB:
+        M = _factor_on_host(host, nB, order, bool(modified), dtype, G.device)
+        M._warn_nonfinite(stacklevel=3)
+        return M
     matrix = G._csr
     if dtype != G.dtype:
         matrix = Csr(matrix.ptr, matrix.col, matrix.val.to(TORCH_DTYPES[dtype]), matrix.shape)

@@ -456,13 +456,12 @@ def _ilu(method, A, nB, ordering, leaf_size, readonly, check_finite, **options) 
 
 @_no_backend
 def ilu0(A: _Matrix, nB: int | None = None, modified: bool = False, dtype: _DType = None,
-         *, ordering: str | None = None, leaf_size: int = 64, readonly: bool = True,
+         *, ordering: str = "wavefront", leaf_size: int = 64, readonly: bool = True,
          check_finite: bool = True, check_stability: bool = True) -> _PreparedILU:
-    """ILU(0). The ordering defaults to "wavefront" on the CPU and "multicolor" on a GPU."""
     if _on_gpu(A):
-        return _ilu0_on_gpu(A, nB, ordering or "multicolor", leaf_size, check_finite,
-                            check_stability, modified, dtype)
-    return _ilu(si.ilu0, A, nB, ordering or "wavefront", leaf_size, readonly, check_finite,
+        return _ilu0_on_gpu(A, nB, ordering, leaf_size, check_finite, check_stability,
+                            modified, dtype)
+    return _ilu(si.ilu0, A, nB, ordering, leaf_size, readonly, check_finite,
                 modified=modified, dtype=dtype, check_stability=check_stability)
 
 

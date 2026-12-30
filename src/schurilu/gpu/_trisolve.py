@@ -17,28 +17,15 @@ from ._csr import TORCH_DTYPES, Csr, GpuFactor, apply, pointers, rows_of, settle
 _DENSE_ROWS = 256
 # Inverses with larger entries get a refinement step.
 _LARGE_INVERSE = 10.
+# Larger right-hand sides, relative to the largest number, are scaled down for dense blocks.
+_ROOM = 2.**-20
 
 
-def levels(ptr, col) -> np.ndarray:
+def levels(ptr, col, lower=True) -> np.ndarray:
     """The level of each row of a strictly triangular pattern: one more than those it needs."""
-    n = len(ptr) - 1
-    rows = np.repeat(np.arange(n), np.diff(ptr))
-    order = np.argsort(col, kind="stable")   # rows that need row j, for each j
-    users, start = rows[order], np.zeros(n + 1, dtype=np.int64)
-    np.cumsum(np.bincount(col, minlength=n), out=start[1:])
-    missing = np.diff(ptr).astype(np.int64)
-    level = np.zeros(n, dtype=np.int64)
-    ready = np.flatnonzero(missing == 0)
-    current = 0
-    while ready.size:
-        level[ready] = current
-        count = start[ready + 1] - start[ready]
-        offset = np.repeat(start[ready] - np.cumsum(count) + count, count)
-        found = users[offset + np.arange(len(offset))]
-        np.subtract.at(missing, found, 1)
-        ready = np.unique(found[missing[found] == 0])
-        current += 1
-    return level
+    from schurilu.parallel import _runtime
+
+    return _runtime.levels(np.asarray(ptr, dtype=np.int64), np.asarray(col, dtype=np.int64), len(ptr) - 1, lower)
 
 
 def by_level(level) -> tuple[np.ndarray, np.ndarray]:
@@ -89,98 +76,142 @@ def _blocks(level_ptr, nnz) -> list[Block]:
     return _merge(level_ptr, 0)
 
 
-class Triangle:
-    """A unit lower triangular factor whose levels are contiguous ranges of rows.
+def _magnitude(val: torch.Tensor) -> torch.Tensor:
+    """The larger part of each number, since the magnitude of a finite complex one can overflow."""
+    return torch.view_as_real(val).abs().amax(-1) if val.is_complex() else val.abs()
 
-    `scale` estimates the sizes of the unknowns, up to a common factor.
+
+def _column(v: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
+    return v if x.ndim == 1 else v[:, None]
+
+
+class _Plan:
+    """The steps of a solve in one dtype.
+
+    With pivots, x = D (b - U x) is solved for y = x / C, where C holds D rounded to powers of
+    2: y = (D / C) (b - (U C) y). So y has the size of b - U x and overflows no earlier. If
+    U C has entries out of range, the levels are solved one by one and scaled by D.
     """
 
-    def __init__(self, A: Csr, level_ptr, scale: Optional[torch.Tensor] = None) -> None:
-        self.n = A.shape[0]
-        self.nnz = A.nnz
-        # The magnitude of a finite complex number can overflow, so take its parts.
-        size = torch.view_as_real(A.val) if A.val.is_complex() else A.val
-        self.largest = size.abs().max() if A.nnz else size.new_zeros(())
-        level_ptr = [int(v) for v in level_ptr]
-        self.blocks = _blocks(level_ptr, A.nnz)
-        self._inverses: dict[int, tuple] = {}    # first row: (block or None, its inverse)
-        if any(b.dense for b in self.blocks):
-            inverses = self._invert(A)
-            sizes = []
-            for first, (_, V) in inverses.items():
-                size = V.abs()
-                largest = size.max()
-                if scale is not None:    # badly scaled unknowns alone do no harm
-                    s = scale[first:first + len(V)]
-                    size = size / s[:, None] * s
-                sizes.append(torch.stack((largest, size.max())))
-            # Refinement makes up for the rounding of an inverse unless that is too inaccurate.
-            limit = torch.finfo(A.val.dtype).eps ** -.5
-            kept = {}
-            for (first, (T, V)), (largest, scaled) in zip(inverses.items(), torch.stack(sizes).tolist()):
-                if largest <= _LARGE_INVERSE:
-                    kept[first] = (None, V)
-                elif scaled <= limit:
-                    kept[first] = (T, V)
-            self.blocks = _split(self.blocks, level_ptr, inverses.keys() - kept.keys())
-            self._inverses = kept
-            A = self._outside(A)
-        self.coupling = A
-        ends = torch.tensor([0] + [b.last for b in self.blocks], device=A.ptr.device)
-        self._entries = A.ptr[ends].tolist()
-        self._plans: dict[torch.dtype, list] = {}
-
-    def _inside(self, A: Csr):
-        """The rows and columns of A, and a mask of the entries in dense diagonal blocks."""
+    def __init__(self, A: Csr, D: Optional[torch.Tensor], scale: torch.Tensor, level_ptr) -> None:
+        self.before = self.after = self.pivots = None
         rows, cols = rows_of(A.ptr, A.nnz), A.col.to(torch.int64)
-        starts = torch.tensor([b.first for b in self.blocks] + [self.n], device=rows.device)
-        dense = torch.tensor([b.dense for b in self.blocks], device=rows.device)
-        block = torch.searchsorted(starts, rows, right=True) - 1
-        return rows, cols, dense[block] & (cols >= starts[block]), starts
+        if D is not None:
+            size = _magnitude(D)
+            C = torch.where(torch.isfinite(size) & (size > 0), size, 1)
+            tiny = torch.finfo(size.dtype).tiny
+            C = torch.ldexp(torch.ones_like(C), torch.frexp(C.clamp(min=tiny))[1] - 1)
+            before = D / C
+            val = A.val * C[cols] * before[rows]
+            size = _magnitude(val)
+            if bool((torch.isfinite(size) & (size >= tiny) | (A.val == 0)).all()):
+                self.before, self.after = before, C
+                A = Csr(A.ptr, A.col, val, A.shape)
+            else:
+                self.pivots = D
+        blocks = _merge(level_ptr, 0) if self.pivots is not None else _blocks(level_ptr, A.nnz)
+        inverses: dict[int, tuple] = {}
+        if any(b.dense for b in blocks):
+            blocks, inverses = self._invert(A, rows, cols, blocks, scale, self.after, level_ptr)
+            inside, _ = _inside(rows, cols, blocks)
+            rest = ~inside
+            A = Csr(pointers(rows[rest], A.shape[0]), cols[rest], A.val[rest], A.shape)
+        self.blocks = blocks
+        self.steps = []
+        ends = A.ptr[torch.tensor([0] + [b.last for b in blocks], device=A.ptr.device)].tolist()
+        for (a, b, dense), e0, e1 in zip(blocks, ends, ends[1:]):
+            M = None
+            if e1 > e0:    # the columns are those of earlier blocks
+                M = torch.sparse_csr_tensor(A.ptr[a:b + 1] - e0, A.col[e0:e1], A.val[e0:e1],
+                                            size=(b - a, a), device=A.val.device,
+                                            check_invariants=False)
+            if M is not None or dense or self.pivots is not None:
+                self.steps.append((a, b, M, inverses.get(a)))
+        self.dense = bool(inverses)
 
-    def _invert(self, A: Csr) -> dict[int, tuple]:
-        rows, cols, inside, starts = self._inside(A)
+    @staticmethod
+    def _invert(A, rows, cols, blocks, scale, C, level_ptr):
+        """The inverses of the dense blocks, but for inaccurate ones, whose levels are restored."""
+        inside, starts = _inside(rows, cols, blocks)
         rows, cols, val = rows[inside], cols[inside], A.val[inside]
         ends = torch.searchsorted(rows, starts).tolist()
-        inverses = {}
-        for (a, b, dense), e0, e1 in zip(self.blocks, ends, ends[1:]):
+        inverses, sizes = {}, []
+        for (a, b, dense), e0, e1 in zip(blocks, ends, ends[1:]):
             if dense:
                 one = torch.eye(b - a, dtype=val.dtype, device=val.device)
                 T = one.clone()
                 T[rows[e0:e1] - a, cols[e0:e1] - a] = val[e0:e1]
                 V = torch.linalg.solve_triangular(T, one, upper=False, unitriangular=True)
                 inverses[a] = (T, V)
-        return inverses
+                size, s = V.abs().double(), scale[a:b]
+                largest = size.max()
+                if C is not None:    # the inverse for the unknowns x
+                    c = C[a:b].double()
+                    largest = torch.maximum(largest, (size * c[:, None] / c).max())
+                # Badly scaled unknowns alone do no harm.
+                sizes.append(torch.stack((largest, (size / s[:, None] * s).max())))
+        # Refinement makes up for the rounding of an inverse unless that is too inaccurate.
+        limit = torch.finfo(val.dtype).eps ** -.5
+        kept: dict[int, tuple] = {}
+        for (first, (T, V)), (largest, scaled) in zip(inverses.items(), torch.stack(sizes).tolist()):
+            if largest <= _LARGE_INVERSE:
+                kept[first] = (None, V)
+            elif scaled <= limit:
+                kept[first] = (T, V)
+        return _split(blocks, level_ptr, inverses.keys() - kept.keys()), kept
 
-    def _outside(self, A: Csr) -> Csr:
-        rows, cols, inside, _ = self._inside(A)
-        rest = ~inside
-        return Csr(pointers(rows[rest], self.n), cols[rest], A.val[rest], A.shape)
 
-    def _plan(self, dtype):
+def _inside(rows, cols, blocks):
+    """A mask of the entries in dense diagonal blocks, and where the blocks start."""
+    starts = torch.tensor([b.first for b in blocks] + [blocks[-1].last], device=rows.device)
+    dense = torch.tensor([b.dense for b in blocks], device=rows.device)
+    block = torch.searchsorted(starts, rows, right=True) - 1
+    return dense[block] & (cols >= starts[block]), starts
+
+
+class Triangle:
+    """The factor I + A or, with reciprocal pivots D, inv(D) + A, for a strictly lower triangular A.
+
+    The levels are contiguous ranges of rows. `scale` estimates the sizes of the right-hand
+    side for D, or of the unknowns without, up to a common factor.
+    """
+
+    def __init__(self, A: Csr, level_ptr, scale: Optional[torch.Tensor] = None,
+                 D: Optional[torch.Tensor] = None) -> None:
+        self.n = A.shape[0]
+        self.nnz = A.nnz
+        self.largest = _magnitude(A.val).max() if A.nnz else A.val.real.new_zeros(())
+        self._level_ptr = [int(v) for v in level_ptr]
+        self._factors: Optional[tuple] = (A, D, scale)
+        self._plans: dict[torch.dtype, _Plan] = {}
+        self.blocks = self._plan(A.val.dtype).blocks
+        if A.val.dtype in (torch.float64, torch.complex128):
+            self._factors = None    # there is no wider dtype
+
+    def _plan(self, dtype) -> _Plan:
         if dtype not in self._plans:
-            A = self.coupling
-            val = A.val.to(dtype)
-            plan = []
-            for (a, b, dense), e0, e1 in zip(self.blocks, self._entries, self._entries[1:]):
-                M = None
-                if e1 > e0:    # the columns are those of earlier blocks
-                    M = torch.sparse_csr_tensor(A.ptr[a:b + 1] - e0, A.col[e0:e1], val[e0:e1],
-                                                size=(b - a, a), device=val.device,
-                                                check_invariants=False)
-                inverse = None
-                if dense:
-                    T, V = self._inverses[a]
-                    inverse = (None if T is None else T.to(dtype), V.to(dtype))
-                if M is not None or dense:
-                    plan.append((a, b, M, inverse))
-            settle(val.device)
-            self._plans[dtype] = plan
+            assert self._factors is not None
+            A, D, scale = self._factors
+            scale = A.val.new_ones(self.n).real if scale is None else scale
+            A = Csr(A.ptr, A.col, A.val.to(dtype), A.shape)
+            self._plans[dtype] = _Plan(A, None if D is None else D.to(dtype), scale.double(), self._level_ptr)
+            settle(A.val.device)
         return self._plans[dtype]
 
     def solve_(self, x: torch.Tensor) -> None:
         """Overwrite (n,) or (n, k) by the solution."""
-        for a, b, M, inverse in self._plan(x.dtype):
+        if not x.numel():
+            return
+        plan = self._plan(x.dtype)
+        if plan.before is not None:
+            x *= _column(plan.before, x)
+        room = None
+        if plan.dense:
+            # The products with an inverse can overflow midway where the solution does not.
+            large = x.abs().max() > _ROOM * torch.finfo(x.dtype).max
+            room = torch.where(large, _ROOM, 1.).to(x.real.dtype)
+            x *= room
+        for a, b, M, inverse in plan.steps:
             part = x[a:b]
             if M is not None:
                 if x.ndim == 1:
@@ -193,15 +224,21 @@ class Triangle:
                 if T is not None:
                     y += V @ (part - T @ y)
                 part.copy_(y)
+            if plan.pivots is not None:
+                part *= _column(plan.pivots[a:b], x)
+        if room is not None:
+            x /= room
+        if plan.after is not None:
+            x *= _column(plan.after, x)
 
 
 class LU(GpuFactor):
     """Incomplete factors of the leading nB rows and columns, solved by levels.
 
     `first` holds the rows of A in the order of L, `last` the unknowns in the order in which U
-    is solved, and `middle` leads from the first order to the second. The rows of U and of F
-    are multiplied by D, the reciprocal pivots. All three have the order of `last`, and E has
-    the columns of L. `S` is the Schur complement if nB < n.
+    is solved, and `middle` leads from the first order to the second. The rows of U and F and
+    the reciprocal pivots D have the order of `last`, and E has the columns of L. `S` is the
+    Schur complement if nB < n.
     """
 
     def __init__(self, n, nB, L: Triangle, U: Triangle, D: torch.Tensor, first, last, middle,
@@ -241,8 +278,6 @@ class LU(GpuFactor):
 
     def _backward(self, z, y=None):
         z = z[self._middle]
-        D = self._D.to(z.dtype)
-        z *= D if z.ndim == 1 else D[:, None]
         if y is not None:
             z -= self._F @ y
         self._U.solve_(z)

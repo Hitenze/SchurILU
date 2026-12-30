@@ -18,6 +18,13 @@ from schurilu.preconditioners._base import (
 from schurilu.preconditioners._rows import fixed_pattern
 
 
+def _factor(A, nB, modified, dtype, backend=None) -> ILUResult:
+    if _backend._use_compiled(dtype, backend):
+        arrays = _backend._factorize("ilu0", A, nB, bool(modified))
+        return _result_from_arrays(arrays, A.shape[0], nB, dtype)
+    return fixed_pattern(A, nB, modified)
+
+
 def ilu0(
     A: Union[spmatrix, npt.ArrayLike],
     nB: Optional[int] = None,
@@ -30,8 +37,7 @@ def ilu0(
 ) -> ILUResult:
     """Compute a full or partial ILU(0) factorization.
 
-    For a matrix on a GPU, made by sip.SpMV(A, device="cuda"), setup and solve run there,
-    in multicolor order.
+    For a matrix on a GPU, made by sip.SpMV(A, device="cuda"), setup and solve run there.
     """
     if _on_gpu(A, backend):
         from schurilu.gpu._ilu0 import ilu0 as build
@@ -39,14 +45,7 @@ def ilu0(
         result: Any = build(A, nB, modified, dtype, check_finite=check_finite)
     else:
         A, dtype = _factor_input(A, dtype, check_finite=check_finite)
-        n = A.shape[0]
-        nB = check_nB(nB, n)
-
-        if _backend._use_compiled(dtype, backend):
-            arrays = _backend._factorize("ilu0", A, nB, bool(modified))
-            result = _result_from_arrays(arrays, n, nB, dtype)
-        else:
-            result = fixed_pattern(A, nB, modified)
+        result = _factor(A, check_nB(nB, A.shape[0]), modified, dtype, backend)
     _warn_replaced_pivots(result.n_pivot_replaced, result.first_pivot_replaced, "ilu0")
     if check_stability:
         _warn_unstable_solve(result, "ilu0")

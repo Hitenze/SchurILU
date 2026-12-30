@@ -5,7 +5,7 @@ import warnings
 from typing import Any, Callable
 
 import numpy as np
-from scipy.sparse import csr_matrix
+from scipy.sparse import coo_matrix, csr_matrix
 
 from schurilu.utils._helpers import _check_finite, ensure_csr
 
@@ -146,7 +146,9 @@ def apply(kernel: Callable[[torch.Tensor], torch.Tensor], b, n: int, dtype: torc
         raise ValueError("autograd is unsupported; pass a detached tensor")
     if b.ndim not in (1, 2) or b.shape[0] != n:
         raise ValueError(f"{name} must have shape ({n},) or ({n}, k), got {tuple(b.shape)}")
-    kind = b.dtype if b.is_floating_point() or b.is_complex() else torch.float64
+    kind = b.dtype
+    if not b.is_floating_point() and not b.is_complex():    # as NumPy promotes integers
+        kind = torch.float32 if b.element_size() < 4 else torch.float64
     kind = torch.promote_types(dtype, kind)
     if kind not in DTYPES:
         raise TypeError(f"unsupported dtype {b.dtype}")
@@ -185,6 +187,7 @@ class GpuMatrix:
         self._matrix = csr_matrix(A, copy=True)
         self.shape = self._matrix.shape
         self.dtype = self._matrix.dtype
+        self._checked = bool(check_finite)
         self._csr = Csr.from_scipy(self._matrix, self.device)
         settle(self.device)
 
@@ -208,15 +211,22 @@ def _host(A: torch.Tensor):
         raise ValueError("expected a 2-D matrix")
     if A.layout == torch.strided:
         return A.resolve_conj().resolve_neg().cpu().numpy()
-    A = A.to_sparse_coo().coalesce().cpu()
-    ptr = pointers(A.indices()[0], A.shape[0])
-    values = A.values().resolve_conj().resolve_neg()
-    return csr_matrix((values.numpy(), A.indices()[1].numpy(), ptr.numpy()), shape=tuple(A.shape))
+    A = A.to_sparse_coo()
+    if A.dense_dim():
+        raise ValueError("expected a 2-D sparse matrix without dense dimensions")
+    values = A._values().resolve_conj().resolve_neg().cpu().numpy()
+    # SciPy adds duplicates later, in double precision.
+    return coo_matrix((values, A._indices().cpu().numpy()), shape=tuple(A.shape))
 
 
 def as_gpu_matrix(A, check_finite=True) -> GpuMatrix:
     """A, or a GpuMatrix with the host matrix and the device of another matrix object."""
-    return A if isinstance(A, GpuMatrix) else GpuMatrix(A, device=A.device, check_finite=check_finite)
+    if not isinstance(A, GpuMatrix):
+        return GpuMatrix(A, device=A.device, check_finite=check_finite)
+    if check_finite and not A._checked:
+        _check_finite(A._matrix.data)
+        A._checked = True
+    return A
 
 
 class GpuFactor:

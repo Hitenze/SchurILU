@@ -181,9 +181,11 @@ def _is_definite(G: GpuMatrix):
     scale = diag.abs().sqrt()
     delta = (A.val - A.val[order].conj()).abs()
     eps = torch.finfo(A.val.dtype).eps
-    size = A.val.abs().masked_fill(on_diagonal, 0)
-    radii = torch.zeros_like(diag.real).index_add_(0, rows, size)
-    diag = diag.real
+    # In single precision, small terms would vanish from the sums.
+    wide = torch.promote_types(A.val.dtype, torch.float64)
+    size = A.val.to(wide).abs().masked_fill(on_diagonal, 0)
+    radii = size.new_zeros(n).index_add_(0, rows, size)
+    diag = diag.real.to(torch.float64)
     hermitian, positive, strict, weak = torch.stack([
         (delta <= 64 * eps * scale[rows] * scale[cols]).all(), (diag > 0).all(),
         (diag > radii).all(), (diag >= radii).all()]).tolist()
@@ -191,8 +193,7 @@ def _is_definite(G: GpuMatrix):
         return False
     if strict or (weak and _every_component(G, diag > radii)):
         return True
-    wide = torch.promote_types(A.val.dtype, torch.float64)
-    d = diag.to(torch.float64).rsqrt()
+    d = diag.rsqrt()
     B = A.val.to(wide) * d[rows] * d[cols]
     B[on_diagonal] -= 64 * torch.finfo(torch.float64).eps
     if not bool(torch.isfinite(B).all()):

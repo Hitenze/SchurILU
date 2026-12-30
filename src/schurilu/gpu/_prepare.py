@@ -21,15 +21,15 @@ def _entries(A, device):
     return rows_of(ptr, A.nnz), tensor(A.indices, device, torch.int64), tensor(A.data, device)
 
 
-def _schedule(A, device):
+def _schedule(A, device, lower):
     """Order the rows of a triangular factor by level: the rows, their new places, the levels."""
-    order, level_ptr = by_level(levels(A.indptr, A.indices))
+    order, level_ptr = by_level(levels(A.indptr, A.indices, lower))
     place = np.empty_like(order)
     place[order] = np.arange(len(order))
     return tensor(order, device), tensor(place, device), level_ptr
 
 
-def lu_from_host(L, U, D, device, E=None, F=None, S=None, p=None) -> LU:
+def lu_from_host(L, U, D, device, E=None, F=None, S=None, p=None, cls=LU) -> LU:
     """Strict triangles L and U, reciprocal pivots D, and the coupling blocks if there are any.
 
     They are the factors of A[p][:, p].
@@ -37,24 +37,25 @@ def lu_from_host(L, U, D, device, E=None, F=None, S=None, p=None) -> LU:
     nB = L.shape[0]
     n = nB if E is None else nB + E.shape[0]
     D = tensor(D[:nB], device)
-    row_l, place_l, level_l = _schedule(L.tocsr(), device)
-    row_u, place_u, level_u = _schedule(U.tocsr(), device)
+    row_l, place_l, level_l = _schedule(L.tocsr(), device, True)
+    row_u, place_u, level_u = _schedule(U.tocsr(), device, False)
     i, j, v = _entries(L, device)
     lower = Csr.from_entries(place_l[i], place_l[j], v, L.shape)
     i, j, v = _entries(U, device)
-    upper = Csr.from_entries(place_u[i], place_u[j], v * D[i], U.shape)
+    upper = Csr.from_entries(place_u[i], place_u[j], v, U.shape)
     if E is not None:
         i, j, v = _entries(E, device)
         E = Csr.from_entries(i, place_l[j], v, E.shape)
         i, j, v = _entries(F, device)
-        F = Csr.from_entries(place_u[i], j, v * D[i], F.shape)
+        F = Csr.from_entries(place_u[i], j, v, F.shape)
     S = None if S is None else Csr.from_scipy(S, device)
     first, last = row_l, row_u
     if p is not None:
         q = tensor(p, device)
         first, last = q[row_l], q[row_u]
-    return LU(n, nB, Triangle(lower, level_l, D[row_l].abs().rsqrt()),
-              Triangle(upper, level_u, D[row_u].abs().sqrt()), D[row_u], first, last,
+    scale = D.abs().rsqrt()
+    return cls(n, nB, Triangle(lower, level_l, scale[row_l]),
+              Triangle(upper, level_u, scale[row_u], D[row_u]), D[row_u], first, last,
               place_l[row_u], E, F, S)
 
 
@@ -250,34 +251,40 @@ class HostFactor(GpuFactor):
         return f"HostFactor({self._name}, n={self.n}, dtype={self.dtype}, device={self.device})"
 
 
+def from_factor(F: ILUResult, device, p=None, cls=LU) -> Any:
+    """Move ILU factors of A[p][:, p] to the device. p holds the leading nB rows, or all."""
+    dtype, nB = np.dtype(F.dtype), F.nB
+    if dtype not in TORCH_DTYPES:
+        raise TypeError(f"unsupported dtype {dtype} on a GPU")
+    L, U = (T.tocsr().astype(dtype, copy=False) for T in (F.L, F.U))
+    D = F._diagonal().astype(dtype, copy=False)    # the three can differ in dtype
+    E = G = None
+    if nB < F.n:
+        L, U = L[:nB, :nB], U[:nB, :nB]
+        # A solve with the Schur complement takes E and F, which can differ from L and U.
+        E, G = (T.tocsr().astype(dtype, copy=False) if T is not None else V
+                for T, V in ((F.E, F.L.tocsr()[nB:, :nB]), (F.F, F.U.tocsr()[:nB, nB:])))
+    M = lu_from_host(L, U, D, device, E, G, F.S if nB < F.n else None, None if p is None else p[:nB], cls)
+    M.n_pivot_replaced, M.first_pivot_replaced = F.n_pivot_replaced, F.first_pivot_replaced
+    return M
+
+
 def prepare(factor, device="cuda") -> GpuFactor:
     """Copy factors from the CPU to the device and build the schedule of their solves."""
     device = torch_device(device)
     p: Optional[np.ndarray] = None
     host, op = factor, None
     if getattr(factor, "backend", None) == "parallel" and hasattr(factor, "factor"):
-        host, p, op = factor.factor, factor.p, factor._op
-    M: Any
+        # With readonly=False the plan has a copy of its own, and `factor` can have changed since.
+        host, p, op = getattr(factor, "_own", factor.factor), factor.p, factor._op
     if type(host) is ILUResult:
-        dtype = np.dtype(host.dtype)
-        if TORCH_DTYPES.get(host.dtype) is None:
-            raise TypeError(f"unsupported dtype {host.dtype} on a GPU")
-        nB = host.nB
-        L, U = (T.tocsr().astype(dtype, copy=False) for T in (host.L, host.U))
-        D = host._diagonal().astype(dtype, copy=False)    # the three can differ in dtype
-        if nB == host.n:
-            M = lu_from_host(L, U, D, device, p=p)
-        else:
-            order = None if p is None else p[:nB]
-            M = lu_from_host(L[:nB, :nB], U[:nB, :nB], D, device,
-                             L[nB:, :nB], U[:nB, nB:], host.S, order)
-    else:
-        if not hasattr(host, "_native"):
-            raise TypeError("expected SchurILU factors with a native solve")
-        dtype = np.dtype(host.dtype)
-        if isinstance(host, ARMSResult):
-            dtype = np.result_type(dtype, np.float64)
-        M = HostFactor(host._native(dtype) if op is None else op, host.n, dtype, device, host)
+        return from_factor(host, device, p)
+    if not hasattr(host, "_native"):
+        raise TypeError("expected SchurILU factors with a native solve")
+    dtype = np.dtype(host.dtype)
+    if isinstance(host, ARMSResult):
+        dtype = np.result_type(dtype, np.float64)
+    M = HostFactor(host._native(dtype) if op is None else op, host.n, dtype, device, host)
     for name in ("n_pivot_replaced", "first_pivot_replaced"):
         if hasattr(host, name):
             setattr(M, name, getattr(host, name))

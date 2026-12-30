@@ -235,13 +235,13 @@ another device raises an error instead of being copied. The dtype follows the
 promotion rules of the CPU version, so a `float32` factor applied to a
 `float64` vector computes in double precision. Products and solves don't look
 for NaN or Inf, because that would wait for the GPU. The first use of a wider
-dtype keeps a converted copy of the values on the GPU, also for factors: a
+dtype keeps a copy of the values in it on the GPU, also for factors: a
 `complex64` factor in FGMRES takes about three times its own memory.
 
 | Method | Setup | Solve |
 |---|---|---|
 | `fsai0` | GPU | two sparse products |
-| `ilu0` | GPU, ordering on the CPU | GPU, by levels |
+| `ilu0` | GPU, or CPU if the levels are narrow | GPU, by levels |
 | `ilut`, `iluk`, `arms` | CPU threads | GPU, by levels |
 
 `fsai0` also checks that the matrix is Hermitian positive definite. Matrices with
@@ -254,12 +254,15 @@ three to four times its size.
 `sip.prepare(M, device="cuda")` copies any factors from the CPU to the GPU,
 also those of `iluc`, `ilutp` and `GeMSLR`.
 
-ILU(0) eliminates the rows of one level together. `si.ilu0` uses a
-multicolor ordering, which gives few levels but often needs many more iterations
-than the original order. `sip.ilu0(A, ordering="wavefront")` gives the factors,
-and so the iterations, of the original order, with more and smaller levels.
-`"nd"` lies in between. Steps to a relative residual of `1e-8` with a random
-right-hand side, FGMRES with restart 50:
+ILU(0) keeps the order of the matrix, so the factors and the iterations are those
+of the CPU. The rows of one level are eliminated together. With fewer than 32
+rows per level on average, the factors are computed on the CPU and moved.
+`sip.ilu0(A, ordering="multicolor")` gives a few wide levels, and with them the
+fastest setup and solves, but often needs many more iterations. Take it for
+matrices from regular grids and compare the total time. `"nd"` often lies in
+between.
+Steps to a relative residual of `1e-8` with a random right-hand side, FGMRES with
+restart 50:
 
 | Matrix | Solver | Colors | Original order | Multicolor | Nested dissection |
 |---|---|---|---|---|---|
@@ -273,9 +276,9 @@ A triangular solve takes one sparse product per level. Consecutive small levels
 are merged into dense blocks of up to 256 rows, whose inverses are computed at
 setup. A block whose inverse has large entries gets a refinement step, or goes
 back to levels, so the solves are nearly as accurate as on the CPU. For very
-ill-conditioned factors they can lose a few digits more. `M.levels` holds the remaining steps for L and U. ILUT and ILU(k) factors
-of 3D problems have hundreds of levels, and `sip.ilut(A, ordering="nd")` usually
-has the fewest. Parallel sums on a GPU have no fixed order, so the last bits can
+ill-conditioned factors they can lose a few digits more. `M.levels` holds the
+remaining steps for L and U. ILUT and ILU(k) factors of 3D problems have hundreds
+of levels, and `sip.ilut(A, ordering="nd")` usually has the fewest. Parallel sums on a GPU have no fixed order, so the last bits can
 differ from run to run.
 
 `python benchmarks/gpu_kernels.py` compares setup and solve times on the GPU and

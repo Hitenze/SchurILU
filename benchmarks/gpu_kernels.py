@@ -31,7 +31,8 @@ parser.add_argument("--rhs", type=int, default=8, help="right-hand sides in a bl
 parser.add_argument("--repeats", type=int, default=10)
 parser.add_argument("--device", default="cuda")
 args = parser.parse_args()
-gpu = args.device != "cpu"
+device = torch.device(args.device)
+gpu = device.type != "cpu"
 
 
 def seconds(func, repeats=1):
@@ -40,11 +41,11 @@ def seconds(func, repeats=1):
     result: Any = None
     for _ in range(repeats + 1):    # the first call warms up
         if gpu:
-            torch.cuda.synchronize()
+            torch.cuda.synchronize(device)
         start = time.perf_counter()
         result = func()
         if gpu:
-            torch.cuda.synchronize()
+            torch.cuda.synchronize(device)
         times.append(time.perf_counter() - start)
     return statistics.median(times[1:]), result
 
@@ -74,13 +75,13 @@ def pcg(apply, solve, b, tol=1e-8, limit=2000):
 
 
 if gpu:
-    print(f"{torch.cuda.get_device_name()}, CUDA {torch.version.cuda}")
+    print(f"{torch.cuda.get_device_name(device)}, CUDA {torch.version.cuda}")
 print(f"torch {torch.__version__}, {torch.get_num_threads()} CPU threads, schurilu {si.__version__}")
 A = fd3d(args.size, args.size, args.size)
 n = A.shape[0]
 rng = np.random.default_rng(0)
 b, B = rng.standard_normal(n), rng.standard_normal((n, args.rhs))
-upload, G = seconds(lambda: GpuMatrix(A, device=args.device))
+upload, G = seconds(lambda: GpuMatrix(A, device=device))
 x, X = torch.from_numpy(b).to(G.device), torch.from_numpy(B).to(G.device)
 print(f"7-point Laplacian, n={n}, nnz={A.nnz}, copy to the device {1e3 * upload:.1f} ms\n")
 print(f"{'':24s}{'setup ms':>10s}{'CPU':>10s}{'1 rhs ms':>10s}{'CPU':>10s}"
@@ -117,10 +118,10 @@ L = sparse.csr_matrix(F.L + sparse.eye(n))
 L.sort_indices()
 ptr, col, val = (torch.from_numpy(v).to(G.device) for v in (L.indptr, L.indices, L.data))
 T = torch.sparse_csr_tensor(ptr, col, val, size=L.shape, check_invariants=False)
-only = prepare(si.ILUResult(F.L, np.ones(n), sparse.csr_matrix((n, n))), args.device)
+only = prepare(si.ILUResult(F.L, np.ones(n), sparse.csr_matrix((n, n))), device)
 one, y = seconds(lambda: torch.triangular_solve(x[:, None], T, upper=False)[0], 3)
 own, z = seconds(lambda: only.solve(x), 3)
 print(f"{'':4s}solve with L alone: {1e3 * own:.2f} ms, torch.triangular_solve {1e3 * one:.2f} ms, "
       f"difference {difference(z, y[:, 0].cpu().numpy()):.1e}")
 if gpu:
-    print(f"\npeak memory {torch.cuda.max_memory_allocated() / 2**20:.0f} MiB")
+    print(f"\npeak memory {torch.cuda.max_memory_allocated(device) / 2**20:.0f} MiB")

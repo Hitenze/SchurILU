@@ -53,6 +53,8 @@ def superlu(
     check_finite: bool = True,
 ) -> SuperLUResult:
     """Factor a permuted matrix with SuperLU. Set droptol to zero for full LU."""
+    if getattr(A, "tensors", False) is True:
+        raise TypeError("superlu factors and solves on the CPU only. Pass the CPU matrix")
     A = ensure_csr(A, finite=check_finite)
     n = A.shape[0]
     if A.shape[0] != A.shape[1]:
