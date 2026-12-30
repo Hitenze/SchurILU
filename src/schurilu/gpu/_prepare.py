@@ -9,9 +9,16 @@ from scipy.sparse import csr_matrix
 from schurilu.preconditioners._base import ILUResult
 from schurilu.preconditioners._storage import factor_nnz
 from schurilu.preconditioners.arms import ARMSResult
+from schurilu.preconditioners.gemslr import GeMSLR
 
-from ._csr import TORCH_DTYPES, Csr, GpuFactor, distinct, rows_of, settle, tensor, torch, torch_device
+from ._csr import (
+    TORCH_DTYPES, Csr, GpuFactor, check_dtype, distinct, rows_of, settle, tensor, torch, torch_device,
+)
 from ._trisolve import LU, Triangle, by_level, levels
+
+
+_SINGLE = ("Factor A.astype(np.float32) instead, and pass si.mixed(M) to a solver in double "
+           "precision.")
 
 
 def _entries(A, device):
@@ -256,6 +263,7 @@ def from_factor(F: ILUResult, device, p=None, cls=LU) -> Any:
     dtype, nB = np.dtype(F.dtype), F.nB
     if dtype not in TORCH_DTYPES:
         raise TypeError(f"unsupported dtype {dtype} on a GPU")
+    check_dtype(dtype, device, "the factors", _SINGLE)
     L, U = (T.tocsr().astype(dtype, copy=False) for T in (F.L, F.U))
     D = F._diagonal().astype(dtype, copy=False)    # the three can differ in dtype
     E = G = None
@@ -284,6 +292,12 @@ def prepare(factor, device="cuda") -> GpuFactor:
     dtype = np.dtype(host.dtype)
     if isinstance(host, ARMSResult):
         dtype = np.result_type(dtype, np.float64)
+        if device.type == "mps":
+            raise TypeError("ARMS solves in double precision, which an Apple GPU does not have")
+    hint = _SINGLE
+    if isinstance(host, GeMSLR) and host.rank_k:
+        hint = "Low-rank corrections of GeMSLR take double precision, rank_k=0 has none."
+    check_dtype(dtype, device, "the factors", hint)
     M = HostFactor(host._native(dtype) if op is None else op, host.n, dtype, device, host)
     for name in ("n_pivot_replaced", "first_pivot_replaced"):
         if hasattr(host, name):

@@ -45,6 +45,7 @@ PyTorch's CPU threads for sparse products, Krylov solvers, ILU, FSAI,
 ARMS and GeMSLR. The base install keeps its NumPy and SciPy dependencies.
 With a CUDA build of PyTorch, `sip.SpMV(A, device="cuda")` puts a matrix on an
 [NVIDIA GPU](https://github.com/Hitenze/SchurILU/blob/main/docs/usage.md#matrices-on-an-nvidia-gpu) for products, FSAI(0), ILU(0) and triangular solves.
+On a Mac, `device="mps"` does so on the [Apple GPU](https://github.com/Hitenze/SchurILU/blob/main/docs/usage.md#matrices-on-an-apple-gpu) in single precision.
 
 ## Usage
 
@@ -110,6 +111,7 @@ With sparse LU it converges in **29 iterations**, before the first restart.
 | [Multilevel preconditioners](https://github.com/Hitenze/SchurILU/blob/main/docs/usage.md#arms) | `arms`, [`GeMSLR`](https://github.com/Hitenze/SchurILU/blob/main/docs/usage.md#gemslr-and-graph-partitioning) |
 | [Sparse approximate inverse and SuperLU](https://github.com/Hitenze/SchurILU/blob/main/docs/usage.md#fsai0-and-superlu) | `fsai0`, `superlu` |
 | [Krylov methods](https://github.com/Hitenze/SchurILU/blob/main/docs/usage.md#solvers-and-right-hand-sides), one or [several right-hand sides](https://github.com/Hitenze/SchurILU/blob/main/docs/usage.md#several-right-hand-sides) | `fgmres`, `fgmrez`, `pcg`, `solve`, `planczos`, `arnoldi` |
+| [Single precision preconditioners](https://github.com/Hitenze/SchurILU/blob/main/docs/usage.md#preconditioners-in-single-precision) in double precision solvers | `mixed` |
 | [Smallest or largest eigenpairs](https://github.com/Hitenze/SchurILU/blob/main/docs/extreme.md) of a symmetric or Hermitian operator or pencil | `eigen.extreme`, `eigen.trlan` |
 | [Selected eigenpairs](https://github.com/Hitenze/SchurILU/blob/main/docs/eigs.md) of a general matrix or operator | `eigen.eigs` |
 | [Spectral bounds, density and eigenvalue counts](https://github.com/Hitenze/SchurILU/blob/main/docs/spectrum.md) | `eigen.spectrum_bounds`, `eigen.spectral_density`, `eigen.eigenvalue_count` |

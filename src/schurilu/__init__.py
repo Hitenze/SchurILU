@@ -17,6 +17,7 @@ from schurilu.krylov import (
     planczos,
     solve,
 )
+from schurilu.mixed import mixed
 from schurilu.preconditioners import (
     ARMSResult,
     FSAI0Result,
@@ -91,6 +92,7 @@ __all__ = [
     "arms",
     "ARMSResult",
     "SuperLUResult",
+    "mixed",
     "fgmres",
     "fgmrez",
     "pcg",

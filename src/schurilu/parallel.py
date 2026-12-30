@@ -257,8 +257,9 @@ class _Plan(_ParallelPlan):
 class SpMV(_Plan):
     """Reusable CSR matrix product, including rectangular matrices.
 
-    With device="cuda" the matrix goes to the GPU, and the result is a GpuMatrix. Its products
-    and the preconditioners built from it take and return tensors on that device.
+    With device="cuda" or "mps" the matrix goes to the GPU, and the result is a GpuMatrix. Its
+    products and the preconditioners built from it take and return tensors on that device.
+    An Apple GPU ("mps") takes only float32.
     """
 
     @_no_backend
@@ -378,7 +379,7 @@ class _PreparedILU(Prepared):
 
 @_no_backend
 def prepare(factor, *, readonly: bool = True, device: Any = None) -> Prepared:
-    """A solve plan for the CPU threads or, with device="cuda", a copy of the factors on a GPU."""
+    """A solve plan for the CPU threads, or a copy of the factors on a GPU: "cuda" or "mps"."""
     if device is not None and torch.device(device).type != "cpu":
         return _to_gpu(factor, device)
     if isinstance(factor, si.ILUResult):

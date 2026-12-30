@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import warnings
-from typing import Any, Callable
+from typing import Any, Callable, Optional
 
 import numpy as np
 from scipy.sparse import coo_matrix, csr_matrix
@@ -14,7 +14,9 @@ try:
 except ModuleNotFoundError as exc:
     if exc.name != "torch":
         raise
-    raise ImportError("Install PyTorch with CUDA support to use a GPU") from exc
+    raise ImportError("Install PyTorch to use a GPU") from exc
+
+from ._metal import Rows, has_long_rows
 
 with warnings.catch_warnings():
     # PyTorch warns once per process that CSR tensors are in beta.
@@ -35,8 +37,17 @@ def torch_device(device) -> torch.device:
     d = torch.device(device)
     if d.type == "cpu":
         return torch.device("cpu")
+    if d.type == "mps":
+        if not torch.backends.mps.is_built():
+            raise RuntimeError(f"device='mps' needs a PyTorch for macOS, but torch "
+                               f"{torch.__version__} has no MPS support")
+        if not torch.backends.mps.is_available():
+            raise RuntimeError("device='mps': PyTorch finds no usable Apple GPU")
+        if d.index:
+            raise ValueError(f"device {str(d)!r} does not exist, there is one Apple GPU")
+        return torch.device("mps", 0)
     if d.type != "cuda":
-        raise ValueError(f"device must be 'cpu' or 'cuda', got {str(d)!r}")
+        raise ValueError(f"device must be 'cpu', 'cuda' or 'mps', got {str(d)!r}")
     if torch.version.cuda is None:
         raise RuntimeError(f"device='cuda' needs a CUDA build of PyTorch, but torch "
                            f"{torch.__version__} has no CUDA support")
@@ -48,6 +59,27 @@ def torch_device(device) -> torch.device:
     return torch.device("cuda", index)
 
 
+def check_dtype(dtype, device: torch.device, name: str, hint: str) -> None:
+    """Refuse a matrix or factors in double precision on an Apple GPU, rather than round them."""
+    if device.type != "mps" or dtype == np.float32:
+        return
+    if np.dtype(dtype).kind == "c":
+        hint = "Complex ones stay on the CPU."
+    raise TypeError(f"{name} must be float32 on an Apple GPU, got {np.dtype(dtype)}. {hint}")
+
+
+def widest(dtype: torch.dtype, device: torch.device) -> torch.dtype:
+    """The double precision version of a dtype, or the dtype itself on an Apple GPU."""
+    return dtype if device.type == "mps" else torch.promote_types(dtype, torch.float64)
+
+
+def exponents(x: torch.Tensor) -> torch.Tensor:
+    """The exponents e with x = f * 2**e and f in [0.5, 1), for x > 0 that is not subnormal."""
+    if x.device.type != "mps":
+        return torch.frexp(x)[1]
+    return (x.view(torch.int32) >> 23) - 126    # PyTorch 2.10 has no frexp there
+
+
 def is_gpu_matrix(A) -> bool:
     """Whether A is a matrix on a torch device, with its host copy in `_matrix`."""
     return getattr(A, "tensors", False) is True and getattr(A, "_matrix", None) is not None
@@ -55,7 +87,10 @@ def is_gpu_matrix(A) -> bool:
 
 def tensor(x, device, dtype=None) -> torch.Tensor:
     """Copy an array to the device. The arrays of a matrix can be read-only, so don't share them."""
-    return torch.from_numpy(np.array(x)).to(device, dtype)
+    x = np.array(x)
+    if x.dtype.kind in "fc":
+        check_dtype(x.dtype, torch.device(device), "every part of a matrix or factors", "Convert it.")
+    return torch.from_numpy(x).to(device, dtype)
 
 
 def distinct(A) -> csr_matrix:
@@ -85,6 +120,8 @@ def settle(device: torch.device) -> None:
     """Wait for tensors that are kept, since later calls can run on other streams."""
     if device.type == "cuda":
         torch.cuda.current_stream(device).synchronize()
+    elif device.type == "mps":
+        torch.mps.synchronize()
 
 
 def full_precision(device: torch.device):
@@ -101,6 +138,10 @@ class Csr:
         self.val = val
         self.shape = tuple(shape)
         self._handles: dict[torch.dtype, torch.Tensor] = {}
+        self._long: Optional[bool] = None
+        self._rows: Optional[Rows] = None
+        if val.device.type == "mps" and index == torch.int64:
+            raise ValueError("an Apple GPU takes matrices with fewer than 2**31 rows, columns and entries")
 
     @classmethod
     def from_scipy(cls, A, device) -> "Csr":
@@ -118,8 +159,14 @@ class Csr:
         return self.val.numel()
 
     def handle(self, dtype) -> torch.Tensor:
-        """The matrix as a torch CSR tensor that shares the index arrays."""
+        """The matrix as a torch CSR tensor that shares the index arrays, or as COO on an Apple GPU."""
         if dtype not in self._handles:
+            if self.val.device.type == "mps":
+                rows = rows_of(self.ptr, self.nnz)
+                self._handles[dtype] = torch.sparse_coo_tensor(
+                    torch.stack((rows, self.col.to(rows.dtype))), self.val.to(dtype), self.shape,
+                    device=self.val.device, is_coalesced=True, check_invariants=False)
+                return self._handles[dtype]
             val = self.val.to(dtype)
             if val is not self.val:
                 settle(val.device)
@@ -132,7 +179,24 @@ class Csr:
         """The product with (n,) or (n, k) in the dtype of x, which must hold that of the matrix."""
         if not self.nnz or not x.numel():
             return x.new_zeros((self.shape[0], *x.shape[1:]))
+        if x.device.type == "mps":
+            if self._rows is None:
+                self._rows = self._metal_rows(self.ptr)
+            return self._rows @ x
         return self.handle(x.dtype) @ x
+
+    def _metal_rows(self, ptr) -> Rows:
+        if self._long is None:    # once, since each answer waits for the GPU
+            self._long = has_long_rows(self.ptr)
+        return Rows(ptr, self.col, self.val, self._long)
+
+    def part(self, a: int, b: int, start: int, end: int) -> Any:
+        """Rows a to b with their entries start to end, all left of column a, for subtract_product."""
+        ptr = self.ptr[a:b + 1]
+        if self.val.device.type == "mps":
+            return self._metal_rows(ptr)
+        return torch.sparse_csr_tensor(ptr - start, self.col[start:end], self.val[start:end],
+                                       size=(b - a, a), device=self.val.device, check_invariants=False)
 
     def adjoint(self) -> "Csr":
         rows, cols = rows_of(self.ptr, self.nnz), self.col.to(torch.int64)
@@ -145,6 +209,28 @@ class Csr:
         return csr_matrix((val, col, ptr), shape=self.shape)
 
 
+def subtract_product(y: torch.Tensor, M, x: torch.Tensor) -> None:
+    """Subtract M x in place, where M comes from Csr.part."""
+    if isinstance(M, Rows):
+        M.subtract(y, x)
+    elif x.ndim == 1:
+        y.addmv_(M, x, alpha=-1)
+    else:
+        y.addmm_(M, x, alpha=-1)
+
+
+def common_dtype(b: torch.Tensor, dtype: torch.dtype, device: torch.device, name: str = "b") -> torch.dtype:
+    """The wider one of dtype and that of b, which NumPy's rules give for integers."""
+    kind = b.dtype
+    if not b.is_floating_point() and not b.is_complex():
+        kind = torch.float32 if b.element_size() < 4 else torch.float64
+    kind = torch.promote_types(dtype, kind)
+    if device.type == "mps" and kind in (torch.float64, torch.complex128):
+        raise TypeError(f"{name} is {b.dtype}, which takes double precision, but an Apple GPU has "
+                        f"none. Convert {name} to float32, or apply a preconditioner M by si.mixed(M)")
+    return kind
+
+
 def apply(kernel: Callable[[torch.Tensor], torch.Tensor], b, n: int, dtype: torch.dtype,
           device: torch.device, name: str = "b") -> torch.Tensor:
     """Check b and apply a linear kernel to it in the common dtype of b and the matrix.
@@ -152,7 +238,9 @@ def apply(kernel: Callable[[torch.Tensor], torch.Tensor], b, n: int, dtype: torc
     A real kernel gets the real and imaginary parts of a complex b as separate columns.
     """
     if not isinstance(b, torch.Tensor):
-        raise TypeError(f"{name} must be a torch tensor on {device}, got {type(b).__name__}")
+        raise TypeError(f"{name} must be a torch tensor on {device}, got {type(b).__name__}; "
+                        f"si.mixed(M) applies a preconditioner M to arrays")
+    kind = common_dtype(b, dtype, device, name)
     if b.device != device:
         raise ValueError(f"{name} must be on {device}, got a tensor on {b.device}")
     if b.layout != torch.strided:
@@ -161,10 +249,6 @@ def apply(kernel: Callable[[torch.Tensor], torch.Tensor], b, n: int, dtype: torc
         raise ValueError("autograd is unsupported; pass a detached tensor")
     if b.ndim not in (1, 2) or b.shape[0] != n:
         raise ValueError(f"{name} must have shape ({n},) or ({n}, k), got {tuple(b.shape)}")
-    kind = b.dtype
-    if not b.is_floating_point() and not b.is_complex():    # as NumPy promotes integers
-        kind = torch.float32 if b.element_size() < 4 else torch.float64
-    kind = torch.promote_types(dtype, kind)
     if kind not in DTYPES:
         raise TypeError(f"unsupported dtype {b.dtype}")
     x = b.to(kind).resolve_conj().resolve_neg()
@@ -176,7 +260,7 @@ def apply(kernel: Callable[[torch.Tensor], torch.Tensor], b, n: int, dtype: torc
 
 
 class GpuMatrix:
-    """A sparse matrix on a GPU, made by sip.SpMV(A, device="cuda").
+    """A sparse matrix on a GPU, made by sip.SpMV(A, device="cuda") or device="mps".
 
     Products take and return tensors of shape (n,) or (n, k) on the device. The host keeps
     a CSR copy for orderings and for factorizations that run on the CPU.
@@ -200,6 +284,9 @@ class GpuMatrix:
                 A = A.astype(dtype)
             if check_finite:
                 _check_finite(A.data, dtype)
+        check_dtype(A.dtype, self.device, "the matrix",
+                    "Convert it with A.astype(np.float32), and pass si.mixed(M) to a solver in "
+                    "double precision.")
         self._matrix = csr_matrix(A, copy=True)
         self.shape = self._matrix.shape
         self.dtype = self._matrix.dtype

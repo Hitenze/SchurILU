@@ -1,4 +1,4 @@
-"""Matrices and preconditioners on an NVIDIA GPU. Needs PyTorch with CUDA support."""
+"""Matrices and preconditioners on an NVIDIA or Apple GPU. Needs PyTorch with support for it."""
 from ._csr import GpuMatrix
 from ._fsai import FSAI0
 from ._ilu0 import ILU0

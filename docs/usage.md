@@ -298,6 +298,44 @@ on a GPU have no fixed order, so the last bits can differ from run to run.
 `python benchmarks/gpu_kernels.py` compares setup and solve times on the GPU and
 on the CPU threads.
 
+## Matrices on an Apple GPU
+
+Pass `device="mps"` on a Mac with Apple silicon. An Apple GPU has only single
+precision, so the matrix must be `float32`. The solver stays in double precision
+on the CPU and takes the factors through
+[`si.mixed`](#preconditioners-in-single-precision):
+
+```python
+import numpy as np
+import schurilu as si
+import schurilu.parallel as sip
+from schurilu.utils import fd3d
+
+A = fd3d(64, 64, 64)
+b = np.ones(A.shape[0])
+G = sip.SpMV(A.astype(np.float32), device="mps")
+x, info = si.pcg(A, b, M=si.mixed(si.fsai0(G)), tol=1e-10)
+```
+
+The interface is that of the [NVIDIA GPU](#matrices-on-an-nvidia-gpu), with these
+differences:
+
+- A matrix, factors or a vector in `float64` or a complex matrix raise `TypeError`
+  instead of being rounded. Complex vectors in `complex64` work. An integer matrix
+  counts as `float64`, and so does an `int32` or `int64` vector.
+- `fsai0` sets up on the CPU, because its checks take double precision.
+- `sip.prepare(M, device="mps")` moves factors of `float32` matrices. It refuses
+  ARMS and GeMSLR with low-rank corrections, which solve in double precision.
+- `M.S` and the `L` of `fsai0` are COO tensors, since PyTorch has no CSR tensors
+  there.
+- Numbers below `1.2e-38` in magnitude count as zero, also within a solve and as
+  reciprocals of pivots above `8.5e37`. `si.mixed` scales the vectors. Scale a
+  matrix with such entries yourself.
+
+Each step of a solver on the CPU copies a vector to the GPU and back, so compare the
+total time with factors on the CPU. A method that stops at single precision can run
+on the GPU as a whole, with `G @ x` and `M.solve(r)`.
+
 ## ILU factorizations
 
 Every factorization (`ilu0`, `iluk`, `ilut`, `iluc`, `ilutp`, `fsai0`,
@@ -648,6 +686,52 @@ returns NaN or Inf raises `ValueError`.
 `"fgmres"` or `"fgmrez"`, with the same options and results as the direct call.
 It helps when the name comes from a configuration file. It never chooses the
 solver itself, and an option that the solver does not have raises `TypeError`.
+
+### Preconditioners in single precision
+
+A preconditioner only has to be approximate, so its factors can be in `float32`
+while the solver works in double precision. A solve takes the wider dtype of the
+factors and the vector, which is double here. `si.mixed(M)` keeps it in the
+dtype of `M`:
+
+```python
+import numpy as np
+import schurilu as si
+from schurilu.utils import fd3d
+
+A = fd3d(32, 32, 32)
+b = np.ones(A.shape[0])
+M = si.mixed(si.ilu0(A.astype(np.float32)))
+x, info = si.fgmres(A, b, M=M, tol=1e-10)
+```
+
+It scales each column of the vector by a power of 2 to a largest entry between 0.5
+and 1, rounds it to `M.dtype`, solves, and undoes the scaling in the dtype of the
+vector. So the sizes of `b` and of the residuals do not matter. The real and
+imaginary parts of a complex vector are separate columns for a real `M`.
+
+`M` is any preconditioner with a `dtype`, on the CPU or on a GPU. The vector is a
+NumPy array or a tensor on the CPU, or a tensor on the device of `M`. The result has
+its dtype and device.
+
+Steps to a relative residual of `1e-10`, `1e-12` for PCG, with a random right-hand
+side and FGMRES with restart 50:
+
+| Matrix | Solver | Double | Single factors, double solves | `si.mixed` |
+|---|---|---|---|---|
+| 7-point Laplacian, 32³ | FGMRES, `ilu0` | 49 | 49 | 49 |
+| 7-point Laplacian, 32³ | PCG, `fsai0` | 91 | 91 | 91 |
+| af23560 | FGMRES, `ilut` | 137 | 137 | 137 |
+| bcsstk14 | FGMRES, `ilut` | 142 | 142 | 142 |
+| sherman3 | FGMRES, `ilu0` | 263 | 263 | 263 |
+| sherman3 | FGMRES, `ilut` | 1286 | 1393 | 1226 |
+
+The last case is sensitive to rounding. Close to the accuracy of double precision,
+single precision can also cost some steps: with a right-hand side of ones, PCG takes
+75 steps in double precision and 81 with `si.mixed`.
+
+The solvers call `si.mixed(M)` as a Python function, which costs a few copies of the
+vector in each step. On the CPU, factors in double precision were faster in our tests.
 
 ### Several right-hand sides
 

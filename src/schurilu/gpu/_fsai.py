@@ -31,7 +31,7 @@ class FSAI0(GpuFactor):
 
     @property
     def L(self) -> torch.Tensor:
-        """The factor as a CSR tensor."""
+        """The factor as a CSR tensor, or COO on an Apple GPU."""
         return self._L.handle(self._L.val.dtype)
 
     @property
@@ -203,12 +203,17 @@ def _is_definite(G: GpuMatrix):
 
 
 def fsai0(A, repair: bool = False, check_finite: bool = True) -> FSAI0:
-    """Build an FSAI(0) inverse on the GPU that holds A."""
+    """Build an FSAI(0) inverse on the GPU that holds A.
+
+    The checks take double precision, so for an Apple GPU the CPU does the setup.
+    """
     G = as_gpu_matrix(A, check_finite)
     if G.shape[0] != G.shape[1]:
         raise ValueError(f"Matrix A must be square, got shape {G.shape}")
-    with full_precision(G.device):
-        definite = _is_definite(G)
+    on_host = G.device.type == "mps"
+    device = torch.device("cpu") if on_host else G.device
+    with full_precision(device):
+        definite = not on_host and _is_definite(G)
     if definite:
         try:
             return factor(G._csr, G.device)
@@ -217,14 +222,19 @@ def fsai0(A, repair: bool = False, check_finite: bool = True) -> FSAI0:
                 raise
 
     def build(M):
+        if on_host:
+            from schurilu.parallel import _Setup
+
+            L = _Setup().build(_host._factor, M).L
+            return FSAI0(Csr.from_scipy(L, G.device), G.device)
         same = M is G._matrix
         return factor(G._csr if same else Csr.from_scipy(M, G.device), G.device)
 
     def curvature_test(B, maxiter, L=None):
         if definite is None and L is None and maxiter == 500:
             return None    # the same test as in _is_definite
-        L = None if L is None else Csr.from_scipy(L, G.device)
+        L = None if L is None else Csr.from_scipy(L, device)
         pair = None if L is None else (L, L.adjoint())
-        return _positive_curvature(Csr.from_scipy(B, G.device), maxiter, _seed(B), G.device, pair)
+        return _positive_curvature(Csr.from_scipy(B, device), maxiter, _seed(B), device, pair)
 
     return _host._checked_factor(G._matrix, repair, build, curvature_test, stacklevel=4)
