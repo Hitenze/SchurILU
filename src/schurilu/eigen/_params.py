@@ -70,6 +70,42 @@ def as_symmetric_csr(A: Any, name: str = "A", *, hermitian: bool = False) -> sp.
     return A
 
 
+def check_spd(M: sp.csr_matrix, name: str = "M") -> None:
+    """Raise ``ValueError`` when the symmetric ``M`` is clearly not positive definite.
+
+    A positive diagonal is checked exactly.  Then the smallest eigenvalue of
+    the diagonally scaled ``D^{-1/2} M D^{-1/2}`` is estimated by a short
+    Lanczos run; a Ritz value is never below the true smallest eigenvalue, so
+    a non-positive one proves ``M`` is not positive definite.  The test is
+    cheap (no factorization) and can miss a tiny negative eigenvalue; solvers
+    that factor ``M`` also check the signs of its pivots.
+    """
+    d = M.diagonal().real
+    if np.any(d <= 0):
+        j = int(np.flatnonzero(d <= 0)[0])
+        raise ValueError(f"{name} must be symmetric positive definite; "
+                         f"its diagonal entry {j} is {d[j]:g}")
+    n = M.shape[0]
+    s = sp.diags(1.0 / np.sqrt(d))
+    Ms = (s @ M @ s).tocsr()
+    if n <= 200:
+        lam = float(np.linalg.eigvalsh(Ms.toarray())[0])
+    else:
+        from scipy.sparse.linalg import ArpackNoConvergence, eigsh
+
+        v0 = np.random.default_rng(0).standard_normal(n)
+        try:
+            lam = float(eigsh(Ms, k=1, which="SA", tol=1e-4, maxiter=10, ncv=30, v0=v0,
+                              return_eigenvectors=False)[0])
+        except ArpackNoConvergence as exc:
+            if len(exc.eigenvalues) == 0:
+                return
+            lam = float(np.min(exc.eigenvalues.real))
+    if lam <= 1e-12:
+        raise ValueError(f"{name} must be symmetric positive definite; the smallest "
+                         f"eigenvalue of its diagonally scaled form is about {lam:.3g}")
+
+
 def check_interval(interval: Any, name: str = "interval") -> Tuple[float, float]:
     try:
         a, b = interval
@@ -82,7 +118,7 @@ def check_interval(interval: Any, name: str = "interval") -> Tuple[float, float]
 
 
 def check_real(value: Any, name: str) -> float:
-    # Intervals can extend below zero.
+    # Intervals and shifts can extend below zero.
     return _check_real(value, name, minimum=-np.inf)
 
 

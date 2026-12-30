@@ -85,6 +85,10 @@ class VectorSpace(Protocol):
 
     def random(self) -> np.ndarray: ...
 
+    # A space with a method limits(theta, largest) sets the residual limits of
+    # the Ritz values itself. It may order them by magnitude and has to check
+    # the pairs on its own, since trlan then only looks at the estimates.
+
     def dense(self, matvec: Callable[[np.ndarray], np.ndarray], n: int) -> np.ndarray:
         """The whole operator as a dense symmetric matrix (small ``n`` only)."""
         ...
@@ -267,6 +271,7 @@ def trlan(matvec: Callable[[np.ndarray], np.ndarray], n: int, nev: int, *,
     matvecs = 0
     anorm = spread = 0.0
     limit = np.zeros(0)
+    custom = getattr(space, "limits", None)
     eps = np.finfo(np.float64).eps
     theta = np.zeros(0)
     Y = np.zeros((0, 0))
@@ -311,7 +316,8 @@ def trlan(matvec: Callable[[np.ndarray], np.ndarray], n: int, nev: int, *,
         T = T + T.conj().T
         diagonal = H.diagonal()[:msz].real
         with np.errstate(over="ignore"):
-            offset = diagonal[0] if np.ptp(diagonal) < abs(diagonal[0]) else 0.
+            close = custom is None and np.ptp(diagonal) < abs(diagonal[0])
+            offset = diagonal[0] if close else 0.
         # The errors of eigh grow with an offset that all eigenvalues share.
         np.fill_diagonal(T, diagonal - offset)
         theta, Y = space.eigh(T)
@@ -320,7 +326,9 @@ def trlan(matvec: Callable[[np.ndarray], np.ndarray], n: int, nev: int, *,
             theta, Y = theta[::-1], Y[:, ::-1]
         beta = H[msz, msz - 1].real if msz < n else 0.0
         anorm = max(anorm, float(np.max(np.abs(theta))))
-        if tol is None:
+        if custom is not None:
+            limit = custom(theta, anorm)
+        elif tol is None:
             spread = max(spread, _spectral_width(theta))
             limit = extreme_limits(theta, anorm, spread=spread)
             cap = rounding_limits(theta, anorm, spread=spread)
@@ -331,7 +339,8 @@ def trlan(matvec: Callable[[np.ndarray], np.ndarray], n: int, nev: int, *,
         # estimate still qualifies for the independent residual check.
         estimates = np.abs(beta * Y[msz - 1, :])
         reach = 0.5 * limit if verify else limit
-        if (tol is None and 1e-4 * spread < 10 * eps * anorm and matvecs + m <= maxiter * m
+        if (tol is None and custom is None and 1e-4 * spread < 10 * eps * anorm
+                and matvecs + m <= maxiter * m
                 and not np.all(estimates[:nev] <= reach[:nev]) and error is None):
             # Rounding errors of the products can be wider than the spectrum.
             error = _rounding_error(space, matvec, V[:, :msz] @ Y[:, 0])
@@ -350,11 +359,14 @@ def trlan(matvec: Callable[[np.ndarray], np.ndarray], n: int, nev: int, *,
             # Retain the wanted Ritz vectors and search their orthogonal
             # complement from an independent direction. Repeat on a change
             # anywhere in the list, even if the cutoff itself did not move.
-            gap = np.maximum(limit[:nev], 64 * eps * anorm)
+            gap = limit[:nev] if custom else np.maximum(limit[:nev], 64 * eps * anorm)
             changed = previous is None or np.any(np.abs(theta[:nev] - previous) > gap)
             done = (msz >= n or not verify
                     or (v0 is None and abs(theta[0] - theta[nev - 1]) <= np.max(gap))
                     or (not changed and msz > nev and conv[nev]))
+            if done and custom is not None:
+                ok = True
+                break
             Q = V[:, :msz] @ Y[:, :nev]
             direction = None
             if done:
@@ -427,8 +439,9 @@ def trlan(matvec: Callable[[np.ndarray], np.ndarray], n: int, nev: int, *,
         trlen = p
     nr = nev if nreturn is None else max(nev, min(int(nreturn), msz))
     X = V[:, :msz] @ Y[:, :nr]
-    if residuals is None:
+    if residuals is None and custom is None:
         residuals = _residuals(space, matvec, theta[:nev], X[:, :nev])[1]
         matvecs += len(residuals)
-    return TRLanResult(theta[:nr].copy(), X, ok, int(np.count_nonzero(residuals <= limit[:nev])),
+    nconv = lead if residuals is None else int(np.count_nonzero(residuals <= limit[:nev]))
+    return TRLanResult(theta[:nr].copy(), X, ok, nconv,
                        it, matvecs, residuals, float(np.max(limit[:nev])), anorm, lead, searched)
