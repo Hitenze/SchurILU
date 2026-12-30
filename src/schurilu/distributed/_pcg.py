@@ -16,7 +16,7 @@ from schurilu.krylov._common import (
 
 from ._block_pcg import BlockCG, _Breakdown
 from ._layout import _mpi
-from ._operator import RowOperator, as_row_operator
+from ._operator import as_row_operator
 
 
 def pcg(A: Any, b: Any, x0: Any = None, M: Any = None, tol: Any = 1e-6,
@@ -69,6 +69,9 @@ def _preconditioner_signature(rows, M):
 
 def _prepare(A, op, b, x0, M, tol, maxiter, atol, callback, method, block_size, backend, observe):
     rows = op.layout
+    if op.device is not None:
+        raise NotImplementedError("pcg needs a matrix that takes NumPy arrays, "
+                                  f"got one on {op.device}")
     _require_hermitian(A, op.dtype, "PCG requires a Hermitian positive definite operator")
     for fn in (callback, observe):
         if fn is not None and not callable(fn):
@@ -210,7 +213,7 @@ def _iteration_operator(op, dtype):
         return op, 0
     with np.errstate(all="ignore"):
         scaled = rows.checked("PCG matrix scale", _scaled_matrix, X, dtype, shift)
-    return RowOperator.from_local_matrix(rows, scaled), shift
+    return op._with_rows(scaled), shift
 
 
 def _precondition(rows, solve, blocks, R, grouped):
