@@ -609,6 +609,32 @@ def test_solvers_that_overwrite_their_input(backend_name, dtype):
             np.testing.assert_allclose(M.solve(b[:, 0]), x[:, 0], rtol=limit, atol=limit)
 
 
+@pytest.mark.parametrize("backend_name", ["python", "cpp"])
+def test_methods_that_change_their_matrix(backend_name):
+    """The hierarchy keeps its own blocks, since C is still needed for the correction."""
+    if backend_name == "cpp" and not backend.compiled_available():
+        pytest.skip("needs the compiled extension")
+
+    class Scaled:
+        def __init__(self, block):
+            block.data *= 2
+            self.lu = splu(block.tocsc())
+
+        def solve(self, x):
+            return self.lu.solve(2 * x)
+
+    A = fd3d(6, 6, 6)
+    keep = A.copy()
+    options = dict(nlev=2, k=2, rank_k=216, partition="spectral", backend=backend_name)
+    M = GeMSLR(A, block_method=Scaled, last_method=Scaled, **options)
+    plain = GeMSLR(A, **options)
+    for level, other in zip(M.levels, plain.levels):
+        for name in {"B", "E", "F", "C"} & set(level):
+            np.testing.assert_array_equal(level[name].toarray(), other[name].toarray())
+    np.testing.assert_array_equal(A.toarray(), keep.toarray())
+    np.testing.assert_allclose(A @ M.solve(np.ones(216)), 1, atol=1e-10)
+
+
 def test_singular_block_in_a_direct_method():
     A = sparse.lil_matrix(fd3d(6, 6))
     A[0, :18] = 0

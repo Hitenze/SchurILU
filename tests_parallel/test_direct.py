@@ -2,6 +2,7 @@
 import contextlib
 import functools
 import gc
+import subprocess
 import sys
 import warnings
 from typing import Any
@@ -477,6 +478,66 @@ def test_factors_outlive_a_solve_on_another_stream(cpu_as_gpu, monkeypatch):
     assert {id(M.levels[0]["ilu_B"]._lu), id(M.levels[1]["ilu_C"]._pivots)} <= kept
 
 
+def test_users_solvers_run_on_the_stream_of_the_setup(cpu_as_gpu, monkeypatch):
+    """Their memory is unknown, and safe to reuse only after work on that stream."""
+    log: list = []
+    first, second = Stream(1, log), Stream(2, log)
+    streams = [first]
+    recorded = []
+
+    @contextlib.contextmanager
+    def use(stream):
+        streams.append(stream)
+        try:
+            yield
+        finally:
+            streams.pop()
+
+    monkeypatch.setattr(torch.cuda, "stream", use)
+    for module in (_direct, _cudss):
+        monkeypatch.setattr(module, "current_stream", lambda device: streams[-1])
+        monkeypatch.setattr(module, "record", lambda stream, *v: recorded.append((stream.cuda_stream, v)))
+    seen = []
+
+    class Solver:
+        device = "cuda"
+
+        def __init__(self, block):
+            self.inverse = torch.linalg.inv(getattr(block, "tensor", block).to_dense())
+
+        def solve(self, b):
+            seen.append((streams[-1].cuda_stream, b, list(log)))
+            if fail:
+                raise ArithmeticError
+            return self.inverse @ b
+
+    A = fd3d(8, 8)
+    fail = False
+    partial = fake(A, 40)
+    b = torch.ones(64, 2, dtype=torch.float64)
+    for M in (si.GeMSLR(A, device="cuda", rank_k=64, block_method=Solver, last_method=Solver),
+              partial.with_schur_solver(Solver(partial.S))):
+        expected = M.solve(b)
+        assert not log and not recorded
+        streams[:] = [second]
+        seen.clear()
+        x = M.solve(b)
+        np.testing.assert_array_equal(x, expected)
+        np.testing.assert_allclose(A @ x, 1, atol=1e-10)
+        for stream, right, before in seen:
+            assert stream == 1 and before[-1] == (1, "waits for", 2)
+            assert any(s == 1 and any(v is right for v in kept) for s, kept in recorded)
+        assert seen and log[-1] == (2, "waits for", 1)
+        fail = True
+        with pytest.raises(ArithmeticError):
+            M.solve(b)
+        assert streams == [second] and log[-1] == (2, "waits for", 1)
+        fail = False
+        streams[:] = [first]
+        log.clear()
+        recorded.clear()
+
+
 def test_out_of_memory():
     gc.collect()
     before = set(fake_cudss.objects)
@@ -558,6 +619,18 @@ def test_wide_right_hand_sides_stay_in_range(dtype):
     close(M.solve(z) / 1e200, x)
     x = M.solve((b * (1 + 1j)).conj())
     close(M.solve(torch.from_numpy(z).conj()).numpy() / 1e200, x)
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.complex64])
+def test_right_hand_sides_in_range_are_not_scaled(dtype):
+    """The solution can be as large as the type allows."""
+    A = sparse.csr_matrix(2e-38 * np.array([[1, -10], [0, 1]]), dtype=dtype)
+    wide = np.result_type(dtype, np.float64)
+    b = np.full(2, 2e-38, dtype=wide)
+    for M in (_dense.dense_lu(A), fake(A)):
+        x = M.solve(b)
+        assert x.dtype == wide
+        np.testing.assert_allclose(x, [11, 1], rtol=1e-6)
 
 
 def test_tensors_with_strides_and_duplicates():
@@ -676,6 +749,21 @@ def test_a_default_device_does_not_matter():
         torch.set_default_device(None)
     np.testing.assert_allclose(A @ x, 1)
     np.testing.assert_allclose(T, x)
+
+
+def test_import_with_another_default_device():
+    code = ("import torch; torch.set_default_device('meta'); from schurilu.gpu import dense_lu; "
+            "import numpy; print(dense_lu(2 * numpy.eye(2)).solve(numpy.ones(2)))")
+    done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
+    assert done.stdout.split() == ["[0.5", "0.5]"]
+
+
+def test_storage_of_prepared_factors():
+    A = fd3d(8, 8)
+    M = sip.GeMSLR(A, block_method=lambda B: sip.ilut(B), last_method=lambda B: sip.ilut(B))
+    assert M.factor.nnz_ilu == sum(s.factor.nnz for s in M.factor._solvers) > 0
+    assert M.factor.nnz == M.factor.nnz_ilu + M.factor.nnz_lowrank
+    assert "nnz_ilu" in repr(M.factor)
 
 
 def test_eliminate_and_back_substitute_belong_together():

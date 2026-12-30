@@ -86,15 +86,18 @@ class Hierarchy(DirectSolver):
         solver = level["solver"]
         if isinstance(solver, DirectSolver):
             return solver.solve(X.T).T
+
+        def solve(B):
+            Y = solver.solve(B)
+            if not isinstance(Y, torch.Tensor) or Y.shape != X.T.shape or Y.device != self.device:
+                raise TypeError(f"a solver of a GeMSLR block must return a tensor of shape "
+                                f"{tuple(X.T.shape)} on {self.device}")
+            if Y.is_complex() and not X.is_complex():
+                raise TypeError("a solver of a GeMSLR block returned complex values for real ones")
+            return Y.to(self._torch_dtype, copy=True).T
+
         # A user's solver can overwrite its input and return the same storage again.
-        B = X.T.clone()
-        Y = solver.solve(B)
-        if not isinstance(Y, torch.Tensor) or Y.shape != X.T.shape or Y.device != self.device:
-            raise TypeError(f"a solver of a GeMSLR block must return a tensor of shape "
-                            f"{tuple(X.T.shape)} on {self.device}")
-        if Y.is_complex() and not X.is_complex():
-            raise TypeError("a solver of a GeMSLR block returned complex values for real ones")
-        return Y.to(self._torch_dtype, copy=True).T
+        return self._at_home(solve, X.T.clone())
 
     def _solve(self, B):
         X = torch.empty_like(B)

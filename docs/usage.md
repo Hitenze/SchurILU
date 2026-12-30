@@ -473,9 +473,9 @@ print(info, M.partition, M.nlev, M.fill_factor())
 #### Direct solvers for the blocks
 
 `block_method` and `last_method` replace the ILU of the interior blocks and of
-the last level. Each is a function that takes a sparse block and returns an
-object with `solve`. The ILU options then apply only to the levels that still
-use ILU. `solve` can get double precision vectors for a single precision `A`,
+the last level. Each is a function that takes its own copy of a sparse block and
+returns an object with `solve`. The ILU options then apply only to the levels that
+still use ILU. `solve` can get double precision vectors for a single precision `A`,
 and complex ones for a real `A`. With exact factors everywhere, and `rank_k` and
 `arnoldi_maxiter` at least as large as the interface, the preconditioner is an
 exact inverse.
@@ -525,7 +525,8 @@ x, info = fgmres(A, b, M=apply, tol=1e-8)
 A `block_method` or `last_method` of your own gets a block with `shape`, `dtype`,
 `device` and `tensor`, the block as a CSR tensor on the GPU. It returns an object
 whose `device` is that of the block and whose `solve` takes and returns tensors of
-shape `(m, k)` there, in the type of `A`.
+shape `(m, k)` there, in the type of `A`. `solve` always runs on the CUDA stream on
+which `M` was built.
 
 The solvers also work alone:
 

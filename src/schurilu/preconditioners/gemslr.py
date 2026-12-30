@@ -231,7 +231,7 @@ class GeMSLR:
     def _factor_with(self, method, block, levi, last):
         try:
             if self.device is None:
-                solver = method(block)
+                solver = method(block.copy())  # it can work in place
             else:
                 from schurilu.gpu._gemslr import factor
 
@@ -495,7 +495,13 @@ class GeMSLR:
     @property
     def nnz_ilu(self) -> int:
         """Entries in the factors of the interior blocks and the last level."""
-        return sum(solver.nnz for solver in self._solvers if solver is not None)
+        total = 0
+        for solver in self._solvers:
+            if getattr(solver, "backend", None) == "parallel" and hasattr(solver, "factor"):
+                solver = solver.factor
+            if solver is not None:
+                total += solver.nnz
+        return total
 
     @property
     def nnz_lowrank(self) -> int:
