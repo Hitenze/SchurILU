@@ -182,7 +182,7 @@ class Vectors(_Sums):
 
     @staticmethod
     def dtype_of(x) -> Any:
-        return x.dtype
+        return np.dtype(x.dtype)
 
     # Blocks (n, k)
 

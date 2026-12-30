@@ -427,17 +427,21 @@ def _fgmres(v, op, B, X, tol, atol, scalar, limit, restart, solve, blocks, callb
     powers = powers[ids]
 
     def directions():
-        """Next basis vectors with M applied, as input of the product."""
-        columns = [c.direction() for c in cycles]
-        if solve is None:
-            return v.stack(columns)
-        if blocks and len(columns) > 1:
-            Z = user(solve, v.stack(columns))
-        else:
-            Z = v.stack([user(solve, v.copy(x)) for x in columns])
-        for i, c in enumerate(cycles):
-            c.Z[c.size] = Z[:, i]
-        return v.cast(Z, dtype)
+        return [c.direction() for c in cycles]
+
+    def preconditioned(V):
+        """M applied to the columns V. M may communicate, so every rank makes every call."""
+        if blocks and len(V) > 1:
+            Z = v.attempt(user, solve, v.stack(V))
+            return None if Z is None else [Z[:, i] for i in range(len(V))]
+        Z = [v.attempt(user, solve, v.copy(x)) for x in V]
+        return None if any(z is None for z in Z) else Z
+
+    def store(Z):
+        if solve is not None:
+            for c, z in zip(cycles, Z):
+                c.Z[c.size] = z
+        return v.cast(v.stack(Z), dtype)
 
     def columns(W):
         W = v.cast(W, dtype)
@@ -451,8 +455,13 @@ def _fgmres(v, op, B, X, tol, atol, scalar, limit, restart, solve, blocks, callb
     # A distributed matrix can leave its error checks to the next reduction.
     unchecked = getattr(work, "product", None)
     for step in range(1, limit + 1):
-        Z = v.attempt(directions)
-        if Z is None:    # the next reduction reports the error
+        # After an error a rank goes on with zeros until the next reduction reports it.
+        Z = v.attempt(directions) or v.columns(v.zeros_like(v.take(B, ids)))
+        if solve is not None:
+            Z = preconditioned(Z)
+        if Z is not None:
+            Z = v.attempt(store, Z)
+        if Z is None:
             Z = v.zeros_like(v.take(B, ids))
         if unchecked is not None:
             W = v.attempt(user, unchecked, Z[:, 0] if len(ids) == 1 else Z)

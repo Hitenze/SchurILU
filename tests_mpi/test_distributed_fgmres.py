@@ -239,6 +239,28 @@ def test_failure_on_one_rank_is_raised_on_all(where, wrap):
     assert rows.sum(1) == rows.size
 
 
+@pytest.mark.parametrize("columns", [None, 3])
+@pytest.mark.parametrize("call", [1, 2, 5])
+def test_failure_of_a_collective_preconditioner(columns, call):
+    """It takes vectors, and the failure of one column must not end the calls for the others."""
+    A = convection()
+    rows = RowLayout.from_global_size(A.shape[0])
+    op = dist.matrix(A[rows.rows])
+    calls = []
+
+    def solve(x):
+        calls.append(1)
+        y = rows.local(rows.allgather(x)) / 6
+        if rows.rank == rows.size - 1 and len(calls) == call:
+            raise IndexError("on purpose")
+        return y
+
+    M = SimpleNamespace(layout=rows, shape=A.shape, solve=solve)
+    with pytest.raises(IndexError, match="on purpose"):
+        si.fgmres(op, rows.random(5, columns), M=M)
+    assert rows.max(len(calls)) == len(calls)
+
+
 def test_floating_point_errors_reach_all_ranks():
     A = convection()
     rows = RowLayout.from_global_size(A.shape[0])
@@ -283,6 +305,8 @@ def test_options_are_checked_on_all_ranks():
         si.fgmres(op, B, method="block")
     with pytest.raises(NotImplementedError, match="block_size"):
         si.fgmres(op, B, block_size=4)
+    for kind in (np.float64, float, "float64"):
+        assert si.fgmres(op, b, M=SimpleNamespace(dtype=kind, solve=np.copy))[1] == 0
     # As in the serial solver, one column has nothing to share.
     x, info = si.fgmres(op, b, method="block", block_size=4)
     assert info == 0
