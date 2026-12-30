@@ -1,5 +1,7 @@
 """Distributed block Jacobi, RAS and Schur complement preconditioners."""
 
+import gc
+import weakref
 from functools import partial
 
 import numpy as np
@@ -385,6 +387,67 @@ def test_schur_with_small_coefficients_on_one_process(name):
         D = distribute(A, rows)
         steps.append(fgmres(D, b, dist.schur(D, method, **options))[1])
     assert steps[1] <= steps[0] + 2
+
+
+@several
+@pytest.mark.parametrize("name", ["ilu0", "superlu"])
+@pytest.mark.parametrize("size", [1e-35, 1e35])
+def test_schur_near_the_limits_of_single_precision(name, size):
+    # A times size over processes in a ring. The couplings are much larger than the diagonal.
+    n = 2 * (SIZE // 2)
+    counts = {r: int(r < n) for r in range(SIZE)}
+    i = np.arange(n)
+    A = 1e-4 * np.eye(n)
+    A[i, i ^ 1] = 1
+    rows = layout(n, counts) if n == SIZE else dist.RowLayout([1] * n + [0])
+    b = np.where(i % 2, .5, 1.)
+    method, options = METHODS[name] if name == "ilu0" else EXACT[name]
+    M = dist.schur(distribute(sp.csr_matrix((A * size).astype(np.float32)), rows), method, **options)
+    x = M.solve(rows.local((b * size).astype(np.float32)))
+    np.testing.assert_allclose(x, rows.local(np.linalg.solve(A, b)), rtol=1e-3)
+
+
+@several
+def test_schur_solution_that_overflows():
+    # The solution begins with 4e38, more than single precision holds.
+    A = np.array([[1, -1, 0, 0], [-1, 1, -1, 0], [0, -1, 2, 1], [0, 0, 0, 1]], np.float32)
+    rows = dist.RowLayout([3, 1] + [0] * (SIZE - 2))
+    b = np.array([0, 0, -2e38, 2e38], np.float32)
+    M = dist.schur(distribute(sp.csr_matrix(A), rows), si.superlu, droptol=0.)
+    with pytest.raises(ValueError, match="NaN or Inf"):
+        M.solve(rows.local(b))
+    np.testing.assert_allclose(M.solve(rows.local(b / 4)), rows.local(np.array([1e38, 1e38, 0, .5e38])), rtol=1e-4, atol=1e33)
+
+
+@pytest.mark.parametrize("kind", KINDS)
+@pytest.mark.parametrize("name", ["ilut", "superlu"])
+def test_factors_are_released(kind, name):
+    alive = weakref.WeakSet()
+
+    class Factors:
+        accepts_blocks = True
+
+        def __init__(self, a, nB=None):
+            method, options = METHODS[name]
+            self.M = method(a, **options) if nB is None else method(a, nB=nB, **options)
+            alive.add(self)
+
+        def solve(self, b):
+            return self.M.solve(b)
+
+    A = matrix()
+    rows = layout(A.shape[0])
+    D = distribute(A, rows)
+    gc.collect()
+    gc.disable()
+    try:
+        M = KINDS[kind](D, lambda a: Factors(a))
+        M.solve(np.ones(rows.nloc))
+        assert alive
+        del M
+        assert not alive
+    finally:
+        gc.enable()
 
 
 def saddle_point(m):

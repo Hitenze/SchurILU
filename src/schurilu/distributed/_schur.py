@@ -73,7 +73,10 @@ class _TwoFactors:
         assert solver is not None    # nB > 0
         self.B = solver
         self.dtype = self.B.dtype
-        self.S: Any = self
+
+    @property
+    def S(self):    # an attribute would be a reference cycle, which keeps the factors alive
+        return self
 
     def __matmul__(self, y):
         dtype = self.arrays.dtype(y)
@@ -181,11 +184,13 @@ class _Interface:
         return S @ y
 
     def product(self, y, ghosts, dtype):
-        x = self._times_S(y, dtype)
-        return (x if self.off is None else x + self.off @ ghosts) * self.scale
+        # Large rows can overflow before they are scaled, small ones can make large vectors overflow.
+        before, after = min(self.scale, 1.), max(self.scale, 1.)
+        x = self._times_S(y * before, dtype)
+        return (x if self.off is None else x + self.off @ (ghosts * before)) * after
 
     def finish(self, w, y, ghosts, dtype):
-        return self._finite(self.partial.back_substitute(w, y))
+        return self.partial.back_substitute(w, y)
 
 
 class _Scaled:
@@ -447,6 +452,8 @@ class Schur(_Preconditioner):
         def result(finish):
             x = arrays.zeros(a.shape, dtype)
             x[self._p] = arrays.cast(finish(), dtype).reshape(a.shape)
+            if not arrays.finite(x):
+                raise ValueError("preconditioner returned NaN or Inf")
             return x
 
         with np.errstate(all="ignore"):
