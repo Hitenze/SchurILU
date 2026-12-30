@@ -300,20 +300,32 @@ def test_failure_of_packing_is_raised_on_all(solver, columns, monkeypatch):
 
 @pytest.mark.parametrize("columns", [None, 2])
 @pytest.mark.parametrize("solver", ["fgmres", "pcg"])
-def test_failure_of_any_vector_operation(solver, columns, monkeypatch):
-    """One rank runs out of memory in one operation. All ranks still make the same calls."""
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+@pytest.mark.parametrize("lasting", [False, True])
+def test_failure_of_any_vector_operation(solver, columns, dtype, lasting, monkeypatch):
+    """One rank runs out of memory in one operation, or from there on.
+
+    All ranks still make the same calls, with the same dtype.
+    """
     from schurilu.krylov._vectors import Vectors
-    A = fd3d(4, 4, 3)
+    A = fd3d(4, 4, 3).astype(dtype)
     rows = RowLayout.from_global_size(A.shape[0])
     op = dist.matrix(A[rows.rows])
-    b, x0 = rows.random(1, columns), rows.random(2, columns)
-    M = SimpleNamespace(layout=rows, solve=lambda x: x / 6 + 0 * rows.max(1))
-    calls, fail = [], [0]
+    b, x0 = (rows.random(seed, columns).astype(dtype) for seed in (1, 2))
+    given = b.copy()
+    calls, fail, kinds = [], [0], set()
+
+    def scale(x):
+        kinds.update(rows.comm.allgather(x.dtype.str))
+        x /= 6      # M may overwrite its argument
+        return x
+
+    M = SimpleNamespace(layout=rows, solve=scale)
 
     def counted(plain):
         def operation(*args):
             calls.append(1)
-            if len(calls) == fail[0]:
+            if len(calls) == fail[0] or lasting and 0 < fail[0] < len(calls):
                 raise MemoryError("on purpose")
             return plain(*args)
         return staticmethod(operation)
@@ -341,6 +353,8 @@ def test_failure_of_any_vector_operation(solver, columns, monkeypatch):
         else:    # after the last reduction
             np.testing.assert_array_equal(x, y)
         assert rows.max(raised) == raised
+        np.testing.assert_array_equal(b, given)
+    assert len(kinds) == 1
     assert raised > total - 5
 
 

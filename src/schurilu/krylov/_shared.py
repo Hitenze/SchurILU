@@ -174,7 +174,8 @@ def pcg(v, op, B, X, tol, atol, scalar, limit, solve, blocks, callback, zero_gue
 
     def narrowed(Y):
         with np.errstate(all="ignore"):
-            return v.attempt(v.cast, Y, dtype, default=Y)
+            # M needs one dtype on all ranks, so the default is not Y.
+            return v.attempt(v.cast, Y, dtype, default=X[:, :Y.shape[1]])
 
     def working_residual(indices):
         return narrowed(v.pick(R, indices))
@@ -448,8 +449,8 @@ def _fgmres(v, op, B, X, tol, atol, scalar, limit, restart, solve, blocks, callb
     powers = powers[ids]
 
     def spare(count):
-        """Finite vectors for a rank that goes on after an error."""
-        return B[:, :count]
+        """Vectors for a rank that goes on after an error. M may overwrite them, unlike b."""
+        return X[:, :count]
 
     def directions():
         return [c.direction() for c in cycles]
