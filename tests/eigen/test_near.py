@@ -526,6 +526,62 @@ def test_all_but_one_eigenvalue_next_to_a_singular_shift(n):
                                np.sort(abs(np.arange(n) - 1.))[:-1], atol=1e-13)
 
 
+@pytest.mark.parametrize("stiffness", [1e12, 1e13, 1e14, 1e15])
+def test_soft_eigenvalues_closer_than_a_stiff_one(stiffness):
+    # The zero of the stiff chain is only known to eps * stiffness.
+    A = sp.block_diag([free_chain(np.ones(59)), free_chain(np.full(39, stiffness))])
+    soft = 2. - 2. * np.cos(np.arange(60) * np.pi / 60)
+    for j, k in ((2, 2), (4, 3), (7, 5), (35, 5)):
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            r = eigen.near(A, k, soft[j])
+        if stiffness < 1e14:
+            assert r.info["converged"]
+        if r.info["converged"]:
+            farthest = np.max(abs(r.eigenvalues - soft[j]))
+            closer = soft[abs(soft - soft[j]) < farthest - 1e-9]
+            assert np.all(np.min(abs(closer[:, None] - r.eigenvalues), axis=1) < 1e-9)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        r = eigen.near(A, 1, .01654509)
+    assert not r.info["converged"] or abs(r.eigenvalues[0] - soft[2]) < 1e-9
+
+
+@pytest.mark.parametrize("stiffness", [1e11, 1e12, 1e13])
+def test_soft_eigenvalues_next_to_a_stiff_part_are_accurate(stiffness):
+    # A free grid with a stiff inclusion.
+    n = 30
+    c = np.ones((n, n))
+    c[5:15, 8:20] = stiffness * np.random.default_rng(3).uniform(.5, 2., (10, 12))
+    p = np.arange(n * n).reshape(n, n)
+    i = np.r_[p[:, 1:].ravel(), p[1:].ravel()]
+    j = np.r_[p[:, :-1].ravel(), p[:-1].ravel()]
+    v = np.r_[np.minimum(c[:, 1:], c[:, :-1]).ravel(), np.minimum(c[1:], c[:-1]).ravel()]
+    G = sp.csr_matrix((np.r_[v, v], (np.r_[i, j], np.r_[j, i])), shape=(n * n, n * n))
+    A = sp.diags(np.asarray(G.sum(axis=1)).ravel()) - G
+    # The inclusion moves as one body.
+    group = np.where(c.ravel() > 1., 0, np.cumsum(c.ravel() == 1.))
+    P = sp.csr_matrix((np.ones(n * n), (np.arange(n * n), group)))
+    soft = (G.toarray() == 1.).astype(float)
+    B = np.diag(soft.sum(axis=1)) - soft
+    w = la.eigvalsh(P.T @ B @ P, (P.T @ P).toarray())[:6]
+    r = eigen.near(A, 6, 0.)
+    assert r.info["converged"]
+    np.testing.assert_allclose(r.eigenvalues, w, atol=w[1] * 1e-15 * stiffness)
+
+
+def test_shift_too_far_to_tell_the_eigenvalues_apart():
+    A = fd3d(12, 12, 1)
+    w = la.eigvalsh(A.toarray())
+    r = eigen.near(A, 3, -1e9)
+    assert r.info["converged"]
+    np.testing.assert_allclose(r.eigenvalues, w[:3], atol=1e-5)
+    for sigma in (-1e12, -1e16):
+        with pytest.warns(RuntimeWarning, match="did not converge"):
+            r = eigen.near(A, 3, sigma)
+        assert r.info["status"] == "order_open"
+
+
 def test_default_limit_includes_the_rounding_of_the_shift():
     d = np.r_[1e-17 * np.arange(1., 301.) / 300., 1. + np.linspace(0., 1., 100)]
     r = eigen.near(sp.diags(d), 3, .01)

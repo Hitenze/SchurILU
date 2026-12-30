@@ -48,7 +48,7 @@ class _ShiftedSolver:
         self.solves, self.worst = 0, 0.
         self.absolute, self.signs = {}, np.random.default_rng(0)
         # A diagonal added to A - sigma M, in rounding errors of its rows.
-        self.errors, self.level, self.moved_by = 0., 0, 0.
+        self.errors, self.level, self.moved_by, self.softest = 0., 0, 0., 0.
         self.failure = ""
         if callback is None:
             self.rows = self._rows()
@@ -61,7 +61,9 @@ class _ShiftedSolver:
         mass = 1. if self.M is None else np.asarray(abs(self.M).sum(axis=1)).ravel()
         rows = np.maximum(np.asarray(abs(self.A).sum(axis=1)).ravel(), abs(self.sigma) * mass)
         smallest = np.min(rows[rows > 0]) if rows.any() else 1.
-        return np.finfo(float).eps * np.maximum(rows, smallest)
+        rows = np.maximum(rows, smallest)
+        self.softest = float(np.min(rows / mass))    # as a change of sigma
+        return np.finfo(float).eps * rows
 
     def _factor(self):
         """Factor A - sigma M, away from an eigenvalue at sigma.
@@ -398,6 +400,8 @@ def _near(solver, options, v0):
     # vector supplies the size of the rounding errors.
     x = space.random()[:, None]
     Ax, Mx = np.array(solver.A @ x), solver.mass(x)
+    # From farther away the search cannot tell the eigenvalues apart.
+    far = bool(Ax.any() and 1e-10 * abs(sigma) * _lengths(Mx)[0] > _lengths(Ax)[0])
     # A few huge entries need not harm the others. Compare typical components.
     tiny = np.finfo(float).tiny
     size, mass = (float(np.median(y[y > 0])) if y.any() else 0. for y in (np.abs(Ax), np.abs(Mx)))
@@ -466,6 +470,35 @@ def _near(solver, options, v0):
                 break
         return pairs, limit
 
+    def polish(pairs, limit):
+        # The pairs belong to a matrix with errors in its rows. Two steps with
+        # the residuals of A itself take their effect out.
+        nonlocal products
+        space.locked = space.locked[:, :0]
+        for _ in range(2):
+            w, _, U, res = pairs
+            if products + w.size > maxiter * m:
+                break
+            MU = solver.mass(U)
+            products += w.size
+            Y = U
+            for r in (np.array(solver.A @ U) - MU * w).T:
+                y, _, before, after = space.orth(Y, scale_power2(solver.solve(r), exponent))
+                if after > 1e-10 * before:
+                    Y = np.column_stack((Y, y / after))
+            V = _extract(solver, Y)[2]
+            same = np.argsort(-_lengths(MU.conj().T @ V), kind="stable")[:w.size]
+            # The corrections can be stiff and spoil the small eigenvalues of
+            # the large projection. Project once more without them.
+            trial = _extract(solver, V[:, np.sort(same)])
+            bound = limits(*trial[:3])
+            # They can also blur soft pairs that were exact.
+            rounded = 2 * np.finfo(float).eps * solver.rounding(trial[2])
+            if np.any(trial[3] > np.minimum(bound, 2 * res + rounded)):
+                break
+            pairs, limit = trial, bound
+        return pairs, limit
+
     def order_open(pairs):
         # The errors in the rows of A - sigma M move the eigenvalues and may
         # change their order around sigma. Can one be closer than the k-th?
@@ -477,7 +510,10 @@ def _near(solver, options, v0):
         moves = abs(solver.errors) * _lengths(solver.rows[:, None] * U) / mass
         solver.moved_by = float(np.max(moves))
         last = np.argsort(distance, kind="stable")[k - 1]
-        if distance[last] <= 8 * eps * solver.rounding(U)[last] / mass[last]:
+        # Nothing is closer if the k-th value is at sigma up to rounding errors.
+        # Those of a stiff pair are no measure for softer ones.
+        rounded = 8 * eps * np.min(solver.rounding(U) / mass)
+        if distance[last] <= min(rounded, 1e-12 * solver.softest):
             return False
         near = float(distance[last]) * (1 - 1e-6)
 
@@ -535,8 +571,8 @@ def _near(solver, options, v0):
         refinements += products - before
         if w.size == wanted and np.all(res <= limit):
             complete = pairs, limit
-            undecided = order_open(pairs)
-            if not undecided or wanted >= min(k + EXTRA, n - 1):
+            undecided = far or order_open(pairs)
+            if far or not undecided or wanted >= min(k + EXTRA, n - 1):
                 break
             wanted = min(2 * wanted - k + 1, n - 1)
             space.locked = U
@@ -559,6 +595,10 @@ def _near(solver, options, v0):
             break
     if complete is not None:
         pairs, limit = complete
+        if solver.moved_by > 1e-12 * solver.softest:
+            before = products
+            pairs, limit = polish(pairs, limit)
+            refinements += products - before
         order = np.sort(np.argsort(pairs[1], kind="stable")[:k])
         pairs, limit = tuple(x[..., order] for x in pairs), limit[order]
     w, distance, U, res = pairs

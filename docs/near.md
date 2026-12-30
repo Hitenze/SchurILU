@@ -37,8 +37,11 @@ errors of each row to its diagonal before the factorization. The returned pairs
 are still tested with `A` itself. `info["shift_solver"]["moved_by"]` reports how
 far this moves the eigenvalues in the search. Next to very stiff parts that can
 exceed the gaps between the closest eigenvalues. `near` then computes up to 31
-more pairs to find out which ones are the closest, and if that stays open,
-`info["converged"]` is false.
+more pairs to find out which ones are the closest, which takes up to 2.5 times
+the solves, and corrects the result by two steps with `A`. If the order stays
+open within the rounding errors of `A`, `info["converged"]` is false. That also
+happens for a shift more than `1e10` times larger than the matrix, which sees
+all eigenvalues at the same distance.
 
 ## Functions and your own solver
 
