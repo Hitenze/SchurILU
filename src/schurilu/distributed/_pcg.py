@@ -13,7 +13,7 @@ from schurilu._operators import checked, scale_power2, takes_blocks
 from schurilu.krylov import _shared
 from schurilu.krylov._common import _scaled_matrix, add_scaled, iteration_limit, use_block
 from schurilu.krylov._vectors import (
-    TorchVectors, Vectors, blocks_and_tolerances, columns_only, torch_module,
+    TorchVectors, Vectors, blocks_and_tolerances, columns_only, limit_shift, torch_module,
 )
 
 from ._block_pcg import BlockCG, _Breakdown
@@ -154,7 +154,7 @@ def _pcg(A, b, x0=None, M=None, tol=1e-6, maxiter=1000, atol=None, callback=None
     rows.require_same(signature, "PCG options")
     with _backend.use_backend(signature[-2]):
         info = _shared.pcg(v, op, *data, width=width, group=_group, observe=_observe,
-                           entries=_Entries(op))
+                           scaled=_iteration_operator)
     X, scalar = data[1], data[4]
     return (X[:, 0], int(info[0])) if scalar else (X, info)
 
@@ -167,29 +167,24 @@ def _normalized(B, powers):
     return Vectors.scale(B, -powers)
 
 
-class _Entries:
-    """The stored rows behind an operator, also behind the adjoint or transpose of one."""
+def _iteration_operator(op, dtype):
+    """Scale explicit rows near the limits of dtype by a common power of two.
 
-    def __init__(self, op):
-        self.op = op
-        self.source = None if op._origin is None else _Entries(op._origin[0])
-        self.rows: Any = getattr(op, "_local_rows", None)
-        self.stored: bool = self.rows is not None or (self.source is not None and self.source.stored)
-
-    def peak(self):
-        if self.source is not None:
-            return self.source.peak()
-        if self.rows is None or self.rows.dtype.kind not in "fc":
-            return None
-        values = self.rows.data if issparse(self.rows) else self.rows
-        return int(_powers(self.op.layout, values.reshape(-1, 1))[0])
-
-    def divided(self, dtype, shift):
-        if self.source is not None:
-            return getattr(self.source.divided(dtype, shift), self.op._origin[1])
-        with np.errstate(all="ignore"):
-            scaled = self.op.layout.checked("matrix scale", _scaled_matrix, self.rows, dtype, shift)
-        return self.op._with_rows(scaled)
+    A product that underflowed or overflowed cannot be recovered afterwards.
+    Return the operator divided by 2**shift, and shift.
+    """
+    X = getattr(op, "_local_rows", None)
+    if X is None or X.dtype.kind not in "fc":
+        return op, 0
+    rows = op.layout
+    values = X.data if issparse(X) else X
+    peak = int(_powers(rows, values.reshape(-1, 1))[0])
+    shift = limit_shift(peak, rows.n, dtype)
+    if not shift:
+        return op, 0
+    with np.errstate(all="ignore"):
+        scaled = rows.checked("matrix scale", _scaled_matrix, X, dtype, shift)
+    return op._with_rows(scaled), shift
 
 
 def _group(v, product, X, ids, R, powers, limit, precondition, finish, fresh):

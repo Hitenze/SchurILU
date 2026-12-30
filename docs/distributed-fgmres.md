@@ -45,7 +45,9 @@ A column that does not converge returns the best of its iterates at the ends of
 the cycles. The last one can be much worse if `A` is singular and `b` is outside
 its range, or if `M` is far from an inverse. Once the residual has grown by
 1/eps, 4.5e15 in double precision, the column stops before `maxiter` with the
-number of its steps as `info`. The callback reports the residual of the current
+number of its steps as `info`. A nearly singular `A` also allows a huge `x` whose
+residual looks small by rounding only. If a second evaluation finds it larger than
+that of `x0`, `x0` is returned. The callback reports the residual of the current
 iterate, which can be larger than that of the `x` returned at `maxiter`.
 
 An exception in `M` on one rank travels with the next sum, and all ranks raise an

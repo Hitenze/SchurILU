@@ -116,8 +116,8 @@ class RowOperator:
         self._rmv, self._rmm = rmatvec, rmatmat
         # Sparse or dense local rows, when they are the whole product.
         self._local_rows: Any = None
-        # For an adjoint or transpose the operator it belongs to, and "H" or "T".
-        self._origin: Any = None
+        # Whether the products use stored numbers on all ranks, in the precision of the vector.
+        self._stored = False
 
     def _input(self, x, src, ndim, reverse=False, convert=True):
         """Validate local rows of x and convert them to the dtype of the product."""
@@ -185,7 +185,7 @@ class RowOperator:
         H = RowOperator(self.column_layout, self._rmv, matmat=self._rmm, rmatvec=self._mv,
                         rmatmat=self._mm, column_layout=self.layout, dtype=self.dtype,
                         device=self.device)
-        H._origin = self, "H"
+        H._stored = self._stored_everywhere()
         return H
 
     @property
@@ -208,8 +208,12 @@ class RowOperator:
         T = RowOperator(self.column_layout, conjugate(self._rmv), matmat=conjugate(self._rmm),
                         rmatvec=conjugate(self._mv), rmatmat=conjugate(self._mm),
                         column_layout=self.layout, dtype=self.dtype, device=self.device)
-        T._origin = self, "T"
+        T._stored = self._stored_everywhere()
         return T
+
+    def _stored_everywhere(self):
+        own = self._stored or self._local_rows is not None
+        return bool(self.layout.sum(int(own)) == self.layout.size)
 
     def _with_rows(self, matrix: Any) -> RowOperator:
         """An operator of the same kind for other explicit local rows."""

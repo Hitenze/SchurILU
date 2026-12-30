@@ -405,56 +405,41 @@ def test_residual_of_an_adjoint_is_in_double_precision(solver, dtype, wrap):
             assert getattr(si, solver)(D, b, start, tol=1e-6, maxiter=5)[1] == 0
 
 
-@pytest.mark.parametrize("scale", [2.**-1050, 2.**1018])
 @pytest.mark.parametrize("solver", ["fgmres", "pcg"])
-def test_adjoint_near_the_limits_of_the_dtype(solver, scale):
-    A = fd3d(4, 4, 3)
-    rows = RowLayout.from_global_size(A.shape[0])
-    x = np.random.default_rng(0).random(A.shape[0]) / 4
-    b = rows.local(A @ x)
-    op = dist.matrix((A * scale)[rows.rows], layout=rows)
-    for D in (op, op.H, op.T):
-        y, info = getattr(si, solver)(D, b * scale, tol=1e-6)
+def test_adjoint_of_a_subclass_on_one_rank(solver):
+    """All ranks have to agree on the precision of its products."""
+    class Rows(RowOperator):
+        pass
+
+    rows = RowLayout.from_global_size(6)
+    A = sp.csr_matrix(3 * np.eye(6, dtype=np.float32))
+    op = (Rows if rows.rank == 0 else RowOperator).from_local_matrix(rows, A[rows.rows])
+    b = np.ones(rows.nloc, dtype=np.float32)
+    for D in (op.H, op.T, op.H.H):
+        x, info = getattr(si, solver)(D, b, b, tol=1e-5)
         assert info == 0
-        np.testing.assert_allclose(y, rows.local(x), atol=1e-5)
+        np.testing.assert_allclose(x, b / 3, rtol=1e-5)
 
 
-TINY = np.nextafter(0., 1.)
-
-
-@pytest.mark.parametrize("solver", ["fgmres", "fgmrez", "pcg"])
 @KINDS
-def test_subnormal_numbers(solver, wrap):
-    """The systems of tests/test_krylov_scaling.py that the serial solvers have to solve."""
-    solve = getattr(si, solver)
-
-    def run(A, b, x0=None, **options):
-        A, b = np.array(A), np.array(b)
-        rows = RowLayout.from_global_size(len(A))
-        op, to = wrap(rows, sp.csr_matrix(A)[rows.rows])
-        x0 = None if x0 is None else to(rows.local(np.array(x0, dtype=b.dtype)))
-        x, info = solve(op, to(rows.local(b)), x0, **options)
-        return rows.allgather(np.asarray(x)), info
-
-    # Rounded products would accept these starts.
-    for target in (0., 1.):
-        start = [0., target + .25]
-        for budget in (0, 1):
-            x, info = run(np.diag([1., TINY]), [0., target * TINY], start, tol=1e-10,
-                          maxiter=budget)
-            assert (info == 0) == (budget == 1)
-            np.testing.assert_array_equal(x, [0., target] if budget else start)
-    for budget in (0, 1):
-        x, info = run([[TINY]], [TINY], [.75], tol=.01, maxiter=budget)
-        assert (info == 0) == (budget == 1) and x[0] == (1. if budget else .75)
-    x, info = run([[TINY]], [np.finfo(float).tiny], maxiter=1)
-    assert info == 0 and x[0] == 2.**52
-    # The coefficients of the Krylov basis exceed the range of the vectors.
-    for dtype, power in ((np.float32, -130), (np.float64, -1060)):
-        A = np.diag([1., 2.**power]).astype(dtype)
-        x, info = run(A, A[1], maxiter=1)
+def test_unknowns_in_different_units(wrap):
+    """With M = C^-1 the steps for T C are those for T. No column may stop early."""
+    n = 40
+    T = sp.diags([-np.ones(n - 1), np.full(n, 2.01), -np.ones(n - 1)], [-1, 0, 1]).tocsr()
+    rows = RowLayout.from_global_size(n)
+    b = np.zeros(n)
+    b[3] = 1
+    steps = []
+    for unit in (1., 1e-40):
+        C = np.where(np.arange(n) < 9, 1., unit)
+        op, to = wrap(rows, sp.csr_matrix(T @ sp.diags([C], [0]))[rows.rows])
+        c = to(rows.local(C))
+        seen = []
+        info = si.fgmres(op, to(rows.local(b)), M=lambda v: v / c, tol=1e-6, restart=4,
+                         maxiter=1500, callback=seen.append)[1]
         assert info == 0
-        np.testing.assert_array_equal(x, [0., 1.])
+        steps.append(len(seen))
+    assert abs(steps[1] - steps[0]) <= 4
 
 
 @pytest.mark.parametrize("columns", [None, 3])

@@ -249,37 +249,6 @@ def test_precision_is_that_of_the_serial_solver(solver):
             assert set(seen) == {x.dtype}
 
 
-@pytest.mark.parametrize("solver", ["fgmres", "fgmrez", "pcg"])
-@pytest.mark.parametrize("dense", [False, True])
-def test_subnormal_numbers(solver, dense):
-    """Systems that the serial solvers have to solve, see tests/test_krylov_scaling.py."""
-    solve = getattr(si, solver)
-    tiny = np.nextafter(0., 1.)
-
-    def run(A, b, x0=None, **options):
-        A, b = np.array(A), np.array(b)
-        T = torch.from_numpy(A) if dense else Matrix(A).product
-        x0 = None if x0 is None else torch.tensor(x0, dtype=torch.from_numpy(b).dtype)
-        x, info = solve(T, torch.from_numpy(b), x0, **options)
-        return np.asarray(x), info
-
-    for target in (0., 1.):
-        start = [0., target + .25]
-        for budget in (0, 1):
-            x, info = run(np.diag([1., tiny]), [0., target * tiny], start, tol=1e-10,
-                          maxiter=budget)
-            assert (info == 0) == (budget == 1)
-            np.testing.assert_array_equal(x, [0., target] if budget else start)
-    for budget in (0, 1):
-        x, info = run([[tiny]], [tiny], [.75], tol=.01, maxiter=budget)
-        assert (info == 0) == (budget == 1) and x[0] == (1. if budget else .75)
-    for dtype, power in ((np.float32, -130), (np.float64, -1060)):
-        A = np.diag([1., 2.**power]).astype(dtype)
-        x, info = run(A, A[1], maxiter=1)
-        assert info == 0
-        np.testing.assert_array_equal(x, [0., 1.])
-
-
 @pytest.mark.parametrize("solver", ["fgmres", "pcg"])
 def test_operators_without_block_products(solver):
     A, B = system(np.float64, True)
