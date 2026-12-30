@@ -28,7 +28,8 @@ for part in r.info["slice_results"]:
    dominant eigenvectors of `p(M⁻¹ A)`. A Rayleigh-Ritz step with `A` and `M`
    gives the eigenpairs.
 4. The slice is searched again orthogonally to the vectors found. This finds further
-   copies of repeated eigenvalues. `complete=False` skips it.
+   copies of repeated eigenvalues, and goes on until a random start vector shows
+   that nothing is left.
 5. The slices are merged and all residuals are checked with the original matrices.
 
 | `method` | Eigensolver |
@@ -46,7 +47,8 @@ with a shift needs far fewer operations. For a few eigenpairs at one end use
 ## Inputs
 
 `A`, `M`, `n`, `bsolve`, `bsqrt` and `hermitian` work as for the
-[spectral density](spectrum.md#inputs). Without factorizations:
+[spectral density](spectrum.md#inputs), except that `bsolve_tol` is 1e-12 and `bsolve_deg` 500
+by default, since errors of the solves go into the residuals. Without factorizations:
 
 ```python
 from scipy.sparse import identity
@@ -70,11 +72,23 @@ absolute. The default multiplies `‖M v‖` by a factor of the method (from 1e-
 smaller. It never falls below the rounding errors of the products and of the polynomial, which
 grow with its degree.
 
-A slice that stops early gives a `RuntimeWarning`, and its record in
-`info["slice_results"]` has `converged=False`. Then eigenvalues can be missing.
-Raise `mlan` (`PLanN`), `max_its` or `max_deg`, or change `nslices`. The search uses
-random vectors, so completeness is very likely but not proved. Compare
-`len(r)` with `info["ecount"]` and its standard error `info["ecount_stderr"]`.
+A slice has converged if all its pairs pass this test and no other eigenvalue is
+left. For the second part let `φ_j` be the Lanczos polynomials of the last search. An
+eigenvalue still missing would need a start vector with a component of at most
+`(Σ φ_j(t)²)^(-1/2)` along its eigenvector, where `t` is the smallest value of the filter on the
+slice. The search stops when this is `1e-6 / √n`, which a random vector has with
+a probability below 1e-6 (for a mass matrix with a large condition number the
+bound is weaker).
+
+Otherwise there is a `RuntimeWarning`, and the record of the slice in
+`info["slice_results"]` has `converged=False`. Eigenvalues can then be missing.
+If `filter_degree` has reached `max_deg`, the filter cannot separate the slice from its
+neighbours: raise `max_deg`, or take a wider interval. Otherwise raise `mlan` or `max_its`,
+or change `nslices`.
+
+`info["ecount"]` is the estimate used to divide the interval. Its standard error
+`info["ecount_stderr"]` leaves out the smoothing of the density, which can be much
+larger for short intervals.
 
 The methods and their defaults follow
 [EVSL](https://www-users.cse.umn.edu/~saad/software/EVSL/): R. Li, Y. Xi, L. Erlandson and

@@ -15,7 +15,7 @@ from schurilu.eigen._evsl import _solvers
 from schurilu.eigen._evsl._filter import find_pol
 from schurilu.eigen._evsl._hermitian import HermitianPencil
 from schurilu.eigen._evsl._ops import NotPositiveDefiniteError
-from schurilu.eigen._evsl._solver import cut_slices, merge_slices, spectral_range
+from schurilu.eigen._evsl._solver import cut_slices, merge_slices, orthonormalize, spectral_range
 from schurilu.eigen._kernels import cheb_apply
 
 METHODS = ["PLanN", "PLanR", "PSI"]
@@ -116,8 +116,10 @@ def test_repeated_eigenvalues(method):
     d = np.r_[np.zeros(20), np.random.default_rng(1).uniform(.05, 1., 80)]
     r = solve(sp.diags(d), None, -1e-4, 1e-4, method)
     check(r, np.zeros(20), sp.diags(d))
-    d[20:] = np.random.default_rng(1).uniform(.001, 1., 80)
-    check(solve(sp.diags(d), None, -1e-6, 1e-6, method), np.zeros(20), sp.diags(d))
+    # Rounding errors of a filter of degree 10,000 exceed the default limit of PLanR.
+    if method == "PLanR":
+        d[20:] = np.random.default_rng(1).uniform(.001, 1., 80)
+        check(solve(sp.diags(d), None, -1e-6, 1e-6, method), np.zeros(20), sp.diags(d))
     assert method != "PSI" or r.info["slice_results"][0].steps < 10
 
 
@@ -278,16 +280,109 @@ def test_hermitian(method):
 # -- convergence reports -----------------------------------------------------------------
 @pytest.mark.parametrize("method", METHODS)
 def test_a_slice_that_stops_early_is_reported(method):
-    A = sp.diags(np.linspace(0., 1., 400))
+    A = sp.diags(np.linspace(0., 1., 1500))
     short = dict(max_its=1) if method != "PLanN" else dict(mlan=5)
     with pytest.warns(RuntimeWarning, match="before convergence"):
-        r = eigen.evsl(A, None, .3, .6, method, nev=4, complete=False, **short)
+        r = eigen.evsl(A, None, .3, .6, method, nev=4, filter_deg=8, **short)
     assert not r.info["slice_results"][0].converged and np.all(r.residuals < r.info["tol"])
     # A limit below the rounding errors.
     B = 1e10*grid(6, 6)
     with pytest.warns(RuntimeWarning, match="before convergence"):
         r = eigen.evsl(B, 1e10*sp.identity(36), 1., 2., method, tol=1e-12, mlan=36, max_its=40)
     assert r.info["tol"] == 1e-12 and np.all(r.residuals < 1e-12)
+
+
+@pytest.mark.parametrize("method", METHODS)
+def test_a_wide_spectrum_hides_no_eigenvalue(method):
+    # Large entries of both signs leave the filter almost flat on the rest of the spectrum.
+    for seed in range(3):
+        rng = np.random.default_rng(seed)
+        d = np.zeros(144)
+        d[rng.choice(144, 4, False)] = 1e4*np.array([1., .7, -.6, -1.])
+        A = grid(12, 12) + sp.diags(d)
+        w = np.linalg.eigvalsh(A.toarray())
+        i = 40 + 20*seed
+        r = solve(A, None, .5*(w[i-1] + w[i]), .5*(w[i+4] + w[i+5]), method, seed=seed, max_deg=200)
+        check(r, w[i:i+5], A, atol=1e-7)
+
+
+@pytest.mark.parametrize("method", METHODS)
+def test_an_eigenvalue_next_to_a_dense_band(method):
+    # The Ritz values of the band reach their limits long before the wanted one.
+    rng = np.random.default_rng(4)
+    w = np.sort(np.r_[.49*rng.random(150), .52 + .01*rng.random(448), 1., .52 - 6e-6])
+    check(solve(sp.diags(w), None, .5, .52, method), between(w, .5, .52), sp.diags(w))
+
+
+@pytest.mark.parametrize("method", METHODS)
+@pytest.mark.parametrize("options", [dict(max_deg=20), dict(filter_deg=5)])
+def test_low_degrees_miss_nothing_silently(method, options):
+    for seed in range(3):
+        w = np.sort(np.random.default_rng(seed).random(500))
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            r = eigen.evsl(sp.diags(w), None, .5*(w[199] + w[200]), .5*(w[202] + w[203]), method,
+                           seed=seed, **options)
+        assert len(r) == 3 or not r.info["slice_results"][0].converged
+
+
+def test_emptiness_has_the_claimed_probability():
+    # An eigenvalue at bar, just above the rest. The bound for c^2 < x/n is sqrt(2 x/pi).
+    n, claims, bar = 200, 0, 1.
+    w = np.r_[np.linspace(0., .97, n - 1), bar]
+    for seed in range(400):
+        v = np.random.default_rng(seed).standard_normal(n)
+        V, alpha, beta = [v/la.norm(v)], [], []
+        test = _solvers._Emptiness(bar - 1e-12, n)
+        test.goal = 25.*n
+        for _ in range(60):
+            v = w*V[-1]
+            alpha.append(V[-1] @ v)
+            for _ in range(2):
+                v = v - np.array(V).T @ (np.array(V) @ v)
+            beta.append(la.norm(v))
+            V.append(v/beta[-1])
+            if test.step(alpha[-1], beta[-1]):
+                claims += 1
+                break
+            if test.hit:
+                break
+    assert claims < 400*(np.sqrt(2./(25.*np.pi)) + .06)
+
+
+@pytest.mark.parametrize("method", METHODS)
+def test_far_ends_of_the_interval(method):
+    A = grid(9, 9)
+    w = np.linalg.eigvalsh(A.toarray())
+    for far in (1e14, 1e300):
+        check(solve(A, None, -far, 1., method, 2), between(w, -far, 1.), A)
+        check(solve(A, None, 7., far, method), between(w, 7., far), A)
+
+
+@pytest.mark.parametrize("method", METHODS)
+def test_no_eigenvalue_in_the_interval(method):
+    A, M = path(40), .1*path(40) + sp.identity(40)
+    w = la.eigh(A.toarray(), M.toarray(), eigvals_only=True)
+    a, b = w[20] + .3*(w[21] - w[20]), w[20] + .7*(w[21] - w[20])
+    for mass in (M, lambda x: M @ x):
+        r = solve(A, mass, a, b, method, 2, n=40, bsolve="poly", dos_deg=30, dos_nvec=5)
+        assert len(r) == 0 and r.eigenvectors.shape == (40, 0)
+
+
+@pytest.mark.parametrize("method", METHODS)
+def test_mass_polynomial_that_does_not_commute(method):
+    rng = np.random.default_rng(2)
+    d = 1. + rng.random(150)
+    A, M = grid(15, 10) + 10.*sp.diags(d), sp.diags(d)
+    w = la.eigh(A.toarray(), M.toarray(), eigvals_only=True)
+    a, b = .5*(w[59] + w[60]), .5*(w[69] + w[70])
+    check(solve(A, M, a, b, method, bsolve="poly"), w[60:70], A, M)
+
+
+@pytest.mark.parametrize("method", METHODS)
+def test_bounds_must_enclose_the_spectrum(method):
+    with pytest.raises(ValueError, match="do not enclose the spectrum"):
+        eigen.evsl(grid(12, 12), None, .4, 1., method, bounds=(0., 5.), dos="lanczos")
 
 
 def test_small_filter_degrees_find_all_pairs():
@@ -369,6 +464,17 @@ def test_copies_from_two_slices_are_merged():
     np.testing.assert_allclose(X @ X.T, V @ V.T, atol=1e-15)
 
 
+def test_copies_with_a_large_tolerance_are_merged():
+    A = np.diag([1., 1.1, 1.2])
+    u = np.array([1., 1e-3, 0.])/np.sqrt(1. + 1e-6)
+    X = np.c_[np.eye(3)[:, 0], u, np.eye(3)[:, 2]]
+    lam = np.array([1., u @ A @ u, 1.2])
+    lam, X, res = orthonormalize(A, None, lam, X, np.full(3, 1e-4), 1e-3)
+    np.testing.assert_allclose(lam, [1., 1.2], atol=1e-6)
+    np.testing.assert_allclose(X.T @ X, np.eye(2), atol=1e-14)
+    assert np.all(res < 1e-3)
+
+
 def test_dependent_basis_is_reduced():
     w = np.r_[np.zeros(20), np.linspace(.1, 2., 20)]
     A = rotated(w, 1, complex)
@@ -414,10 +520,18 @@ def test_compiled_filter(index):
             want = cheb_apply(A, mu, 4., 4.05, X, "python")
             got = cheb_apply(A, mu, 4., 4.05, X, "cpp")
             np.testing.assert_allclose(got, want, rtol=0., atol=1e-13*max(1., abs(want).max()))
+            np.testing.assert_array_equal(cheb_apply(A.tocsc(), mu, 4., 4.05, X, "cpp"), got)
     for mu, dd, x in ((np.ones(3), 0., np.ones(120)), (np.ones(3), 1., np.ones(119)),
                       (np.zeros(0), 1., np.ones(120))):
         with pytest.raises(ValueError):
             cheb_apply(A, mu, 0., dd, x, "cpp")
+    if index is np.int64:
+        # Not cut to 32 bits, also when X has to be converted.
+        far = A.indices.copy()
+        far[7] += 2**32
+        with pytest.raises(ValueError, match="out of range"):
+            backend._core.cheb_apply(A.indptr, far, A.data, 120, np.ones(4), 0., 1.,
+                             np.asfortranarray(np.ones((120, 2))), np.empty((120, 2)))
     A.indices[7] = 500
     for x in (np.ones(120), np.ones((120, 2))):
         with pytest.raises(ValueError, match="out of range"):

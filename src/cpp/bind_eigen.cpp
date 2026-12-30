@@ -64,8 +64,9 @@ template <class I> static void bind_index(nb::module_ &m) {
               }
               if (!ok) throw nb::value_error("column index out of range");
           },
-          nb::arg("indptr"), nb::arg("indices"), nb::arg("data"), nb::arg("n"), nb::arg("mu"),
-          nb::arg("cc"), nb::arg("dd"), nb::arg("X"), nb::arg("Y").noconvert(),
+          // Without conversion, or 64-bit indices could end up in the 32-bit overload.
+          nb::arg("indptr").noconvert(), nb::arg("indices").noconvert(), nb::arg("data"),
+          nb::arg("n"), nb::arg("mu"), nb::arg("cc"), nb::arg("dd"), nb::arg("X"), nb::arg("Y").noconvert(),
           "Y[:] = sum_j mu[j] T_j((A - cc I)/dd) X by the three-term recurrence.");
 }
 

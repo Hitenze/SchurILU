@@ -105,7 +105,7 @@ def cut_slices(dos: SpectralDensity, a: float, b: float, lmin: float, lmax: floa
 
 def solve_slice(pencil: Pencil, method: str, sa: float, sb: float, first: bool, lmin: float,
                 lmax: float, k: int, opts: Dict[str, Any], tol: float, mass: float,
-                complete: bool, rng: np.random.Generator) -> Tuple[SliceResult, np.ndarray, float]:
+                rng: np.random.Generator) -> Tuple[SliceResult, np.ndarray, float]:
     """The eigenpairs in ``[sa, sb]``, about ``k`` of them expected, and the limit used.
 
     The rounding errors of a filter grow with its degree. ``tol`` is raised to
@@ -120,10 +120,13 @@ def solve_slice(pencil: Pencil, method: str, sa: float, sb: float, first: bool, 
         empty = np.zeros(0)
         return (SliceResult((sa, sb), empty, empty, 0, 0, 0, True),
                 np.empty((n, 0), pencil.dtype), tol)
+    # Tolerances relative to an end must not exceed those of the spectrum.
+    size = max(abs(lmin), abs(lmax))
+    fa, fb = max(fa, -2. * size), min(fb, 2. * size)
     k = max(1, min(k, n))
     f = find_pol(fa, fb, lmin, lmax, damping=opts["damping"], thresh_int=opts["thresh_int"],
                  thresh_ext=opts["thresh_ext"], max_deg=opts["max_deg"], deg=opts["filter_deg"])
-    tol = max(tol, mass * min(EPS * f.deg * max(abs(lmin), abs(lmax)), 1e-2 * (fb - fa)))
+    tol = max(tol, mass * min(EPS * f.deg * size, 1e-2 * (fb - fa)))
     m = opts["mlan"]
     m = min(max(opts["basis"][0] * k, opts["basis"][1]) if m is None else m, n)
     out: SliceSolve
@@ -135,14 +138,13 @@ def solve_slice(pencil: Pencil, method: str, sa: float, sb: float, first: bool, 
                          max_its=its * m if opts["limit"] is None else its)
     else:
         its = opts["max_its"] if opts["limit"] is None else opts["limit"]
-        out = subspace_iteration(pencil, f, fa, fb, nev=k, max_its=its, tol=tol, rng=rng,
-                                 stall=50 if complete else None)
-    if complete and f.kind != 3:
+        out = subspace_iteration(pencil, f, fa, fb, nev=k, max_its=its, tol=tol, rng=rng)
+    if f.kind != 3:
         # About as many filter applications as the main solve took.
         applies = out.steps * (k if method == "PSI" else 1)
         m = min(max(m, 2 * len(out.eigenvalues) + 60, 100), n)
         out = complete_slice(pencil, f, fa, fb, out, tol=tol, rng=rng, mlan=m,
-                             budget=max(applies, 200))
+                             budget=max(applies, 4 * m))
     return (SliceResult((sa, sb), out.eigenvalues, out.residuals, k, f.deg, out.steps,
                         out.converged), out.eigenvectors, tol)
 
@@ -220,7 +222,7 @@ def original_pairs(A: Any, M: Any, lam: np.ndarray, X: np.ndarray, dscale: Optio
     res = column_norms(R)
     away = np.maximum(a - lam, lam - b)
     if np.any(away > 0.):
-        near = away <= 10. * (_residual_errors(M, R, res, dscale) + EPS * max(abs(a), abs(b)))
+        near = away <= 10. * (_residual_errors(M, R, res, dscale) + EPS * np.abs(lam))
         lam, X, res = lam[near], X[:, near], res[near]
     ok = res < tol
     for rec in records:
@@ -235,18 +237,25 @@ def orthonormalize(A: Any, M: Any, lam: np.ndarray, X: np.ndarray, res: np.ndarr
     """A Rayleigh-Ritz step on the pairs of all slices.
 
     Vectors of two slices are orthogonal only up to their residuals over the
-    distance of the eigenvalues. The step is kept if all pairs pass the test again.
+    distance of the eigenvalues. The step is kept if all pairs pass the test again,
+    or if two slices found the same pair and a large ``tol`` hid that.
     """
+    if lam.size < 2:
+        return lam, X, res
     MX = X if M is None else M @ X
     G = X.conj().T @ MX
-    if np.max(np.abs(G - np.eye(len(G))), initial=0.) <= 1e-12:
+    if np.max(np.abs(G - np.eye(len(G)))) <= 1e-12:
         return lam, X, res
-    try:
-        mu, Z, R = project(A, X, MX, 0.5 * (G + G.conj().T))
-    except np.linalg.LinAlgError:
-        return lam, X, res
+    w, U = np.linalg.eigh(0.5 * (G + G.conj().T))
+    keep = w > 0.25
+    Y = (X @ U[:, keep]) / np.sqrt(w[keep])
+    MY = Y if M is None else M @ Y
+    mu, Z, R = project(A, Y, MY, np.eye(Y.shape[1]))
     new = column_norms(R)
-    return (mu, X @ Z, new) if np.all(new < tol) else (lam, X, res)
+    if np.all(keep) and not np.all(new < tol):
+        return lam, X, res
+    ok = new < tol
+    return mu[ok], Y @ Z[:, ok], new[ok]
 
 
 def _scaled(A: Any, M: Any) -> Tuple[Any, Any, np.ndarray]:
@@ -295,9 +304,9 @@ def evsl(A: Any, M: Any = None, a: float = 0.0, b: float = 1.0, method: str = "P
          max_its: Optional[int] = None, damping: Optional[int] = None,
          thresh_int: Optional[float] = None, thresh_ext: Optional[float] = None,
          max_deg: int = 10000, filter_deg: int = 0, diag_scale: bool = True,
-         complete: bool = True, eigvecs: bool = True, seed: int = 0,
+         eigvecs: bool = True, seed: int = 0,
          backend: Optional[str] = None, bsolve: Any = "lu", bsqrt: Any = None,
-         bsolve_tol: Optional[float] = None, bsolve_deg: int = 200, n: Optional[int] = None,
+         bsolve_tol: float = 1e-12, bsolve_deg: int = 500, n: Optional[int] = None,
          hermitian: bool = False) -> EigResult:
     """All eigenpairs of ``A x = lambda M x`` with ``a <= lambda <= b``.
 
@@ -307,18 +316,20 @@ def evsl(A: Any, M: Any = None, a: float = 0.0, b: float = 1.0, method: str = "P
     eigenvalues.  Options left as ``None`` take the defaults of EVSL's drivers.
 
     ``A``, ``M``, ``n``, ``bsolve``, ``bsqrt``, ``bsolve_tol``, ``bsolve_deg``
-    and ``hermitian`` are those of :func:`spectral_density`.  Only products with
-    ``A`` are needed.  ``bounds`` must enclose the spectrum, by default
+    and ``hermitian`` are those of :func:`spectral_density`, with a smaller default of
+    ``bsolve_tol``, since its errors go into the residuals.  Only products with ``A``
+    are needed.  ``bounds`` must enclose the spectrum, by default
     :func:`spectrum_bounds` finds them.  ``diag_scale`` scales a real pencil with
     an explicit ``M`` to a unit diagonal of ``M``.
 
-    ``complete=True`` searches each slice again orthogonally to the vectors found
-    and adds pairs that the method missed, such as further copies of a repeated
-    eigenvalue.
+    Each slice is searched again orthogonally to the vectors found, until a random
+    start vector shows that no eigenvalue is left.  This adds pairs that the method
+    missed, such as further copies of a repeated eigenvalue.
 
     A pair is returned if its residual ``||A x - lambda M x||`` with ``x^H M x = 1``
     is below ``info["tol"]``.  A given ``tol`` is absolute.  The default is relative to
-    ``max(|a|, |b|) ||M x||`` with a factor from 1e-6 (``PLanN``) to 1e-10 (``PSI``).
+    ``||M x||`` times ``max(|a|, |b|)`` or the width of the spectrum, whichever is
+    smaller, with a factor from 1e-6 (``PLanN``) to 1e-10 (``PSI``).
     A slice that stops early raises a ``RuntimeWarning`` and has ``converged=False``
     in ``info["slice_results"]``.
     """
@@ -351,7 +362,7 @@ def evsl(A: Any, M: Any = None, a: float = 0.0, b: float = 1.0, method: str = "P
     info.update(getattr(pencil, "stats", {}))
     lam, X, res = np.zeros(0), np.zeros((n, 0), dtype=pencil.dtype), np.zeros(0)
     # Rounding error allowed to an eigenvalue on an end of [a, b].
-    slack = 1e3 * EPS * max(abs(a), abs(b), abs(lmin), abs(lmax))
+    slack = 1e3 * EPS * max(abs(lmin), abs(lmax))
     if b >= lmin - slack and a <= lmax + slack:
         start = time.perf_counter()
         density = _density(pencil, rng, method=opts["dos"], interval=None, npts=2,
@@ -375,7 +386,7 @@ def evsl(A: Any, M: Any = None, a: float = 0.0, b: float = 1.0, method: str = "P
                 k = int(opts["nev_factor"] * int(1 + count / nslices))
             # The merge can add the residuals of two copies.
             rec, Y, used = solve_slice(pencil, method, float(sa), float(sb), i == 0, lmin, lmax,
-                                       k, opts, 0.5 * limit, mass, complete, rng)
+                                       k, opts, 0.5 * limit, mass, rng)
             limits.append(2. * used)
             records.append(rec)
             vecs.append(Y)
@@ -390,7 +401,8 @@ def evsl(A: Any, M: Any = None, a: float = 0.0, b: float = 1.0, method: str = "P
             lam, X, res = orthonormalize(A, M, lam, X, res, limit)
         for rec in records:
             if not rec.converged:
-                warnings.warn("eigen.evsl: slice [{:g}, {:g}] stopped before convergence"
-                              .format(*rec.interval), RuntimeWarning, stacklevel=2)
+                warnings.warn("eigen.evsl: slice [{!r}, {!r}] stopped before convergence, "
+                              "eigenvalues can be missing".format(*rec.interval),
+                              RuntimeWarning, stacklevel=2)
     info.update(matvecs=pencil.matvecs, solves=pencil.solves)
     return EigResult(lam, X if eigvecs else None, res, info)
