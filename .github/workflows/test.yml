@@ -15,6 +15,7 @@ env:
   OMP_NUM_THREADS: '1'
   VECLIB_MAXIMUM_THREADS: '1'
   MPI_MODULES: '*/schurilu/distributed/*'
+  GPU_MODULES: '*/schurilu/gpu/*'
 
 jobs:
   test:
@@ -43,6 +44,11 @@ jobs:
           python -m pip install mypy
           python -m mypy --ignore-missing-imports --check-untyped-defs src/schurilu examples tests/wheel_smoke.py tests_parallel benchmarks/parallel.py
 
+      - name: Choose the kernels of an old OpenBLAS
+        if: matrix.python-version == '3.8'
+        # On some runners OpenBLAS 0.3.18 in SciPy 1.10.1 crashes in the generalized eigh.
+        run: echo "OPENBLAS_CORETYPE=Haswell" >> "$GITHUB_ENV"
+
       - name: Run tests with coverage
         run: pytest --cov=schurilu --cov-report=term-missing
 
@@ -50,9 +56,9 @@ jobs:
         if: matrix.python-version != '3.8'
         run: SCHURILU_BACKEND=python pytest -q --cov=schurilu --cov-append
 
-      - name: Check coverage outside the separately tested MPI modules
+      - name: Check coverage outside the separately tested MPI and GPU modules
         run: |
-          coverage report --omit="$MPI_MODULES" --fail-under=80
+          coverage report --omit="$MPI_MODULES,$GPU_MODULES" --fail-under=80
 
   compiled:
     runs-on: ${{ matrix.os }}
