@@ -74,8 +74,10 @@ must be flexible.
 With a positive `inner_tol` the steps stop once the residual of all scaled equations
 together falls by this factor. A process with small coefficients can dominate this
 residual, and the other equations are then solved less accurately. If the coefficients
-of the processes are of similar size, `inner_tol=1e-2` can save steps. ParGeMSLR
-uses this value with at most 5 steps by default, and does not scale the equations.
+of the processes are of similar size, `inner_tol=1e-2` can save steps.
+ParGeMSLR takes at most 5 steps. Its library has this tolerance by default, and the
+`inputs` file of its parallel drivers sets `1e-12`. By default it does not scale the
+equations.
 
 `ilu0`, `iluk` and `ilut` form `S_i` by a partial factorization, and factor it
 with the same method and options. Set `schur_method` to a function of `S_i` for
