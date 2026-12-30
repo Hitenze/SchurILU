@@ -379,7 +379,8 @@ class KernelOperator(_ParameterSnapshot, LinearOperator):
             return self._cache[ids[:, :, None], ids[:, None, :]]
         if self._torch is not None:
             # Large batches go in parts of 16 tiles to bound the workspace.
-            step = max(1, 16 * self.block_size**2 // ids.shape[1]**2)
+            width = ids.shape[1]
+            step = max(1, 16 * self.block_size**2 // (width * max(width, self.X.shape[1])))
             out = self._torch.local_blocks(ids[:step], self._derivative, self._axis)
             if step < len(ids):
                 first, out = out, np.empty(shape, dtype=self.dtype)
@@ -425,7 +426,10 @@ class KernelOperator(_ParameterSnapshot, LinearOperator):
             if self._derivative == "xy" and n:
                 return np.full(n, self._signal(slice(1), slice(1))[0, 0], dtype=self.dtype)
             v = {"amplitude": 2. * self.amplitude, None: self.amplitude * self.amplitude}
-            return np.full(n, v.get(self._derivative, 0.) + self._diagonal_shift, dtype=self.dtype)
+            # Round the signal before the noise is added, as in the tiles.
+            out = np.full(n, v.get(self._derivative, 0.), dtype=self.dtype)
+            out += self._diagonal_shift
+            return out
         return signal(self.X[:n], self.Y[:n], self.kind, self.length_scale,
                       self.amplitude, self._derivative, self.dtype, axis=self._axis,
                       nu=self.nu, paired=True)
@@ -494,15 +498,35 @@ class KernelOperator(_ParameterSnapshot, LinearOperator):
                     out[j] += tile.T @ b[i]
         return out[:, 0] if x.ndim == 1 else out
 
-    def _matvec(self, x):
-        return self._product(x, False)
+    def _batch(self, x, transpose):
+        # Vectors (..., n), or one column for older versions of SciPy.
+        x = np.asarray(x)
+        n = self.shape[1 - transpose]
+        if x.ndim < 2 or x.shape == (n, 1):
+            return self._product(x, transpose)
+        out = self._product(x.reshape(-1, n).T, transpose)
+        return out.T.reshape(x.shape[:-1] + (len(out),))
 
-    _matmat = _matvec
+    def _stack(self, x, transpose):
+        # Matrices (..., n, k).
+        x = np.asarray(x)
+        if x.ndim < 3:
+            return self._product(x, transpose)
+        x = np.moveaxis(x, -2, 0)
+        out = self._product(x.reshape(len(x), -1), transpose)
+        return np.moveaxis(out.reshape((len(out),) + x.shape[1:]), 0, -2)
+
+    def _matvec(self, x):
+        return self._batch(x, False)
+
+    def _matmat(self, X):
+        return self._stack(X, False)
 
     def _rmatvec(self, x):
-        return self._product(x, True)
+        return self._batch(x, True)
 
-    _rmatmat = _rmatvec
+    def _rmatmat(self, X):
+        return self._stack(X, True)
 
 
 @overload

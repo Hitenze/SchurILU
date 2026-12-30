@@ -69,7 +69,10 @@ def _checked(comm, stage: str, func: Callable[..., _T], *args, **kwargs) -> _T:
         result = func(*args, **kwargs)
     except Exception as exc:
         error = exc
-    _agree(comm, error, stage)
+    try:
+        _agree(comm, error, stage)
+    finally:
+        del error    # its traceback refers to this frame
     return cast(_T, result)
 
 
@@ -81,8 +84,11 @@ def _checked_same(comm, stage, func, *args):
         result, metadata = func(*args)
     except Exception as exc:
         error = exc
-    if any(v != metadata for v in _agree(comm, error, stage, metadata)):
-        raise ValueError(f"{stage} metadata must be the same on all ranks")
+    try:
+        if any(v != metadata for v in _agree(comm, error, stage, metadata)):
+            raise ValueError(f"{stage} metadata must be the same on all ranks")
+    finally:
+        del error
     return result
 
 
