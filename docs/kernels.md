@@ -151,11 +151,14 @@ product of centered points, which is faster and loses some digits by
 cancellation. For float32 the product is formed in float64 and the entries keep
 float32 accuracy, except that `compile=True` subtracts the coordinates up to 16
 dimensions, where this is faster. In float64 the default uses the product while
-the error of `r²` stays below about `3e-14`, that is for points within four
-length scales of their center in up to eight dimensions, and closer in more. `direct=True` always subtracts the coordinates.
-`direct=False` takes the product wherever it does not overflow. For points in
-`d` dimensions within `R` length scales of their center this changes `r²` by up
-to about `max(8, d) * 2.2e-16 * R²`. `K.direct` tells which way is in use.
+the error of `r²` stays below about `3e-14`. In up to eight dimensions that holds
+for points within four length scales of their center, in 1000 dimensions within
+1.6. `direct=True` always subtracts the coordinates. `direct=False` takes the
+product wherever it does not overflow. For points in `d` dimensions within `R`
+length scales of their center the error of `r²` is then up to about
+`(16 + d/32) * 2.2e-16 * R²`, and a few times that when all coordinates of a
+point are equal. `K.direct` tells which way is in use.
+
 `kind="matern"` runs only with the default engine.
 
 ## MPI
