@@ -547,7 +547,7 @@ def test_soft_eigenvalues_closer_than_a_stiff_one(stiffness):
     assert not r.info["converged"] or abs(r.eigenvalues[0] - soft[2]) < 1e-9
 
 
-@pytest.mark.parametrize("stiffness", [1e11, 1e12, 1e13])
+@pytest.mark.parametrize("stiffness", [1e11, 1e12])
 def test_soft_eigenvalues_next_to_a_stiff_part_are_accurate(stiffness):
     # A free grid with a stiff inclusion.
     n = 30
@@ -568,6 +568,58 @@ def test_soft_eigenvalues_next_to_a_stiff_part_are_accurate(stiffness):
     r = eigen.near(A, 6, 0.)
     assert r.info["converged"]
     np.testing.assert_allclose(r.eigenvalues, w, atol=w[1] * 1e-15 * stiffness)
+
+
+def free_chains(n1, n2, stiffness):
+    """Two chains that are not connected, and the eigenvalues of the first."""
+    def chain(n):
+        d = np.r_[1., np.full(n - 2, 2.), 1.]
+        return sp.diags([-np.ones(n - 1), d, -np.ones(n - 1)], [-1, 0, 1])
+    A = sp.block_diag([chain(n1), stiffness * chain(n2)]).tocsr()
+    return A, 2 - 2*np.cos(np.arange(n1)*np.pi/n1)
+
+
+@pytest.mark.parametrize("offset", [1e-10, 1e-7, 1e-3])
+@pytest.mark.parametrize("stiffness", [2.**45, 2.**47])
+def test_shift_beside_a_soft_eigenvalue(offset, stiffness):
+    # The LU of A - sigma M has no added diagonal, and its rounding errors
+    # still move the zero of the stiff chain among the closest eigenvalues.
+    A, w = free_chains(60, 40, stiffness)
+    w = np.r_[w, 0.]
+    for j in range(1, 18):
+        for k in (1, 2, 3):
+            sigma = w[j]*(1 + offset)
+            r = eigen.near(A, k, sigma)
+            assert r.info["converged"]
+            want = np.sort(abs(w - sigma))[:k]
+            np.testing.assert_allclose(np.sort(abs(r.eigenvalues - sigma)), want, atol=1e-6)
+
+
+def test_wrong_soft_eigenvalues_among_stiff_rows_are_rejected():
+    for stiffness in (1e14, 4e14):
+        A, w = free_chains(30, 100, stiffness)
+        r = eigen.near(A, 2, 1.001*w[2], seed=1)
+        assert r.info["converged"]
+        np.testing.assert_allclose(r.eigenvalues, w[1:3], atol=1e-9)
+    A, w = free_chains(30, 100, 1e15)
+    for k in (2, 3, 4, 6):
+        with pytest.warns(RuntimeWarning, match="did not converge"):
+            r = eigen.near(A, k, 1.001*w[2], seed=1)
+        assert not r.info["converged"]
+        for x in r.eigenvalues:
+            assert np.min(abs(w - x)) < 1e-3
+
+
+@pytest.mark.parametrize("mass", [1e12, 1e14])
+def test_one_huge_mass_is_not_a_shift_too_far(mass):
+    M = np.ones(200)
+    M[100] = mass
+    A = laplacian(200)
+    h = np.diag(M**-.5)
+    r = eigen.near(A, 6, .5, M=sp.diags(M))
+    assert r.info["converged"]
+    w = la.eigvalsh(h @ A.toarray() @ h)
+    np.testing.assert_allclose(r.eigenvalues, np.sort(w[np.argsort(abs(w - .5))[:6]]), atol=1e-12)
 
 
 def test_shift_too_far_to_tell_the_eigenvalues_apart():

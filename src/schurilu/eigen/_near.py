@@ -26,6 +26,8 @@ INVERSE_TOL = 1e-12
 # many cycles they are measured, and raise the tolerance up to a limit.
 PATIENCE = 5
 WORST_TOL = 1e-6
+# Rows of very different size: the largest residual in a row relative to its size.
+ROW_TOL = 1e-4
 # Smaller inverse Ritz values, relative to the largest, wait for a search in the
 # complement of the pairs already found.
 DEFER = 1e-3
@@ -48,7 +50,8 @@ class _ShiftedSolver:
         self.solves, self.worst = 0, 0.
         self.absolute, self.signs = {}, np.random.default_rng(0)
         # A diagonal added to A - sigma M, in rounding errors of its rows.
-        self.errors, self.level, self.moved_by, self.softest = 0., 0, 0., 0.
+        self.errors, self.level, self.moved_by = 0., 0, 0.
+        self.softest = self.stiffest = 0.
         self.failure = ""
         if callback is None:
             self.rows = self._rows()
@@ -58,11 +61,14 @@ class _ShiftedSolver:
 
     def _rows(self):
         """Rounding errors in the rows of A - sigma M."""
-        mass = 1. if self.M is None else np.asarray(abs(self.M).sum(axis=1)).ravel()
+        n = self.A.shape[0]
+        mass = np.ones(n) if self.M is None else np.asarray(abs(self.M).sum(axis=1)).ravel()
+        self.weights = mass
         rows = np.maximum(np.asarray(abs(self.A).sum(axis=1)).ravel(), abs(self.sigma) * mass)
         smallest = np.min(rows[rows > 0]) if rows.any() else 1.
         rows = np.maximum(rows, smallest)
-        self.softest = float(np.min(rows / mass))    # as a change of sigma
+        moves = rows / mass    # as a change of sigma
+        self.softest, self.stiffest = float(np.min(moves)), float(np.max(moves))
         return np.finfo(float).eps * rows
 
     def _factor(self):
@@ -110,6 +116,17 @@ class _ShiftedSolver:
     def rounding(self, U):
         """Rounding errors of (A - sigma M) u in units of eps."""
         return np.maximum(self._absolute("A", U), abs(self.sigma) * self._absolute("M", U))
+
+    def row_errors(self, w, distance, U):
+        """Residuals of A u = w M u where each row counts relative to its own size.
+
+        In a vector that is small in the stiff rows, rounding errors there hide
+        an error in the soft ones.
+        """
+        R = np.array(self.A @ U) - self.mass(U) * w
+        rows = (self.rows / (self.weights * np.finfo(float).eps))[:, None] + distance
+        root = np.sqrt(self.weights)[:, None]
+        return _lengths(R / (rows * root)) / _lengths(root * U)
 
     def _absolute(self, matrix, U):
         """Norms of |A| |u| or |M| |u|.
@@ -400,12 +417,14 @@ def _near(solver, options, v0):
     # vector supplies the size of the rounding errors.
     x = space.random()[:, None]
     Ax, Mx = np.array(solver.A @ x), solver.mass(x)
-    # From farther away the search cannot tell the eigenvalues apart.
-    far = bool(Ax.any() and 1e-10 * abs(sigma) * _lengths(Mx)[0] > _lengths(Ax)[0])
     # A few huge entries need not harm the others. Compare typical components.
     tiny = np.finfo(float).tiny
     size, mass = (float(np.median(y[y > 0])) if y.any() else 0. for y in (np.abs(Ax), np.abs(Mx)))
     rounding = 64 * np.finfo(float).eps * (size / max(mass, tiny) + abs(sigma))
+    # From farther away the search cannot tell the eigenvalues apart. A few huge
+    # masses can set the norms, and many tiny rows of A the typical component.
+    far = bool(0 < size < 1e-10 * abs(sigma) * mass
+               and _lengths(Ax)[0] < 1e-10 * abs(sigma) * _lengths(Mx)[0])
     size /= float(np.median(np.abs(x)))
 
     def measure():
@@ -502,18 +521,24 @@ def _near(solver, options, v0):
     def order_open(pairs):
         # The errors in the rows of A - sigma M move the eigenvalues and may
         # change their order around sigma. Can one be closer than the k-th?
-        if not solver.errors:
+        if solver.callback is not None:
             return False
+        level = abs(solver.errors) or 2.    # the LU makes errors of its own
         eps = np.finfo(float).eps
         w, distance, U, _ = pairs
         mass = _lengths(solver.mass(U))
-        moves = abs(solver.errors) * _lengths(solver.rows[:, None] * U) / mass
-        solver.moved_by = float(np.max(moves))
+        moved = level * float(np.max(_lengths(solver.rows[:, None] * U) / mass))
+        if solver.errors:
+            solver.moved_by = moved
         last = np.argsort(distance, kind="stable")[k - 1]
         # Nothing is closer if the k-th value is at sigma up to rounding errors.
         # Those of a stiff pair are no measure for softer ones.
         rounded = 8 * eps * np.min(solver.rounding(U) / mass)
         if distance[last] <= min(rounded, 1e-12 * solver.softest):
+            return False
+        # Without an added diagonal only parts of very different stiffness matter.
+        if not solver.errors and (solver.stiffest < 1e3 * solver.softest
+                                  or moved <= 1e-6 * distance[last]):
             return False
         near = float(distance[last]) * (1 - 1e-6)
 
@@ -522,7 +547,7 @@ def _near(solver, options, v0):
 
         y = outside(space.random())
         if w.size < n - 1:
-            if near + 2 * solver.moved_by > np.max(distance):
+            if near + 2 * moved > np.max(distance):
                 return True
             # Stiff rows can move an eigenvalue farther that is not among these.
             # Inverse iteration weighted by the errors finds it.
@@ -530,7 +555,7 @@ def _near(solver, options, v0):
             weights = solver.rows / largest
             for _ in range(3):
                 x = y / la.norm(y)
-                y = outside(solver.solve(weights * x)) * (solver.errors * largest)
+                y = outside(solver.solve(weights * x)) * (level * largest)
             if la.norm(np.sqrt(weights) * y) < .01 * la.norm(np.sqrt(weights) * x):
                 return False
         y = outside(y / la.norm(y))
@@ -603,9 +628,11 @@ def _near(solver, options, v0):
         pairs, limit = tuple(x[..., order] for x in pairs), limit[order]
     w, distance, U, res = pairs
     ok = res <= limit
+    if tol is None and solver.callback is None:
+        ok &= solver.row_errors(w, distance, U) <= ROW_TOL
     finished = complete is not None
     spent = not finished and (not out.converged or (w.size < k and bool(ok.all())))
-    converged = finished and not undecided
+    converged = finished and not undecided and bool(ok.all())
     info = dict(method="shift-invert", sigma=sigma, k=k, seed=seed,
                 tol=float(np.max(limit, initial=0.)), m=m,
                 shift_solver=solver.report(), inverse_tol=INVERSE_TOL,

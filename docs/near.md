@@ -37,11 +37,12 @@ errors of each row to its diagonal before the factorization. The returned pairs
 are still tested with `A` itself. `info["shift_solver"]["moved_by"]` reports how
 far this moves the eigenvalues in the search. Next to very stiff parts that can
 exceed the gaps between the closest eigenvalues. `near` then computes up to 31
-more pairs to find out which ones are the closest, which takes up to 2.5 times
-the solves, and corrects the result by two steps with `A`. If the order stays
-open within the rounding errors of `A`, `info["converged"]` is false. That also
-happens for a shift more than `1e10` times larger than the matrix, which sees
-all eigenvalues at the same distance.
+more pairs to find out which ones are the closest, and corrects the result by
+two steps with `A`. This takes up to 2 times the solves, and up to 6 times when
+the stiffness differs by `1e12` or more. If the order stays open within the
+rounding errors of `A`, `info["converged"]` is false. That also happens for a
+shift more than `1e10` times larger than the matrix, which sees all eigenvalues
+at the same distance.
 
 ## Functions and your own solver
 
@@ -72,9 +73,12 @@ right-hand sides are complex.
 Every returned pair satisfies `‖A x − λ M x‖ ≤ tol`. Without `tol` the limit is
 `1e-8 |λ| ‖M x‖`. For eigenvalues close to zero it is `1e-12` times the larger
 of `‖|A| |x|‖` and `|sigma| ‖|M| |x|‖`, where `|A|`, `|M|` and `|x|` hold
-absolute values. Huge entries of `A` do not loosen this limit for eigenvectors
-that are small there. The distance `|λ - sigma|` replaces `|λ|` where it is
-smaller, down to `1e-12 |λ|`. Pairs above the limit are left out with a warning,
+absolute values. A few huge entries of `A` do not loosen this limit for
+eigenvectors that are small there. When more than half of the rows are huge, they
+do, because the rounding errors in these rows can be as large. A second test
+therefore divides each entry of the residual by the size of its row, and the
+result must stay below `1e-4`. The distance `|λ - sigma|` replaces `|λ|` where it
+is smaller, down to `1e-12 |λ|`. Pairs above a limit are left out with a warning,
 and `info["converged"]` is false.
 
 `m` is the number of Lanczos steps between restarts, with `k <= m < n`. At most
