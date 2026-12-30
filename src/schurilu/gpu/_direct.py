@@ -19,7 +19,7 @@ except ModuleNotFoundError as exc:
 with warnings.catch_warnings():
     # PyTorch warns once per process that CSR tensors are in beta.
     warnings.simplefilter("ignore")
-    torch.zeros(0, 0).to_sparse_csr()
+    torch.zeros(0, 0, device="cpu").to_sparse_csr()
 
 DTYPES = {
     torch.float32: np.dtype(np.float32),
@@ -69,15 +69,29 @@ def _increasing(ptr, col) -> bool:
     return bool(ordered.all())
 
 
-def _csr_from_tensor(A, device, check_finite, copy=True) -> torch.Tensor:
+def _check_tensor(A):
     if A.requires_grad:
         raise ValueError("autograd is unsupported; pass a detached tensor")
     if A.ndim != 2 or (A.layout != torch.strided and A.dense_dim()):
         raise ValueError("expected a 2-D matrix")
+
+
+def dense_tensor(A, device, check_finite) -> torch.Tensor:
+    """A strided tensor in a type that the solvers take, on device. It can share the entries of A."""
+    _check_tensor(A)
+    wide = torch.complex128 if A.is_complex() else torch.float64
+    A = A.to(device, A.dtype if A.dtype in DTYPES else wide).resolve_conj().resolve_neg()
+    if check_finite and not bool(torch.isfinite(A).all()):
+        raise ValueError(_NONFINITE)
+    return A
+
+
+def _csr_from_tensor(A, device, check_finite, copy=True) -> torch.Tensor:
+    _check_tensor(A)
     wide = torch.complex128 if A.is_complex() else torch.float64
     dtype = A.dtype if A.dtype in DTYPES else wide
     if A.layout == torch.strided:
-        A = A.to(device, dtype).resolve_conj().resolve_neg().to_sparse_csr()
+        A = dense_tensor(A, device, False).to_sparse_csr()
     if A.layout != torch.sparse_csr or not _increasing(A.crow_indices(), A.col_indices()):
         # Sort, and sum duplicates in double precision, as for SciPy matrices.
         A = A.to_sparse_coo()
@@ -158,12 +172,18 @@ class Columns(NamedTuple):
     scale: Any  # powers of two taken out of each row
 
 
-def _row_scale(rows):
-    """Exponents that bring the largest entry in each row to about 1, in two halves."""
+def _row_scale(rows, dtype):
+    """Exponents in two halves that bring the largest entry in each row to about 1.
+
+    They are zero where this entry is a normal number in dtype, as in superlu.
+    """
     if not rows.numel():
         return None
     parts = torch.view_as_real(rows.resolve_conj()).flatten(1) if rows.is_complex() else rows
-    exponent = torch.frexp(parts.abs().amax(dim=1, keepdim=True))[1]
+    largest = parts.abs().amax(dim=1, keepdim=True)
+    limits = torch.finfo(dtype)
+    fits = (largest <= limits.max) & (largest >= limits.tiny)
+    exponent = torch.where(fits, 0, torch.frexp(largest)[1])
     # One factor 2**exponent could overflow for subnormal entries.
     half = torch.div(exponent, 2, rounding_mode="floor")
     return half, exponent - half
@@ -204,6 +224,26 @@ class DirectSolver:
             stream.wait_stream(self._home)
             record(stream, *self._tensors())
 
+    def _at_home(self, solve, B: torch.Tensor) -> Any:
+        """Apply a user's solver on the stream of the setup.
+
+        The memory that it holds is unknown. PyTorch can reuse that memory as soon as the solver
+        is deleted, which is safe only for work on this stream.
+        """
+        stream = current_stream(self.device)
+        if stream == self._home:
+            return solve(B)
+        self._home.wait_stream(stream)
+        try:
+            with torch.cuda.stream(self._home):
+                X = solve(B)
+        finally:
+            stream.wait_stream(self._home)
+            record(self._home, B)
+        if isinstance(X, torch.Tensor):
+            record(stream, X)
+        return X
+
     def _solve(self, B: torch.Tensor) -> torch.Tensor:
         """Solve for the rows of B, a (k, n) tensor in the dtype of the factors."""
         raise NotImplementedError
@@ -243,7 +283,7 @@ class DirectSolver:
                 raise ValueError("y must have the columns and the kind (real or complex) of b")
             scale = like.scale
         elif torch.finfo(b.dtype).max > torch.finfo(self._torch_dtype).max:
-            scale = _row_scale(rows)
+            scale = _row_scale(rows, self._torch_dtype)
         if scale is not None:
             rows = _scaled(rows, scale, -1)
         # cuDSS reads the memory, which a lazy conjugate or negative view does not describe.

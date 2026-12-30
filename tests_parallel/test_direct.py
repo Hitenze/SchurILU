@@ -1,6 +1,8 @@
 """Direct solvers in schurilu.gpu, on CPU tensors. cuDSS is replaced by fake_cudss."""
+import contextlib
 import functools
 import gc
+import subprocess
 import sys
 import warnings
 from typing import Any
@@ -265,6 +267,66 @@ def test_factors_outlive_a_solve_on_another_stream(cpu_as_gpu, monkeypatch):
     assert {id(M.levels[0]["ilu_B"]._lu), id(M.levels[1]["ilu_C"]._pivots)} <= kept
 
 
+def test_users_solvers_run_on_the_stream_of_the_setup(cpu_as_gpu, monkeypatch):
+    """Their memory is unknown, and safe to reuse only after work on that stream."""
+    log: list = []
+    first, second = Stream(1, log), Stream(2, log)
+    streams = [first]
+    recorded = []
+
+    @contextlib.contextmanager
+    def use(stream):
+        streams.append(stream)
+        try:
+            yield
+        finally:
+            streams.pop()
+
+    monkeypatch.setattr(torch.cuda, "stream", use)
+    for module in (_direct, _cudss):
+        monkeypatch.setattr(module, "current_stream", lambda device: streams[-1])
+        monkeypatch.setattr(module, "record", lambda stream, *v: recorded.append((stream.cuda_stream, v)))
+    seen = []
+
+    class Solver:
+        device = "cuda"
+
+        def __init__(self, block):
+            self.inverse = torch.linalg.inv(getattr(block, "tensor", block).to_dense())
+
+        def solve(self, b):
+            seen.append((streams[-1].cuda_stream, b, list(log)))
+            if fail:
+                raise ArithmeticError
+            return self.inverse @ b
+
+    A = fd3d(8, 8)
+    fail = False
+    partial = fake(A, 40)
+    b = torch.ones(64, 2, dtype=torch.float64)
+    for M in (si.GeMSLR(A, device="cuda", rank_k=64, block_method=Solver, last_method=Solver),
+              partial.with_schur_solver(Solver(partial.S))):
+        expected = M.solve(b)
+        assert not log and not recorded
+        streams[:] = [second]
+        seen.clear()
+        x = M.solve(b)
+        np.testing.assert_array_equal(x, expected)
+        np.testing.assert_allclose(A @ x, 1, atol=1e-10)
+        for stream, right, before in seen:
+            assert stream == 1 and before[-1] == (1, "waits for", 2)
+            assert any(s == 1 and any(v is right for v in kept) for s, kept in recorded)
+        assert seen and log[-1] == (2, "waits for", 1)
+        fail = True
+        with pytest.raises(ArithmeticError):
+            M.solve(b)
+        assert streams == [second] and log[-1] == (2, "waits for", 1)
+        fail = False
+        streams[:] = [first]
+        log.clear()
+        recorded.clear()
+
+
 def test_out_of_memory():
     gc.collect()
     before = set(fake_cudss.objects)
@@ -348,6 +410,18 @@ def test_wide_right_hand_sides_stay_in_range(dtype):
     close(M.solve(torch.from_numpy(z).conj()).numpy() / 1e200, x)
 
 
+@pytest.mark.parametrize("dtype", [np.float32, np.complex64])
+def test_right_hand_sides_in_range_are_not_scaled(dtype):
+    """The solution can be as large as the type allows."""
+    A = sparse.csr_matrix(2e-38 * np.array([[1, -10], [0, 1]]), dtype=dtype)
+    wide = np.result_type(dtype, np.float64)
+    b = np.full(2, 2e-38, dtype=wide)
+    for M in (_dense.dense_lu(A), fake(A)):
+        x = M.solve(b)
+        assert x.dtype == wide
+        np.testing.assert_allclose(x, [11, 1], rtol=1e-6)
+
+
 def test_tensors_with_strides_and_duplicates():
     A = matrix(20)
     twice = torch.from_numpy(np.repeat(A.data, 2))
@@ -391,6 +465,45 @@ def test_sorted_csr_tensors_are_not_sorted_again(monkeypatch, dtype):
     np.testing.assert_allclose(whole.solve(np.ones(30)), x, atol=tolerance(dtype))
 
 
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_dense_matrix_in_parts(monkeypatch, dtype):
+    """Row by row or at once, without the copies of Tensor.to_dense."""
+    for n in (0, 1, 2, 30):
+        A = matrix(n, dtype).tolil()
+        A[n // 2:n // 2 + 2] = 0
+        T = _direct.csr_tensor(sparse.csr_matrix(A), CPU)
+        for size in (1, 100, 2**20):
+            monkeypatch.setattr(_dense, "_CHUNK", size)
+            np.testing.assert_array_equal(_dense._to_dense(T, True), A.toarray())
+    monkeypatch.setattr(torch.Tensor, "to_dense", None)
+    A = matrix(30, dtype)
+    b = rhs(30, 2, dtype)
+    for value in (A, torch.from_numpy(A.toarray()).to_sparse_csr()):
+        np.testing.assert_allclose(A @ _dense.dense_lu(value).solve(b), b, atol=tolerance(dtype))
+    A.data[-1] = np.inf
+    for value in (A, torch.from_numpy(A.toarray()).to_sparse_csr()):
+        with pytest.raises(ValueError, match="infs or NaNs"):
+            _dense.dense_lu(value)
+        with contextlib.suppress(RuntimeError):
+            _dense.dense_lu(value, check_finite=False)
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_dense_tensors_stay_dense(monkeypatch, dtype):
+    A = matrix(30, dtype).toarray()
+    T = torch.from_numpy(A.copy())
+    monkeypatch.setattr(torch.Tensor, "to_sparse_csr", None)
+    b = rhs(30, 2, dtype)
+    for value, D in ((T, A), (T.T, A.T), (T.conj().T, A.conj().T)):
+        np.testing.assert_allclose(D @ _dense.dense_lu(value).solve(b), b, atol=tolerance(dtype))
+    np.testing.assert_array_equal(T, A)
+    assert _dense.dense_lu(torch.eye(3, dtype=torch.int32)).dtype == np.float64
+    for wrong, text in ((T[:, :20], "square"), (T[0], "2-D"), (T / 0, "infs or NaNs"),
+                        (T.clone().requires_grad_(), "autograd")):
+        with pytest.raises(ValueError, match=text):
+            _dense.dense_lu(wrong)
+
+
 def test_csr_tensors_in_any_order():
     ptr, col = torch.tensor([0, 0, 2, 4, 5, 8]), torch.tensor([3, 1, 2, 2, 0, 0, 2, 4])
     values = torch.tensor([1.0, 2, 3, 4, 5, 6, 7, 8])
@@ -425,6 +538,21 @@ def test_a_default_device_does_not_matter():
         torch.set_default_device(None)
     np.testing.assert_allclose(A @ x, 1)
     np.testing.assert_allclose(T, x)
+
+
+def test_import_with_another_default_device():
+    code = ("import torch; torch.set_default_device('meta'); from schurilu.gpu import dense_lu; "
+            "import numpy; print(dense_lu(2 * numpy.eye(2)).solve(numpy.ones(2)))")
+    done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
+    assert done.stdout.split() == ["[0.5", "0.5]"]
+
+
+def test_storage_of_prepared_factors():
+    A = fd3d(8, 8)
+    M = sip.GeMSLR(A, block_method=lambda B: sip.ilut(B), last_method=lambda B: sip.ilut(B))
+    assert M.factor.nnz_ilu == sum(s.factor.nnz for s in M.factor._solvers) > 0
+    assert M.factor.nnz == M.factor.nnz_ilu + M.factor.nnz_lowrank
+    assert "nnz_ilu" in repr(M.factor)
 
 
 def test_eliminate_and_back_substitute_belong_together():

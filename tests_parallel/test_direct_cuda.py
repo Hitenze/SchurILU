@@ -9,7 +9,7 @@ import torch
 from scipy import sparse
 
 import schurilu as si
-from schurilu.gpu import _direct, cudss, dense_lu
+from schurilu.gpu import _dense, _direct, cudss, dense_lu
 from schurilu.utils import fd3d
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs an NVIDIA GPU")
@@ -177,9 +177,18 @@ def test_delete_factors_after_a_solve_on_another_stream():
     A = matrix(3000)
     b = rhs(3000, 1, np.float64)[:, 0]
     slow = torch.rand(6000, 6000, device="cuda")
-    methods: Any = dict(device="cuda", block_method=dense_lu, last_method=dense_lu, rank_k=20)
-    for build in (lambda: dense_lu(A, device="cuda"), lambda: cudss(A), lambda: si.GeMSLR(A, **methods)):
+
+    def gemslr(method):
+        return si.GeMSLR(A, device="cuda", block_method=method, last_method=method, rank_k=20)
+
+    def two_level():
+        M = cudss(A, nB=1500)
+        return M.with_schur_solver(Inverse(M.S))
+
+    for build in (lambda: dense_lu(A, device="cuda"), lambda: cudss(A), lambda: gemslr(dense_lu),
+                  lambda: gemslr(Inverse), two_level):
         M = build()
+        sizes = {3000, 1500, *np.diff(getattr(M, "lev_ptr", [])).tolist()} - {0}
         expected = M.solve(b)
         stream = torch.cuda.Stream()
         with torch.cuda.stream(stream):
@@ -189,8 +198,10 @@ def test_delete_factors_after_a_solve_on_another_stream():
             x = M.solve(b)
         del M
         gc.collect()
-        for _ in range(8):  # write over memory that is free on the first stream
-            torch.full((3000, 3000), float("nan"), dtype=torch.float64, device="cuda")
+        # Write over memory that is free on the first stream.
+        filled = [torch.full((m, m), float("nan"), dtype=torch.float64, device="cuda")
+                  for m in sorted(sizes) for _ in range(4)]
+        del filled
         stream.synchronize()
         torch.testing.assert_close(x, expected, rtol=1e-9, atol=1e-9)
 
@@ -203,6 +214,10 @@ def test_wide_right_hand_sides_stay_in_range(dtype):
     partial = cudss(A, nB=200)
     for M in (dense_lu(A, device="cuda"), cudss(A), partial.with_schur_solver(dense_lu(partial.S))):
         torch.testing.assert_close(M.solve(b * size) / size, M.solve(b), rtol=0, atol=1e-4)
+    small = sparse.csr_matrix(2e-38 * np.array([[1, -10], [0, 1]]), dtype=dtype)
+    for M in (dense_lu(small, device="cuda"), cudss(small)):  # in range without scaling
+        x = M.solve(torch.full((2,), 2e-38, dtype=b.dtype, device="cuda"))
+        np.testing.assert_allclose(x.cpu(), [11, 1], rtol=1e-5)
 
 
 def test_tensors_on_the_device():
@@ -224,8 +239,8 @@ def test_tensors_on_the_device():
 
 
 @pytest.mark.parametrize("dtype", DTYPES)
-def test_memory_for_a_dense_schur_complement(dtype):
-    """S from cuDSS is in order, so that checking it takes one byte per entry and no sorting."""
+def test_memory_for_a_dense_schur_complement(monkeypatch, dtype):
+    """Checking S takes one byte per entry, and dense LU little more than the matrix and its factors."""
     m = 2000
     corner = sparse.csr_matrix(np.random.default_rng(0).uniform(1, 2, (m, m)) + 2 * m * np.eye(m))
     A = sparse.block_diag((sparse.identity(40) * 3, corner)).tocsr().astype(dtype)
@@ -237,19 +252,34 @@ def test_memory_for_a_dense_schur_complement(dtype):
     before = torch.cuda.memory_allocated()
     _direct.csr_tensor(S, S.device, False, copy=False)
     assert torch.cuda.max_memory_allocated() - before < 3 * m**2
+    monkeypatch.setattr(_dense, "_CHUNK", 2**16)
+    torch.cuda.reset_peak_memory_stats()
+    M = dense_lu(S)
+    limit = 2 * np.dtype(dtype).itemsize + 16
+    assert torch.cuda.max_memory_allocated() - before < limit * m**2
+    b = rhs(m, 1, dtype)
+    assert residual(corner, M.solve(b), b) < 1e3 * np.finfo(dtype).eps
+    D = _dense._to_dense(S, True)
+    before = torch.cuda.memory_allocated()
+    torch.cuda.reset_peak_memory_stats()
+    M = dense_lu(D)
+    assert torch.cuda.max_memory_allocated() - before < 1.5 * np.dtype(dtype).itemsize * m**2
+    assert residual(corner, M.solve(b), b) < 1e3 * np.finfo(dtype).eps
+
+
+class Inverse:
+    """A solver as users write it, which works in place."""
+
+    def __init__(self, block):
+        self.device = block.device
+        self.inverse = torch.linalg.inv(getattr(block, "tensor", block).to_dense())
+
+    def solve(self, b):
+        return b.copy_(self.inverse @ b)
 
 
 def test_users_solver_on_the_device():
     A = fd3d(8, 8)
-
-    class Inverse:
-        def __init__(self, block):
-            self.device = block.device
-            self.inverse = torch.linalg.inv(block.tensor.to_dense())
-
-        def solve(self, b):
-            return b.copy_(self.inverse @ b)
-
     M = si.GeMSLR(A, rank_k=64, device="cuda", block_method=Inverse, last_method=Inverse)
     b = rhs(64, 2, np.float64)
     assert residual(A, M.solve(b), b) < 1e-10

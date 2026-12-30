@@ -419,7 +419,7 @@ class TwoLevelSolver:
 
     def solve(self, b) -> Any:
         w, g = self.factors.eliminate(b)
-        return self.factors.back_substitute(w, self._apply(g))
+        return self.factors.back_substitute(w, self.factors._at_home(self._apply, g))
 
     __call__ = solve
 
