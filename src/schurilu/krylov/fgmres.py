@@ -20,6 +20,7 @@ from ._common import (
     true_residual,
     use_block,
 )
+from ._vectors import layout_of, torch_module
 
 
 def _rotation(a, b):
@@ -87,6 +88,9 @@ def fgmres(
     vectors at once if they are a LinearOperator with matmat or have a true attribute
     ``accepts_blocks``.
 
+    A can also be a RowOperator of schurilu.distributed, with the local rows of b, or a matrix
+    on a PyTorch device, with b as a tensor there. x has the kind of b. These run "pseudo" only.
+
     Parameters that matter only for k >= 2:
 
     method : {"auto", "pseudo", "block"}
@@ -112,6 +116,15 @@ def fgmres(
 
 def _fgmres(A, b, x0, M, tol, maxiter, restart, atol, callback, *, complex_work, method,
             block_size, deflation, backend):
+    solvers: Any = None
+    if layout_of(A) is not None:
+        from schurilu.distributed import _fgmres as solvers
+    elif torch_module(A, b) is not None:
+        from . import _tensors as solvers
+    if solvers is not None:
+        return solvers.fgmres(A, b, x0, M, tol, maxiter, restart, atol, callback,
+                              complex_work=complex_work, method=method, block_size=block_size,
+                              deflation=deflation, backend=backend)
     restart = iteration_limit(restart, "restart", 1)
     maxiter = iteration_limit(maxiter, "maxiter", 0)
     b = block_rhs(b)

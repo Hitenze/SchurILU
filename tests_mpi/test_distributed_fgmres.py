@@ -1,0 +1,368 @@
+"""Run with one, two or four MPI ranks and a launcher timeout."""
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+import scipy.sparse as sp
+
+pytest.importorskip("mpi4py")
+from mpi4py import MPI
+
+import schurilu as si
+from schurilu.distributed import RowLayout, RowOperator, pcg
+from schurilu.utils import fd3d
+
+COMM = MPI.COMM_WORLD
+
+
+def on_tensors(rows, A):
+    """Local rows of a matrix that takes and returns tensors."""
+    torch = pytest.importorskip("torch")
+
+    class Tensors(RowOperator):
+        def matvec(self, x):
+            x = self.layout.allgather(x.numpy())
+            return torch.from_numpy(np.ascontiguousarray(self._local_rows @ x))
+
+        matmat = matvec
+
+    op = Tensors(rows, np.copy, dtype=A.dtype)
+    op.device = torch.device("cpu")
+    op._local_rows = A
+    return op, torch.from_numpy
+
+
+KINDS = pytest.mark.parametrize("wrap", [
+    lambda rows, A: (RowOperator.from_local_matrix(rows, A), np.asarray), on_tensors],
+    ids=["numpy", "torch"])
+
+
+def convection(shape=(7, 6, 5), dtype=float):
+    A = fd3d(*shape)
+    n = A.shape[0]
+    A = sp.csr_matrix(A + sp.diags([np.full(n - 1, .8)], [1]))
+    if np.dtype(dtype).kind == "c":
+        A = A + 1j * sp.diags([np.full(n - 1, .3)], [-1])
+    return sp.csr_matrix(A).astype(dtype)
+
+
+def right_sides(n, k, dtype, seed=3):
+    rng = np.random.default_rng(seed)
+    B = rng.standard_normal((n, k))
+    if np.dtype(dtype).kind == "c":
+        B = B + 1j * rng.standard_normal((n, k))
+    return B.astype(dtype)
+
+
+@KINDS
+@pytest.mark.parametrize("dtype", [np.float32, np.float64, np.complex64, np.complex128])
+def test_same_steps_as_serial(dtype, wrap):
+    A = convection(dtype=dtype)
+    n = A.shape[0]
+    rows = RowLayout.from_global_size(n)
+    op, to = wrap(rows, A[rows.rows])
+    d = A.diagonal()
+    dl = to(d[rows.rows])
+    B = right_sides(n, 3, dtype)
+    B[:, 1] = 0
+    x0 = np.zeros_like(B)
+    x0[:, 2] = 1
+    tol = 1e-5 if np.finfo(dtype).eps > 1e-8 else 1e-10
+    for M, local in ((None, None), (lambda v: v / d, lambda v: v / dl)):
+        for j in range(3):
+            serial, history = [], []
+            y, expected = si.fgmres(A, B[:, j], x0[:, j], M, tol=tol, restart=9,
+                                    callback=serial.append)
+            x, info = si.fgmres(op, to(rows.local(B[:, j])), to(rows.local(x0[:, j])), local,
+                                tol=tol, restart=9, callback=history.append)
+            assert type(x) is type(dl) and np.asarray(x).dtype == y.dtype
+            assert info == expected == 0 and isinstance(info, int)
+            assert len(history) == len(serial) and all(isinstance(h, float) for h in history)
+            np.testing.assert_allclose(history, serial, rtol=1e-2 if tol > 1e-8 else 1e-5)
+            full = rows.allgather(np.asarray(x))
+            assert np.linalg.norm(B[:, j] - A @ full) <= 1.01 * tol * np.linalg.norm(B[:, j])
+
+
+@KINDS
+def test_several_right_sides_match_separate_solves(wrap):
+    A = convection()
+    n = A.shape[0]
+    rows = RowLayout.from_global_size(n)
+    op, to = wrap(rows, A[rows.rows])
+    B = right_sides(n, 4, float) * [1, 1e-200, 0, 1e200]
+    tol = [1e-10, 1e-3, 1e-6, 1e-8]
+    history = []
+    X, info = si.fgmres(op, to(rows.local(B)), tol=tol, restart=6, callback=history.append)
+    np.testing.assert_array_equal(info, 0)
+    assert X.shape == (rows.nloc, 4)
+    steps = []
+    for j in range(4):
+        separate = []
+        x, _ = si.fgmres(op, to(rows.local(B[:, j])), tol=tol[j], restart=6,
+                         callback=separate.append)
+        steps.append(len(separate))
+        scale = max(abs(B[:, j]).max(), 1e-300)
+        np.testing.assert_allclose(np.asarray(X[:, j]) / scale, np.asarray(x) / scale, atol=1e-13)
+    assert len(history) == max(steps) and len(set(steps)) == 4
+    X, info = si.fgmres(op, to(rows.local(B[:, :0])))
+    assert X.shape == (rows.nloc, 0) and info.shape == (0,)
+    X, info = si.solve(op, to(rows.local(B[:, :1])), solver="fgmres", maxiter=7, tol=0)
+    assert X.shape == (rows.nloc,) and info == 7
+    X, info = si.fgmrez(op, to(rows.local(B[:, :1])), tol=1e-8)
+    assert info == 0 and "complex128" in str(X.dtype)
+
+
+@KINDS
+@pytest.mark.parametrize("empty_first", [False, True])
+def test_empty_ranks_and_small_systems(empty_first, wrap):
+    for n in (0, 1, 2, 5):
+        counts = [0] * COMM.size
+        counts[-1 if empty_first else 0] = n
+        rows = RowLayout(counts)
+        A = sp.csr_matrix(np.diag(np.arange(1., n + 1)) + np.diag(np.ones(max(n - 1, 0)), 1)
+                          if n else np.zeros((0, 0)))
+        op, to = wrap(rows, A[rows.rows])
+        b = np.arange(1., n + 1)
+        x, info = si.fgmres(op, to(rows.local(b)), tol=1e-12, restart=50)
+        assert info == 0
+        np.testing.assert_allclose(A @ rows.allgather(np.asarray(x)), b, atol=1e-10)
+        x, info = si.fgmres(op, to(rows.local(b)), maxiter=0)
+        assert info == (1 if n else 0) and not np.asarray(x).any()
+
+
+@KINDS
+def test_breakdown_and_singular_systems(wrap):
+    n = 8
+    rows = RowLayout.from_global_size(n)
+    b = np.arange(1., n + 1)
+    history = []
+    op, to = wrap(rows, sp.csr_matrix(3 * np.eye(n))[rows.rows])
+    x, info = si.fgmres(op, to(rows.local(b)), callback=history.append)
+    assert info == 0 and len(history) == 1
+    np.testing.assert_allclose(np.asarray(x), rows.local(b) / 3)
+    # A cyclic shift makes no progress before step n.
+    history.clear()
+    op, to = wrap(rows, sp.csr_matrix(np.roll(np.eye(n), 1, axis=0))[rows.rows])
+    e = to(rows.local(np.eye(n)[0]))
+    x, info = si.fgmres(op, e, callback=history.append)
+    assert info == 0 and len(history) == n
+    x, info = si.fgmres(op, e, restart=3, maxiter=10)
+    assert info == 10
+    # Consistent and inconsistent singular systems.
+    A = np.diag(np.arange(0., n))
+    op, to = wrap(rows, sp.csr_matrix(A)[rows.rows])
+    x, info = si.fgmres(op, to(rows.local(A @ b)), tol=1e-10)
+    assert info == 0
+    x, info = si.fgmres(op, to(rows.local(b)), tol=1e-10, maxiter=30)
+    assert info == 30 and np.isfinite(np.asarray(x)).all()
+
+
+@pytest.mark.parametrize("dtype,power", [(np.float64, -290), (np.float64, 290),
+                                         (np.complex128, 250), (np.float32, 30)])
+def test_products_near_the_limits_of_the_dtype(dtype, power):
+    A = convection((5, 4, 3), dtype)
+    n = A.shape[0]
+    rows = RowLayout.from_global_size(n)
+    factor = np.dtype(dtype).type(10.) ** power
+    op = RowOperator(rows, lambda x: (A[rows.rows] @ rows.allgather(x)) * factor, dtype=dtype)
+    b = right_sides(n, 1, dtype)[:, 0]
+    tol = 1e-4 if dtype == np.float32 else 1e-9
+    x, info = si.fgmres(op, rows.local(b * factor), tol=tol)
+    assert info == 0
+    np.testing.assert_allclose(A @ rows.allgather(x), b, atol=100 * tol)
+
+
+def test_product_beyond_the_working_precision():
+    rows = RowLayout.from_global_size(6)
+    op = RowOperator(rows, lambda x: x * 1e200)
+    with pytest.raises(ValueError, match="beyond float32"):
+        si.fgmres(op, np.ones(rows.nloc, dtype=np.float32))
+
+
+@KINDS
+@pytest.mark.parametrize("where", ["preconditioner", "unchecked", "product", "callback", "nan"])
+def test_failure_on_one_rank_is_raised_on_all(where, wrap):
+    A = convection()
+    n = A.shape[0]
+    rows = RowLayout.from_global_size(n)
+    op, to = wrap(rows, A[rows.rows])
+    calls = []
+    last = rows.rank == rows.size - 1
+
+    def fail(x):
+        calls.append(1)
+        if last and len(calls) == 4:
+            raise IndexError("on purpose")
+        return x
+
+    options = {}
+    if where in ("preconditioner", "unchecked"):
+        options["M"] = fail
+    elif where == "callback":
+        options["callback"] = fail
+    elif where == "nan":
+        options["M"] = lambda x: x * (np.nan if last else 1.)
+    if where in ("unchecked", "product"):
+        class Unchecked(type(op)):
+            """A product that communicates and then raises on the failing rank only."""
+            def product(self, x):
+                y = self.matvec(x) if x.ndim == 1 else self.matmat(x)
+                return fail(y) if where == "product" else y
+        op.__class__ = Unchecked
+    for columns in (None, 2):
+        calls.clear()
+        with pytest.raises(ValueError if where == "nan" else IndexError,
+                           match=f"rank {rows.size - 1 if where != 'nan' else ''}"):
+            si.fgmres(op, to(rows.random(5, columns)), **options)
+    assert rows.sum(1) == rows.size
+
+
+def test_floating_point_errors_reach_all_ranks():
+    A = convection()
+    rows = RowLayout.from_global_size(A.shape[0])
+    op = RowOperator.from_local_matrix(rows, A[rows.rows])
+
+    def inverse(x):
+        return np.asarray(x) / (0. if rows.rank == 0 else 1.)
+
+    with np.errstate(all="raise"):
+        with pytest.raises(FloatingPointError, match="rank 0"):
+            si.fgmres(op, rows.random(1), M=inverse)
+        x, info = si.fgmres(op, rows.random(1) * 1e-160, tol=1e-10)
+        assert info == 0
+
+
+def test_options_are_checked_on_all_ranks():
+    A = convection()
+    rows = RowLayout.from_global_size(A.shape[0])
+    op = RowOperator.from_local_matrix(rows, A[rows.rows])
+    b = rows.random(1)
+    B = rows.random(1, 3)
+    first = rows.rank == 0
+    if rows.size > 1:
+        with pytest.raises(ValueError, match="FGMRES options must be the same"):
+            si.fgmres(op, b, restart=5 if first else 6)
+        with pytest.raises(ValueError, match="FGMRES options must be the same"):
+            si.fgmres(op, b, M=None if first else np.copy)
+    for bad, error, text in (
+            ({"restart": 0 if first else 5}, ValueError, "restart"),
+            ({"maxiter": 2.5}, ValueError, "maxiter"),
+            ({"callback": 3}, TypeError, "callable"),
+            ({"tol": -1.}, ValueError, "tol"),
+            ({"method": "best"}, ValueError, "method"),
+            ({"deflation": "all"}, ValueError, "deflation"),
+            ({"x0": b[:-1] if len(b) else np.ones(3)}, ValueError, "x0"),
+            ({"M": SimpleNamespace(shape=(3, 3), solve=np.copy)}, ValueError, "shape")):
+        with pytest.raises(error, match=text):
+            si.fgmres(op, b, **bad)
+    with pytest.raises(ValueError, match="local rows"):
+        si.fgmres(op, np.ones(rows.nloc + 1))
+    with pytest.raises(NotImplementedError, match='use method="pseudo"'):
+        si.fgmres(op, B, method="block")
+    with pytest.raises(NotImplementedError, match="block_size"):
+        si.fgmres(op, B, block_size=4)
+    # As in the serial solver, one column has nothing to share.
+    x, info = si.fgmres(op, b, method="block", block_size=4)
+    assert info == 0
+
+
+def test_preconditioners_get_blocks():
+    A = convection()
+    n = A.shape[0]
+    rows = RowLayout.from_global_size(n)
+    op = RowOperator.from_local_matrix(rows, A[rows.rows])
+    B = rows.random(8, 3)
+    widths = []
+
+    def solve(x):
+        widths.append(np.shape(x))
+        return x / 6
+
+    si.fgmres(op, B, M=SimpleNamespace(accepts_blocks=True, solve=solve), maxiter=2)
+    assert widths == [(rows.nloc, 3)] * 2
+    widths.clear()
+    si.fgmres(op, B, M=solve, maxiter=2)
+    assert widths == [(rows.nloc,)] * 6
+    # A factor of the diagonal block, the inverse on one rank.
+    block = A[rows.rows][:, rows.rows]
+    history = []
+    X, info = si.fgmres(op, B, M=si.ilut(block, 0., n), tol=1e-10, callback=history.append)
+    np.testing.assert_array_equal(info, 0)
+    assert rows.size > 1 or len(history) == 1
+    assert (rows.column_norms(op @ X - B) <= 1e-9 * rows.column_norms(B)).all()
+    # The exact inverse as a distributed operator.
+    whole = si.ilut(A, 0., n)
+    M = SimpleNamespace(layout=rows, shape=(n, n), accepts_blocks=True,
+                        solve=lambda X: rows.local(whole.solve(rows.allgather(X))))
+    history.clear()
+    X, info = si.fgmres(op, B, M=M, tol=1e-10, callback=history.append)
+    np.testing.assert_array_equal(info, 0)
+    assert len(history) == 1
+
+
+def test_reductions_per_step(monkeypatch):
+    from schurilu.krylov import _vectors
+    A = convection()
+    rows = RowLayout.from_global_size(A.shape[0])
+    op = RowOperator.from_local_matrix(rows, A[rows.rows])
+    calls = []
+    reduce = _vectors.Vectors.reduce
+
+    def counted(self, values, maximum=False):
+        calls.append(np.size(values))
+        return reduce(self, values, maximum)
+
+    monkeypatch.setattr(_vectors.Vectors, "reduce", counted)
+    counts = []
+    for steps in (10, 20):
+        for columns in (None, 5):
+            calls.clear()
+            si.fgmres(op, rows.random(3, columns), tol=0, restart=30, maxiter=steps)
+            counts.append(len(calls))
+    assert counts[0] == counts[1] and counts[2] == counts[3]
+    assert 20 <= counts[2] - counts[0] <= 30
+
+
+def test_pcg_dispatches_to_the_distributed_solver():
+    A = fd3d(6, 5, 4)
+    rows = RowLayout.from_global_size(A.shape[0])
+    op = RowOperator.from_local_matrix(rows, A[rows.rows])
+    for columns, method in ((None, "auto"), (3, "auto"), (3, "pseudo")):
+        b = rows.random(2, columns)
+        x, info = pcg(op, b, tol=1e-9, method=method)
+        y, same = si.pcg(op, b, tol=1e-9, method=method)
+        z, _ = si.solve(op, b, solver="pcg", tol=1e-9, method=method)
+        np.testing.assert_array_equal(x, y)
+        np.testing.assert_array_equal(x, z)
+        np.testing.assert_array_equal(info, same)
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64, np.complex64, np.complex128])
+def test_pcg_on_tensors(dtype):
+    A = sp.csr_matrix(fd3d(6, 5, 4), dtype=dtype)
+    n = A.shape[0]
+    if np.dtype(dtype).kind == "c":
+        A = A + sp.diags([np.full(n - 1, .5j), np.full(n - 1, -.5j)], [1, -1], dtype=dtype)
+    A = sp.csr_matrix(A)
+    rows = RowLayout.from_global_size(n)
+    op, to = on_tensors(rows, A[rows.rows])
+    host = RowOperator.from_local_matrix(rows, A[rows.rows])
+    B = rows.local(right_sides(n, 3, dtype) * np.array([1, 0, 1e-15], dtype=dtype))
+    tol = 1e-4 if np.finfo(dtype).eps > 1e-8 else 1e-10
+    for M in (None, lambda v: v / 7):
+        one, two = [], []
+        X, info = si.pcg(op, to(B), M=M, tol=tol, callback=one.append)
+        Y, same = si.pcg(host, B, M=M, tol=tol, method="pseudo", callback=two.append)
+        assert X.dtype == to(B).dtype
+        np.testing.assert_array_equal(info, 0)
+        np.testing.assert_array_equal(info, same)
+        assert len(one) == len(two)
+        np.testing.assert_allclose(one, two, rtol=2e-2)
+        assert (rows.column_norms(B - host @ X.numpy())
+                <= 1.1 * tol * rows.column_norms(B)).all()
+    x, info = si.pcg(op, to(B[:, 0]), M=lambda v: -v)
+    assert info == -1
+    with pytest.raises(NotImplementedError, match="block"):
+        si.pcg(op, to(B), method="block")
+    with pytest.raises(TypeError, match="torch tensor"):
+        si.pcg(op, B)

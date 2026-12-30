@@ -9,8 +9,10 @@ pytest.importorskip("mpi4py")
 from mpi4py import MPI
 
 from schurilu.distributed import RowLayout, RowOperator, pcg, pcg_snapshots
-from schurilu.distributed._pcg import _pcg, _true_residual
+from schurilu.distributed._pcg import _pcg
 from schurilu.krylov import pcg as serial_pcg
+from schurilu.krylov._shared import true_residual
+from schurilu.krylov._vectors import Vectors
 
 COMM = MPI.COMM_WORLD
 
@@ -343,7 +345,7 @@ def test_last_iterate_is_checked():
 def test_residual_beyond_the_range_of_the_dtype():
     rows = RowLayout.from_global_size(3)
     B = np.column_stack([np.full(rows.nloc, 1e308), np.ones(rows.nloc)])
-    R, power = _true_residual(RowOperator(rows, np.copy), B, -B)
+    R, power = true_residual(Vectors(rows), RowOperator(rows, np.copy), B, -B)
     np.testing.assert_array_equal(np.ldexp(R, power - 1), B)
 
 

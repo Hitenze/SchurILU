@@ -1,0 +1,174 @@
+"""FGMRES and PCG on tensors. CPU tensors stand in for those of a GPU."""
+import numpy as np
+import pytest
+import scipy.sparse as sp
+import torch
+
+import schurilu as si
+import schurilu.parallel as sip
+from schurilu.utils import fd3d
+
+DEVICES = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+
+
+class Matrix:
+    """A matrix that says that it takes tensors."""
+
+    tensors = True
+
+    def __init__(self, A, device="cpu", matrix=True):
+        A = sp.csr_matrix(A)
+        self.device = torch.device(device)
+        self.shape, self.dtype = A.shape, A.dtype
+        self.widths = []
+        self.product = torch.sparse_csr_tensor(
+            torch.from_numpy(A.indptr), torch.from_numpy(A.indices), torch.from_numpy(A.data),
+            size=A.shape, device=device, check_invariants=False)
+        self._matrix = A if matrix else None
+
+    def __matmul__(self, x):
+        self.widths.append(1 if x.ndim == 1 else x.shape[1])
+        return self.product.to(x.dtype) @ x
+
+
+def system(dtype, hermitian=False):
+    A = fd3d(7, 6, 5)
+    n = A.shape[0]
+    if not hermitian:
+        A = A + sp.diags([np.full(n - 1, .8)], [1])
+    if np.dtype(dtype).kind == "c":
+        A = A + sp.diags([np.full(n - 1, .4j), np.full(n - 1, -.4j)], [1, -1])
+    rng = np.random.default_rng(2)
+    B = rng.standard_normal((n, 3))
+    if np.dtype(dtype).kind == "c":
+        B = B + 1j * rng.standard_normal((n, 3))
+    return sp.csr_matrix(A).astype(dtype), B.astype(dtype)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("dtype", [np.float32, np.float64, np.complex64, np.complex128])
+@pytest.mark.parametrize("solver", ["fgmres", "fgmrez", "pcg"])
+def test_same_steps_as_serial(solver, dtype, device):
+    A, B = system(dtype, solver == "pcg")
+    solve = getattr(si, solver)
+    tol = 1e-4 if np.finfo(dtype).eps > 1e-8 else 1e-10
+    G = Matrix(A, device)
+    for start in (None, np.ones_like(B)):
+        for M in (None, lambda v: v / 7):
+            one: list = []
+            two: list = []
+            options = {"tol": tol, "method": "pseudo"}
+            if solver != "pcg":
+                options["restart"] = 8
+            X, info = solve(G, torch.from_numpy(B).to(device),
+                            None if start is None else torch.from_numpy(start).to(device), M,
+                            callback=one.append, **options)
+            Y, same = solve(A, B, start, M, callback=two.append, **options)
+            assert isinstance(X, torch.Tensor) and X.device.type == device
+            X = X.cpu().numpy()
+            assert X.dtype == Y.dtype and X.shape == Y.shape
+            np.testing.assert_array_equal(info, same)
+            np.testing.assert_array_equal(info, 0)
+            assert len(one) == len(two)
+            np.testing.assert_allclose(one, two, rtol=2e-2)
+            wide = np.result_type(dtype, np.float64)
+            residual = np.linalg.norm(B - A.astype(wide) @ X.astype(wide), axis=0)
+            assert (residual <= 1.01 * tol * np.linalg.norm(B, axis=0)).all()
+
+
+def test_tensors_and_functions_as_matrix_and_preconditioner():
+    A, B = system(np.float64, True)
+    b = torch.from_numpy(B[:, 0])
+    dense = torch.from_numpy(A.toarray())
+    inverse = torch.linalg.inv(dense)
+    for matrix in (dense, dense.to_sparse_csr(), Matrix(A), Matrix(A, matrix=False)):
+        for solver in ("fgmres", "pcg"):
+            history: list = []
+            x, info = si.solve(matrix, b, M=inverse, solver=solver, tol=1e-10,
+                               callback=history.append)
+            assert info == 0 and len(history) == 1 and isinstance(x, torch.Tensor)
+            np.testing.assert_allclose(A @ np.asarray(x), B[:, 0], atol=1e-9)
+
+    buffer = torch.empty_like(b)
+
+    def scaled(v):    # overwrites its argument and returns the same buffer each time
+        v /= 6
+        return buffer.copy_(v)
+
+    x, info = si.fgmres(Matrix(A), b, M=scaled, tol=1e-10)
+    assert info == 0
+    np.testing.assert_allclose(A @ np.asarray(x), B[:, 0], atol=1e-8)
+
+
+def test_blocks_share_products():
+    A, B = system(np.float64)
+    G = Matrix(A)
+    G.__class__ = type("Blocks", (Matrix,), {"accepts_blocks": True})
+    X, info = si.fgmres(G, torch.from_numpy(B), maxiter=4)
+    np.testing.assert_array_equal(info, 4)
+    assert X.shape == B.shape and G.widths == [3] * 5
+    X, info = si.fgmres(G, torch.from_numpy(B[:, :0]))
+    assert X.shape == (len(B), 0) and info.shape == (0,)
+    x, info = si.fgmres(G, torch.from_numpy(B[:, :1]), tol=1e-9)
+    assert x.shape == (len(B),) and info == 0
+    for solver in (si.fgmres, si.pcg):
+        with pytest.raises(NotImplementedError, match='use method="pseudo"'):
+            solver(G, torch.from_numpy(B), method="block")
+
+
+def test_host_matrices_keep_the_serial_solvers():
+    """An imported PyTorch, CPU tensors for b and the `device` of NumPy arrays change nothing."""
+    A, B = system(np.float64, True)
+    for matrix in (A, A.toarray(), sip.SpMV(A), lambda v: A @ v):
+        for solver in (si.fgmres, si.pcg):
+            x, info = solver(matrix, B[:, 0], tol=1e-8)
+            y, same = solver(matrix, torch.from_numpy(B[:, 0]), tol=1e-8)
+            assert info == same == 0 and isinstance(x, np.ndarray) and isinstance(y, np.ndarray)
+            np.testing.assert_array_equal(x, y)
+
+
+def test_input_errors():
+    A, B = system(np.float64)
+    G = Matrix(A)
+    b = torch.from_numpy(B[:, 0])
+    elsewhere = torch.empty(len(b), device="meta", dtype=b.dtype)
+    for solver in (si.fgmres, si.pcg):
+        with pytest.raises(TypeError, match="b must be a torch tensor on cpu, got ndarray"):
+            solver(G, B[:, 0])
+        with pytest.raises(ValueError, match="b must be on cpu, got meta"):
+            solver(G, elsewhere)
+        for host in (A, A.toarray(), sip.SpMV(A)):
+            with pytest.raises(TypeError, match="b is on meta, but A takes NumPy arrays"):
+                solver(host, elsewhere)
+        with pytest.raises(TypeError, match="x0 must be a torch tensor"):
+            solver(G, b, B[:, 0])
+        with pytest.raises(ValueError, match="detached"):
+            solver(G, b.clone().requires_grad_())
+        with pytest.raises(ValueError, match="NaN or Inf"):
+            solver(G, b * np.nan)
+        with pytest.raises(ValueError, match="shape"):
+            solver(G, b[:-1])
+        with pytest.raises(ValueError, match="x0 must have shape"):
+            solver(G, b, b[:-1])
+        with pytest.raises(TypeError, match="preconditioner must return a torch tensor"):
+            solver(G, b, M=lambda v: v.numpy())
+        with pytest.raises(ValueError, match="preconditioner output must have shape"):
+            solver(G, b, M=lambda v: v[:-1])
+        with pytest.raises(ValueError, match="preconditioner returned NaN"):
+            solver(G, b, M=lambda v: v / 0.)
+        with pytest.raises(TypeError, match="complex values in a real solve"):
+            solver(G, b, M=lambda v: v * 1j)
+        with pytest.raises(ValueError, match="backend"):
+            solver(G, b, backend="gpu")
+    with pytest.raises(ValueError, match="deflation"):
+        si.fgmres(G, b, deflation="all")
+
+
+@pytest.mark.parametrize("scale", [1e-300, 1e300])
+def test_vectors_near_the_limits(scale):
+    A, B = system(np.float64, True)
+    b = torch.from_numpy(B * scale)
+    for solver in (si.fgmres, si.pcg):
+        X, info = solver(Matrix(A), b, tol=1e-9, method="pseudo")
+        np.testing.assert_array_equal(info, 0)
+        np.testing.assert_allclose(A @ (np.asarray(X) / scale), B, atol=1e-7)

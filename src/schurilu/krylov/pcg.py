@@ -22,6 +22,7 @@ from ._common import (
     vector_exponent,
     working_dtype,
 )
+from ._vectors import layout_of, torch_module
 
 
 def pcg(
@@ -45,6 +46,10 @@ def pcg(
     vectors at once if they are a LinearOperator with matmat or have a true attribute
     ``accepts_blocks``.
 
+    A can also be a RowOperator of schurilu.distributed, with the local rows of b, or a matrix
+    on a PyTorch device, with b as a tensor there. x has the kind of b. On a device only
+    "pseudo" is available.
+
     Parameters that matter only for k >= 2:
 
     method : {"auto", "pseudo", "block"}
@@ -62,6 +67,14 @@ def pcg(
     definite. "block" detects an M that is not Hermitian, such as ILUT, and orthogonalizes
     explicitly. This often converges, but there is no guarantee.
     """
+    solvers: Any = None
+    if layout_of(A) is not None:
+        from schurilu.distributed import _pcg as solvers
+    elif torch_module(A, b) is not None:
+        from . import _tensors as solvers
+    if solvers is not None:
+        return solvers.pcg(A, b, x0, M, tol, maxiter, atol, callback, method=method,
+                           block_size=block_size, backend=backend)
     maxiter = iteration_limit(maxiter, "maxiter", 0)
     right = block_rhs(b)
     dtype = working_dtype(A, right, M)
