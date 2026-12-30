@@ -1,6 +1,7 @@
 """ILU(0) on a torch device. Rows of one level are eliminated together."""
 from __future__ import annotations
 
+import functools
 from typing import Optional
 
 import numpy as np
@@ -13,6 +14,8 @@ from ._trisolve import LU, Triangle, by_level, levels
 
 # Updates that are looked up in one batch.
 _BATCH_UPDATES = 2**24
+# A pivot row is long if it has this many times the entries that it can update.
+_LONG_ROW = 8
 
 
 def order_rows(A, nB: int, ordering: str, leaf_size: int = 64):
@@ -57,18 +60,21 @@ def _reciprocal(z: torch.Tensor) -> torch.Tensor:
 
 
 def _row_sizes(rows, val, n):
-    """The largest and the mean magnitude of each row."""
-    size = val.abs()
+    """Half the largest and the mean magnitude of each row."""
+    size = (val * .5).abs()    # the magnitude of a finite complex number can overflow
     count = torch.bincount(rows, minlength=n).clamp(min=1).to(size.dtype)
     largest = torch.zeros(n, dtype=size.dtype, device=size.device).scatter_reduce_(0, rows, size, "amax")
-    mean = torch.zeros_like(largest).index_add_(0, rows, size / count[rows])
-    return largest, mean
+    total = torch.zeros_like(largest).index_add_(0, rows, size)
+    scaled = torch.zeros_like(largest).index_add_(0, rows, size / count[rows])
+    # Divide the sum as the CPU does, which keeps exact zeros in matrices of integers.
+    mean = torch.where(torch.isfinite(total), total / count, scaled)
+    return largest, 2 * mean
 
 
 def _pivot_sizes(largest, mean, floor_only):
     """The magnitude below which a pivot is replaced, and that of its replacement."""
     limits = torch.finfo(largest.dtype)
-    floor = torch.where(largest > 0, limits.eps * largest, limits.eps).clamp(min=limits.tiny)
+    floor = torch.where(largest > 0, 2 * limits.eps * largest, limits.eps).clamp(min=limits.tiny)
     if floor_only:
         return floor, floor
     size = 1e-4 * mean
@@ -79,7 +85,12 @@ def _pivot_sizes(largest, mean, floor_only):
 def _inverse_pivots(pivot, floor, size):
     magnitude = pivot.abs()
     small = magnitude < floor
-    phase = torch.where(magnitude > 0, pivot / torch.where(magnitude > 0, magnitude, 1), 1)
+    scale = torch.where(magnitude > 0, magnitude, 1)
+    if pivot.is_complex():    # by parts, since complex division fails for subnormal numbers
+        phase = torch.complex(pivot.real / scale, pivot.imag / scale)
+    else:
+        phase = pivot / scale
+    phase = torch.where(magnitude > 0, phase, 1)
     return _reciprocal(torch.where(small, phase * size, pivot)), small
 
 
@@ -111,60 +122,94 @@ def factor(A: Csr, nB: int, order, level_ptr, modified: bool = False) -> ILU0:
     diagonal = torch.nonzero(rows == cols)[:, 0]
     upper = ptr[1:] - diagonal - 1    # entries of each row right of the diagonal
 
-    # Entries of L by the level of their column. Each one multiplies a row of U.
-    bounds = torch.from_numpy(np.asarray(level_ptr)).to(device)
+    # An entry (i, k) of L subtracts a multiple of row k of U from row i. Either list row k and
+    # look up its columns in row i, or, if row k is much longer, the other way round.
     lower = torch.nonzero(cols < rows.clamp(max=nB))[:, 0]
-    lower = lower[torch.argsort(cols[lower], stable=True)]
-    work = torch.cat((lower.new_zeros(1), upper[cols[lower]].cumsum(0)))
-    ends = torch.searchsorted(cols[lower], bounds)
+    right = ptr[rows[lower] + 1] - lower - 1
+    count = upper[cols[lower]]
+    reverse = count > _LONG_ROW * right
+    count = torch.where(reverse, right, count)
+    # Sort by the level of k, those with a long row last, and cut into batches.
+    bounds = tensor(level_ptr, device)
+    group = 2 * (torch.searchsorted(bounds, cols[lower], right=True) - 1) + reverse
+    group, by_group = torch.sort(group, stable=True)
+    lower, count = lower[by_group], count[by_group]
+    ends = torch.searchsorted(group, torch.arange(2 * len(level_ptr) - 1, device=device))
+    work = torch.cat((lower.new_zeros(1), count.cumsum(0)))
     batches = torch.arange(0, int(work[-1]) + 1, _BATCH_UPDATES, device=device)
     cuts = torch.unique(torch.cat((ends, torch.searchsorted(work, batches))))
     cuts = cuts[cuts <= len(lower)]
     cut_list, work_list = torch.stack((cuts, work[cuts])).tolist()
-    level_end = ends.tolist()
+    end_list = ends.tolist()
 
     val = torch.cat((val, val.new_zeros(1)))    # updates outside the pattern go to the end
     D = val.new_zeros(nB)
     small = torch.zeros(nB, dtype=torch.bool, device=device)
+
+    def look_up(first, count, total, row):
+        """`count` entries from `first` on, and those of `row` in the same columns, if stored."""
+        spread = functools.partial(torch.repeat_interleave, repeats=count, output_size=total)
+        listed = spread(first - count.cumsum(0) + count)
+        listed += torch.arange(total, device=device)
+        wanted = spread(row) * n + cols[listed]
+        found = torch.searchsorted(keys, wanted).clamp_(max=nnz - 1)
+        return listed, found, keys[found] == wanted, spread
+
     k = 0
     for level, (a, b) in enumerate(zip(level_ptr[:-1].tolist(), level_ptr[1:].tolist())):
         D[a:b], small[a:b] = _inverse_pivots(val[diagonal[a:b]], floor[a:b], size[a:b])
-        entries = lower[level_end[level]:level_end[level + 1]]
+        start, middle, end = end_list[2 * level:2 * level + 3]
+        entries = lower[start:end]
         val[entries] *= D[cols[entries]]
-        while cut_list[k] < level_end[level + 1]:
-            entries = lower[cut_list[k]:cut_list[k + 1]]
+        if modified and middle < end:
+            # What a long row drops is its sum minus the entries that are found below.
+            long = lower[middle:end]
+            i = torch.repeat_interleave(torch.arange(b - a, device=device), upper[a:b])
+            first = diagonal[a:b] + 1 - upper[a:b].cumsum(0) + upper[a:b]
+            row_sum = val.new_zeros(b - a).index_add_(
+                0, i, val[first[i] + torch.arange(len(i), device=device)])
+            val.index_add_(0, diagonal[rows[long]], val[long] * row_sum[cols[long] - a], alpha=-1)
+        while cut_list[k] < end:
+            batch = slice(cut_list[k], cut_list[k + 1])
+            entries, sizes = lower[batch], count[batch]
             total = work_list[k + 1] - work_list[k]
             k += 1
             if not total:
                 continue
             row, pivot = rows[entries], cols[entries]
-            count = upper[pivot]
-            offset = diagonal[pivot] + 1 - count.cumsum(0) + count
-            source = torch.repeat_interleave(offset, count, output_size=total)
-            source += torch.arange(total, device=device)
-            i = torch.repeat_interleave(row, count, output_size=total)
-            update = torch.repeat_interleave(val[entries], count, output_size=total) * val[source]
-            wanted = i * n + cols[source]
-            target = torch.searchsorted(keys, wanted).clamp_(max=nnz - 1)
-            other = diagonal[i] if modified else torch.full_like(target, nnz)
-            target = torch.where(keys[target] == wanted, target, other)
-            val.index_add_(0, target, update, alpha=-1)
+            if batch.start < middle:
+                source, target, hit, spread = look_up(diagonal[pivot] + 1, sizes, total, row)
+                miss = spread(diagonal[row]) if modified else nnz
+                update = spread(val[entries]) * val[source]
+                val.index_add_(0, torch.where(hit, target, miss), update, alpha=-1)
+            else:
+                target, source, hit, spread = look_up(entries + 1, sizes, total, pivot)
+                update = torch.where(hit, spread(val[entries]) * val[source], 0)
+                val.index_add_(0, target, update, alpha=-1)
+                if modified:
+                    val.index_add_(0, spread(diagonal[row]), update)
     val = val[:-1]
 
     leading, left = rows < nB, cols < nB
-    L_entries, U_entries = leading & (cols < rows), leading & left & (cols > rows)
-
-    def take(mask, first_row=0, first_col=0, shape=(nB, nB)):
-        return Csr(pointers(rows[mask] - first_row, shape[0]), cols[mask] - first_col, val[mask], shape)
-
+    mask = leading & (cols < rows)
+    L = Csr(pointers(rows[mask], nB), cols[mask], val[mask], (nB, nB))
+    # The solve with U goes from the last row to the first, so number its rows backwards.
+    backwards = torch.arange(nB - 1, -1, -1, device=device)
+    mask = leading & left & (cols > rows)
+    i, j = rows[mask], cols[mask]
+    U = Csr.from_entries(nB - 1 - i, nB - 1 - j, val[mask] * D[i], (nB, nB))
     E = F = S = None
     if nB < n:
-        E = take(~leading & left, first_row=nB, shape=(n - nB, nB))
-        F = take(leading & ~left, first_col=nB, shape=(nB, n - nB))
-        S = take(~leading & ~left, first_row=nB, first_col=nB, shape=(n - nB, n - nB))
-    L, U = take(L_entries), take(U_entries)
-    M = ILU0(n, nB, Triangle(L.ptr, L.col, L.val, level_ptr),
-             Triangle(U.ptr, U.col, U.val, level_ptr, D), p[:nB], p[:nB], E=E, F=F, S=S)
+        m = n - nB
+        mask = ~leading & left
+        E = Csr(pointers(rows[mask] - nB, m), cols[mask], val[mask], (m, nB))
+        mask = leading & ~left
+        i = rows[mask]
+        F = Csr.from_entries(nB - 1 - i, cols[mask] - nB, val[mask] * D[i], (nB, m))
+        mask = ~leading & ~left
+        S = Csr(pointers(rows[mask] - nB, m), cols[mask] - nB, val[mask], (m, m))
+    M = ILU0(n, nB, Triangle(L, level_ptr), Triangle(U, nB - level_ptr[::-1]), D.flip(0),
+             p[:nB], p[:nB].flip(0), backwards, E, F, S)
     M.p = p
     if nB:
         count, first = torch.stack((small.sum(), torch.where(small, p[:nB], n).min())).tolist()

@@ -1,18 +1,23 @@
-"""Triangular solves on a torch device, one level of independent rows at a time."""
+"""Triangular solves on a torch device, one level of independent rows at a time.
+
+torch.triangular_solve also takes CSR matrices, but repeats the analysis of cuSPARSE in every
+call. Here the levels are found once.
+"""
 from __future__ import annotations
 
 import warnings
-from typing import Any, NamedTuple, Optional
+from bisect import bisect_left
+from typing import NamedTuple, Optional
 
 import numpy as np
 
-from ._csr import TORCH_DTYPES, Csr, GpuFactor, apply, pointers, rows_of, torch
+from ._csr import TORCH_DTYPES, Csr, GpuFactor, apply, pointers, rows_of, settle, torch
 
 # Consecutive small levels with at most this many rows together become one dense block.
 _DENSE_ROWS = 256
 
 
-def levels(ptr, col, lower: bool = True) -> np.ndarray:
+def levels(ptr, col) -> np.ndarray:
     """The level of each row of a strictly triangular pattern: one more than those it needs."""
     n = len(ptr) - 1
     rows = np.repeat(np.arange(n), np.diff(ptr))
@@ -59,6 +64,18 @@ def _merge(level_ptr, limit) -> list[Block]:
     return blocks
 
 
+def _split(blocks, level_ptr, rejected) -> list[Block]:
+    """Replace the rejected blocks by their levels."""
+    out = []
+    for block in blocks:
+        if block.first in rejected:
+            i, j = bisect_left(level_ptr, block.first), bisect_left(level_ptr, block.last)
+            out += [Block(a, b, False) for a, b in zip(level_ptr[i:j], level_ptr[i + 1:j + 1])]
+        else:
+            out.append(block)
+    return out
+
+
 def _blocks(level_ptr, nnz) -> list[Block]:
     """Levels as blocks. The dense ones together take a small multiple of the sparse entries."""
     limit = _DENSE_ROWS
@@ -71,106 +88,107 @@ def _blocks(level_ptr, nnz) -> list[Block]:
 
 
 class Triangle:
-    """A triangular factor whose levels are contiguous ranges of rows.
+    """A unit lower triangular factor whose levels are contiguous ranges of rows."""
 
-    A lower factor has a unit diagonal. An upper one is solved from the last range to the
-    first, with the reciprocals D of its diagonal.
-    """
-
-    def __init__(self, ptr, col, val, level_ptr, D: Optional[torch.Tensor] = None) -> None:
-        self.n = len(ptr) - 1
-        self.nnz = val.numel()
-        self.D = D
-        self.largest = val.abs().max() if self.nnz else val.new_zeros(()).real
-        self.blocks = _blocks([int(v) for v in level_ptr], self.nnz)
-        device = val.device
+    def __init__(self, A: Csr, level_ptr) -> None:
+        self.n = A.shape[0]
+        self.nnz = A.nnz
+        # The magnitude of a finite complex number can overflow, so take its parts.
+        size = torch.view_as_real(A.val) if A.val.is_complex() else A.val
+        self.largest = size.abs().max() if A.nnz else size.new_zeros(())
+        level_ptr = [int(v) for v in level_ptr]
+        self.blocks = _blocks(level_ptr, A.nnz)
         self._inverses: dict[int, torch.Tensor] = {}
         if any(b.dense for b in self.blocks):
-            ptr, col, val = self._extract(ptr, col, val)
-        self._coupling = Csr(ptr, col, val, (self.n, self.n))
-        ends = torch.tensor([0] + [b.last for b in self.blocks], device=device)
-        self._entries = self._coupling.ptr[ends].tolist()
+            inverses = self._invert(A)
+            # Multiplying by an inverse with large entries is less accurate than substitution.
+            bound = torch.finfo(A.val.dtype).eps ** -.25
+            safe = torch.stack([v.abs().max() <= bound for v in inverses.values()]).tolist()
+            rejected = {first for first, ok in zip(inverses, safe) if not ok}
+            self.blocks = _split(self.blocks, level_ptr, rejected)
+            self._inverses = {k: v for k, v in inverses.items() if k not in rejected}
+            A = self._outside(A)
+        self.coupling = A
+        ends = torch.tensor([0] + [b.last for b in self.blocks], device=A.ptr.device)
+        self._entries = A.ptr[ends].tolist()
         self._plans: dict[torch.dtype, list] = {}
 
-    def _extract(self, ptr, col, val):
-        """Invert the dense diagonal blocks and return the entries outside them."""
-        device = val.device
-        rows = rows_of(ptr, self.nnz)
-        starts = torch.tensor([b.first for b in self.blocks] + [self.n], device=device)
-        dense = torch.tensor([b.dense for b in self.blocks] + [False], device=device)
-        row_block = torch.searchsorted(starts, rows, right=True) - 1
-        inside = dense[row_block] & (col >= starts[row_block])
-        inside &= col < starts[row_block + 1]
-        r, c, v = rows[inside], col[inside], val[inside]
-        ends = torch.searchsorted(r, starts).tolist()
-        for i, block in enumerate(self.blocks):
-            if not block.dense:
-                continue
-            part = slice(ends[i], ends[i + 1])
-            T = torch.eye(block.last - block.first, dtype=val.dtype, device=device)
-            T[r[part] - block.first, c[part] - block.first] = v[part]
-            if self.D is None:
-                right = torch.eye(len(T), dtype=val.dtype, device=device)
-                self._inverses[block.first] = torch.linalg.solve_triangular(
-                    T, right, upper=False, unitriangular=True)
-            else:
-                D = self.D[block.first:block.last]
-                T = torch.where(torch.eye(len(T), dtype=torch.bool, device=device), T, D[:, None] * T)
-                self._inverses[block.first] = torch.linalg.solve_triangular(
-                    T, torch.diag(D), upper=True, unitriangular=True)
-        outside = ~inside
-        return pointers(rows[outside], self.n), col[outside], val[outside]
+    def _inside(self, A: Csr):
+        """The rows and columns of A, and a mask of the entries in dense diagonal blocks."""
+        rows, cols = rows_of(A.ptr, A.nnz), A.col.to(torch.int64)
+        starts = torch.tensor([b.first for b in self.blocks] + [self.n], device=rows.device)
+        dense = torch.tensor([b.dense for b in self.blocks], device=rows.device)
+        block = torch.searchsorted(starts, rows, right=True) - 1
+        return rows, cols, dense[block] & (cols >= starts[block]), starts
+
+    def _invert(self, A: Csr) -> dict[int, torch.Tensor]:
+        rows, cols, inside, starts = self._inside(A)
+        rows, cols, val = rows[inside], cols[inside], A.val[inside]
+        ends = torch.searchsorted(rows, starts).tolist()
+        inverses = {}
+        for (a, b, dense), e0, e1 in zip(self.blocks, ends, ends[1:]):
+            if dense:
+                one = torch.eye(b - a, dtype=val.dtype, device=val.device)
+                T = one.clone()
+                T[rows[e0:e1] - a, cols[e0:e1] - a] = val[e0:e1]
+                inverses[a] = torch.linalg.solve_triangular(T, one, upper=False, unitriangular=True)
+        return inverses
+
+    def _outside(self, A: Csr) -> Csr:
+        rows, cols, inside, _ = self._inside(A)
+        rest = ~inside
+        return Csr(pointers(rows[rest], self.n), cols[rest], A.val[rest], A.shape)
 
     def _plan(self, dtype):
         if dtype not in self._plans:
-            ptr, col, val = self._coupling.ptr, self._coupling.col, self._coupling.val.to(dtype)
-            D = None if self.D is None else self.D.to(dtype)
+            A = self.coupling
+            val = A.val.to(dtype)
             plan = []
-            for block, e0, e1 in zip(self.blocks, self._entries, self._entries[1:]):
-                a, b, dense = block
-                A = None
-                if e1 > e0:
-                    A = torch.sparse_csr_tensor(ptr[a:b + 1] - e0, col[e0:e1], val[e0:e1],
-                                                size=(b - a, self.n), check_invariants=False)
-                last: Any = None
-                if dense:
-                    last = self._inverses[a].to(dtype)
-                elif D is not None:
-                    last = D[a:b]
-                plan.append((a, b, A, dense, last))
-            self._plans[dtype] = plan if self.D is None else plan[::-1]
+            for (a, b, dense), e0, e1 in zip(self.blocks, self._entries, self._entries[1:]):
+                M = None
+                if e1 > e0:    # the columns are those of earlier blocks
+                    M = torch.sparse_csr_tensor(A.ptr[a:b + 1] - e0, A.col[e0:e1], val[e0:e1],
+                                                size=(b - a, a), device=val.device,
+                                                check_invariants=False)
+                inverse = self._inverses[a].to(dtype) if dense else None
+                if M is not None or dense:
+                    plan.append((a, b, M, inverse))
+            settle(val.device)
+            self._plans[dtype] = plan
         return self._plans[dtype]
 
     def solve_(self, x: torch.Tensor) -> None:
         """Overwrite (n,) or (n, k) by the solution."""
-        for a, b, A, dense, last in self._plan(x.dtype):
+        for a, b, M, inverse in self._plan(x.dtype):
             part = x[a:b]
-            if A is not None:
-                part -= A @ x
-            if dense:
-                part.copy_(last @ part)
-            elif last is not None:
-                part *= last if x.ndim == 1 else last[:, None]
+            if M is not None:
+                if x.ndim == 1:
+                    part.addmv_(M, x[:a], alpha=-1)
+                else:
+                    part.addmm_(M, x[:a], alpha=-1)
+            if inverse is not None:
+                part.copy_(inverse @ part)
 
 
 class LU(GpuFactor):
     """Incomplete factors of the leading nB rows and columns, solved by levels.
 
-    `first` holds the rows of A in the order of L, `last` the unknowns in the order of U, and
-    `middle` leads from the first order to the second. For nB < n, E has the columns of L and
-    F the rows of U. `S` is the Schur complement.
+    `first` holds the rows of A in the order of L, `last` the unknowns in the order in which U
+    is solved, and `middle` leads from the first order to the second. The rows of U and of F
+    are multiplied by D, the reciprocal pivots. All three have the order of `last`, and E has
+    the columns of L. `S` is the Schur complement if nB < n.
     """
 
-    def __init__(self, n, nB, L: Triangle, U: Triangle, first, last, middle=None,
+    def __init__(self, n, nB, L: Triangle, U: Triangle, D: torch.Tensor, first, last, middle,
                  E: Optional[Csr] = None, F: Optional[Csr] = None, S: Optional[Csr] = None) -> None:
-        assert U.D is not None
-        super().__init__(n, U.D.dtype, U.D.device)
+        super().__init__(n, D.dtype, D.device)
         self.nB = nB
-        self._L, self._U = L, U
+        self._L, self._U, self._D = L, U, D
         self._first, self._middle, self._last = first, middle, last
         self._E, self._F, self._S = E, F, S
         self.n_pivot_replaced = 0
         self.first_pivot_replaced = -1
+        settle(self.device)
 
     @property
     def S(self) -> Optional[torch.Tensor]:
@@ -196,9 +214,12 @@ class LU(GpuFactor):
         self._L.solve_(z)
         return z
 
-    def _backward(self, z):
-        if self._middle is not None:
-            z = z[self._middle]
+    def _backward(self, z, y=None):
+        z = z[self._middle]
+        D = self._D.to(z.dtype)
+        z *= D if z.ndim == 1 else D[:, None]
+        if y is not None:
+            z -= self._F @ y
         self._U.solve_(z)
         x = torch.empty_like(z)
         x[self._last] = z
@@ -213,32 +234,26 @@ class LU(GpuFactor):
             raise ValueError("a partial factorization with a Schur complement is required")
         return apply(kernel, b, self.n, TORCH_DTYPES[self.dtype], self.device, name)
 
+    def _down(self, x):
+        z = self._forward(x)
+        return z, x[self.nB:] - self._E @ z
+
+    def _up(self, z, y):
+        return torch.cat((self._backward(z, y), y))
+
     def eliminate(self, b) -> tuple[torch.Tensor, torch.Tensor]:
         """Return (w, g), where g = b_C - E inv(B) b_B is the right-hand side for S."""
-        def kernel(x):
-            z = self._forward(x)
-            return torch.cat((z, x[self.nB:] - self._E @ z))
-
-        x = self._apply(kernel, b, "b")
+        x = self._apply(lambda x: torch.cat(self._down(x)), b, "b")
         return x[:self.nB], x[self.nB:]
 
     def back_substitute(self, w, y) -> torch.Tensor:
         """Return [inv(B) (b_B - F y); y] for the w from eliminate(b)."""
-        def kernel(x):
-            z, y = x[:self.nB], x[self.nB:]
-            z = z if self._middle is None else z[self._middle]
-            z = z - self._F @ y
-            self._U.solve_(z)
-            out = torch.empty_like(x)
-            out[self._last] = z
-            out[self.nB:] = y
-            return out
-
-        return self._apply(kernel, torch.cat((w, y)), "[w; y]")
+        if w.shape[:1] != (self.nB,):
+            raise ValueError(f"w must have {self.nB} rows, got shape {tuple(w.shape)}")
+        return self._apply(lambda x: self._up(x[:self.nB], x[self.nB:]), torch.cat((w, y)), "[w; y]")
 
     def _finite(self) -> bool:
-        assert self._U.D is not None
-        parts = [self._U.D, self._L.largest, self._U.largest]
+        parts = [self._D, self._L.largest, self._U.largest]
         parts += [M.val for M in (self._E, self._F) if M is not None]
         return bool(torch.stack([torch.isfinite(v).all() for v in parts]).all())
 
@@ -248,8 +263,7 @@ class LU(GpuFactor):
 
     def _overflows(self) -> bool:
         """The trial solve of preconditioners._base._overflows on the device."""
-        D = self._U.D
-        assert D is not None
+        D = self._D
         if not self.nB or not self._finite():
             return False
         limits = torch.finfo(D.dtype)

@@ -5,11 +5,12 @@ import zlib
 
 import numpy as np
 from scipy.linalg import LinAlgError
+from scipy.sparse.csgraph import connected_components
 
 from schurilu.preconditioners import fsai as _host
 
 from ._csr import (
-    TORCH_DTYPES, Csr, GpuFactor, GpuMatrix, as_gpu_matrix, pointers, rows_of, torch,
+    TORCH_DTYPES, Csr, GpuFactor, GpuMatrix, as_gpu_matrix, pointers, rows_of, settle, torch,
 )
 
 # Entries of the local blocks that are factored in one batch.
@@ -25,6 +26,7 @@ class FSAI0(GpuFactor):
         super().__init__(L.shape[0], L.val.dtype, device)
         self._L = L
         self._LH = L.adjoint()
+        settle(self.device)
 
     @property
     def L(self) -> torch.Tensor:
@@ -50,6 +52,28 @@ def _bucket(size: torch.Tensor) -> torch.Tensor:
     return (size + step - 1) // step * step
 
 
+def _last_rows(A: Csr, keys, cols, ptr, part, m, i, j, values):
+    """Write the rows `part` of L, whose blocks are padded to order m. Its temporaries end here."""
+    n, device = A.shape[0], ptr.device
+    position = ptr[part + 1][:, None] - m + torch.arange(m, device=device)
+    inside = position >= ptr[part][:, None]
+    P = cols[position.clamp(min=0)]
+    wanted = torch.where(inside[:, j], P[:, i] * n + P[:, j], -1)
+    found = torch.searchsorted(keys, wanted).clamp_(max=len(keys) - 1)
+    entries = torch.where(keys[found] == wanted, A.val[found], 0)
+    del wanted, found
+    K = entries.new_zeros((len(part), m, m))
+    K[:, i, j] = torch.where(~inside[:, j] & (i == j), 1, entries)
+    del entries
+    C, info = torch.linalg.cholesky_ex(K)
+    e = K.new_zeros((len(part), m, 1))
+    del K
+    e[:, -1] = 1
+    y = torch.linalg.solve_triangular(C.mH, e, upper=True)[:, :, 0]
+    values[position[inside]] = y.conj()[inside]
+    return info
+
+
 def factor(A: Csr, device) -> FSAI0:
     n = A.shape[0]
     rows, cols = rows_of(A.ptr, A.nnz), A.col.to(torch.int64)
@@ -69,20 +93,9 @@ def factor(A: Csr, device) -> FSAI0:
         i, j = torch.tril_indices(m, m, device=device)
         members = torch.nonzero(order == m)[:, 0]
         for part in members.split(max(1, _BATCH_ENTRIES // (m * m))):
-            position = ptr[part + 1][:, None] - m + torch.arange(m, device=device)
-            inside = position >= ptr[part][:, None]
-            P = cols_l[position.clamp(min=0)]
-            wanted = torch.where(inside[:, j], P[:, i] * n + P[:, j], -1)
-            found = torch.searchsorted(keys, wanted).clamp_(max=len(keys) - 1)
-            entries = torch.where(keys[found] == wanted, A.val[found], 0)
-            K = entries.new_zeros((len(part), m, m))
-            K[:, i, j] = torch.where(~inside[:, j] & (i == j), 1, entries)
-            C, info = torch.linalg.cholesky_ex(K)
+            info = _last_rows(A, keys, cols_l, ptr, part, m, i, j, values)
             failed = torch.minimum(failed, torch.where(info > 0, part, n).min())
-            e = K.new_zeros((len(part), m, 1))
-            e[:, -1] = 1
-            y = torch.linalg.solve_triangular(C.mH, e, upper=True)[:, :, 0]
-            values[position[inside]] = y.conj()[inside]
+    del keys, rows, cols, lower, rows_l
     if n:
         row = int(failed)
         if row < n:
@@ -128,8 +141,9 @@ def _seed(B) -> int:
     return zlib.crc32(np.ascontiguousarray(B.indices), zlib.crc32(np.ascontiguousarray(B.data)))
 
 
-def _every_component(A: Csr, marked: torch.Tensor):
-    """Whether every connected component of a symmetric pattern has a marked row, or None."""
+def _every_component(G: GpuMatrix, marked: torch.Tensor) -> bool:
+    """Whether every connected component of a symmetric pattern has a marked row."""
+    A = G._csr
     links = Csr(A.ptr, A.col, (A.val != 0).to(torch.float32), A.shape)
     seen = marked.to(torch.float32)
     for _ in range(8):
@@ -141,13 +155,16 @@ def _every_component(A: Csr, marked: torch.Tensor):
             return True
         if not changed:
             return False
-    return None
+    # Marked rows are far away, so a search on the CPU is faster.
+    count, labels = connected_components(G._matrix != 0, directed=False)
+    return np.unique(labels[marked.cpu().numpy()]).size == count
 
 
-def _is_definite(G: GpuMatrix) -> bool:
+def _is_definite(G: GpuMatrix):
     """Whether checks on the device alone show that A is Hermitian positive definite.
 
-    False means only that they did not. The checks for the CPU then decide.
+    True or False, or None if the CG test did not settle it. Unless it is True, the checks for
+    the CPU decide.
     """
     A = G._csr
     n = A.shape[0]
@@ -172,7 +189,7 @@ def _is_definite(G: GpuMatrix) -> bool:
         (diag > radii).all(), (diag >= radii).all()]).tolist()
     if not (hermitian and positive):
         return False
-    if strict or (weak and _every_component(A, diag > radii)):
+    if strict or (weak and _every_component(G, diag > radii)):
         return True
     wide = torch.promote_types(A.val.dtype, torch.float64)
     d = diag.to(torch.float64).rsqrt()
@@ -180,7 +197,7 @@ def _is_definite(G: GpuMatrix) -> bool:
     B[on_diagonal] -= 64 * torch.finfo(torch.float64).eps
     if not bool(torch.isfinite(B).all()):
         return False
-    return _positive_curvature(Csr(A.ptr, A.col, B, A.shape), 500, _seed(G._matrix), G.device) is True
+    return _positive_curvature(Csr(A.ptr, A.col, B, A.shape), 500, _seed(G._matrix), G.device)
 
 
 def fsai0(A, repair: bool = False, check_finite: bool = True) -> FSAI0:
@@ -188,7 +205,8 @@ def fsai0(A, repair: bool = False, check_finite: bool = True) -> FSAI0:
     G = as_gpu_matrix(A, check_finite)
     if G.shape[0] != G.shape[1]:
         raise ValueError(f"Matrix A must be square, got shape {G.shape}")
-    if _is_definite(G):
+    definite = _is_definite(G)
+    if definite:
         try:
             return factor(G._csr, G.device)
         except LinAlgError:
@@ -200,6 +218,8 @@ def fsai0(A, repair: bool = False, check_finite: bool = True) -> FSAI0:
         return factor(G._csr if same else Csr.from_scipy(M, G.device), G.device)
 
     def curvature_test(B, maxiter, L=None):
+        if definite is None and L is None and maxiter == 500:
+            return None    # the same test as in _is_definite
         L = None if L is None else Csr.from_scipy(L, G.device)
         pair = None if L is None else (L, L.adjoint())
         return _positive_curvature(Csr.from_scipy(B, G.device), maxiter, _seed(B), G.device, pair)

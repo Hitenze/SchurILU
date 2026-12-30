@@ -19,7 +19,7 @@ except ModuleNotFoundError as exc:
 with warnings.catch_warnings():
     # PyTorch warns once per process that CSR tensors are in beta.
     warnings.simplefilter("ignore")
-    torch.zeros(0, 0).to_sparse_csr()
+    torch.zeros(0, 0, device="cpu").to_sparse_csr()
 
 DTYPES = {
     torch.float32: np.dtype(np.float32),
@@ -71,6 +71,12 @@ def pointers(rows: torch.Tensor, n: int) -> torch.Tensor:
     return ptr
 
 
+def settle(device: torch.device) -> None:
+    """Wait for tensors that are kept, since later calls can run on other streams."""
+    if device.type == "cuda":
+        torch.cuda.current_stream(device).synchronize()
+
+
 class Csr:
     """Rows, columns and values on a device. A wider dtype is made on first use and kept."""
 
@@ -86,6 +92,12 @@ class Csr:
         A = A.tocsr()
         return cls(tensor(A.indptr, device), tensor(A.indices, device), tensor(A.data, device), A.shape)
 
+    @classmethod
+    def from_entries(cls, rows, cols, val, shape) -> "Csr":
+        """The matrix with distinct entries in any order."""
+        order = torch.argsort(rows * max(1, shape[1]) + cols)
+        return cls(pointers(rows, shape[0]), cols[order], val[order], shape)
+
     @property
     def nnz(self) -> int:
         return self.val.numel()
@@ -93,8 +105,12 @@ class Csr:
     def handle(self, dtype) -> torch.Tensor:
         """The matrix as a torch CSR tensor that shares the index arrays."""
         if dtype not in self._handles:
+            val = self.val.to(dtype)
+            if val is not self.val:
+                settle(val.device)
+            # Without device=, torch.set_default_device would choose where the matrix goes.
             self._handles[dtype] = torch.sparse_csr_tensor(
-                self.ptr, self.col, self.val.to(dtype), size=self.shape, check_invariants=False)
+                self.ptr, self.col, val, size=self.shape, device=val.device, check_invariants=False)
         return self._handles[dtype]
 
     def __matmul__(self, x: torch.Tensor) -> torch.Tensor:
@@ -170,6 +186,7 @@ class GpuMatrix:
         self.shape = self._matrix.shape
         self.dtype = self._matrix.dtype
         self._csr = Csr.from_scipy(self._matrix, self.device)
+        settle(self.device)
 
     @property
     def nnz(self) -> int:

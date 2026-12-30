@@ -43,6 +43,8 @@ second line alone would pull the CUDA build from PyPI, about 5 GB. Then use
 `import schurilu.parallel as sip`. The [parallel interface](https://github.com/Hitenze/SchurILU/blob/main/docs/usage.md#parallel-cpu-preconditioners) uses
 PyTorch's CPU threads for sparse products, Krylov solvers, ILU, FSAI,
 ARMS and GeMSLR. The base install keeps its NumPy and SciPy dependencies.
+With a CUDA build of PyTorch, `sip.SpMV(A, device="cuda")` puts a matrix on an
+[NVIDIA GPU](https://github.com/Hitenze/SchurILU/blob/main/docs/usage.md#matrices-on-an-nvidia-gpu) for products, FSAI(0), ILU(0) and triangular solves.
 
 ## Usage
 

@@ -1,4 +1,4 @@
-"""Check and time products, fsai0, ILU(0) and triangular solves on an NVIDIA GPU against the CPU.
+"""Check and time products, fsai0, ILU(0), ILUT and triangular solves on an NVIDIA GPU against the CPU.
 
 python benchmarks/gpu_kernels.py --size 100
 
@@ -15,10 +15,12 @@ from typing import Any
 
 import numpy as np
 import torch
+from scipy import sparse
 
 import schurilu as si
 import schurilu.parallel as sip
 from schurilu.gpu import GpuMatrix
+from schurilu.gpu._prepare import prepare
 from schurilu.utils import fd3d
 
 warnings.simplefilter("ignore", UserWarning)
@@ -104,5 +106,21 @@ for ordering in ("multicolor", "nd", "wavefront"):
     M = compare(f"ilu0 {ordering}", lambda: sip.ilu0(G, ordering=ordering),
                 lambda: sip.ilu0(A, ordering=ordering))
     print(f"{'':4s}steps in the solves with L and U: {M.levels}")
+options: Any = dict(droptol=1e-2, lfil=10, ordering="nd")
+M = compare("ilut nd, setup on CPU", lambda: sip.ilut(G, **options), lambda: sip.ilut(A, **options),
+            krylov=False)    # not symmetric
+print(f"{'':4s}steps in the solves with L and U: {M.levels}")
+
+# cuSPARSE through PyTorch, which analyses the factor in every call.
+F = sip.ilut(A, **options).factor
+L = sparse.csr_matrix(F.L + sparse.eye(n))
+L.sort_indices()
+ptr, col, val = (torch.from_numpy(v).to(G.device) for v in (L.indptr, L.indices, L.data))
+T = torch.sparse_csr_tensor(ptr, col, val, size=L.shape, check_invariants=False)
+only = prepare(si.ILUResult(F.L, np.ones(n), sparse.csr_matrix((n, n))), args.device)
+one, y = seconds(lambda: torch.triangular_solve(x[:, None], T, upper=False)[0], 3)
+own, z = seconds(lambda: only.solve(x), 3)
+print(f"{'':4s}solve with L alone: {1e3 * own:.2f} ms, torch.triangular_solve {1e3 * one:.2f} ms, "
+      f"difference {difference(z, y[:, 0].cpu().numpy()):.1e}")
 if gpu:
     print(f"\npeak memory {torch.cuda.max_memory_allocated() / 2**20:.0f} MiB")

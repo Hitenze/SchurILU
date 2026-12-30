@@ -377,10 +377,19 @@ class _PreparedILU(Prepared):
 
 
 @_no_backend
-def prepare(factor, *, readonly: bool = True) -> Prepared:
+def prepare(factor, *, readonly: bool = True, device: Any = None) -> Prepared:
+    """A solve plan for the CPU threads or, with device="cuda", a copy of the factors on a GPU."""
+    if device is not None and torch.device(device).type != "cpu":
+        return _to_gpu(factor, device)
     if isinstance(factor, si.ILUResult):
         return _PreparedILU(factor, readonly=readonly)
     return Prepared(factor, readonly=readonly)
+
+
+def _to_gpu(factor, device) -> Any:
+    from schurilu.gpu import _prepare
+
+    return _prepare.prepare(factor, device)
 
 
 _NATIVE_DTYPES = tuple(np.dtype(t) for t in (np.float32, np.float64, np.complex64, np.complex128))
@@ -410,7 +419,10 @@ def _ilu0_on_gpu(A, nB, ordering, leaf_size, check_finite, check_stability, modi
     return M
 
 
-def _ilu(method, A, nB, ordering, leaf_size, readonly, check_finite, **options):
+def _ilu(method, A, nB, ordering, leaf_size, readonly, check_finite, **options) -> Any:
+    if _on_gpu(A):
+        M = _ilu(method, A._matrix, nB, ordering, leaf_size, True, check_finite, **options)
+        return _to_gpu(M, A.device)
     A = _array(A, matrix=True)
     dtype = options["dtype"] = get_dtype(A, _dtype(options.get("dtype")))
     # Sum duplicates in double precision, as the serial functions do. The factorization
@@ -490,6 +502,8 @@ def fsai0(A: _Matrix, *, repair: bool = False, readonly: bool = True,
 @_no_backend
 def arms(A: _Matrix, nlev: int | None = None, *, readonly: bool = True,
          **options: Any) -> Prepared:
+    if _on_gpu(A):
+        return _to_gpu(arms(getattr(A, "_matrix"), nlev, **options), getattr(A, "device"))
     if "dtype" in options:
         options["dtype"] = _dtype(options["dtype"])
     setup = _Setup()

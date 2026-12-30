@@ -211,6 +211,74 @@ NumPy promotion for float32, float64, complex64 and complex128. ARMS solves
 use at least double precision. Tensor inputs must be on the CPU with
 `requires_grad=False`. The plans have no autograd rule.
 
+## Matrices on an NVIDIA GPU
+
+Install PyTorch with CUDA support as described on pytorch.org, then
+`schurilu[parallel]`. Pass `device="cuda"`, or `"cuda:1"` for the second card,
+to put a matrix on a GPU. Everything else stays on the CPU.
+
+```python
+import torch
+import schurilu as si
+import schurilu.parallel as sip
+from schurilu.utils import fd3d
+
+A = sip.SpMV(fd3d(64, 64, 64), device="cuda")
+b = torch.ones(A.shape[0], dtype=torch.float64, device="cuda")
+M = si.ilu0(A)
+r = b - A @ M.solve(b)
+```
+
+Vectors are tensors of shape `(n,)` or `(n, k)` on the device of the matrix,
+and the results have the same shape and device. A NumPy array or a tensor on
+another device raises an error instead of being copied. The dtype follows the
+promotion rules of the CPU version, so a `float32` factor applied to a
+`float64` vector computes in double precision. Products and solves don't look
+for NaN or Inf, because that would wait for the GPU. The first use of a wider
+dtype keeps a converted copy of the values on the GPU, also for factors: a
+`complex64` factor in FGMRES takes about three times its own memory.
+
+| Method | Setup | Solve |
+|---|---|---|
+| `fsai0` | GPU | two sparse products |
+| `ilu0` | GPU, ordering on the CPU | GPU, by levels |
+| `ilut`, `iluk`, `arms` | CPU threads | GPU, by levels |
+
+`fsai0` also checks that the matrix is Hermitian positive definite. Matrices with
+at most 64 rows, and those that CG on the GPU does not settle in 500 steps, are
+checked on the CPU, some with a sparse LU factorization. A row with `m` entries
+left of the diagonal needs a dense block of order `m`, and temporary memory of
+three to four times its size.
+
+`A` also keeps the matrix in host memory for the steps on the CPU.
+`sip.prepare(M, device="cuda")` copies any factors from the CPU to the GPU,
+also those of `iluc`, `ilutp` and `GeMSLR`.
+
+ILU(0) eliminates the rows of one level together. `si.ilu0` uses a
+multicolor ordering, which gives few levels but often needs many more iterations
+than the original order. `sip.ilu0(A, ordering="wavefront")` gives the factors,
+and so the iterations, of the original order, with more and smaller levels.
+`"nd"` lies in between. Steps to a relative residual of `1e-8` with a random
+right-hand side, FGMRES with restart 50:
+
+| Matrix | Solver | Colors | Original order | Multicolor | Nested dissection |
+|---|---|---|---|---|---|
+| 7-point Laplacian, 64³ | PCG | 2 | 75 | 117 | 107 |
+| Laplacian with convection, 40³ | FGMRES | 2 | 29 | 48 | 41 |
+| nos3 | PCG | 10 | 49 | 91 | 75 |
+| sherman3 | FGMRES | 4 | 200 | 1195 | 863 |
+| saylr4 | FGMRES | 4 | 83 | over 2000 | over 2000 |
+
+A triangular solve takes one sparse product per level. Consecutive small levels
+are merged into dense blocks of up to 256 rows, whose inverses are computed at
+setup. `M.levels` holds the remaining steps for L and U. ILUT and ILU(k) factors
+of 3D problems have hundreds of levels, and `sip.ilut(A, ordering="nd")` usually
+has the fewest. Parallel sums on a GPU have no fixed order, so the last bits can
+differ from run to run.
+
+`python benchmarks/gpu_kernels.py` compares setup and solve times on the GPU and
+on the CPU threads.
+
 ## ILU factorizations
 
 Every factorization (`ilu0`, `iluk`, `ilut`, `iluc`, `ilutp`, `fsai0`,
