@@ -43,7 +43,10 @@ problem is solved in double precision on every rank.
 
 A column that does not converge returns the best of its iterates at the ends of
 the cycles. The last one can be much worse if `A` is singular and `b` is outside
-its range, or if `M` is far from an inverse.
+its range, or if `M` is far from an inverse. Once the residual has grown by
+1/eps, 4.5e15 in double precision, the column stops before `maxiter` with the
+number of its steps as `info`. The callback reports the residual of the current
+iterate, which can be larger than that of the returned `x`.
 
 An exception in `M` on one rank travels with the next sum, and all ranks raise an
 exception of the same type, as described for [collective calls](distributed.md#collective-calls).

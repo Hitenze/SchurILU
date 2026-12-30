@@ -7,6 +7,7 @@ applies A to local rows, collectively if there are several ranks.
 
 from __future__ import annotations
 
+from functools import lru_cache
 from math import frexp, fsum, ldexp, sqrt
 from typing import Any, NamedTuple
 
@@ -422,17 +423,18 @@ def fgmres(v, op, B, X, tol, atol, scalar, limit, restart, solve, blocks, callba
 
     k = B.shape[1]
     width = 8 if callback is None else max(k, 1)
+    scale = lru_cache(maxsize=None)(lambda: scaled(op, v.dtype_of(B)))    # once for all groups
     info = np.zeros(k, dtype=np.int64)
     with np.errstate(all="ignore"):
         for start in range(0, k, width):
             part = slice(start, start + width)
             info[part] = _fgmres(v, op, B[:, part], X[:, part], tol[part], atol[part], scalar,
-                                 limit, restart, solve, blocks, callback, zero_guess, scaled, user)
+                                 limit, restart, solve, blocks, callback, zero_guess, scale, user)
     return info
 
 
 def _fgmres(v, op, B, X, tol, atol, scalar, limit, restart, solve, blocks, callback, zero_guess,
-            scaled, user):
+            scale, user):
     rows = v.rows
     k = B.shape[1]
     dtype = v.dtype_of(B)
@@ -446,7 +448,7 @@ def _fgmres(v, op, B, X, tol, atol, scalar, limit, restart, solve, blocks, callb
     if done.all() or not limit:
         return info
     report = np.ldexp(norms, powers)
-    work, matrix_shift = scaled(op, dtype)
+    work, matrix_shift = scale()
     size = min(restart, limit, rows.n)
     ids = ids[~done]
     cycles = v.checked("FGMRES storage", lambda: [_Cycle(v, size, dtype, solve is not None)
@@ -498,6 +500,16 @@ def _fgmres(v, op, B, X, tol, atol, scalar, limit, restart, solve, blocks, callb
             elif j in best and not below(best[j][1], new):
                 del best[j]
 
+    growth = 1 / np.finfo(dtype).eps
+
+    def diverged(j, now):
+        """Whether the residual has grown by 1/eps since the best solution.
+
+        The next cycle could at most come back to that solution, since the rounding errors of x
+        are now as large as its residual. Going on can overflow.
+        """
+        return j in best and below((best[j][1][0] * growth, best[j][1][1]), now)
+
     def update():
         """Add the corrections of finished cycles. Keep the solutions before them."""
         before = v.take(X, ids[ended])
@@ -534,6 +546,10 @@ def _fgmres(v, op, B, X, tol, atol, scalar, limit, restart, solve, blocks, callb
             keep(chosen, before, start, (norms[ended], powers[ended]))
             done[ended] = goal.met(chosen, norms[ended], powers[ended])
             info[chosen] = np.where(done[ended], 0, step)
+            for i in np.flatnonzero(ended & ~done):
+                if diverged(ids[i], (norms[i], powers[i])):
+                    done[i] = True
+                    norms[i], powers[i] = best[ids[i]][1]
             for i, r in zip(np.flatnonzero(ended), v.attempt(
                     v.columns, R, default=[R[:, i] for i in range(len(chosen))])):
                 cycles[i].start(r, norms[i], min(restart, limit - step, rows.n))
@@ -546,7 +562,7 @@ def _fgmres(v, op, B, X, tol, atol, scalar, limit, restart, solve, blocks, callb
             cycles = [c for c, stop in zip(cycles, done) if not stop]
         if not len(ids):
             break
-    left = [j for j in ids if j in best]
+    left = [j for j in best if info[j]]
     if left:
         v.checked("FGMRES update", lambda: [v.assign(X, j, best[j][0]) for j in left])
     return info

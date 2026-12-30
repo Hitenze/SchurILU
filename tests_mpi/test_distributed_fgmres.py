@@ -185,6 +185,25 @@ def test_unsolved_column_returns_its_best_iterate(wrap):
     assert rows.column_norms(rows.local(B) - np.asarray(op @ X))[1] <= start[1] * (1 + 1e-12)
 
 
+@KINDS
+def test_column_stops_before_its_residual_overflows(wrap):
+    """A projection. Without the stop the residual of the second column reaches 1e300."""
+    n = 200
+    A = np.eye(n) - 1 / n
+    b = np.random.default_rng(0).standard_normal(n)
+    B = np.column_stack([A @ b, b])
+    rows = RowLayout.from_global_size(n)
+    op, to = wrap(rows, sp.csr_matrix(A)[rows.rows])
+    history = []
+    for callback in (None, history.append):
+        X, info = si.fgmres(op, to(rows.local(B)), callback=callback)
+        assert info[0] == 0 and 0 < info[1] < 1000
+        norms = rows.column_norms(rows.local(B) - np.asarray(op @ X))
+        assert norms[0] <= 1e-6 * np.linalg.norm(B[:, 0])
+        assert norms[1] <= 2 * np.linalg.norm(b)
+    assert len(history) == info[1]
+
+
 @pytest.mark.parametrize("dtype,power", [(np.float64, -290), (np.float64, 290),
                                          (np.complex128, 250), (np.float32, 30)])
 def test_products_near_the_limits_of_the_dtype(dtype, power):
