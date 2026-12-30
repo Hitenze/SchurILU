@@ -1,0 +1,129 @@
+import warnings
+
+import numpy as np
+import pytest
+
+from schurilu import kernels, pcg
+
+
+@pytest.mark.parametrize("engine", ["scipy", "torch"])
+@pytest.mark.parametrize("kind", ["gaussian", "matern32", "matern52"])
+def test_sibling_interactions_and_actions(engine, kind):
+    if engine == "torch":
+        pytest.importorskip("torch")
+    x = np.random.default_rng(45).random((512, 1))
+    K = kernels.matrix(x, kind=kind, length_scale=.076, noise=.2, engine=engine)
+    H = kernels.hss(K, leaf_size=32, sample_size=128, compression_tol=1.e-8)
+    assert H.storage == "hss" and H.is_symmetric
+    stats = H.storage_stats()
+    assert stats["total_near_blocks"] == stats["total_leaves"]
+    assert stats["total_coupling_blocks"] == 2*(stats["total_leaves"]-1)
+    assert stats["total_bytes"] < stats["dense_bytes"]*.4
+    assert H.check_error(3, seed=32) < 5.e-7
+    B = np.column_stack([x, np.exp(x)])
+    for b in [B, B[:, 0], B[:, :1], B*(1.-2.j), B[:, :0]]:
+        np.testing.assert_allclose(H @ b, K @ b, atol=3.e-6, rtol=3.e-7)
+        np.testing.assert_allclose(H.T @ b, H @ b, atol=2.e-11)
+    assert H.with_params(max_rank=1).storage_stats()["capped_nodes"] > 0
+
+
+@pytest.mark.parametrize("kind", ["gaussian", "matern52"])
+def test_compressed_derivatives(kind):
+    rng = np.random.default_rng(768)
+    X = rng.normal(size=(107, 3))
+    H = kernels.hss(kernels.matrix(X, kind=kind, length_scale=1.1, noise=.03),
+                    leaf_size=12, compression_tol=1.e-8, sample_size=110)
+    for name, axis in [("length_scale", None), ("noise", None), ("x", 2), ("xy", (2, 0))]:
+        D = H.derivative(name, axis=axis)
+        assert D.check_error() < 1.e-6
+        np.testing.assert_allclose(D.T @ X, D.source.T @ X, atol=1.e-6, rtol=2.e-6)
+        np.testing.assert_allclose(D.block([0, -1, 0], [1, 2]),
+                                   D.source.block([0, -1, 0], [1, 2]), atol=2e-7)
+
+
+def test_constant_signal_and_identity():
+    X = np.zeros((16, 2))
+    H = kernels.hss(kernels.matrix(X, amplitude=0., noise=2.), leaf_size=2)
+    np.testing.assert_allclose(H @ np.eye(16), 2.*np.eye(16))
+    assert H.storage_stats()["max_rank"] == 0
+    assert H.with_params(amplitude=1.).storage_stats()["max_rank"] == 1
+
+
+def test_proxy_validation_recovers_missing_directions():
+    # With just 96 training points per partner, an unvalidated saturated
+    # basis missed off-grid directions and made the root Schur block indefinite.
+    rng = np.random.default_rng(10)
+    X = rng.random((1536, 3))
+    K = kernels.matrix(X, length_scale=.19, noise=.1)
+    H = kernels.hss(K, leaf_size=48, compression_tol=1.e-5, sample_size=96)
+    stats = H.storage_stats()
+    assert stats["resampled_nodes"] > 0 and stats["largest_proxy_set"] > 96
+    assert H.check_error(probes=3) < 2.e-5
+    B = rng.normal(size=(len(X), 2))
+    sol = H.factorize().solve(B)
+    assert np.linalg.norm(H @ sol - B)/np.linalg.norm(B) < 2.e-10
+    assert np.linalg.norm(K @ sol - B)/np.linalg.norm(B) < 2.e-3
+
+
+@pytest.mark.parametrize("n,d,scale", [(4000, 1, 1.e-3), (2000, 1, 2.e-3), (1500, 2, .03)])
+@pytest.mark.parametrize("kind", ["gaussian", "matern32"])
+def test_short_range_interactions_across_cluster_boundaries(n, d, scale, kind):
+    # A few point spacings: only the points next to a cluster interact with it.
+    rng = np.random.default_rng(0)
+    K = kernels.matrix(rng.random((n, d)), kind=kind, length_scale=scale, noise=.01)
+    H = kernels.hss(K, compression_tol=1.e-6)
+    assert H.check_error(5) < 1.e-6
+    b = rng.normal(size=n)
+    assert np.linalg.norm(K @ H.solve(b) - b) < 1.e-4*np.linalg.norm(b)
+
+
+def test_regular_grid_with_a_short_length_scale():
+    K = kernels.matrix(np.linspace(0., 1., 4000)[:, None], length_scale=5.e-3, noise=.01)
+    assert kernels.hss(K, compression_tol=1.e-6).check_error(5) < 1.e-6
+
+
+def test_warning_when_conditioning_spoils_the_solution():
+    X = np.linspace(0, 1, 700)[:, None]
+    b = np.random.default_rng(3).normal(size=700)
+
+    def relative(K, H):
+        return np.linalg.norm(K @ H.solve(b) - b) / np.linalg.norm(b)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        K = kernels.matrix(X, length_scale=.3, noise=.5)
+        assert relative(K, kernels.hss(K)) < 1.e-4
+    # The operator is just as accurate, but the condition number is 1e6.
+    K = kernels.matrix(X, length_scale=.3, noise=3.e-4)
+    H = kernels.hss(K)
+    assert H.check_error() < 1.e-6
+    with pytest.warns(RuntimeWarning, match="relative residual") as record:
+        error = relative(K, H)
+    assert error > 1.e-4
+    reported = float(str(record[0].message).split("about ")[1].split()[0])
+    assert error/5 < reported < 5*error
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        H.solve(b)                  # reported once
+        x, info = pcg(K, b, M=kernels.hss(K).factorize(), tol=1.e-10)
+    assert info == 0 and np.linalg.norm(K @ x - b) < 1.e-8*np.linalg.norm(b)
+
+
+@pytest.mark.parametrize("build", [kernels.h2, kernels.hss])
+@pytest.mark.parametrize("scales", [[1., 1e-4], [1e-4, 1.], [1e-200, 1e-198]])
+def test_clusters_follow_the_length_scales(build, scales):
+    X = np.random.default_rng(1).random((1500, 2))
+    if max(scales) < 1e-100:
+        X *= scales[1]
+    K = kernels.matrix(X, length_scale=scales)
+    H = build(K)
+    assert H.check_error() < 1e-6
+    stats = H.storage_stats()
+    assert stats["total_bytes"] < .4*stats["dense_bytes"]
+
+
+def test_narrow_coordinates_do_not_stretch_the_clusters():
+    X = np.random.default_rng(2).random((1500, 2))*[1., 1e-3]
+    H = kernels.h2(kernels.matrix(X, length_scale=.05))
+    assert H.check_error() < 1e-6
+    stats = H.storage_stats()
+    assert stats["total_bytes"] < .2*stats["dense_bytes"]
