@@ -505,10 +505,11 @@ def test_exchange_keeps_the_dtype(dtype):
     integers = np.arange(n) + 2**53 + 1
     for A, vector in kinds(fd3d(n).astype(dtype)[rows.rows]):
         D = dist.matrix(A, layout=rows)
+        swapped = () if D.device else ((np.arange(n) / 3).astype(">f8"), integers.astype(">i8"))
         for x in (integers, integers[:, None] % 251, integers % 2 == 0,
                   (np.arange(n) + 2**24 + 1).astype(np.int32), np.arange(n, dtype=np.float32) / 3,
-                  np.arange(n) / 3, np.arange(n) * 1j / 3):
-            ghosts = host(D.exchange(vector(rows.local(x))))
+                  np.arange(n) / 3, np.arange(n) * 1j / 3, *swapped):
+            ghosts = host(D.exchange(vector(x[rows.rows])))
             assert ghosts.dtype == x.dtype
             np.testing.assert_array_equal(ghosts, x[D.ghosts])
 
@@ -545,6 +546,56 @@ def test_communicator_of_the_column_layout():
                     dist.matrix(A[rows.rows], comm, column_layout=columns)
     finally:
         half.Free()
+
+
+@pytest.mark.parametrize("rank", [0, 1])
+def test_layout_on_another_communicator(rank):
+    rows = RowLayout.from_global_size(6)
+    alone = RowLayout.from_global_size(6, MPI.COMM_SELF)
+    layout = failing(rank, alone, rows)
+    for name in ("layout", "column_layout"):
+        if SIZE > 1:
+            with pytest.raises(ValueError, match=f"{name} must use the communicator"):
+                dist.matrix(fd3d(6)[rows.rows], COMM, **{name: layout})
+
+
+def test_product_of_a_subclass():
+    class Shifted(dist.DistributedMatrix):
+        def product(self, x):
+            return super().product(x) + 5 * x
+
+        def _adjoint_product(self, x):
+            return super()._adjoint_product(x) + 5 * x
+
+    A = fd3d(5, 5)
+    rows = RowLayout.from_global_size(25)
+    D = Shifted(A[rows.rows], rows)
+    X = rows.random(1, 2)
+    full = (A + 5 * sp.eye(25)).tocsr()
+    for op in (D, D.H, D.T):
+        close(op @ X, (full @ rows.allgather(X))[rows.rows], float)
+        close(op @ X[:, 0], (full @ rows.allgather(X[:, 0]))[rows.rows], float)
+    x, info = dist.pcg(D, X[:, 0], tol=1e-10)
+    assert info == 0
+    np.testing.assert_allclose(D.product(x), X[:, 0], atol=1e-9)
+
+
+def test_wrapped_rows_are_copied():
+    class Wrapped:
+        def __init__(self, A):
+            self._matrix, self.shape, self.dtype = A, A.shape, A.dtype
+
+        def __matmul__(self, x):
+            return self._matrix @ x
+
+    rows = RowLayout.from_global_size(9)
+    part = fd3d(9)[rows.rows].tocsr()
+    D = dist.matrix(Wrapped(part), layout=rows)
+    before = D._local_rows.copy()
+    part.data *= -1e-250
+    assert (D._local_rows != before).nnz == 0
+    x, info = dist.pcg(D, rows.random(1), tol=1e-10)
+    assert info == 0
 
 
 @pytest.mark.parametrize("scale", [1., 1e-200, 1e303])
