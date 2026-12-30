@@ -56,6 +56,28 @@ def pcg_snapshots(A, b, M=None, *, base: int, maxiter: int, depths=None,
     return rows.checked("finish snapshots", rec.finish, x, status)
 
 
+def _local(rows, func):
+    """Allocate and compute vectors without floating point warnings.
+
+    A failure is raised on all ranks. Outside such a call a rank that runs out of memory
+    would leave the others waiting.
+    """
+    def quiet():
+        with np.errstate(all="ignore"):
+            return func()
+    return rows.checked("Lanczos vectors", quiet)
+
+
+def _scaled(rows, compute):
+    """Return x = compute() and the exponent of its largest component on all ranks."""
+    def local():
+        x = compute()
+        parts = (x.real, x.imag) if np.iscomplexobj(x) else (x,)
+        return x, np.array([[np.max([np.max(np.abs(p), initial=0.) for p in parts])]])
+    x, largest = _local(rows, local)
+    return x, int(_powers(rows, largest)[0])
+
+
 def _check_row_entries(A, name):
     """Reject explicit complex rows with ||A - A*|| above 0.05 ||A||, as in serial Lanczos."""
     X: Any = getattr(A, "_local_rows", None)
@@ -65,7 +87,7 @@ def _check_row_entries(A, name):
     cuts = list(zip(rows.offsets[:-1], rows.offsets[1:]))
     values = X.data if issparse(X) else X
     # Entries of size one at most keep the squares in range on every rank.
-    shift = int(_powers(rows, values.reshape(-1, 1))[0])
+    _, shift = _scaled(rows, lambda: values)
 
     def split():
         S = _scaled_matrix(X, np.complex128, shift)
@@ -88,14 +110,19 @@ def _check_row_entries(A, name):
 
 def _rounding_error(rows, apply, x):
     """Norm of apply(x) - apply(u) - apply(x - u) for a random u of the size of x."""
-    bits = np.random.PCG64(0).advance(rows.start)
+    def random():
+        bits = np.random.PCG64(0).advance(rows.start)
+        return (np.random.Generator(bits).random(rows.nloc) - .5).astype(x.dtype)
+
+    u = _local(rows, random)
     with np.errstate(all="ignore"):
-        u = (np.random.Generator(bits).random(rows.nloc) - .5).astype(x.dtype)
-        u *= rows.norm(x) / rows.norm(u)
-        v = x - u
+        factor = rows.norm(x) / rows.norm(u)
+    u = _local(rows, lambda: u * factor)
+    v = _local(rows, lambda: x - u)
     y, yu, yv = apply(x), apply(u), apply(v)
+    error = _local(rows, lambda: y - yu - yv)
     with np.errstate(all="ignore"):
-        return float(rows.norm(y - yu - yv))
+        return rows.norm(error)
 
 
 def _is_real(rows, value, x, y, apply, exponent=0, definite=False):
@@ -109,19 +136,22 @@ def _is_real(rows, value, x, y, apply, exponent=0, definite=False):
     return bool(imag <= 10. * size * np.ldexp(_rounding_error(rows, apply, x), -exponent))
 
 
-def _direction(rows, x, solve):
+def _direction(rows, compute, solve):
+    """Normalize x = compute() in the inner product of the inverse. None for x = 0."""
     # Scale each vector independently before taking an inner product. The
     # original exponents can exceed the range of a squared vector norm.
-    e = int(_powers(rows, x[:, None])[0])
-    q = _normalized(x, e)
+    x, e = _scaled(rows, compute)
+    q = _local(rows, lambda: _normalized(x, e))
     if rows.norm(q) == 0.:
         return None
 
     def inverse(v):
-        return v.copy() if solve is None else rows.checked("Lanczos inverse", solve, v.copy()).copy()
+        # M can overwrite its input and communicate, so agree on the copy before the call.
+        v = _local(rows, v.copy)
+        return v if solve is None else rows.checked("Lanczos inverse", lambda: solve(v).copy())
     z = inverse(q)
-    f = int(_powers(rows, z[:, None])[0])
-    z = _normalized(z, f)
+    z, f = _scaled(rows, lambda: z)
+    z = _local(rows, lambda: _normalized(z, f))
     with np.errstate(all="ignore"):
         energy = rows.dot(q, z)
     if not _is_real(rows, energy, q, z, inverse, f, True) or energy.real <= 0:
@@ -130,9 +160,10 @@ def _direction(rows, x, solve):
     # Reductions accumulate in float64. Do not silently promote q and z,
     # which would apply a double-precision check to a single-precision M.
     length = float(np.sqrt(np.ldexp(energy.real, odd)))
+    q, z = _local(rows, lambda: (scale_power2(q / length, -half),
+                                 scale_power2(z / length, f-half)))
     with np.errstate(all="ignore"):
-        return (scale_power2(q / length, -half), scale_power2(z / length, f-half),
-                float(np.ldexp(length, e+half)))
+        return q, z, float(np.ldexp(length, e+half))
 
 
 def lanczos_tridiagonal(A, v0, M=None, m: int = 50, *, reorth: Optional[int] = None,
@@ -156,13 +187,13 @@ def lanczos_tridiagonal(A, v0, M=None, m: int = 50, *, reorth: Optional[int] = N
         dtype = working_dtype(op, v, M)
         if dtype.char not in "fdFD":
             raise TypeError("expected a real or complex floating point vector")
-        solve = None if M is None else checked(M, rows.nloc, dtype)
+        solve = None if M is None else checked(M, rows.nloc, dtype, owned=True)
         return v.astype(dtype, copy=False), limit, window, solve, preconditioner
     v, limit, window, solve, preconditioner = rows.checked("Lanczos options", prepare)
     rows.require_same((limit, window, v.dtype.str, preconditioner), "Lanczos controls")
     _check_row_entries(op, "A")
     _check_row_entries(M, "M")
-    initial = _direction(rows, v, solve)
+    initial = _direction(rows, lambda: v, solve)
     if initial is None:
         raise ValueError("v0 must be nonzero")
     q, z, beta = initial
@@ -176,24 +207,30 @@ def lanczos_tridiagonal(A, v0, M=None, m: int = 50, *, reorth: Optional[int] = N
     eps = np.finfo(v.dtype).eps
 
     def product(x):
-        return op.matvec(x.copy()).copy()
+        y = op.matvec(_local(rows, x.copy))
+        return _local(rows, y.copy)
+
+    def subtract(factor, x):
+        w[:] -= factor * x
+        return w
     for j in range(limit):
         history.append((q, z))
         w = product(z)
+        if previous is not None:
+            _local(rows, lambda: subtract(e[-1], previous))
         with np.errstate(all="ignore"):
-            if previous is not None:
-                w -= e[-1] * previous
             alpha = rows.dot(z, w)
         if not _is_real(rows, alpha, z, w, product):
             raise ValueError("operator must be Hermitian with finite products")
         d.append(alpha.real)
         if j+1 == limit:
             break
-        with np.errstate(all="ignore"):
-            w -= alpha.real * q
-            for qi, zi in history:
-                w -= rows.dot(zi, w) * qi
-        direction = _direction(rows, w, solve)
+        factor, x = alpha.real, q
+        for qi, zi in history:
+            _local(rows, lambda: subtract(factor, x))
+            with np.errstate(all="ignore"):
+                factor, x = rows.dot(zi, w), qi
+        direction = _direction(rows, lambda: subtract(factor, x), solve)
         if direction is None:
             break
         previous = q

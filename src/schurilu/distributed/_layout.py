@@ -359,22 +359,25 @@ class RowLayout:
             imag = a.imag.astype(np.float64, copy=False) if a.dtype.kind == "c" else None
             if not np.isfinite(a).all():
                 raise ValueError("norm argument must be finite")
-            return real, imag
+            top = np.max(np.abs(real), axis=axis, initial=0.)
+            if imag is not None:
+                top = np.maximum(top, np.max(np.abs(imag), axis=axis, initial=0.))
+            return real, imag, top
 
-        real, imag = self.checked("norm argument", components)
+        def squares():
+            with np.errstate(all="ignore"):
+                q = np.sum(np.square(real / safe), axis=axis)
+                if imag is not None:
+                    q += np.sum(np.square(imag / safe), axis=axis)
+            return q
+
         axis = 0 if columns else None
-        top = np.max(np.abs(real), axis=axis, initial=0.)
-        if imag is not None:
-            top = np.maximum(top, np.max(np.abs(imag), axis=axis, initial=0.))
+        real, imag, top = self.checked("norm argument", components)
         scale = self._reduce(top, _mpi().MAX, "max", real.shape[1:])
         safe = np.where(scale > 0, scale, 1.)
         # Tiny components can round to zero on just one rank. Each nonzero
         # norm already has a scaled component of magnitude one globally.
-        with np.errstate(all="ignore"):
-            q = np.sum(np.square(real / safe), axis=axis)
-            if imag is not None:
-                q += np.sum(np.square(imag / safe), axis=axis)
-        return scale * np.sqrt(self.sum(q))
+        return scale * np.sqrt(self.sum(self.checked("norm argument", squares)))
 
     def norm(self, x: Any) -> float:
         """Scaled Euclidean vector norm, or Frobenius norm for a block."""

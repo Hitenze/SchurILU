@@ -273,3 +273,81 @@ def test_arithmetic_traps_on_one_rank():
         dist.lanczos_tridiagonal(A, b + 0j, M=lambda v: v, m=5)
         assert rows.norm(b) >= 0
     assert set(seen) == {"raise"}
+
+
+class Counted(np.ndarray):
+    """An array whose operations run out of memory at a given count. So do its results."""
+    calls = limit = 0
+
+    @classmethod
+    def count(cls):
+        cls.calls += 1
+        if cls.calls == cls.limit:
+            raise MemoryError("no room")
+
+    def __array_ufunc__(self, ufunc, method, *inputs, out=None, **kwargs):
+        self.count()
+        if out is not None:
+            kwargs["out"] = tuple(np.asarray(x) for x in out)
+        y = getattr(ufunc, method)(*[np.asarray(x) if isinstance(x, Counted) else x
+                                     for x in inputs], **kwargs)
+        return out[0] if out is not None else np.asarray(y).view(Counted)
+
+    def copy(self, order="C"):
+        self.count()
+        return super().copy(order)
+
+
+class CountedOperator(dist.RowOperator):
+    def matvec(self, x):
+        return super().matvec(np.asarray(x)).view(Counted)
+
+
+@pytest.mark.parametrize("kind", ["matrix", "inverse", "rounding"])
+def test_failure_of_any_vector_operation(kind):
+    """Every rank raises the error, also if A and M communicate."""
+    n = 12
+    rows = dist.RowLayout.from_global_size(n)
+    Q = np.linalg.qr(np.random.default_rng(3).normal(size=(n, 2*n)).view(complex))[0]
+    A = (Q*np.linspace(1., 2., n)) @ Q.conj().T
+    if kind == "rounding":    # an imaginary form, compared with the errors of three more products
+        A = 1j*np.eye(n)
+    b = Q @ np.ones(n)
+
+    def product(x):
+        return A[rows.rows] @ np.concatenate(rows.comm.allgather(np.asarray(x)))
+    op = CountedOperator(rows, product, dtype=complex)
+
+    def inverse(x):
+        return (x + product(x)).view(Counted)
+
+    def run(limit):
+        Counted.calls, Counted.limit = 0, limit if rows.rank == rows.size-1 else 0
+        dist.lanczos_tridiagonal(op, b[rows.rows], M=inverse if kind == "inverse" else None, m=3)
+    if kind == "rounding":
+        with pytest.raises(ValueError, match="Hermitian"):
+            run(0)
+    else:
+        run(0)
+    total = rows.comm.allgather(Counted.calls)[-1]
+    assert total > 5
+    for limit in range(1, total+1):
+        with pytest.raises(MemoryError, match="no room"):
+            run(limit)
+        rows.comm.Barrier()
+
+
+@pytest.mark.parametrize("name", ["abs", "square"])
+def test_failure_inside_a_norm(name, monkeypatch):
+    rows = dist.RowLayout.from_global_size(9)
+    x = rows.random(1, 2)
+
+    def fail(*args, **kwargs):
+        raise MemoryError("no room")
+    if rows.rank == rows.size-1:
+        monkeypatch.setattr(np, name, fail)
+    for norm in (rows.norm, rows.column_norms):
+        with pytest.raises(MemoryError, match="no room"):
+            norm(x)
+    monkeypatch.undo()
+    assert rows.sum(1) == rows.size
