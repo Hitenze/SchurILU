@@ -1,4 +1,5 @@
 import warnings
+from fractions import Fraction
 
 import numpy as np
 import pytest
@@ -384,3 +385,73 @@ def test_fsai_rejects_singular_neumann_laplacian():
     D = sparse.diags(np.where(np.arange(900) % 2, 1., 3.))
     with pytest.raises(np.linalg.LinAlgError, match="positive definite"):
         fsai0(D @ A @ D)
+
+
+def _laplacian(rows, cols, weights, n):
+    """Diagonal and off-diagonal magnitudes of a graph Laplacian. The diagonal holds rounded sums."""
+    W = sparse.coo_matrix((weights, (rows, cols)), shape=(n, n))
+    W = (W + W.T).tocsr()
+    diag = np.array([np.cumsum(W.data[a:b])[-1] for a, b in zip(W.indptr, W.indptr[1:])])
+    return diag, W
+
+
+def _fsai_accepts(diag, W):
+    try:
+        fsai0(sparse.csr_matrix(sparse.diags(diag) - W))
+    except np.linalg.LinAlgError as exc:
+        assert "positive definite" in str(exc)
+        return False
+    return True
+
+
+@pytest.mark.parametrize("leaves, weight", [(20, .7), (64, .13), (90, .7), (150, 1 / 3)])
+def test_fsai_rejects_a_laplacian_with_a_rounded_diagonal(leaves, weight):
+    weights = np.full(leaves, weight)
+    diag, W = _laplacian(np.zeros(leaves, int), np.arange(1, leaves + 1), weights, leaves + 1)
+    for center in (diag[0], weights.sum(), np.nextafter(diag[0], np.inf)):
+        diag[0] = center
+        assert not _fsai_accepts(diag, W)
+
+
+def test_fsai_dominance_is_exact():
+    from schurilu.preconditioners.fsai import _dominance
+
+    off = sparse.csr_matrix(np.array([[0, 1, 2.**-60, 2.**-60], [.1, 0, .2, .3], [0, 0, 0, 0], [2.**990, 0, 0, 1e-300]]))
+    gap = _dominance(np.array([1, .6, 3, 2.**990]), off)
+    tenths = Fraction(.6) - Fraction(.1) - Fraction(.2) - Fraction(.3)
+    np.testing.assert_array_equal(gap, [-2.**-59, float(tenths), 3, -1e-300])
+
+
+@pytest.mark.parametrize("spread", [1, 3])
+def test_fsai_accepts_a_grounded_laplacian_with_a_rounded_diagonal(monkeypatch, spread):
+    """Rows that miss dominance by rounding need no further check if a strict row makes up for it."""
+    from schurilu.preconditioners import fsai
+
+    n = 4000
+    rng = np.random.default_rng(0)
+    rows = np.r_[np.arange(n - 1), np.arange(n - 60)]
+    cols = np.r_[np.arange(1, n), np.arange(60, n)]
+    diag, W = _laplacian(rows, cols, 10.**rng.uniform(-spread, spread, len(rows)), n)
+    gap = fsai._dominance(diag, W)
+    assert (gap < 0).any()
+    assert not _fsai_accepts(diag, W)
+    held = diag.copy()
+    held[7] *= 2
+    with monkeypatch.context() as patch:
+        patch.setattr(fsai, "_curvature_test", None)
+        assert _fsai_accepts(held, W)
+    # The strict row holds one component only.
+    assert not _fsai_accepts(np.r_[held, diag], sparse.block_diag([W, W], format="csr"))
+
+
+def test_fsai_shortfall_far_from_the_strict_row():
+    """Weak links to the strict row do not make up for rows that miss dominance by rounding."""
+    n = 300
+    weights = np.full(n - 1, .1)
+    weights[0] = 1e-16
+    diag, W = _laplacian(np.arange(n - 1), np.arange(1, n), weights, n)
+    diag[5:] = np.nextafter(diag[5:], 0)
+    diag[0] = 1
+    A = sparse.csr_matrix(sparse.diags(diag) - W)
+    assert np.ones(n - 1) @ (A[1:, 1:] @ np.ones(n - 1)) < 0
+    assert not _fsai_accepts(diag, W)

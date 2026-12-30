@@ -8,7 +8,7 @@ import numpy as np
 import numpy.typing as npt
 from scipy.linalg import LinAlgError, cholesky, cholesky_banded, eigvalsh, solve_triangular
 from scipy.sparse import csr_matrix, spmatrix
-from scipy.sparse.csgraph import connected_components, reverse_cuthill_mckee
+from scipy.sparse.csgraph import connected_components, dijkstra, reverse_cuthill_mckee
 from scipy.sparse.linalg import LinearOperator, splu
 
 from schurilu import backend as _backend
@@ -144,16 +144,65 @@ def _has_positive_pivots(B, permc_spec="MMD_AT_PLUS_A"):
     return np.array_equal(lu.perm_r, lu.perm_c) and bool(np.all(lu.U.diagonal().real > 0))
 
 
-def _is_positive_definite(A, diag, off, radii):
+def _dominance(diag, off):
+    """How far each diagonal entry exceeds the row sum of `off`, nearly without rounding.
+
+    The entries are split so that their high parts add up exactly.
+    """
+    n = len(diag)
+    dtype = np.result_type(diag.dtype, np.float64)
+    count = np.diff(off.indptr)
+    rows = np.repeat(np.arange(n), count)
+    data = off.data.astype(dtype, copy=False)
+    largest = off.max(axis=1).toarray().ravel().astype(dtype, copy=False)
+    exponent = np.frexp(largest)[1] + np.frexp(count + 2.)[1]
+    with np.errstate(over="ignore", invalid="ignore"):
+        unit = np.ldexp(np.ones(n, dtype=dtype), exponent)[rows]
+        high = (data + unit) - unit
+        gap = diag.astype(dtype)
+        for part in (high, data - high):
+            gap -= csr_matrix((part, off.indices, off.indptr), shape=off.shape) @ np.ones(n, dtype=dtype)
+    return gap
+
+
+def _is_dominant(diag, off):
+    """Whether diagonal dominance alone shows that the matrix is positive definite.
+
+    The diagonal is often a rounded row sum, also that of a singular matrix. So a row counts as
+    strictly dominant only beyond that rounding, and may fall short of dominance within it if
+    the strict rows make up for that. For a path from a strict row with excess e to row i along
+    entries w, |x_i|^2 <= (1 / e + sum 1 / w) x^H A x if no row falls short.
+    """
+    n = len(diag)
+    if not n:
+        return True
+    gap = _dominance(diag, off)
+    rounding = (np.diff(off.indptr) + 1) * np.finfo(diag.dtype).eps * diag
+    excess = gap - rounding
+    strict = np.flatnonzero(excess > 0)
+    if strict.size == n:
+        return True
+    if not strict.size or not np.all(gap >= -rounding):
+        return False
+    short = np.flatnonzero(gap < 0)
+    if not short.size:
+        ncomp, labels = connected_components(off, directed=False)
+        return np.unique(labels[strict]).size == ncomp
+    # Shortest paths from an extra node that is joined to the strict rows. Rows out of reach are inf.
+    with np.errstate(over="ignore"):
+        length = np.concatenate([1 / off.data, 1 / excess[strict]])
+        cols = np.concatenate([off.indices, strict])
+        ptr = np.concatenate([off.indptr, [len(cols)]])
+        graph = csr_matrix((length, cols, ptr), shape=(n + 1, n + 1))
+        distance = dijkstra(graph, indices=n)[:n]
+        return bool(np.isfinite(distance).all() and -gap[short] @ distance[short] < .5)
+
+
+def _is_positive_definite(A, diag, off):
     if np.any(diag <= 0):
         return False
-    strict = diag > radii
-    if strict.all():
+    if _is_dominant(diag, off):
         return True
-    if np.all(diag >= radii):
-        ncomp, labels = connected_components(off, directed=False)
-        if np.unique(labels[strict]).size == ncomp:
-            return True
     n = A.shape[0]
     scale = 1.0 / np.sqrt(diag.astype(np.float64))
     with np.errstate(over="ignore", invalid="ignore"):
@@ -258,7 +307,7 @@ def fsai0(A: Union[spmatrix, npt.ArrayLike], *, repair: bool = False,
     off.eliminate_zeros()
     radii = np.asarray(off.sum(axis=1)).ravel()
     try:
-        if not _is_positive_definite(A, diag, off, radii):
+        if not _is_positive_definite(A, diag, off):
             kind = "Hermitian" if np.iscomplexobj(A) else "symmetric"
             raise LinAlgError(f"fsai0 needs a {kind} positive definite matrix")
         return _factor(A, backend)
