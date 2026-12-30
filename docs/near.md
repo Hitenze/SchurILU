@@ -36,10 +36,11 @@ If `A - sigma M` is singular up to rounding errors, `near` adds two rounding
 errors of each row to its diagonal before the factorization. The returned pairs
 are still tested with `A` itself. `info["shift_solver"]["moved_by"]` reports how
 far this moves the eigenvalues in the search. Next to very stiff parts that can
-exceed the gaps between the closest eigenvalues. `near` then computes up to 31
-more pairs to find out which ones are the closest, and corrects the result by
-two steps with `A`. This takes up to 2 times the solves, and up to 6 times when
-the stiffness differs by `1e12` or more. If the order stays open within the
+exceed the gaps between the closest eigenvalues, also when `A - sigma M` is not
+singular. `near` then computes up to 31 more pairs to find out which ones are the
+closest, and corrects the result by two steps with `A` if it has changed the
+diagonal. When the stiffness differs by `1e7` or more this can take up to 3 times
+the solves, and up to 12 times from `1e13` on. If the order stays open within the
 rounding errors of `A`, `info["converged"]` is false. That also happens for a
 shift more than `1e10` times larger than the matrix, which sees all eigenvalues
 at the same distance.
@@ -65,6 +66,10 @@ with the residual as right-hand side until it falls below `1e-12`. A single
 precision LU with `shift_tol=1e-4` gives the same eigenvalues as a double
 precision one.
 
+With your own solver `near` cannot tell how rounding errors move the eigenvalues.
+Next to unconnected parts that are about `1e13` times stiffer a closer
+eigenvalue can then be missing from the result without a warning.
+
 For a complex pencil pass `hermitian=True`. The shift stays real, the
 right-hand sides are complex.
 
@@ -75,9 +80,10 @@ Every returned pair satisfies `‖A x − λ M x‖ ≤ tol`. Without `tol` the 
 of `‖|A| |x|‖` and `|sigma| ‖|M| |x|‖`, where `|A|`, `|M|` and `|x|` hold
 absolute values. A few huge entries of `A` do not loosen this limit for
 eigenvectors that are small there. When more than half of the rows are huge, they
-do, because the rounding errors in these rows can be as large. A second test
-therefore divides each entry of the residual by the size of its row, and the
-result must stay below `1e-4`. The distance `|λ - sigma|` replaces `|λ|` where it
+do, because the rounding errors in these rows can be as large. With the built-in
+LU a second test therefore divides each entry of the residual by the size of its
+row, and the result must stay below `1e-4`. From a stiffness of about `1e12` on it
+also leaves out pairs that are right to a few digits. The distance `|λ - sigma|` replaces `|λ|` where it
 is smaller, down to `1e-12 |λ|`. Pairs above a limit are left out with a warning,
 and `info["converged"]` is false.
 
