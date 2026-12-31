@@ -65,6 +65,17 @@ def test_distributed_operator_in_arnoldi():
     fails_everywhere("matvec is distributed", si.arnoldi, A.matvec, len(b), 3)
 
 
+@pytest.mark.skipif(COMM.size == 1, reason="needs several processes")
+@pytest.mark.parametrize("owner", sorted({0, COMM.size-1}))
+@pytest.mark.parametrize("name", ["pcg", "fgmres"])
+def test_distributed_preconditioner_of_a_tensor(name, owner):
+    torch = pytest.importorskip("torch")
+    A, local, b = problem(owner)
+    tensors = torch.from_numpy(local.toarray()), torch.from_numpy(b.copy())
+    for M in (A, A.matvec):
+        fails_everywhere("M is distributed", CALLS[name], *tensors, M)
+
+
 def test_operator_of_one_process():
     A, local, b = problem(0)
     A = dist.matrix(local, comm=MPI.COMM_SELF)

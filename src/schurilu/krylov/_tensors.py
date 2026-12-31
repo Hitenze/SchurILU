@@ -10,13 +10,14 @@ from . import _shared
 from ._common import iteration_limit
 from ._vectors import (
     OneProcess, TensorOperator, TorchVectors, blocks_and_tolerances, columns_only, layout_of,
-    torch_module,
+    require_serial, torch_module,
 )
 
 
 def _setup(A, b, M, backend):
     _backend._resolve(backend)    # the device does all work, but reject unknown names
     torch = torch_module(A, b)
+    require_serial("but A is not a RowOperator", A=A, M=M)
     if layout_of(M) is not None:
         raise TypeError("M is distributed, but A is not")
     if isinstance(A, torch.Tensor) or getattr(A, "tensors", False):

@@ -1,3 +1,4 @@
+import sys
 from fractions import Fraction
 
 import numpy as np
@@ -237,3 +238,37 @@ def test_entries_whose_modulus_overflows(dtype, z):
               schurilu.arms(A, variant="armsc", nlev=0, droptol_last=0)):
         np.testing.assert_allclose(M.solve(b) / abs(x).max(), x / abs(x).max(),
                                    atol=100 * np.finfo(dtype).eps)
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64, np.complex64, np.complex128])
+def test_ordinary_right_hand_sides_take_the_short_path(monkeypatch, dtype):
+    """One multiplication gives the same result as the search for entries out of range."""
+    module = sys.modules[schurilu.superlu.__module__]
+    A, _ = uneven_rows(dtype, 8)
+    M = schurilu.superlu(A, droptol=0)
+    assert M.row_scale is not None
+    rng = np.random.default_rng(1)
+    B = rng.standard_normal((24, 3))
+    B[::5] = 0
+    blocks = [B, np.asfortranarray(B), B[:, :1], B[:, 1], B.astype(np.float32), np.rint(9 * B).astype(int),
+              B + 1j * rng.standard_normal(B.shape), 1j * B, np.zeros((24, 2)), np.zeros((24, 0))]
+    with monkeypatch.context() as patch:
+        patch.setattr(module, "_scale_ordinary_rhs", lambda *args: None)
+        expected = [M.solve(b) for b in blocks]
+    monkeypatch.setattr(module, "_scale_rhs", None)
+    for b, x in zip(blocks[:-1], expected):
+        y = M.solve(b)
+        assert y.dtype == x.dtype and y.shape == b.shape
+        np.testing.assert_allclose(y, x, rtol=1e3 * np.finfo(dtype).eps, atol=0)
+    monkeypatch.undo()
+    assert M.solve(blocks[-1]).shape == (24, 0)
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.complex64])
+def test_scaled_right_hand_side_does_not_overflow_the_solution(dtype):
+    """Scaling this right-hand side up to ordinary size brings the solution out of range."""
+    A = np.array([[1.485528e28, 512.], [2.7021598e16, 2.7939677e-09]], dtype=dtype)
+    x = np.array([0, -2.**-42], dtype=dtype)
+    M = schurilu.superlu(sp.csr_matrix(A), droptol=0)
+    assert M.row_scale is not None
+    np.testing.assert_allclose(M.solve(A @ x), x, rtol=1e-5, atol=0)
