@@ -44,7 +44,7 @@ the solves, and up to 12 times from `1e13` on. If the order stays open within th
 rounding errors of `A`, `info["converged"]` is false. That also happens for a
 shift whose distance from the spectrum is more than about `1e10` times the width of the
 spectrum, because all eigenvalues are then at the same distance up to rounding
-errors. Farther than about `1e7` times the width the search needs more digits and up to
+errors, and for masses that differ by more than about `1e290`. Farther than about `1e7` times the width the search needs more digits and up to
 10 times the solves. For the ends of the spectrum use
 [`eigen.extreme`](extreme.md) instead of a far shift.
 
