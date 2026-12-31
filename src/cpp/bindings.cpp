@@ -6,6 +6,7 @@
 #include "ddpq.hpp"
 
 #include <nanobind/stl/complex.h>
+#include <nanobind/stl/optional.h>
 
 template <class Kernel, class... Args>
 static auto run_factor(Kernel kernel, Args... args) {
@@ -15,13 +16,17 @@ static auto run_factor(Kernel kernel, Args... args) {
 
 template <class T, class I> static void bind_type(nb::module_ &m) {
     m.def("ilu0",
-          [](In1<I> Ap, In1<I> Aj, In1<T> Aa, idx_t n, idx_t nB, bool modified) {
+          [](In1<I> Ap, In1<I> Aj, In1<T> Aa, idx_t n, idx_t nB, bool modified,
+             std::optional<In1<idx_t>> order) {
               check_csr<true>(n, nB, Ap, Aj, Aa.shape(0));
-              auto F = run_factor(ilu0<T, I>, n, nB, Ap.data(), Aj.data(), Aa.data(), modified);
+              if (order && order->shape(0) != static_cast<size_t>(n))
+                  throw std::invalid_argument("order must have n entries");
+              auto F = run_factor(ilu0<T, I>, n, nB, Ap.data(), Aj.data(), Aa.data(), modified,
+                                  order ? order->data() : nullptr);
               return factor_to_tuple(std::move(F));
           },
           nb::arg("indptr"), nb::arg("indices"), nb::arg("data"), nb::arg("n"),
-          nb::arg("nB"), nb::arg("modified"));
+          nb::arg("nB"), nb::arg("modified"), nb::arg("order") = nb::none());
     m.def("iluk",
           [](In1<I> Ap, In1<I> Aj, In1<T> Aa, idx_t n, idx_t nB, idx_t lb, idx_t lef,
              idx_t ls, bool modified) {
