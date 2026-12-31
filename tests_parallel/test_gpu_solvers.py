@@ -15,6 +15,7 @@ import schurilu as si
 import schurilu.parallel as sip
 from schurilu.gpu import _krylov
 from schurilu.gpu._csr import power2
+from schurilu.mixed import Mixed
 from schurilu.utils import fd3d
 
 from test_gpu_kernels import no_mps
@@ -506,11 +507,17 @@ def test_replaced_solve(solver):
         M.solve = overwrites
         return M
 
-    for M in (replace(si.mixed(METHODS[solver](G))), si.mixed(replace(METHODS[solver](G)))):
+    class Derived(Mixed):
+        def solve(self, r):
+            calls.append(None)
+            return super().solve(r)
+
+    derived = Derived(METHODS[solver](G))
+    for M in (replace(si.mixed(METHODS[solver](G))), si.mixed(replace(METHODS[solver](G))), derived):
         calls.clear()
         x, info = solve(A, b, M=M, tol=1e-9)
         assert info == 0 and calls and error(A, x, b) <= 1.001e-9
-    for M in (replace(si.mixed(METHODS[solver](G))), replace(METHODS[solver](G))):
+    for M in (replace(si.mixed(METHODS[solver](G))), replace(METHODS[solver](G)), derived):
         calls.clear()
         y, info = solve(G, tensor(b), M=M, tol=1e-4)
         assert info == 0 and calls and error(A, array(y), b) <= 1.001e-4
