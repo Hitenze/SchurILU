@@ -42,7 +42,9 @@ class ExportedLU:
         self.backend = self._factors.backend
 
     def _native(self, dtype):
-        return ("permute", self.rows, self.cols, self._factors._native(dtype))
+        from schurilu._operators import described
+
+        return ("permute", self.rows, self.cols, described(self._factors, dtype))
 
     def solve(self, b):
         y = self._factors.solve(np.asarray(b)[self.rows])

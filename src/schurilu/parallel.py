@@ -16,7 +16,9 @@ from scipy.sparse.linalg import LinearOperator
 
 import schurilu as si
 from schurilu import backend as _backend
-from schurilu._operators import _ParallelPlan, checked, csr, permutation
+from schurilu._operators import (
+    _ParallelPlan, checked, csr, has_own_solve, native_solve, permutation,
+)
 from schurilu._params import check_int, check_nB
 from schurilu.preconditioners._base import _on_gpu, _warn_replaced_pivots, _warn_unstable_solve
 from schurilu.utils._helpers import _canonical_csr, ensure_csr, get_dtype
@@ -254,6 +256,13 @@ class _Plan(_ParallelPlan):
         return LinearOperator(self.shape, matvec=self, matmat=self, dtype=self.dtype)
 
 
+@_no_backend
+def _matrix_device(A, *, device=None) -> torch.device:
+    """Where SpMV(A, device=device) puts the matrix."""
+    return torch.device(device if device is not None else A.device if _on_gpu(A) else "cpu")
+
+
+@native_solve
 class SpMV(_Plan):
     """Reusable CSR matrix product, including rectangular matrices.
 
@@ -262,18 +271,18 @@ class SpMV(_Plan):
     An Apple GPU ("mps") takes only float32.
     """
 
-    @_no_backend
-    def __new__(cls, A: Any = None, *, device: Any = None) -> Any:
-        if device is None:
-            device = A.device if _on_gpu(A) else "cpu"
-        if torch.device(device).type == "cpu":
-            return super().__new__(cls)
-        from schurilu.gpu import GpuMatrix
+    def __new__(cls, A: Any = None, *args: Any, device: Any = None, **options: Any) -> Any:
+        # A derived class can take other arguments, which only its own __init__ knows.
+        if cls is SpMV and _matrix_device(A, *args, device=device, **options).type != "cpu":
+            from schurilu.gpu import GpuMatrix
 
-        return GpuMatrix(A, device=device)
+            return GpuMatrix(A, device=A.device if device is None else device)
+        return super().__new__(cls)
 
     @_no_backend
     def __init__(self, A: _Matrix, *, device: Any = None) -> None:
+        if _matrix_device(A, device=device).type != "cpu":
+            raise TypeError(f"{type(self).__name__} runs on the CPU; use SpMV itself for a matrix on a GPU")
         if _on_gpu(A):
             A = getattr(A, "_matrix")
         matrix = ensure_csr(_array(A, matrix=True), finite=True)
@@ -298,6 +307,7 @@ class SpMV(_Plan):
     __matmul__ = __call__
 
 
+@native_solve
 class Prepared(_Plan):
     """Reusable solve plan for the factors.
 
@@ -311,6 +321,8 @@ class Prepared(_Plan):
     def __init__(self, factor, *, ordering="wavefront", p=None, widths=(), readonly=True):
         if not hasattr(factor, "_native"):
             raise TypeError("expected SchurILU factors with a native solve")
+        if not has_own_solve(factor):
+            raise TypeError(f"a method of {type(factor).__name__} was replaced, and a plan would not call it")
         self.factor = factor
         self.n = factor.n
         self.dtype = np.dtype(factor.dtype)
@@ -355,6 +367,7 @@ class Prepared(_Plan):
     __call__ = solve
 
 
+@native_solve
 class _PreparedILU(Prepared):
     def __init__(self, factor, *, readonly=True, **options):
         if isinstance(readonly, (bool, np.bool_)) and not readonly:

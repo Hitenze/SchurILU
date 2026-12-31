@@ -295,15 +295,15 @@ def prepare(factor, device="cuda") -> GpuFactor:
     device = torch_device(device)
     p: Optional[np.ndarray] = None
     host, op = factor, None
+    if not hasattr(factor, "_native"):
+        raise TypeError("expected SchurILU factors with a native solve")
+    if not has_own_solve(factor):    # the descriptor leaves out what was replaced
+        raise TypeError(f"the solve of {type(factor).__name__} is a Python function and cannot move to a GPU")
     if getattr(factor, "backend", None) == "parallel" and hasattr(factor, "factor"):
         # With readonly=False the plan has a copy of its own, and `factor` can have changed since.
         host, p, op = getattr(factor, "_own", factor.factor), factor.p, factor._op
     if type(host) is ILUResult:
         return from_factor(host, device, p)
-    if not hasattr(host, "_native"):
-        raise TypeError("expected SchurILU factors with a native solve")
-    if not has_own_solve(host):
-        raise TypeError(f"the solve of {type(host).__name__} is a Python function and cannot move to a GPU")
     dtype = np.dtype(host.dtype)
     if isinstance(host, ARMSResult):
         dtype = np.result_type(dtype, np.float64)
