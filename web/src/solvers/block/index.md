@@ -288,12 +288,12 @@ for method, deflation in (("pseudo", None), ("block", "rank"), ("block", "step")
 
 <!-- output -->
 ```text
-pseudo None  converged=True  calls=318  vectors=2204
-block  rank  converged=True  calls=21  vectors=161
-block  step  converged=True  calls=21  vectors=152
+pseudo None  converged=True  calls=279  vectors=2041
+block  rank  converged=True  calls=19  vectors=152
+block  step  converged=True  calls=20  vectors=143
 ```
 
-Separate recurrences need about 275 applications of $M^{-1}$ per
+Separate recurrences need about 255 applications of $M^{-1}$ per
 right-hand side; the block method needs about 20. One cycle of 20 block
 iterations builds a space of up to 160 dimensions, while the single-vector
 method keeps at most 20 before it restarts. Deflation saves some more

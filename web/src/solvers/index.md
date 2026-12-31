@@ -29,7 +29,7 @@ print(info, f"{np.linalg.norm(b - A @ x) / np.linalg.norm(b):.1e}")
 
 <!-- output -->
 ```text
-0 3.0e-09
+0 2.6e-09
 ```
 
 The signatures are
@@ -126,9 +126,9 @@ for name, P in preconditioners.items():
 <!-- output -->
 ```text
 None            info=0  iterations=103
-ILUResult       info=0  iterations=18
-callable        info=0  iterations=18
-LinearOperator  info=0  iterations=18
+ILUResult       info=0  iterations=16
+callable        info=0  iterations=16
+LinearOperator  info=0  iterations=16
 sparse matrix   info=0  iterations=46
 ```
 

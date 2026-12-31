@@ -180,7 +180,8 @@ epsilon of the working precision, it is replaced:
 - **MILU(0)** raises the pivot only to the floor, so that the row sums stay
   as close as possible to those of $A$.
 
-A nonzero pivot keeps its sign or complex phase; an exact zero becomes a
+In an all-zero row, $m_i$ is the mean magnitude of the entries of $A$, and
+ILU(0) uses $0.03$ times this mean. A nonzero pivot keeps its sign or complex phase; an exact zero becomes a
 positive real number. The factorization warns once and records the count
 and the first affected row (zero-based, `-1` if none):
 

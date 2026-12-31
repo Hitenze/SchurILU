@@ -165,13 +165,13 @@ for name, M in [("none", None), ("ILU(0)", si.ilu0(A)),
 ```text
 none        Re(lam) in [0.068, 7.932]  max|Im|=0.00  within 0.1 of 1:   2%
 ILU(0)      Re(lam) in [0.108, 1.199]  max|Im|=0.00  within 0.1 of 1:  55%
-ILUT(1e-2)  Re(lam) in [0.426, 1.109]  max|Im|=0.02  within 0.1 of 1:  97%
-ILUT(1e-3)  Re(lam) in [0.849, 1.046]  max|Im|=0.00  within 0.1 of 1: 100%
+ILUT(1e-2)  Re(lam) in [0.467, 1.086]  max|Im|=0.00  within 0.1 of 1:  98%
+ILUT(1e-3)  Re(lam) in [0.855, 1.041]  max|Im|=0.00  within 0.1 of 1: 100%
 ```
 
 As the factorization gets more accurate, the eigenvalues gather around 1.
-ILUT's factors are not symmetric, so a few eigenvalues become slightly
-complex, which GMRES handles without trouble.
+ILUT's factors are not symmetric, so a few eigenvalues are complex, here
+with imaginary parts below $10^{-3}$. GMRES handles them without trouble.
 
 For a large SPD problem you cannot form $M^{-1}A$, but
 [`planczos`](/reference/api/#planczos) estimates its extreme eigenvalues

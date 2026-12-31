@@ -196,8 +196,8 @@ for name, prec in [("ddPQ two-level", P), ("ILUT", si.ilut(A, droptol=1e-3, lfil
 <!-- output -->
 ```text
 nB=814  Schur size=786  dominant=True
-ddPQ two-level  info=0  iterations=6  fill=3.97
-ILUT            info=0  iterations=9  fill=3.19
+ddPQ two-level  info=0  iterations=6  fill=4.03
+ILUT            info=0  iterations=9  fill=3.26
 ```
 
 Here the two-level preconditioner needs fewer iterations than plain
