@@ -124,14 +124,14 @@ print("replaced pivots:", M.n_pivot_replaced)
 
 <!-- output -->
 ```text
-ILUResult(n=4096, nB=4096, nnz(L)=67542, nnz(U)=77820, dtype=float64)
+ILUResult(n=4096, nB=4096, nnz(L)=76841, nnz(U)=77820, dtype=float64)
 backend: cpp
-stored entries: 149458
-fill ratio: 5.51
+stored entries: 158757
+fill ratio: 5.85
 replaced pivots: 0
 ```
 
-The factors store 5.5 times as many entries as `A`. The fill ratio
+The factors store almost 6 times as many entries as `A`. The fill ratio
 `factor_nnz(M) / A.nnz` is the usual measure of memory cost.
 
 ### 3. Look inside the result
@@ -172,7 +172,7 @@ print(np.array_equal(z, M(b)), np.array_equal(z, M.to_linear_operator() @ b))
 
 <!-- output -->
 ```text
-||A - LU|| / ||A|| = 4.6e-03
+||A - LU|| / ||A|| = 4.4e-03
 True True
 ```
 
@@ -207,7 +207,7 @@ print(f"without a preconditioner: iterations={len(history)}")
 
 <!-- output -->
 ```text
-info=0  iterations=10  relative residual=4.1e-09
+info=0  iterations=10  relative residual=3.9e-09
 without a preconditioner: iterations=87
 ```
 
@@ -278,7 +278,7 @@ print(f"info={info}  iterations={len(steps)}  relative residual={residual:.1e}")
 
 <!-- output -->
 ```text
-info=0  iterations=11  relative residual=6.8e-10
+info=0  iterations=11  relative residual=6.9e-10
 ```
 
 The counts are close but not directly comparable: SciPy's `gmres`

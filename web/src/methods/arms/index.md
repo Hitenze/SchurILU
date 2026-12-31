@@ -281,7 +281,7 @@ for tol_ind in (0.2, 0.8):
 <!-- output -->
 ```text
 tol_ind=0.2  B blocks=[]  last=8000 (spilu)  fill=9.81  iterations=7
-tol_ind=0.8  B blocks=[2168]  last=5832 (spilu)  fill=7.98  iterations=8
+tol_ind=0.8  B blocks=[2168]  last=5832 (spilu)  fill=8.22  iterations=8
 ```
 
 Check `M.levels` after building an armsC preconditioner to see whether

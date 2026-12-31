@@ -12,7 +12,7 @@ from scipy.sparse import csr_matrix
 from schurilu._operators import csr, native
 from schurilu._params import check_int, check_real
 from schurilu.preconditioners._arms_superlu import ExportedLU
-from schurilu.preconditioners._base import ILUResult
+from schurilu.preconditioners._base import ILUResult, _factor_block
 from schurilu.preconditioners.arms import ARMSResult, _coupling
 from schurilu.preconditioners.ilut import ilut
 from schurilu.reordering.ddpq import ddpq
@@ -81,7 +81,8 @@ class _ArmsCResult(ARMSResult):
         return x2
 
 
-def _last_level(S, last, droptol, lfil, drop_fill, check_finite=True, check_stability=True):
+def _last_level(S, values, last, droptol, lfil, drop_fill, check_finite=True,
+                check_stability=True):
     if last == "superlu":
         if np.iscomplexobj(S.data):
             from schurilu.preconditioners._arms_superlu import (
@@ -115,8 +116,8 @@ def _last_level(S, last, droptol, lfil, drop_fill, check_finite=True, check_stab
             RuntimeWarning,
             stacklevel=4,
         )
-    result = ilut(S, droptol=droptol, lfil=lfil, drop_fill=drop_fill, check_finite=check_finite,
-                  check_stability=check_stability)
+    result = _factor_block(ilut, S, values, droptol=droptol, lfil=lfil, drop_fill=drop_fill,
+                           check_finite=check_finite, check_stability=check_stability)
     if not all(np.isfinite(a).all() for a in (result.L.data, result.U.data, result.D)):
         raise RuntimeError("ARMS last-level ILUT produced non-finite factors")
     return result, "ilut"
@@ -191,8 +192,8 @@ def _armsc(
         replaced.append((r.n_pivot_replaced, r.first_pivot_replaced))
         S = r.S.tocsr()
         S.sum_duplicates()
-    factor, solver = _last_level(S, last, droptol_last, lfil_last, drop_fill, check_finite,
-                                 check_stability)
+    factor, solver = _last_level(S, A.data, last, droptol_last, lfil_last, drop_fill,
+                                 check_finite, check_stability)
     replaced.append((getattr(factor, "n_pivot_replaced", 0),
                      getattr(factor, "first_pivot_replaced", -1)))
     result = _ArmsCResult(n, levels, factor, dtype, params, solver)

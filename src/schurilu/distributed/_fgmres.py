@@ -1,0 +1,55 @@
+"""Restarted flexible GMRES over distributed rows."""
+
+from __future__ import annotations
+
+import numpy as np
+
+from schurilu import backend as _backend
+from schurilu.krylov import _shared
+from schurilu.krylov._common import iteration_limit
+from schurilu.krylov._vectors import blocks_and_tolerances, columns_only
+
+from ._operator import as_row_operator
+from ._pcg import _inverse, _iteration_operator, _local_inputs, _supported, _vectors
+
+
+def _prepare(v, A, op, b, x0, M, tol, maxiter, restart, atol, callback, complex_work, method,
+             block_size, deflation, backend):
+    restart = iteration_limit(restart, "restart", 1)
+    maxiter = iteration_limit(maxiter, "maxiter", 0)
+    if callback is not None and not callable(callback):
+        raise TypeError("callback must be callable")
+    b, x0, preconditioner = _local_inputs(v, A, op, b, x0, M)
+    columns_only("distributed FGMRES", 1 if b.ndim == 1 else b.shape[1], method,
+                 block_size=block_size, deflation=deflation)
+    kinds = [v.dtype_of(x) for x in (op, M, x0) if getattr(x, "dtype", None) is not None]
+    complex_work = complex_work or any(kind.kind == "c" for kind in kinds)
+    dtype = np.result_type(v.dtype_of(b), np.complex128 if complex_work else np.float32)
+    if x0 is not None:
+        dtype = np.result_type(dtype, v.dtype_of(x0))
+    _supported(dtype, "FGMRES")
+    resolved = _backend._resolve(backend, dtype)
+    scalar, B, X, rt, at = blocks_and_tolerances(v, b, x0, tol, atol, dtype)
+    solve, blocks = _inverse(v, M, dtype)
+    # The factors and solvers of this package take blocks without saying so.
+    blocks = blocks or type(M).__module__.startswith("schurilu.") and hasattr(M, "solve")
+    signature = (scalar, B.shape[1], dtype.str, maxiter, restart, rt.tolist(), at.tolist(),
+                 x0 is None, preconditioner, blocks and preconditioner != "local",
+                 callback is None, method, resolved,
+                 v.device is None)
+    return (B, X, rt, at, scalar, maxiter, restart, solve, blocks, callback, x0 is None), signature
+
+
+def fgmres(A, b, x0, M, tol, maxiter, restart, atol, callback, *, complex_work, method, block_size,
+           deflation, backend):
+    op = as_row_operator(A)
+    rows = op.layout
+    v = rows.checked("FGMRES inputs", _vectors, op)
+    data, signature = rows.checked(
+        "FGMRES inputs", _prepare, v, A, op, b, x0, M, tol, maxiter, restart, atol, callback,
+        complex_work, method, block_size, deflation, backend)
+    rows.require_same(signature, "FGMRES options")
+    with _backend.use_backend(signature[-2]):
+        info = _shared.fgmres(v, op, *data, scaled=_iteration_operator)
+    X, scalar = data[1], data[4]
+    return (X[:, 0], int(info[0])) if scalar else (X, info)

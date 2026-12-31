@@ -35,6 +35,9 @@ def _canonical_csr(A, dtype=None, check_finite=False) -> csr_matrix:
         if hasattr(A, "_local_rows"):
             raise TypeError("A is distributed over MPI ranks. Precondition it with "
                             "schurilu.distributed.ras(A, method), for example method=schurilu.ilut")
+        if getattr(A, "tensors", False) is True:
+            raise TypeError(f"expected a matrix on the CPU, got one on {A.device}. Factor the CPU "
+                            "matrix and move the solve with schurilu.parallel.prepare(M, device=...)")
         matrix = csr_matrix(A)
         if check_finite:
             _check_finite(matrix.data)

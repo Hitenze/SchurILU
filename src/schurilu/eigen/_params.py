@@ -3,12 +3,12 @@
 
 from __future__ import annotations
 
-from typing import Any, Optional
+from typing import Any, Optional, Tuple
 
 import numpy as np
 import scipy.sparse as sp
 
-from schurilu._params import check_int as check_int, check_real
+from schurilu._params import check_int as check_int, check_real as _check_real
 from schurilu.utils import ensure_csr
 
 # ``A`` counts as symmetric when ``max |A - A^T| <= SYM_TOL * max |A|``: exact
@@ -25,36 +25,76 @@ def component_maximum(X: np.ndarray, axis=None):
     return peak
 
 
-def as_symmetric_csr(A: Any, name: str = "A") -> sp.csr_matrix:
-    """A real symmetric matrix in float64, with its shape and entries checked."""
+def check_operator_metadata(op: Any, name: str) -> None:
+    """Check declared product precision and symmetry before wrapping the operator."""
+    dtype = np.dtype(getattr(op, "dtype", None))
+    if dtype.kind not in "biufc":
+        raise TypeError(f"{name} must have a numeric dtype")
+    if dtype.kind in "fc" and dtype.itemsize < (16 if dtype.kind == "c" else 8):
+        raise TypeError(f"rebuild {name} in float64 or complex128 for double precision products")
+    flag = "is_hermitian" if dtype.kind == "c" else "is_symmetric"
+    declared = getattr(op, flag, None)
+    if isinstance(declared, (bool, np.bool_)) and not declared:
+        required = "Hermitian" if dtype.kind == "c" else "symmetric"
+        raise ValueError(f"{name} must be {required}, operator declares {flag}=False")
+
+
+def as_symmetric_csr(A: Any, name: str = "A", *, hermitian: bool = False) -> sp.csr_matrix:
+    """Check shape, finiteness and symmetry or Hermiticity before solving.
+
+    Without explicit Hermitian mode, every imaginary part must be zero.
+    """
     A = ensure_csr(A)
     if A.ndim != 2 or A.shape[0] != A.shape[1]:
         raise ValueError(f"{name} must be square, got shape {A.shape}")
     if A.shape[0] == 0:
         raise ValueError(f"{name} must be nonempty")
-    if A.dtype.kind == "c":
+    if A.dtype.kind == "c" and not hermitian:
         if np.any(A.data.imag != 0):
-            raise TypeError(f"{name} is complex, use method='lobpcg'")
+            raise TypeError(f"{name} is complex, use method='lobpcg' in eigen.extreme or "
+                            "hermitian=True in the spectral estimates")
         A = A.real
-    if A.dtype.kind not in "fiub":
+    if A.dtype.kind not in "fiubc":
         raise TypeError(f"{name} must have numeric entries, got dtype {A.dtype}")
-    A = sp.csr_matrix(A, dtype=np.float64)
+    A = sp.csr_matrix(A, dtype=np.complex128 if hermitian else np.float64)
     if not np.all(np.isfinite(A.data)):
         raise ValueError(f"{name} has non-finite entries")
     if A.nnz:
         scale = float(np.max(np.abs(A.data)))
-        D = (A - A.T).tocsr()
+        D = (A - A.conj().T).tocsr()
         asym = float(np.max(np.abs(D.data))) if D.nnz else 0.0
         if asym > SYM_TOL * scale:
-            raise ValueError(f"{name} is not symmetric (max difference = {asym:.3g}, "
+            kind = "Hermitian" if hermitian else "symmetric"
+            raise ValueError(f"{name} is not {kind} (max difference = {asym:.3g}, "
                              f"max |{name}| = {scale:.3g})")
     return A
+
+
+def check_interval(interval: Any, name: str = "interval") -> Tuple[float, float]:
+    try:
+        a, b = interval
+    except (TypeError, ValueError):
+        raise TypeError(f"{name} must be a pair (a, b), got {interval!r}") from None
+    a, b = check_real(a, name), check_real(b, name)
+    if not a < b:
+        raise ValueError(f"{name} must satisfy a < b, got ({a}, {b})")
+    return a, b
+
+
+def check_real(value: Any, name: str) -> float:
+    # Intervals can extend below zero.
+    return _check_real(value, name, minimum=-np.inf)
 
 
 # The limit relative to ||A|| for extreme eigenpairs. It stays close to the
 # rounding error of a product, so that a few very large entries do not pass
 # inaccurate small eigenvalues as converged.
 EXTREME_FLOOR = 1e-14
+
+
+# A residual that has stopped falling is accepted within this many times the
+# measured rounding error of a product.
+ROUNDING_FACTOR = 30.
 
 
 def residual_limits(w: Any, size: Any, mass: Any = 1., floor: float = 1e-12,
@@ -71,6 +111,25 @@ def residual_limits(w: Any, size: Any, mass: Any = 1., floor: float = 1e-12,
     return np.maximum(1e-8 * np.clip(spread, 1e-4 * w, w) * mass, floor * np.asarray(size))
 
 
+def extreme_limits(w: Any, size: Any, mass: Any = 1., spread: Any = np.inf,
+                   least: float = 10.) -> np.ndarray:
+    """:func:`residual_limits` for the extreme eigenvalues of a Hermitian pencil.
+
+    There ``spread`` also bounds the second term, by ``1e-4 spread ||M x||`` or
+    ``least`` rounding errors of a product.
+    """
+    size = np.asarray(size)
+    rounding = np.maximum(1e-4 * spread * mass, least * np.finfo(np.float64).eps * size)
+    return np.maximum(1e-8 * np.minimum(spread, np.abs(w)) * mass,
+                      np.minimum(rounding, EXTREME_FLOOR * size))
+
+
+def rounding_limits(w: Any, size: Any, mass: Any = 1., spread: Any = np.inf) -> np.ndarray:
+    """What :func:`extreme_limits` may grow to where products carry larger rounding errors."""
+    return np.maximum(residual_limits(w, size, mass, EXTREME_FLOOR, spread),
+                      1e-8 * np.minimum(spread, np.finfo(np.float64).max) * mass)
+
+
 def check_tol(tol: Optional[float]) -> Optional[float]:
     """An absolute residual limit, or None for residual_limits. Zero selects eps."""
     return None if tol is None else check_nonneg(tol, "tol") or float(np.finfo(np.float64).eps)
@@ -84,4 +143,4 @@ def check_positive(value: Any, name: str) -> float:
 
 
 def check_nonneg(value: Any, name: str) -> float:
-    return check_real(value, name)
+    return _check_real(value, name)

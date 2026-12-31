@@ -12,9 +12,9 @@ import scipy.linalg as la
 import scipy.sparse as sp
 
 from ._block_space import BlockMap, BlockSpace, _dtype
-from ._params import EXTREME_FLOOR, check_int, check_tol, residual_limits
+from ._params import ROUNDING_FACTOR, check_int, check_tol, extreme_limits, rounding_limits
 
-_EPS = np.finfo(float).eps
+_EPS, _TINY = np.finfo(float).eps, np.finfo(float).tiny
 
 
 def choose_method(A, method, M, preconditioner, constraints, v0):
@@ -286,6 +286,20 @@ def _dual_norms(space, B, R, inverse):
     return np.abs(space.column_dots(Z, R)) / np.sqrt(np.where(masses > 0., masses, 1.))
 
 
+def _rounding_errors(space, op, B, X, AX, MX, w, seed, spread):
+    """Residuals that products would leave for exact eigenvectors.
+
+    Without rounding, the products of X and U would add up to that of X + U.
+    """
+    U = space.random(X.shape[1], seed, X.dtype) * spread
+    U = U * (space.norms(X) / space.norms(U))
+    Z = .5 * X + .5 * U
+    E = op(Z) - .5 * op(U) - .5 * AX
+    if MX is not X:
+        E = E - (B(Z) - .5 * B(U) - .5 * MX) * w
+    return 2. * E
+
+
 @np.errstate(under="ignore")
 def lobpcg(A, k, *, which, M, preconditioner, constraints, tol, m, maxiter, v0,
            seed, tr_factor, check_multiplicity, allow_dense, rows=None):
@@ -331,6 +345,9 @@ def lobpcg(A, k, *, which, M, preconditioner, constraints, tol, m, maxiter, v0,
     rank_drops = 0
     restarts = 0
     stalled = False
+    # Steps since the largest residual, relative to its limit, was last halved.
+    lowest, waiting = np.inf, 0
+    floor = np.full(width, np.inf)
     step = 0
     searched = width
     while True:
@@ -348,18 +365,51 @@ def lobpcg(A, k, *, which, M, preconditioner, constraints, tol, m, maxiter, v0,
             projected = space.norms(R)
             if tol is None:
                 op.size = max(op.size, _growth(space, X, AX))
-                limit = residual_limits(w, op.size * space.norms(X), space.norms(MX),
-                                        EXTREME_FLOOR, high - low)
+                size = op.size * space.norms(X), space.norms(MX), high - low
+                limit = extreme_limits(w, *size)
             else:
                 limit = np.full(width, tol)
             small = projected <= limit
+            if tol is None:
+                excess = projected / np.maximum(limit, _TINY)
+            pencil = max(abs(low), abs(high))
             if tol is None and mass is not None and small.any():
                 dual = _dual_norms(space, B, R[:, small], inverse)
-                small[small] = dual <= residual_limits(w[small], max(abs(low), abs(high)),
-                                                       floor=EXTREME_FLOOR, spread=high - low)
+                bound = extreme_limits(w[small], pencil, spread=high - low)
+                excess[small] = dual / np.maximum(bound, _TINY)
+                small[small] = dual <= bound
             ready = bool(small[:target].all())
-            if not (ready or step == maxiter or stalled or (step and step % 20 == 0)):
+            rough = False
+            if tol is None and not ready:
+                cap = rounding_limits(w, *size)
+                # Slow convergence can look like a stall for a few steps.
+                factor = ROUNDING_FACTOR if waiting > 4 else ROUNDING_FACTOR / 6
+                near = projected <= np.maximum(limit, np.minimum(cap, 2 * factor * floor))
+                rough = waiting in (4, 12) and bool(near[:target].all())
+            if refresh and rough:
+                # The residuals no longer fall. Accept them at the rounding errors
+                # of the products.
+                E = _rounding_errors(space, op, B, X, AX, MX, w, seed+6, np.sqrt(inverse))
+                if Q.shape[1]:
+                    E = E - MQ @ space.dot(Q, E)
+                floor = space.norms(E)
+                bound = np.maximum(limit, np.minimum(cap, factor * floor))
+                within = projected <= bound
+                if mass is not None:
+                    dual = np.minimum(rounding_limits(w, pencil, spread=high - low),
+                                      factor * _dual_norms(space, B, E, inverse))
+                    dual = np.maximum(dual, extreme_limits(w, pencil, spread=high - low))
+                    within &= _dual_norms(space, B, R, inverse) <= dual
+                limit = np.where(within, bound, limit)
+                small |= within
+                ready = bool(small[:target].all())
+                if waiting > 4:
+                    lowest, waiting = np.inf, 0
+            if not (ready or rough or step == maxiter or stalled or (step and step % 20 == 0)):
                 break
+        if tol is None:
+            worst = float(excess[:target].max())
+            lowest, waiting = (worst, 0) if worst <= 0.5 * lowest else (lowest, waiting + 1)
         if ready or step == maxiter or stalled:
             break
         active = np.flatnonzero(~small)
