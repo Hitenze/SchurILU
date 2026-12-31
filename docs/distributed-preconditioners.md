@@ -30,10 +30,11 @@ for M in (R, S):
 | `schur(A, method, inner=5, inner_tol=0)` | Diagonal block, interior unknowns first | One per inner step, and one more | `si.fgmres` or `si.fgmrez` |
 
 `method` is `si.ilu0`, `iluk`, `ilut`, `ilutp`, `iluc`, `arms`, `GeMSLR`,
-`superlu`, `fsai0` or the function of the same name in `schurilu.parallel`,
-which uses the threads of each process. Any other keyword goes to `method`.
-A function of your own receives the local CSR matrix and returns an object
-with a `solve` method. On one process all three equal `method(A)`.
+`superlu` or `fsai0`. All but `ilutp`, `iluc` and `superlu` also have a version in
+`schurilu.parallel`, which uses the threads of each process. Any other keyword goes
+to `method`. A function of your own receives a copy of the local CSR matrix, which it
+may change, and returns an object with a `solve` method. On one process all three
+equal `method(A)`.
 If `A` is on a GPU, the function receives the local matrix there and the
 vectors are tensors on that device. A Schur complement `S_i` arrives in the same
 form.

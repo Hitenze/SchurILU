@@ -271,6 +271,38 @@ def test_schur_methods():
             dist.schur(D, si.ilut, **options)
 
 
+def equilibrated(S):
+    """Factors of S with scaled rows. The scaling changes S."""
+    d = 1 / abs(S).max(axis=1).toarray().ravel()
+    S.data *= np.repeat(d, np.diff(S.indptr))
+    factors = si.superlu(S, droptol=0.)
+    return lambda b: factors.solve((d * b.T).T)
+
+
+@pytest.mark.parametrize("inside", [True, False])
+@pytest.mark.parametrize("kind", ["block_jacobi", "ras", "schur", "schur_method"])
+def test_methods_that_change_their_matrix(kind, inside):
+    # Without interior unknowns every process has two rows of a dense matrix.
+    n = 60 if inside else 2 * SIZE
+    A = matrix() if inside else sp.csr_matrix(np.random.default_rng(0).random((n, n)) + n * np.eye(n))
+    D = distribute(A, dist.RowLayout.from_global_size(n))
+    if kind == "schur":
+        build = partial(dist.schur, D, inner=n)
+    elif kind == "schur_method":
+        build = partial(dist.schur, D, si.ilut, droptol=0., lfil=n, inner=n)
+    else:
+        build = partial(KINDS[kind], D)
+    before = D._local_rows.copy()
+    b = D.layout.random(3, 2)
+    name = "schur_method" if kind == "schur_method" else "method"
+    x = build(**{name: equilibrated}).solve(b)
+    same = build(**{name: lambda S: equilibrated(S.copy())}).solve(b)
+    np.testing.assert_allclose(x, same, rtol=1e-9)
+    if kind.startswith("schur"):
+        assert D.layout.norm(b - D @ x) <= 1e-10 * D.layout.norm(b)
+    assert abs(D._local_rows - before).max() == 0
+
+
 @several
 @pytest.mark.parametrize("method", [si.superlu, si.ilut], ids=["whole", "partial"])
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
@@ -1104,6 +1136,29 @@ def test_tensors(kind, counts, dtype):
         M.solve(B)
     with pytest.raises(ValueError, match="finite"):
         M.solve(torch.from_numpy(B * (np.nan if RANK == SIZE - 1 else 1)))
+
+
+def test_schur_inside_autocast():
+    # Autocast would run the products of the interface solve in half precision.
+    torch = pytest.importorskip("torch")
+    A = matrix(dtype=np.float32)
+    rows = layout(60)
+    D, Factors = device_operator(A, rows)
+
+    class Exact(Factors):
+        def eliminate(self, b):
+            with torch.autocast("cpu", enabled=False):
+                return super().eliminate(b)
+
+        def back_substitute(self, w, y):
+            with torch.autocast("cpu", enabled=False):
+                return super().back_substitute(w, y)
+    M = dist.schur(D, lambda A, nB=None: Exact(A, nB))
+    b = torch.from_numpy(rows.random(4, 2).astype(np.float32))
+    x = M.solve(b)
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        y = M.solve(b)
+    assert torch.equal(x, y)
 
 
 @pytest.mark.parametrize("kind", list(KINDS) + ["implicit schur"])

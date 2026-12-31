@@ -32,6 +32,14 @@ class Host:
         """What a factorization or a product receives for the matrix a."""
         return a
 
+    def given(self, a):
+        """A copy of a for a function that may change it, such as the user's factorization."""
+        return a.copy() if hasattr(a, "copy") else a
+
+    def times(self, A, x):
+        """The product A @ x in the precision of its factors."""
+        return A @ x
+
     def like(self, x):
         """The host array x in the memory of the vectors."""
         return x
@@ -103,6 +111,15 @@ class Device(Host):
             ptr, col, val = (self.host(x) for x in (a.crow_indices(), a.col_indices(), a.values()))
             a = sp.csr_matrix((val, col, ptr), shape=tuple(a.shape))
         return self.kind(a, device=self.device) if sp.issparse(a) else a
+
+    def given(self, a):
+        if isinstance(a, self.torch.Tensor):
+            return self.matrix(a.clone())
+        return self.matrix(a.copy() if sp.issparse(a) else a)
+
+    def times(self, A, x):
+        with self.torch.autocast(self.device.type, enabled=False):    # it would use half precision
+            return A @ x
 
     def like(self, x):
         return self.torch.from_numpy(np.ascontiguousarray(x)).to(self.device)

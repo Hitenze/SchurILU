@@ -185,13 +185,13 @@ class _Interface:
         if known is None or known != dtype:    # np.dtype("d") == None is True
             S = self.arrays.promote(self.S, dtype)
             self._promoted = dtype, S
-        return S.times(y, scale) if isinstance(S, _TwoFactors) else S @ (y * scale)
+        return S.times(y, scale) if isinstance(S, _TwoFactors) else self.arrays.times(S, y * scale)
 
     def product(self, y, ghosts, dtype):
         # Large rows can overflow before they are scaled, small ones can make large vectors overflow.
         before, after = min(self.scale, 1.), max(self.scale, 1.)
         x = self._times_S(y, before, dtype)
-        return (x if self.off is None else x + self.off @ (ghosts * before)) * after
+        return (x if self.off is None else x + self.arrays.times(self.off, ghosts * before)) * after
 
     def finish(self, w, y, ghosts, dtype):
         return self.partial.back_substitute(w, y)
@@ -212,7 +212,7 @@ class _Scaled:
 
     def _coupled(self, ghosts, dtype):
         b = self.arrays.zeros((self.whole.n, *ghosts.shape[1:]), dtype)
-        b[self._tail:] = self.off @ ghosts
+        b[self._tail:] = self.arrays.times(self.off, ghosts)
         return self.whole(b, dtype)
 
     def start(self, r):
@@ -335,15 +335,15 @@ class _Krylov:
 
     def products(self, j):
         # Conjugate W rather than the whole basis.
-        return self.arrays.host((self.V[:, :j + 1] @ self.W.conj()[:, :, None])[:, :, 0].conj())
+        return self.arrays.host(self.arrays.times(self.V[:, :j + 1], self.W.conj()[:, :, None])[:, :, 0].conj())
 
     def orthogonalize(self, h, j=None):
         """Subtract the combination h of the basis. Return the new products or squares."""
-        self.W = self.W - (self.arrays.like(h)[:, None] @ self.V[:, :h.shape[1]])[:, 0]
+        self.W = self.W - self.arrays.times(self.arrays.like(h)[:, None], self.V[:, :h.shape[1]])[:, 0]
         return self.squares() if j is None else self.products(j)
 
     def combine(self, t, power):
-        return self._unload(self._power2((self.arrays.like(t)[:, None] @ self.Z)[:, 0], power))
+        return self._unload(self._power2(self.arrays.times(self.arrays.like(t)[:, None], self.Z)[:, 0], power))
 
 
 def _interface_gmres(rows, exchange, layout, rhs_rows, k, dtype, steps, tol, buffer):
@@ -518,28 +518,26 @@ def _local_rows(method, schur_method, options, D, off, nB, arrays):
     if schur_method is not None and not _takes_nB(method):
         raise TypeError("schur_method needs a method with an nB argument, such as schurilu.ilut")
     last_method, last_options = (method, options) if schur_method is None else (schur_method, {})
-    block = arrays.matrix(D) if n else D
     if not m:
-        return _NoInterface(factor(method, block, options, arrays), arrays)
+        return _NoInterface(factor(method, arrays.matrix(D) if n else D, options, arrays), arrays)
     scale = _row_scale(D.data[D.indptr[nB]:], off.data)
     off, is_complex = arrays.matrix(off) if off.nnz else None, D.dtype.kind == "c"
     if not nB:
-        last = factor(last_method, block, last_options, arrays)
+        last = factor(last_method, arrays.given(D), last_options, arrays)
         assert last is not None
-        return _Interface(_NoInterior(block, last.dtype), last, off, m, arrays, last.solver, is_complex, scale, last)
+        return _Interface(_NoInterior(arrays.matrix(D), last.dtype), last, off, m, arrays, last.solver, is_complex, scale, last)
     if _takes_nB(method) and "nB" not in options:
-        partial = method(block, nB=nB, **options)
+        partial = method(arrays.given(D), nB=nB, **options)
         if not hasattr(partial, "eliminate") and arrays.device is None:
             partial = _PartialILU(partial)
         # Factors on a device split their solves only if they say how.
         if hasattr(partial, "eliminate"):
-            S = arrays.matrix(partial.S)
-            last = factor(last_method, S, last_options, arrays)
+            last = factor(last_method, arrays.given(partial.S), last_options, arrays)
             assert last is not None
             return _Interface(partial, last, off, m, arrays, partial, is_complex, scale)
         if schur_method is not None:
             raise TypeError("schur_method needs factors with eliminate and back_substitute")
-    whole = factor(method, block, options, arrays)
+    whole = factor(method, arrays.given(D), options, arrays)
     assert whole is not None
     # B can be singular although A_i is not, as in saddle point problems.
     with warnings.catch_warnings(record=True) as caught:
@@ -548,7 +546,7 @@ def _local_rows(method, schur_method, options, D, off, nB, arrays):
             partial = _TwoFactors(D, nB, method, options, arrays)
             size = float(abs(D.data).max())
             B = arrays.matrix(D[:nB, :nB].tocsr())
-            accurate = _miss(partial.B, B, size) <= 3 * _miss(whole, block, size)
+            accurate = _miss(partial.B, B, size) <= 3 * _miss(whole, arrays.matrix(D), size)
         except Exception:
             accurate = False
     if not accurate:
