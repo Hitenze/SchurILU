@@ -187,11 +187,9 @@ class NestedBasis:
                     fit = np.unique(fit)
                     check = np.setdiff1d(check, fit)
                 elif fine:
-                    near = np.setdiff1d(np.concatenate([spread(*p)[0] for p in fine]), fit)
-                    limit = 16*width
-                    if len(near) > limit:
-                        near = near[np.arange(limit)*len(near)//limit]
-                    check = np.union1d(check, near)
+                    # All of them. The few points that interact can be anywhere.
+                    near = np.concatenate([spread(*p)[0] for p in fine])
+                    check = np.union1d(check, np.setdiff1d(near, fit))
                 ids[t], checks[t] = fit, check
                 size = max((len(spread(*p)[0]) for p in parts), default=0)
                 if graded:

@@ -35,7 +35,8 @@ points, chosen by a pivoted QR of sampled interactions, and other samples
 check the choice. A cluster that fails takes more samples. The tolerance
 therefore controls the sampled blocks and not the error of the whole matrix.
 `check_error()` compares products with `K` for random vectors, at the cost of
-exact products.
+exact products. Call it for a custom kernel in which a few points interact only
+with each other. The samples can miss such a group.
 
 `H.block`, `H.diag`, `H.derivative` and `H.with_params` work as for `K`. The
 last two compress again.
@@ -66,7 +67,8 @@ tolerance or a shift helps. `max_bytes` and `max_front_bytes` limit the memory.
 `S.solve(B)` factors once and keeps the factors. The compression error grows by up
 to the condition number of `K` in a solve, so `S.solve` also checks a random
 right-hand side against `K` and warns when the residual is far above
-`compression_tol`. PCG with `P` on the original `K` removes this error.
+`compression_tol`. PCG with `P` on the original `K` removes this error. The error
+of `P.logdet()` grows with the condition number too, without a warning.
 
 ## Preconditioners
 

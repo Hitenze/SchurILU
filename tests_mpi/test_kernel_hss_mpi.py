@@ -1,4 +1,5 @@
 import gc
+import warnings
 import weakref
 
 import numpy as np
@@ -67,6 +68,50 @@ def test_same_solution_warning_on_all_ranks():
             kernels.hss(K, leaf_size=24).solve(np.ones(K.X.shape[0]))
         messages.append(str(record[0].message))
     assert messages[0] == messages[1]
+
+
+def test_solution_warning_as_an_error_on_one_rank():
+    r = dist.RowLayout.from_global_size(400)
+    X = np.linspace(0, 1, 400)[r.rows, None]
+    H = kernels.hss(kernels.matrix(X, layout=r, length_scale=.3, noise=3.e-4), leaf_size=24)
+    b = r.random(3)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error" if r.rank == 0 else "ignore")
+        if r.rank == 0:
+            with pytest.raises(RuntimeWarning, match="relative residual"):
+                H.solve(b)
+        else:
+            H.solve(b)
+    assert r.norm(H @ H.solve(b) - b) < 1.e-7*r.norm(b)    # used to wait forever
+
+
+def test_solution_check_fails_together(monkeypatch):
+    r = dist.RowLayout.from_global_size(90)
+    H = kernels.hss(kernels.matrix(r.random(1, 2), layout=r, noise=.3), leaf_size=16)
+    b = r.random(3)
+    with monkeypatch.context() as m:
+        if r.rank == r.size-1:
+            def fail(*args):
+                raise MemoryError
+            m.setattr(np.random, "PCG64", fail)
+        with pytest.raises((MemoryError, RuntimeError)):
+            H.solve(b)
+    assert r.norm(H @ H.solve(b) - b) < 1.e-10*r.norm(b)
+
+
+@pytest.mark.parametrize("compress", [kernels.h2, kernels.hss])
+def test_block_columns_in_any_order(compress, monkeypatch):
+    r = dist.RowLayout.from_global_size(150)
+    X = np.random.default_rng(5).random((150, 2))
+    H = compress(kernels.matrix(X[r.rows], layout=r, noise=.3), leaf_size=16)
+    rng = np.random.default_rng(r.rank)
+    i, j = rng.integers(0, 150, 7), np.append(rng.permutation(150), [3, 3])[r.rank:]
+    products = []
+    apply = H._apply_nested
+    monkeypatch.setattr(H, "_apply_nested", lambda *a, **k: products.append(1) or apply(*a, **k))
+    block = H.block(i, j)
+    assert len(products) == 5    # 150 columns, 32 at a time
+    np.testing.assert_allclose(block, kernels.matrix(X, noise=.3).block(i, j), atol=1.e-5)
 
 
 @pytest.mark.parametrize("compress", [kernels.h2, kernels.hss])

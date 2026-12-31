@@ -82,6 +82,23 @@ def test_regular_grid_with_a_short_length_scale():
     assert kernels.hss(K, compression_tol=1.e-6).check_error(5) < 1.e-6
 
 
+@pytest.mark.parametrize("points", [lambda: np.random.default_rng(0).normal(size=(3000, 2)),
+                                    lambda: np.random.default_rng(1).standard_t(3, size=(6000, 2))])
+def test_sparse_points_around_a_dense_center(points):
+    # The points next to a cluster can be a small part of its large partners.
+    K = kernels.matrix(points(), length_scale=.02, noise=.01)
+    assert kernels.hss(K).check_error() < 1.e-6
+
+
+@pytest.mark.parametrize("build", [kernels.h2, kernels.hss])
+def test_subclass_with_other_entries(build):
+    class Doubled(kernels.KernelOperator):
+        def _signal(self, rows, cols):
+            return 2.*super()._signal(rows, cols)
+    with pytest.raises(TypeError, match="subclass"):
+        build(Doubled(np.random.default_rng(0).random((40, 2))))
+
+
 def test_warning_when_conditioning_spoils_the_solution():
     X = np.linspace(0, 1, 700)[:, None]
     b = np.random.default_rng(3).normal(size=700)

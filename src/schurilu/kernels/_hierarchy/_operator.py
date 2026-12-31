@@ -104,28 +104,25 @@ class _Methods(_ParameterSnapshot):
                               self.source.dtype)
         offsets = (0, n) if team.rows is None else team.rows.offsets
         fetch = IndexExchange(team, offsets, i)
-        width = int(team.maximum(len(j)))
-        for begin in range(0, width, 32):
-            subset = j[begin:begin+32]
-            parts = team.all(subset)
-            union = team.checked("block columns", lambda: np.unique(np.concatenate(parts)))
-            for start in range(0, len(union), 32):
-                chosen = union[start:start+32]
+        parts = team.all(team.checked("block columns", np.unique, j))
+        union = team.checked("block columns", lambda: np.unique(np.concatenate(parts)))
+        for start in range(0, len(union), 32):
+            chosen = union[start:start+32]
 
-                def selectors():
-                    args = chosen - offsets[team.rank]
-                    local = np.flatnonzero((args >= 0) & (args < len(self.X)))
-                    B = np.zeros((len(self.X), len(chosen)), dtype=self.source.dtype)
-                    B[args[local], local] = 1.
-                    return B
-                B = team.checked("block columns", selectors)
-                Y = self._apply_nested(B, False, shift=N.shift if include_noise else 0.)
-                pulled = fetch.pull(Y)
+            def selectors():
+                args = chosen - offsets[team.rank]
+                local = np.flatnonzero((args >= 0) & (args < len(self.X)))
+                B = np.zeros((len(self.X), len(chosen)), dtype=self.source.dtype)
+                B[args[local], local] = 1.
+                return B
+            B = team.checked("block columns", selectors)
+            Y = self._apply_nested(B, False, shift=N.shift if include_noise else 0.)
+            pulled = fetch.pull(Y)
 
-                def store():
-                    where = np.flatnonzero(np.isin(subset, chosen))
-                    result[:, begin+where] = pulled[:, np.searchsorted(chosen, subset[where])]
-                team.checked("block columns", store)
+            def store():
+                where = np.flatnonzero(np.isin(j, chosen))
+                result[:, where] = pulled[:, np.searchsorted(chosen, j[where])]
+            team.checked("block columns", store)
         return result
 
     def check_error(self, probes=3, *, seed=0) -> float:
@@ -186,6 +183,7 @@ class HierarchicalOperator(_Methods, LinearOperator):
 
 class _HSS:
     _ulv = None
+    source: Any
     _rep: Any
     _options: Any
     X: Any
@@ -196,47 +194,44 @@ class _HSS:
 
     def solve(self, B):
         """Lazily retain unshifted ULV factors and solve the compressed system."""
-        if self._ulv is None:
-            factor = self.factorize()
-            self._check_solutions(factor)
-            factor.matrix = None    # it would refer back to this object
-            self._ulv = factor
-        return self._ulv.solve(B)
+        if self._ulv is not None:
+            return self._ulv.solve(B)
+        factor = self.factorize()
+        message = self._solution_warning(factor)
+        factor.matrix = None    # it would refer back to this object
+        self._ulv = factor
+        x = factor.solve(B)
+        # A filter can turn this into an exception on some of the processes.
+        if message:
+            warnings.warn(message, RuntimeWarning, stacklevel=2)
+        return x
 
-    def _check_solutions(self, factor, count=64):
-        """Warn if solutions of the compressed system miss the source by far.
+    def _solution_warning(self, factor):
+        """A message if solutions of the compressed system miss the source by far.
 
         The compression error grows by up to the condition number. Compare
-        the solution for random signs with the source on a few rows.
+        the solution for random signs with one product of the source.
         """
-        rep = self._rep
-        tree, team = rep.tree, rep.team
+        team = self._rep.team
         tol = self._options["compression_tol"]
-        stream = np.random.PCG64(0).advance(0 if team.rows is None else team.rows.start)
-        b = np.where(np.random.Generator(stream).random(len(self.X)) > .5, -1., 1.)
+        n = len(self.X)
+
+        def signs():
+            stream = np.random.PCG64(0).advance(0 if team.rows is None else team.rows.start)
+            return np.where(np.random.Generator(stream).random(n) > .5, -1., 1.)
+        b = team.checked("HSS residual", signs)
         try:
             x = np.asarray(factor.solve(b), dtype=float)
         except FloatingPointError:    # out of range for this scale of B only
-            return
-        x, b = tree.perm.pull(np.column_stack((x, b))).T
-        count = min(count, tree.n)
-        rows = (2*np.arange(count) + 1)*tree.n//(2*count)
-        points = tree.samples(rows)
-
-        def residual():
-            r = rep.eval(points, tree.X) @ x
-            own = np.flatnonzero((rows >= tree.start) & (rows < tree.stop))
-            local = rows[own] - tree.start
-            r[own] += rep.shift*x[local] - b[local]
-            return r
-        r = team.total(team.checked("HSS residual", residual))
-        error = float(np.sqrt(np.mean(r*r)))
-        if error > min(100*tol, .1):
-            warnings.warn(
-                f"solutions of the HSS system leave a relative residual of about {error:.1g} "
+            return None
+        Kx = self.source @ x
+        square = team.checked("HSS residual", lambda: float(np.sum((Kx - b)**2)))
+        error = float(np.sqrt(team.total(square)/self._rep.tree.n))
+        if error <= min(100*tol, .1):
+            return None
+        return (f"solutions of the HSS system leave a relative residual of about {error:.1g} "
                 f"in the kernel system (compression_tol={tol:g}). Reduce "
-                "compression_tol, or use factorize() as a preconditioner for pcg",
-                RuntimeWarning, stacklevel=3)
+                "compression_tol, or use factorize() as a preconditioner for pcg")
 
 
 class LocalHSS(_HSS, HierarchicalOperator):
@@ -244,8 +239,9 @@ class LocalHSS(_HSS, HierarchicalOperator):
 
 
 def _compress(source, storage, options):
-    if not isinstance(getattr(source, "_local", source), KernelOperator):
-        raise TypeError("compression requires a blocked or cached kernel operator")
+    # Entries come from the kernel function, not from the methods of a subclass.
+    if type(getattr(source, "_local", source)) is not KernelOperator:
+        raise TypeError("compression requires a blocked or cached kernel operator, not a subclass")
     local = getattr(source, "layout", None) is None
     cls: Any
     if local:
