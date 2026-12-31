@@ -610,3 +610,20 @@ def test_fsai_singular_star_in_single_precision(n, dtype):
         fsai0(S)
     S[0, 0] = 1.001
     fsai0(S)
+
+
+@pytest.mark.parametrize("exponent", [-900, -620, -540, 0, 520, 900])
+def test_fsai_dominance_in_any_units(exponent):
+    """The product of two entries can leave the range of the numbers."""
+    unit, eps = 2.**exponent, np.finfo(np.float64).eps
+    off = sparse.csr_matrix(unit * np.array([[0, 1], [1, 0]]))
+    assert not _is_dominant(unit * np.array([1 + 3 * eps, 1 - 3 * eps]), off)
+    assert _is_dominant(unit * np.array([1 + 3 * eps, 1 - eps]), off)
+
+
+def test_fsai_rejects_an_indefinite_matrix_of_tiny_entries():
+    A = np.array([[3.171738428707714e-189, -3.1717384287077113e-189],
+                  [-3.1717384287077113e-189, 3.1717384287077085e-189]])
+    assert Fraction(A[0, 0]) * Fraction(A[1, 1]) < Fraction(A[0, 1])**2
+    with pytest.raises(np.linalg.LinAlgError, match="positive definite"):
+        fsai0(A)
