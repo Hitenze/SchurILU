@@ -368,7 +368,9 @@ def test_gemslr_zero_block_does_not_depend_on_units(name, ilu_type, dtype):
             M = GeMSLR(A, **options)
         zero = M.levels[-1]["ilu_C"]
         assert (zero.n_pivot_replaced, zero.first_pivot_replaced) == (30, 0)
-        np.testing.assert_allclose(1 / zero.D, .03, rtol=1e-6)    # the median is 1
+        # Every row and column of the block holds four entries.
+        mean = np.asarray(abs(A[144:]).sum(axis=1) + abs(A[:, 144:]).sum(axis=0).T).ravel() / 8
+        np.testing.assert_allclose(1 / zero.D, .03 * mean, rtol=1e-6)
         assert zero.D.dtype == dtype
         x = M.solve(b)
         for exponent in (-20, 20):
@@ -385,7 +387,7 @@ def test_gemslr_zero_block_does_not_depend_on_units(name, ilu_type, dtype):
     lambda A: arms(A, variant="armsc", last="ilut", tol_ind=.6, droptol=.1, droptol_last=.1),
 ], ids=["gemslr", "armsc"])
 def test_penalties_do_not_set_the_pivots_of_a_zero_block(name, build):
-    """Three huge entries dominate the mean of A, but not its median."""
+    """Three huge entries dominate the mean of A, but are not in the rows of the zero block."""
     A = _saddle_point(12, 30, .1).tolil()
     b = np.random.default_rng(0).standard_normal(174)
     steps = []
@@ -398,6 +400,37 @@ def test_penalties_do_not_set_the_pivots_of_a_zero_block(name, build):
             assert info == 0 and np.linalg.norm(K @ x - b) <= 1.01e-8 * np.linalg.norm(b)
             steps.append(len(residuals))
     assert max(steps) <= min(steps) + 1
+
+
+@pytest.mark.filterwarnings("ignore:.*zero or tiny pivot")
+@pytest.mark.parametrize("name", BACKENDS)
+@pytest.mark.parametrize("build", [
+    lambda A: GeMSLR(A, p=np.arange(174), lev_ptr=[0, 144, 174]),
+    lambda A: arms(A, variant="armsc", last="ilut", tol_ind=.6, droptol=.1, droptol_last=.1),
+], ids=["gemslr", "armsc"])
+def test_huge_entries_in_rows_of_a_zero_block(name, build):
+    """Two huge entries set the pivots of their own rows, not those of the whole block."""
+    b = np.random.default_rng(0).standard_normal(174)
+    for huge in (1e3, 1e6):
+        A = _saddle_point(12, 30, .1)
+        A[145, A[145].indices[0]] = A[A[:, 160].tocoo().row[0], 160] = huge
+        with backend.use_backend(name):
+            x, info = fgmres(A, b, M=build(A), tol=1e-8, restart=60, maxiter=60)
+        assert info == 0
+        assert np.linalg.norm(A @ x - b) <= 1.01e-8 * np.linalg.norm(b)
+
+
+@pytest.mark.filterwarnings("ignore:.*zero or tiny pivot")
+@pytest.mark.parametrize("name", BACKENDS)
+def test_armsc_zero_block_with_couplings_far_above_the_median(name):
+    A = _saddle_point(12, 30, 1.)
+    d = np.repeat([1e-6, 1e3], [144, 30])
+    A = sparse.csr_matrix(sparse.diags(d) @ A @ sparse.diags(d))
+    b, steps = A @ np.random.default_rng(0).standard_normal(174), []
+    with backend.use_backend(name):
+        M = arms(A, variant="armsc", last="ilut", tol_ind=.6, droptol=.1, droptol_last=.1)
+        x, info = fgmres(A, b, M=M, tol=1e-8, restart=60, maxiter=60, callback=steps.append)
+    assert info == 0 and len(steps) <= 20
 
 
 @pytest.mark.filterwarnings("ignore:.*zero or tiny pivot")
@@ -419,7 +452,7 @@ def test_armsc_zero_schur_complement_of_any_dtype(name, dtype):
     A = sparse.csr_matrix(np.array([[10, 0, 1], [0, 10, 1], [1, 1, 0]], dtype=dtype))
     with pytest.warns(RuntimeWarning, match="ilut: replaced 1 zero or tiny pivot"):
         M = arms(A, variant="armsc", last="ilut", droptol=.5, tol_ind=.6, backend=name)
-    np.testing.assert_allclose(1 / M.last.D, .03, rtol=1e-7)    # the median of A is 1
+    np.testing.assert_allclose(1 / M.last.D, .03, rtol=1e-7)    # its row and column hold ones
 
 
 @pytest.mark.parametrize("name", BACKENDS)

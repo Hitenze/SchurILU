@@ -6,7 +6,7 @@ from typing import Any, Optional, Tuple
 import numpy as np
 import numpy.typing as npt
 from scipy import sparse
-from scipy.sparse import csr_matrix, diags, identity
+from scipy.sparse import csr_matrix, diags
 from scipy.sparse.linalg import LinearOperator
 
 from schurilu import backend as _backend
@@ -204,27 +204,37 @@ def _warn_replaced_pivots(count: int, first: int, name: str) -> None:
         )
 
 
-def _factor_block(method, block, values, **options):
-    """ILU of a block of a matrix with the given values.
-
-    An all-zero block has no size of its own, so its pivots follow the size of these values.
-    That is their median, because a few huge entries, such as penalties for boundary
-    conditions, would dominate the mean.
-    """
+def _factor_block(method, block, zero_block_pivots, **options):
+    """ILU of a block of a matrix. If the block is zero, its pivots are zero_block_pivots()."""
     n = block.shape[0]
     if n == 0 or block.data.any():
         return method(block, **options)
-    # The modulus of a complex entry can exceed the largest number, the pivot does not.
-    with np.errstate(under="ignore"):
-        sizes = _magnitudes(values[values != 0] * _ZERO_ROW_PIVOT)
-    middle = sizes.size // 2
-    size = np.partition(sizes, middle)[middle] if sizes.size else _ZERO_ROW_PIVOT
     # Not below the smallest pivot that the method keeps.
-    size = max(size, np.finfo(block.dtype).tiny)
-    M = method(identity(n, dtype=block.dtype, format="csr") * block.dtype.type(size), **options)
+    pivots = np.maximum(zero_block_pivots(), np.finfo(block.dtype).tiny).astype(block.dtype)
+    M = method(diags(pivots).tocsr(), **options)
     M.n_pivot_replaced, M.first_pivot_replaced = n, 0
     _warn_replaced_pivots(n, 0, method.__name__)
     return M
+
+
+def _zero_block_pivots(A, rows, cols):
+    """The pivots of an all-zero block of A, relative to the mean magnitude of the entries of A
+    in the row and the column of each pivot. Huge entries elsewhere do not change them."""
+    data = A.data.astype(np.complex128 if A.dtype.kind == "c" else np.float64)
+    parts = data.view(np.float64)
+    # Scaled by a power of two, the sums do not overflow.
+    shift = int(np.frexp(np.max(np.abs(parts), initial=0))[1])
+    with np.errstate(under="ignore"):
+        sizes = csr_matrix((_magnitudes(np.ldexp(parts, -shift).view(data.dtype)),
+                            A.indices, A.indptr), shape=A.shape)
+        stored = csr_matrix((A.data != 0, A.indices, A.indptr), shape=A.shape, dtype=np.int64)
+        total, count = ((B[rows].sum(axis=1).A1 + B[:, cols].sum(axis=0).A1)
+                        for B in (sizes, stored))
+        mean = total / np.maximum(count, 1)
+        if not mean.any():
+            mean[:] = 1
+        mean[mean == 0] = mean.mean()
+        return np.ldexp(_ZERO_ROW_PIVOT * mean, shift)
 
 
 def _warn_unstable_solve(result, name: str) -> None:

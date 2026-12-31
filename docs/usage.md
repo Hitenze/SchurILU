@@ -461,9 +461,8 @@ for ILU(0) and ILU(k), or the leading block's drop tolerance for ILUT.
 In an all-zero row the pivot becomes `0.03 * mean`, where `mean` is the mean
 magnitude of all stored entries of `A`, or 1 if they are all zero, and `mean`
 replaces `row_max`. `GeMSLR` and `arms(variant="armsc")` factor blocks and
-take the mean over the block. If the block is zero, they use the median magnitude of
-the nonzero entries of the whole matrix instead, which a few huge entries do not
-change. A nonpositive or nonfinite replacement size defaults to one before applying the
+take the mean over the block. If the block is zero, they take it for each pivot
+over the nonzero entries of `A` in the row and column of that pivot. A nonpositive or nonfinite replacement size defaults to one before applying the
 floor. Nonzero pivots retain their sign or complex phase. Exact zeros receive a
 positive real value.
 
