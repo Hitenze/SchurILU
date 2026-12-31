@@ -178,7 +178,7 @@ def _factor(n, indptr, indices, data, tnorm, w, mark, col, pos, dinv,
             permtol, band, pivoting, dtype):
     zero = dtype.type(0)
     limits = np.finfo(dtype)
-    typical = _TypicalSize(data)
+    typical = _TypicalSize(data[:indptr[-1]])
     npiv = 0
     nzero = 0
     first = -1

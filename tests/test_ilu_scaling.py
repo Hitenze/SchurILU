@@ -549,3 +549,12 @@ def test_zero_block_next_to_tiny_entries_with_strict_underflow(name, dtype, smal
     with np.errstate(under="raise"):
         M = GeMSLR(sparse.csr_matrix(A), lev_ptr=[0, 2, 4], p=np.arange(4), rank_k=0, backend=name)
     np.testing.assert_allclose(1 / M.levels[-1]["ilu_C"].D, .03, rtol=1e-6)
+
+
+@pytest.mark.parametrize("name", BACKENDS)
+def test_ilutp_zero_row_ignores_unused_storage(name):
+    A = sparse.csr_matrix(np.diag([2., 100.]))
+    A.indptr[-1] = 1
+    with pytest.warns(RuntimeWarning, match="zero or tiny pivot"):
+        M = ilutp(A, backend=name)
+    np.testing.assert_allclose(1 / M.D, [2, .06])
