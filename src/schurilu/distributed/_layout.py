@@ -118,6 +118,9 @@ def _same(comm, value: Any, name: str):
 
 
 def _buffer(x: Any, n: Optional[int] = None) -> np.ndarray:
+    # A function computes the array here, where a failure is raised on all ranks.
+    if callable(x):
+        x = x()
     a = np.asarray(x)
     if n is not None and (a.ndim not in (1, 2) or a.shape[0] != n):
         raise ValueError(f"expected a ({n},) vector or ({n}, k) block, got {a.shape}")
@@ -308,18 +311,20 @@ class RowLayout:
         # behind identical result shapes. Check both in the same exchange.
         self.require_same((a.shape, a.dtype.str, operand_shapes), name)
         dtype = a.dtype
-        if name == "max":
-            if dtype.kind == "c":
-                raise TypeError("max requires real inputs")
-            if dtype.kind == "b":
+        if name == "max" and dtype.kind == "c":
+            raise TypeError("max requires real inputs")
+
+        def buffers(a):
+            if name != "max":
+                a = np.asarray(np.sum(a, axis=()))    # in the dtype of np.sum
+            elif dtype.kind == "b":
                 a = a.astype(np.uint8)
             elif dtype.kind == "f":
                 # MPI leaves the maximum with a NaN undefined.
                 nan = np.isnan(a)
                 a = np.stack([np.where(nan, -np.inf, a).astype(dtype), nan])
-        else:
-            a = np.asarray(np.sum(a, axis=()))    # in the dtype of np.sum
-        out = self.checked("reduction allocation", np.empty_like, a)
+            return a, np.empty_like(a)
+        a, out = self.checked("reduction allocation", buffers, a)
         self.comm.Allreduce(a, out, op=op)
         if name == "max" and dtype.kind == "f":
             out = np.where(out[1] > 0, np.nan, out[0])
@@ -365,6 +370,9 @@ class RowLayout:
             return real, imag, top
 
         def squares():
+            # Tiny components can round to zero on just one rank. Each nonzero
+            # norm already has a scaled component of magnitude one globally.
+            safe = np.where(scale > 0, scale, 1.)
             with np.errstate(all="ignore"):
                 q = np.sum(np.square(real / safe), axis=axis)
                 if imag is not None:
@@ -374,10 +382,7 @@ class RowLayout:
         axis = 0 if columns else None
         real, imag, top = self.checked("norm argument", components)
         scale = self._reduce(top, _mpi().MAX, "max", real.shape[1:])
-        safe = np.where(scale > 0, scale, 1.)
-        # Tiny components can round to zero on just one rank. Each nonzero
-        # norm already has a scaled component of magnitude one globally.
-        return scale * np.sqrt(self.sum(self.checked("norm argument", squares)))
+        return scale * np.sqrt(self.sum(squares))
 
     def norm(self, x: Any) -> float:
         """Scaled Euclidean vector norm, or Frobenius norm for a block."""

@@ -1,4 +1,5 @@
 """Collective quadrature and sampled increments, including empty partitions."""
+import faulthandler
 from types import SimpleNamespace
 
 import numpy as np
@@ -9,7 +10,9 @@ from scipy.sparse.linalg import splu
 
 pytest.importorskip("mpi4py")
 import schurilu as si
+from schurilu import _operators
 from schurilu import distributed as dist
+from schurilu.distributed import _messages, _statistics
 
 
 def problem(n=17, dtype=np.float64):
@@ -297,14 +300,43 @@ class Counted(np.ndarray):
         self.count()
         return super().copy(order)
 
+    def astype(self, *args, **kwargs):
+        self.count()
+        return super().astype(*args, **kwargs)
+
+
+def counted(func):
+    return lambda *args, **kwargs: func(*args, **kwargs).view(Counted)
+
+
+class CountedNumpy:
+    """NumPy with copies and random numbers that are counted."""
+    random = SimpleNamespace(PCG64=np.random.PCG64, Generator=lambda bits: SimpleNamespace(
+        random=counted(np.random.Generator(bits).random)))
+
+    def __getattr__(self, name):
+        return getattr(np, name)
+
+    def array(self, x, *args, **kwargs):
+        Counted.count()
+        return np.array(x, *args, **kwargs)
+
 
 class CountedOperator(dist.RowOperator):
     def matvec(self, x):
         return super().matvec(np.asarray(x)).view(Counted)
 
 
-@pytest.mark.parametrize("kind", ["matrix", "inverse", "rounding"])
-def test_failure_of_any_vector_operation(kind):
+@pytest.fixture
+def no_hang():
+    """End the process if the ranks wait for each other."""
+    faulthandler.dump_traceback_later(120, exit=True)
+    yield
+    faulthandler.cancel_dump_traceback_later()
+
+
+@pytest.mark.parametrize("kind", ["matrix", "inverse", "rounding", "dense rows", "sparse rows"])
+def test_failure_of_any_vector_operation(kind, monkeypatch, no_hang):
     """Every rank raises the error, also if A and M communicate."""
     n = 12
     rows = dist.RowLayout.from_global_size(n)
@@ -317,9 +349,24 @@ def test_failure_of_any_vector_operation(kind):
     def product(x):
         return A[rows.rows] @ np.concatenate(rows.comm.allgather(np.asarray(x)))
     op = CountedOperator(rows, product, dtype=complex)
+    if kind == "dense rows":
+        op._local_rows = A[rows.rows].view(Counted)
+    elif kind == "sparse rows":
+        op._local_rows = csr_matrix(A[rows.rows])
+        op._local_rows.data = op._local_rows.data.view(Counted)
 
     def inverse(x):
-        return (x + product(x)).view(Counted)
+        return x + product(x)
+    monkeypatch.setattr(_statistics, "rhs", counted(_statistics.rhs))
+    monkeypatch.setattr(_statistics, "checked", lambda *args, **kwargs: counted(
+        _operators.checked(*args, **kwargs)))
+    for module in (_operators, _statistics):
+        monkeypatch.setattr(module, "np", CountedNumpy())
+    for name in ("_Packed", "_unpack", "_allocate"):
+        def run_out(*args, func=getattr(_messages, name)):
+            Counted.count()
+            return func(*args)
+        monkeypatch.setattr(_messages, name, run_out)
 
     def run(limit):
         Counted.calls, Counted.limit = 0, limit if rows.rank == rows.size-1 else 0
@@ -338,7 +385,7 @@ def test_failure_of_any_vector_operation(kind):
 
 
 @pytest.mark.parametrize("name", ["abs", "square"])
-def test_failure_inside_a_norm(name, monkeypatch):
+def test_failure_inside_a_norm(name, monkeypatch, no_hang):
     rows = dist.RowLayout.from_global_size(9)
     x = rows.random(1, 2)
 

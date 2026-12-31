@@ -15,8 +15,9 @@ from schurilu.krylov._common import _scaled_matrix, block_rhs, rhs, working_dtyp
 from schurilu.krylov.planczos import _check_entries
 from schurilu.krylov.snapshots import _Recorder, _sample, snapshot_tolerance
 from . import _messages
+from ._layout import _mpi
 from ._operator import as_row_operator
-from ._pcg import _normalized, _pcg, _powers, _preconditioner_signature, _require_hermitian
+from ._pcg import _normalized, _pcg, _preconditioner_signature, _require_hermitian
 
 
 def _needs_arrays(op, name):
@@ -60,7 +61,8 @@ def _local(rows, func):
     """Allocate and compute vectors without floating point warnings.
 
     A failure is raised on all ranks. Outside such a call a rank that runs out of memory
-    would leave the others waiting.
+    would leave the others waiting. The reductions of `rows` and `_scaled` check a function
+    that computes their argument in the same way.
     """
     def quiet():
         with np.errstate(all="ignore"):
@@ -70,12 +72,22 @@ def _local(rows, func):
 
 def _scaled(rows, compute):
     """Return x = compute() and the exponent of its largest component on all ranks."""
-    def local():
-        x = compute()
-        parts = (x.real, x.imag) if np.iscomplexobj(x) else (x,)
-        return x, np.array([[np.max([np.max(np.abs(p), initial=0.) for p in parts])]])
-    x, largest = _local(rows, local)
-    return x, int(_powers(rows, largest)[0])
+    x = error = None
+    peak = np.zeros(2)    # the second number tells the other ranks of a failure
+    try:
+        with np.errstate(all="ignore"):
+            x = compute()
+            parts = (x.real, x.imag) if np.iscomplexobj(x) else (x,)
+            largest = np.max([np.max(np.abs(p), initial=0.) for p in parts])
+        peak[0] = np.inf if np.isnan(largest) else largest    # MPI.MAX can drop NaN
+    except Exception as exc:
+        error, peak[1] = exc, 1.
+    if rows.size > 1:
+        mpi = _mpi()
+        rows.comm.Allreduce(mpi.IN_PLACE, peak, op=mpi.MAX)
+    if peak[1]:
+        rows.agree(error, "Lanczos vectors")
+    return x, int(np.frexp(peak[0])[1])
 
 
 def _check_row_entries(A, name):
@@ -120,9 +132,8 @@ def _rounding_error(rows, apply, x):
     u = _local(rows, lambda: u * factor)
     v = _local(rows, lambda: x - u)
     y, yu, yv = apply(x), apply(u), apply(v)
-    error = _local(rows, lambda: y - yu - yv)
     with np.errstate(all="ignore"):
-        return rows.norm(error)
+        return rows.norm(lambda: y - yu - yv)
 
 
 def _is_real(rows, value, x, y, apply, exponent=0, definite=False):
@@ -141,19 +152,32 @@ def _direction(rows, compute, solve):
     # Scale each vector independently before taking an inner product. The
     # original exponents can exceed the range of a squared vector norm.
     x, e = _scaled(rows, compute)
-    q = _local(rows, lambda: _normalized(x, e))
-    if rows.norm(q) == 0.:
-        return None
+    q: Any = None
+    z: Any = None
+
+    def left():
+        nonlocal q
+        q = _normalized(x, e)
+        return q
+
+    def right():
+        nonlocal z
+        z = _normalized(z, f)
+        return z
 
     def inverse(v):
+        if solve is None:
+            return v
         # M can overwrite its input and communicate, so agree on the copy before the call.
         v = _local(rows, v.copy)
-        return v if solve is None else rows.checked("Lanczos inverse", lambda: solve(v).copy())
+        return rows.checked("Lanczos inverse", lambda: solve(v).copy())
+    with np.errstate(all="ignore"):
+        if rows.norm(left) == 0.:
+            return None
     z = inverse(q)
     z, f = _scaled(rows, lambda: z)
-    z = _local(rows, lambda: _normalized(z, f))
     with np.errstate(all="ignore"):
-        energy = rows.dot(q, z)
+        energy = rows.dot(q, right)
     if not _is_real(rows, energy, q, z, inverse, f, True) or energy.real <= 0:
         raise ValueError("M must apply a positive definite Hermitian inverse")
     half, odd = divmod(f, 2)
@@ -201,7 +225,8 @@ def lanczos_tridiagonal(A, v0, M=None, m: int = 50, *, reorth: Optional[int] = N
     if not 0 < weight < np.inf:
         raise FloatingPointError("initial quadratic form is outside float64 range")
     history: Any = deque(maxlen=window)
-    previous = None
+    previous: Any = None
+    w: Any = None
     d: list[float] = []
     e: list[float] = []
     eps = np.finfo(v.dtype).eps
@@ -210,16 +235,19 @@ def lanczos_tridiagonal(A, v0, M=None, m: int = 50, *, reorth: Optional[int] = N
         y = op.matvec(_local(rows, x.copy))
         return _local(rows, y.copy)
 
+    def first():
+        nonlocal w
+        w = w.copy()
+        return w if previous is None else subtract(e[-1], previous)
+
     def subtract(factor, x):
         w[:] -= factor * x
         return w
     for j in range(limit):
         history.append((q, z))
-        w = product(z)
-        if previous is not None:
-            _local(rows, lambda: subtract(e[-1], previous))
+        w = op.matvec(_local(rows, z.copy))
         with np.errstate(all="ignore"):
-            alpha = rows.dot(z, w)
+            alpha = rows.dot(z, first)
         if not _is_real(rows, alpha, z, w, product):
             raise ValueError("operator must be Hermitian with finite products")
         d.append(alpha.real)
@@ -227,9 +255,8 @@ def lanczos_tridiagonal(A, v0, M=None, m: int = 50, *, reorth: Optional[int] = N
             break
         factor, x = alpha.real, q
         for qi, zi in history:
-            _local(rows, lambda: subtract(factor, x))
             with np.errstate(all="ignore"):
-                factor, x = rows.dot(zi, w), qi
+                factor, x = rows.dot(zi, lambda: subtract(factor, x)), qi
         direction = _direction(rows, lambda: subtract(factor, x), solve)
         if direction is None:
             break

@@ -15,6 +15,7 @@ from typing import Any, List
 import numpy as np
 
 PIECE = 1 << 30    # bytes in one message, and in the objects of one collective
+SMALL = 1 << 12    # bytes of an object that alltoall copies into a collective
 TAG = 7301
 
 
@@ -63,31 +64,48 @@ def _unpack(frames):
     return pickle.loads(frames[0], buffers=frames[1:])
 
 
-def _transfer(comm, outgoing, incoming):
-    """Send the frames of each packed object. Receive those announced by sizes."""
+def _allocate(headers):
+    """Buffers for the objects that are announced by sizes, by rank."""
+    return {r: [bytearray(n) for n in h[1]]
+            for r, h in enumerate(headers) if h is not None and not h[0]}
+
+
+def _transfer(comm, outgoing, received):
+    """Send the frames of each packed object. Receive the others in their buffers."""
     from mpi4py import MPI
 
-    received = {r: [bytearray(n) for n in sizes] for r, sizes in incoming.items()}
     requests = [comm.Irecv([p, len(p), MPI.BYTE], r, TAG)
                 for r, frames in received.items() for f in frames for p in _pieces(f)]
     requests += [comm.Isend([p, len(p), MPI.BYTE], r, TAG)
                  for r, packed in outgoing.items() for f in packed.frames for p in _pieces(f)]
     MPI.Request.Waitall(requests)
-    return received
+
+
+def _objects(headers, received):
+    return [None if h is None else _unpack(h[1] if h[0] else received[r])
+            for r, h in enumerate(headers)]
 
 
 def _complete(comm, headers, outgoing):
-    frames = {r: h[1] for r, h in enumerate(headers) if h is not None and h[0]}
-    frames.update(_transfer(comm, outgoing, {
-        r: h[1] for r, h in enumerate(headers) if h is not None and not h[0]}))
-    return [_unpack(frames[r]) if r in frames else None for r in range(comm.size)]
+    received = _allocate(headers)
+    _transfer(comm, outgoing, received)
+    return _objects(headers, received)
 
 
 def alltoall(comm: Any, objects) -> List[Any]:
-    packed = [_Packed(x) for x in objects]
-    headers = [x.header(PIECE // comm.size) for x in packed]
-    outgoing = {r: x for r, x in enumerate(packed) if not headers[r][0]}
-    return _complete(comm, comm.alltoall(headers), outgoing)
+    """Exchange objects. A rank that runs out of memory raises the error on all."""
+    from ._layout import _checked
+
+    def pack():
+        packed = [_Packed(x) for x in objects]
+        headers = [x.header(min(SMALL, PIECE // comm.size)) for x in packed]
+        return headers, {r: x for r, x in enumerate(packed) if not headers[r][0]}
+
+    headers, outgoing = _checked(comm, "exchange", pack)
+    headers = comm.alltoall(headers)
+    received = _checked(comm, "exchange", _allocate, headers)
+    _transfer(comm, outgoing, received)
+    return _checked(comm, "exchange", _objects, headers, received)
 
 
 def gather(comm: Any, obj: Any, root: int = 0):
