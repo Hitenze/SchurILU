@@ -274,7 +274,8 @@ class _ShiftSpace:
             x = x + 1j * (self.rng.random(self.nloc) - .5)
         if self.solver.explicit and self.solver.M is not None:
             # The part in a few huge masses would hide the rest.
-            x = x / np.sqrt(self.solver.weights / np.max(self.solver.weights))
+            weights = self.solver.weights / np.max(self.solver.weights)
+            x = x / np.sqrt(np.maximum(weights, 1e-100))
         if self.locked.shape[1]:
             for _ in range(2):
                 x = x - self.locked @ (self.locked.conj().T @ self.solver.mass(x))
