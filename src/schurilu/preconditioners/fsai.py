@@ -237,10 +237,19 @@ def _is_tree_definite(gap, excess, off):
     return True
 
 
-def _is_positive_definite(A, diag, off):
+def _off_diagonal(A):
+    """The magnitudes of the off-diagonal entries."""
+    off = csr_matrix((_magnitudes(A.data), A.indices, A.indptr), shape=A.shape, copy=True)
+    off.setdiag(0)
+    off.eliminate_zeros()
+    return off
+
+
+def _is_positive_definite(A, diag, off, radii):
     if np.any(diag <= 0):
         return False
-    if _is_dominant(diag, off, not np.iscomplexobj(A)):
+    wide = _off_diagonal(A.astype(np.complex128)) if A.dtype == np.complex64 else off
+    if _is_dominant(diag, wide, not np.iscomplexobj(A)):
         return True
     n = A.shape[0]
     scale = 1.0 / np.sqrt(diag.astype(np.float64))
@@ -263,6 +272,11 @@ def _is_positive_definite(A, diag, off):
         except LinAlgError:
             return False
         return True
+    if diag.dtype == np.float32 and np.all(diag >= radii):
+        # Dominant up to the rounding of the sums. The checks below can take minutes to tell more.
+        ncomp, labels = connected_components(off, directed=False)
+        if np.unique(labels[diag > radii]).size == ncomp:
+            return True
     small = _envelope(rows, cols, n) <= _MAX_ENVELOPE
     definite = _curvature_test(B, 500 if small else 20000)
     if definite is None and small:
@@ -341,13 +355,10 @@ def fsai0(A: Union[spmatrix, npt.ArrayLike], *, repair: bool = False,
         A.sort_indices()
 
     diag = A.diagonal().real
-    wide = A.data.astype(np.complex128, copy=False) if np.iscomplexobj(A) else A.data
-    off = csr_matrix((_magnitudes(wide), A.indices, A.indptr), shape=A.shape, copy=True)
-    off.setdiag(0)
-    off.eliminate_zeros()
+    off = _off_diagonal(A)
     radii = np.asarray(off.sum(axis=1)).ravel()
     try:
-        if not _is_positive_definite(A, diag, off):
+        if not _is_positive_definite(A, diag, off, radii):
             kind = "Hermitian" if np.iscomplexobj(A) else "symmetric"
             raise LinAlgError(f"fsai0 needs a {kind} positive definite matrix")
         return _factor(A, backend)

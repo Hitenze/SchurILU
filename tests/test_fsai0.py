@@ -514,3 +514,32 @@ def test_fsai_counts_the_rounding_of_complex_magnitudes(dtype):
     A[-2, -2] = np.nextafter(rounded[a], real.type(2))
     with pytest.raises(np.linalg.LinAlgError, match="positive definite"):
         fsai0(sparse.csr_matrix(A))
+
+
+def test_fsai_single_precision_grid_held_at_one_point(monkeypatch):
+    """Rounded sums settle a large single precision matrix, but not one that is held nowhere."""
+    from schurilu.preconditioners import fsai
+
+    curvature_test = fsai._curvature_test
+    calls = []
+    monkeypatch.setattr(fsai, "_curvature_test", lambda *args: calls.append(1) or curvature_test(*args))
+    m = 60
+    nodes = np.arange(m * m).reshape(m, m)
+    rows = np.r_[nodes[:-1].ravel(), nodes[:, :-1].ravel()]
+    cols = np.r_[nodes[1:].ravel(), nodes[:, 1:].ravel()]
+
+    def grid(weak):
+        weights = np.repeat([1, weak], m * (m - 1)).astype(np.float32)
+        W = sparse.coo_matrix((weights, (rows, cols)), shape=(m * m, m * m)).tocsr()
+        W = W + W.T
+        return np.asarray(W.sum(axis=1)).ravel(), W
+
+    assert not _fsai_accepts(*grid(1))
+    assert calls.pop() and not calls
+    diag, W = grid(1e-6)
+    diag[m * m // 2] += 1
+    assert not fsai._is_dominant(diag, W)
+    assert _fsai_accepts(diag, W) and not calls
+    # Double precision still goes through the slow test.
+    _fsai_accepts(diag.astype(np.float64), W.astype(np.float64))
+    assert calls

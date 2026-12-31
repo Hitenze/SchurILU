@@ -106,7 +106,10 @@ before it starts:
    unit diagonal and its smallest eigenvalue must exceed
    $64\,\varepsilon$ (double precision). For $n \le 64$ it is computed
    densely; larger matrices with bandwidth at most 16 are tested with a
-   banded Cholesky factorization. The rest are tested with CG from a random
+   banded Cholesky factorization. In single precision, a larger matrix is
+   also accepted if it is weakly dominant with rounded row sums and has a
+   strictly dominant row in each connected component, because the tests
+   that follow are slow there. The rest are tested with CG from a random
    vector, where a direction of nonpositive curvature proves that the matrix
    is not positive definite and convergence accepts it (the chance that the
    start hides a negative eigenvalue is about $10^{-6}$). If CG does not
