@@ -12,6 +12,7 @@ from schurilu._params import check_droptols, check_fill_limits, check_nB
 from schurilu.preconditioners._base import (
     ILUResult,
     _factor_input,
+    _on_gpu,
     _reciprocal,
     _result_from_arrays,
     _row_mean_abs,
@@ -47,6 +48,12 @@ def ilut(
     if not isinstance(drop_lower, str) or drop_lower not in ("multiplier", "coefficient"):
         raise ValueError("drop_lower must be 'multiplier' or 'coefficient'")
     coefficient = drop_lower == "coefficient"
+    if _on_gpu(A, backend):
+        from schurilu import parallel
+
+        return parallel.ilut(A, droptol, lfil, nB, modified, dtype, drop_fill, drop_row=drop_row,
+                             row_scale=row_scale, drop_lower=drop_lower, check_finite=check_finite,
+                             check_stability=check_stability)  # type: ignore[return-value]
     A, dtype = _factor_input(A, dtype, check_finite=check_finite)
     n = A.shape[0]
     nB = check_nB(nB, n)
