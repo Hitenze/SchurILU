@@ -20,7 +20,7 @@ import numpy as np
 from scipy.special import erf
 
 from schurilu._operators import scale_power2
-from schurilu.eigen._evsl._ops import EPS, NEG_TOL, Pencil, borth, random_bunit
+from schurilu.eigen._evsl._ops import EPS, Pencil, borth, norm_estimate, random_bunit
 from schurilu.eigen._params import component_maximum
 
 
@@ -62,11 +62,12 @@ def check_callback(pencil: Pencil, rng: np.random.Generator) -> None:
     """
     kind: Any = type(pencil)
     mass = kind(pencil.B)
-    x, Bx = random_bunit(mass, rng)
+    x = random_bunit(mass, rng)[0]
     low = _trlan_end(mass, "SA", 30, 1, 1e-8, rng)[0]
-    if low < -NEG_TOL * component_maximum(Bx) / component_maximum(x):
+    # Rounding errors of the products move the Ritz values by less than this.
+    if low < 0. and low < -8 * EPS * np.sqrt(pencil.n) * norm_estimate(pencil.B, x):
         raise ValueError(f"M must be positive definite, it has a Ritz value {low:.3g}")
-    pencil.solve_error = _solve_error(pencil, rng)
+    pencil.solve_error = solve_error(pencil, rng)
     if not pencil.solve_error < 0.5:
         raise ValueError(f"bsolve does not apply M^-1, its relative error is {pencil.solve_error:.2g}")
 
@@ -85,7 +86,7 @@ def check_sqrt(pencil: Pencil, rng: np.random.Generator) -> None:
                              "L^-1 is not)")
 
 
-def _solve_error(pencil: Pencil, rng: np.random.Generator, steps: int = 40) -> float:
+def solve_error(pencil: Pencil, rng: np.random.Generator, steps: int = 40) -> float:
     """Largest eigenvalue in magnitude of ``E = B^{-1} B - I`` with an inexact ``B^{-1}``.
 
     Lanczos with ``E``. Random vectors alone hardly see an error in directions of
@@ -336,7 +337,7 @@ def _kpm_block(pencil: Pencil, v: np.ndarray, cc: float, dd: float, deg: int) ->
     rounding = min(8 * deg * EPS * (abs(cc) / dd + 1.), 0.1)
     if not np.all(np.abs(moments) <= (1.01 + rounding) * moments[:, :1]):
         raise BoundsError(f"bounds [{cc - dd:g}, {cc + dd:g}] do not enclose the spectrum, "
-                          "or rounding errors are too large for method='kpm'")
+                          "or rounding errors are too large for KPM")
     # op() counts one product for a block.
     pencil.matvecs += (cols - 1) * deg
     if pencil.B is not None:
@@ -364,10 +365,12 @@ def kpm_moments(pencil: Pencil, lmin: float, lmax: float, deg: int, nvec: int,
     return moments
 
 
-def slice_interval(dos: Any, a: float, b: float, nslices: int, npts: int) -> np.ndarray:
+def slice_interval(dos: Any, a: float, b: float, nslices: int, npts: int,
+                   bisect: bool = True) -> np.ndarray:
     """Break points ``a = s_0 < ... < s_nslices = b`` with equal estimated counts.
 
-    ``dos`` is anything with a ``cumulative(x)`` method.
+    ``dos`` is anything with a ``cumulative(x)`` method. ``bisect=False``
+    interpolates it between ``npts`` points.
     """
     if nslices == 1:
         return np.array([a, b])
@@ -376,10 +379,12 @@ def slice_interval(dos: Any, a: float, b: float, nslices: int, npts: int) -> np.
     target = np.linspace(F[0], np.max(F), nslices + 1)[1:-1]
     if not F[0] < target[0]:
         return np.linspace(a, b, nslices + 1)
-    # Bisect between the first grid point that reaches a target and the one before.
+    # Look between the first grid point that reaches a target and the one before.
     i = np.argmax(F >= target[:, None], axis=1)
     lo, hi = x[i - 1], x[i]
-    for _ in range(60):
+    if not bisect:
+        hi = lo + (target - F[i - 1]) / (F[i] - F[i - 1]) * (hi - lo)
+    for _ in range(60 if bisect else 0):
         mid = 0.5 * lo + 0.5 * hi
         below = dos.cumulative(mid) < target
         lo, hi = np.where(below, mid, lo), np.where(below, hi, mid)

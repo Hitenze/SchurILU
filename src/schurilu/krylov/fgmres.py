@@ -90,8 +90,9 @@ def fgmres(
 
     A can also be a RowOperator of schurilu.distributed, with the local rows of b, or a matrix
     on a PyTorch device, with b as a tensor there. x is a tensor if A takes tensors. These run
-    "pseudo" only. A column that does not converge returns its best iterate, and stops early if
-    its residual has grown by 1/eps.
+    "pseudo", also for "auto". Of them only a RowOperator of a single process on NumPy arrays
+    has "block". In "pseudo" a column that does not converge returns its best iterate, and
+    stops early if its residual has grown by 1/eps.
 
     Parameters that matter only for k >= 2:
 
@@ -119,7 +120,11 @@ def fgmres(
 def _fgmres(A, b, x0, M, tol, maxiter, restart, atol, callback, *, complex_work, method,
             block_size, deflation, backend):
     solvers: Any = None
-    if layout_of(A) is not None:
+    rows = layout_of(A)
+    # Several processes have no block method yet, a single one can use that of the serial solver.
+    alone = rows is not None and rows.size == 1 and getattr(A, "device", None) is None
+    block = method == "block" or block_size is not None or deflation is not None
+    if rows is not None and not (alone and block):
         from schurilu.distributed import _fgmres as solvers
     elif torch_module(A, b) is not None:
         from . import _tensors as solvers

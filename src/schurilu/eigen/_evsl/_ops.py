@@ -23,6 +23,28 @@ REORTH_TOL = 1. / np.sqrt(2.)
 SQUARES = 1e-200, 1e250  # range of a squared norm without lost digits
 
 
+def column_norms(R: np.ndarray) -> np.ndarray:
+    with np.errstate(over="ignore", invalid="ignore"):
+        norms = np.linalg.norm(R, axis=0)
+    if np.all((np.sqrt(SQUARES[0]) < norms) & (norms < np.sqrt(SQUARES[1]))):
+        return norms
+    peaks = component_maximum(R, axis=0)
+    e = np.frexp(np.where(np.isfinite(peaks), peaks, 0.))[1]
+    return np.ldexp(np.linalg.norm(scale_power2(R, -e), axis=0), e)
+
+
+def norm_estimate(M, x):
+    """Euclidean norm of ``M`` from below, by a few power steps."""
+    size, norm = 0., column_norms(x[:, None])[0]
+    for _ in range(10):
+        x = M @ (x / norm)
+        norm = float(column_norms(x[:, None])[0])
+        size = max(size, norm)
+        if not norm or not np.isfinite(norm):
+            break
+    return size
+
+
 class NotPositiveDefiniteError(ValueError):
     """``B`` (the mass matrix ``M``) turned out not to be positive definite."""
 
@@ -78,7 +100,7 @@ def _factor_spd(B: sp.csr_matrix):
 
 
 class Pencil:
-    """What the spectral estimates need from ``(A, B)``. ``op`` applies ``B^{-1} A``."""
+    """What the estimates and solvers need from ``(A, B)``. ``op`` applies ``B^{-1} A``."""
 
     dtype: Any = np.dtype(np.float64)
     A: Any
@@ -89,8 +111,17 @@ class Pencil:
     blocks = False
     matvecs = 0
     solves = 0
-    # Relative error of a polynomial or callback for B^{-1}.
+    # Backend of the Chebyshev kernel, None for the current default.
+    backend: Optional[str] = None
+    # Relative error of a polynomial or callback for B^{-1}, or of an ill-conditioned factorization.
     solve_error = 0.
+    # Whether it comes from a factorization. The errors of the eigenvalues are then relative to the
+    # spectral radius and not to each eigenvalue.
+    rounding = False
+    # Whether ``inv_sqrt`` is a polynomial that misses parts of the spectrum of B.
+    rough_sqrt = False
+    # The caller's residual is D^{-1} times the residual of (D A D, D B D).
+    residual_scale: Optional[np.ndarray] = None
 
     @property
     def inv_sqrt(self) -> Optional[Callable]:
@@ -115,9 +146,12 @@ class Pencil:
     def sqrt_bnorm(self, xBx: float, x: np.ndarray, Bx: np.ndarray) -> float:
         return bnorm_from(xBx, x, Bx)
 
-    def random(self, rng: np.random.Generator) -> np.ndarray:
-        """A Gaussian vector."""
-        return rng.standard_normal(self.n)
+    def random(self, rng: np.random.Generator, k: Optional[int] = None) -> np.ndarray:
+        """A Gaussian vector or ``n x k`` block."""
+        return rng.standard_normal(self.n if k is None else (self.n, k))
+
+    def residual_norms(self, R: np.ndarray) -> np.ndarray:
+        return column_norms(R if self.residual_scale is None else R * self.residual_scale[:, None])
 
     def dense_ends(self) -> Tuple[Tuple[float, float], np.ndarray]:
         """Both extreme eigenpairs of an explicit pencil by a dense solve."""
@@ -161,6 +195,15 @@ def borth(Q: np.ndarray, BQ: np.ndarray, x: np.ndarray, pencil: Pencil,
     return x, Bx, h, nrm0, 0.
 
 
+def _unit(pencil: Pencil, x: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """``x`` with ``x^H B x = 1`` and ``B x``."""
+    Bx = pencil.bmul(x)
+    nrm = pencil.sqrt_bnorm(pencil.dot(x, Bx), x, Bx)
+    if not (np.isfinite(nrm) and nrm > 0):
+        raise ValueError("M must be positive definite and finite")
+    return x / nrm, Bx / nrm
+
+
 def random_bunit(pencil: Pencil, rng: np.random.Generator,
                  W: Optional[Callable] = None,
                  light: bool = False) -> Tuple[np.ndarray, np.ndarray]:
@@ -169,16 +212,33 @@ def random_bunit(pencil: Pencil, rng: np.random.Generator,
     A Gaussian vector has hardly any components of small mass and ``B^{-1}`` times it
     hardly any others. ``light`` adds both.
     """
-    def unit(x):
-        Bx = pencil.bmul(x)
-        nrm = pencil.sqrt_bnorm(pencil.dot(x, Bx), x, Bx)
-        if not (np.isfinite(nrm) and nrm > 0):
-            raise ValueError("M must be positive definite and finite")
-        return x / nrm, Bx / nrm
-
     x = pencil.random(rng)
     if W is not None:
         x = W(x)
     elif light and pencil.B is not None:
-        return unit(unit(x)[0] + unit(pencil.solve(x))[0])
-    return unit(x)
+        return _unit(pencil, _unit(pencil, x)[0] + _unit(pencil, pencil.solve(x))[0])
+    return _unit(pencil, x)
+
+
+def random_start(pencil: Pencil, rng: np.random.Generator) -> Tuple[np.ndarray, np.ndarray]:
+    """A random ``x`` with ``x^H B x = 1`` and similar components along all eigenvectors.
+
+    These are Gaussian for ``W g`` with ``W W^H = B^{-1}``. The small second part keeps the
+    components of the largest and smallest masses if ``W`` is a polynomial with small errors
+    there. With large errors only that part is used.
+    """
+    x, Bx = random_bunit(pencil, rng, light=True)
+    W = pencil.inv_sqrt
+    if W is None or pencil.rough_sqrt:
+        return x, Bx
+    return _unit(pencil, random_bunit(pencil, rng, W)[0] + .1 * x)
+
+
+def random_direction(pencil: Pencil, rng: np.random.Generator, Q: np.ndarray,
+                     BQ: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """A random B-unit vector that is B-orthogonal to ``Q``, and ``B`` times it."""
+    for _ in range(5):
+        x, Bx, _, before, after = borth(Q, BQ, random_start(pencil, rng)[0], pencil)
+        if after > 1e-10 * before:
+            return x / after, Bx / after
+    raise RuntimeError("could not find a direction outside the basis")

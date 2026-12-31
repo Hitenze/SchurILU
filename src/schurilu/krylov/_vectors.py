@@ -476,18 +476,25 @@ class TorchVectors(_Sums):
     def basis(self, m, n, dtype):
         return self.torch.empty((m, n), dtype=self.kinds[np.dtype(dtype)], device=self.device)
 
+    def full_precision(self):
+        """A context without autocast, which would run matrix products in half precision."""
+        return self.torch.autocast(self.device.type, enabled=False)
+
     def dots(self, V, w):
-        return self.torch.mv(V, w.conj().resolve_conj()).conj() if w.is_complex() else (
-            self.torch.mv(V, w))
+        with self.full_precision():
+            return self.torch.mv(V, w.conj().resolve_conj()).conj() if w.is_complex() else (
+                self.torch.mv(V, w))
 
     def square(self, w):
         return (self.torch.view_as_real(w) if w.is_complex() else w).double().square().sum()
 
     def combine(self, h, V):
-        return self.torch.mv(V.T, self.torch.as_tensor(h, device=self.device).to(V.dtype))
+        with self.full_precision():
+            return self.torch.mv(V.T, self.torch.as_tensor(h, device=self.device).to(V.dtype))
 
     def subtract(self, w, h, V):
-        w.addmv_(V.T, self.torch.as_tensor(h, device=self.device).to(V.dtype), alpha=-1)
+        with self.full_precision():
+            w.addmv_(V.T, self.torch.as_tensor(h, device=self.device).to(V.dtype), alpha=-1)
 
     def host(self, parts):
         torch = self.torch
@@ -512,7 +519,8 @@ class TorchVectors(_Sums):
             def apply(x):
                 if x.dtype not in copies:
                     copies[x.dtype] = op.to(x.dtype)
-                return copies[x.dtype] @ x
+                with self.full_precision():
+                    return copies[x.dtype] @ x
             return self._checked(apply, name), True
         # Matrices and factors of this package take blocks without saying so.
         own = type(op).__module__.startswith("schurilu.") and (not inverse or hasattr(op, "solve"))
