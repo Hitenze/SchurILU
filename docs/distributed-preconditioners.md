@@ -120,10 +120,10 @@ matrix is `fd3d(40, 40, 40)`, whose entries -1 at column minus row 1, -1, 40 and
 
 | Matrix | One process | Block Jacobi | RAS | Schur |
 |---|---|---|---|---|
-| 40³ convection-diffusion | 19 | 29, 29 | 20, 21 | 19, 19 |
+| 40³ convection-diffusion | 18 | 28, 29 | 19, 20 | 18, 18 |
 | af23560 | 34 | 63, 67 | 38, 43 | 38, 43 |
-| sherman3 | 42 | 229, 390 | 71, 103 | 44, 47 |
-| orsirr_1 | 29 | 225, 455 | 33, 42 | 56, 90 |
+| sherman3 | 42 | 240, 449 | 72, 107 | 44, 47 |
+| orsirr_1 | 30 | 228, 447 | 34, 43 | 59, 93 |
 
 RAS costs little more than block Jacobi per iteration. On a 64³ grid with four
 processes a Schur solve with five inner steps takes two to three times as long
@@ -135,7 +135,7 @@ the better choice. This is common for saddle point problems with `ilu0`, `iluk` 
 `ilut`.
 
 A partition that keeps neighbours together helps all three: with
-`schurilu.reordering.kway_partition` on four processes, sherman3 takes 103, 49
+`schurilu.reordering.kway_partition` on four processes, sherman3 takes 102, 49
 and 42 iterations.
 
 ## Errors
