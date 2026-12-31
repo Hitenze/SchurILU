@@ -414,7 +414,8 @@ def evsl(A: Any, M: Any = None, a: float = 0.0, b: float = 1.0, method: str = "P
     A pair is returned if its residual ``||A x - lambda M x||`` with ``x^H M x = 1``
     is below ``info["tol"]``.  A given ``tol`` is absolute.  The default is relative to
     ``||M x||`` times ``max(|a|, |b|)`` or the width of the spectrum, whichever is
-    smaller, with a factor from 1e-6 (``PLanN``) to 1e-10 (``PSI``).
+    smaller, with a factor from 1e-6 (``PLanN``) to 1e-10 (``PSI``), and at least ten machine
+    precisions times the condition number of ``M``.
     A slice that stops early raises a ``RuntimeWarning`` and has ``converged=False``
     in ``info["slice_results"]``.  So does an interval that is too narrow for the rounding
     errors, which grow with the spectral radius.
@@ -456,6 +457,8 @@ def evsl(A: Any, M: Any = None, a: float = 0.0, b: float = 1.0, method: str = "P
             # It moves the eigenvalues that the filter sees, like that of a given bsolve.
             pencil.solve_error = min(condition * EPS, .5)
             pencil.rounding = True
+        # The errors of the solves stay in the vectors, and so in the residuals.
+        opts["tol"] = max(opts["tol"], min(10. * condition * EPS, 1e-6))
 
     times: Dict[str, float] = {}
     start = time.perf_counter()

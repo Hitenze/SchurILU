@@ -69,7 +69,8 @@ the compiled extension is available. `backend` selects it as for the
 A pair is returned if `‖A v - λ M v‖ < info["tol"]` with `vᴴ M v = 1`. A given `tol` is
 absolute. The default multiplies `‖M v‖` by a factor of the method (from 1e-6 for
 `PLanN` to 1e-10 for `PSI`) and by `max(|a|, |b|)` or the width of the spectrum, whichever is
-smaller. It never falls below the rounding errors of the products and of the polynomial, which
+smaller. The factor is at least ten machine precisions times the condition number of `M`, and the
+limit never falls below the rounding errors of the products and of the polynomial, which
 grow with its degree. Keep `tol` below `‖M v‖` times the spacing of the eigenvalues. A pair can
 otherwise be a mixture of neighbours, and the number of pairs can be wrong.
 

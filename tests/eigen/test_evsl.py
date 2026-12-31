@@ -12,7 +12,7 @@ from scipy.special import eval_chebyt
 
 from schurilu import backend, eigen
 from schurilu.eigen._evsl import _operators, _solvers
-from schurilu.eigen._evsl._filter import find_pol
+from schurilu.eigen._evsl._filter import cheb_eval, find_pol
 from schurilu.eigen._evsl._hermitian import HermitianPencil
 from schurilu.eigen._evsl._ops import NotPositiveDefiniteError, random_start
 from schurilu.eigen._evsl._solver import cut_slices, merge_slices, orthonormalize, spectral_range
@@ -899,3 +899,28 @@ def test_interval_narrower_than_the_rounding_errors(huge):
         with pytest.warns(RuntimeWarning, match="rounding errors do not show"):
             r = eigen.evsl(sp.diags(d), None, -.5, .5, max_deg=1000)
         assert not any(rec.converged for rec in r.info["slice_results"])
+
+
+@pytest.mark.parametrize("condition", [1e4, 1e7, 1e9])
+def test_psi_with_an_ill_conditioned_mass(condition):
+    """Solves with M leave errors in the residuals that a limit of 1e-10 does not allow."""
+    rng = np.random.default_rng(0)
+    c = 1 - 2 / condition
+    blocks, wanted = [], []
+    for _ in range(40):
+        G = rng.standard_normal((2, 2))
+        L = np.array([[1., 0.], [c, np.sqrt((1 - c) * (1 + c))]])
+        blocks.append(L @ (G + G.T) @ L.T)
+        wanted.extend(la.eigvalsh(G + G.T))
+    A, M = (sp.csr_matrix(la.block_diag(*x)) for x in (blocks, [[[1., c], [c, 1.]]] * 40))
+    wanted = np.sort(wanted)
+    r = eigen.evsl(A, M, -1., 1.5, method="PSI")
+    assert all(rec.converged for rec in r.info["slice_results"])
+    np.testing.assert_allclose(r.eigenvalues, between(wanted, -1., 1.5), atol=1e-14 * condition + 1e-10)
+
+
+def test_filter_values_in_blocks():
+    mu = np.random.default_rng(0).standard_normal(3000)
+    t = np.random.default_rng(1).uniform(-1, 1, (3, 1000))
+    whole = np.cos(np.multiply.outer(np.arccos(t), np.arange(3000))) @ mu
+    np.testing.assert_allclose(cheb_eval(mu, t), whole, atol=1e-11)

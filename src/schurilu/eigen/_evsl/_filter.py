@@ -42,7 +42,12 @@ def cheb_eval(mu: np.ndarray, t: Any) -> Any:
     t = np.asarray(t, dtype=np.float64)
     th = np.arccos(np.clip(t, -1.0, 1.0))
     j = np.arange(mu.size)
-    return np.cos(np.multiply.outer(th, j)) @ mu
+    size = 2**22 // mu.size + 1    # up to 32 MB at a time
+    if th.size <= size:
+        return np.cos(np.multiply.outer(th, j)) @ mu
+    flat = th.ravel()
+    parts = [np.cos(np.multiply.outer(flat[i:i + size], j)) @ mu for i in range(0, th.size, size)]
+    return np.concatenate(parts).reshape(th.shape)
 
 
 # Smallest value at the inner end of a slice at an end of the spectrum. The errors of the
