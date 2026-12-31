@@ -2,7 +2,7 @@
 
 New after version 0.3.0. These functions describe the spectrum of a real
 symmetric or complex Hermitian matrix or pencil `A v = λ M v` before any
-eigenpair is computed.
+eigenpair is computed. [`eigen.evsl`](evsl.md) computes the eigenpairs in an interval.
 
 | Function | Result |
 |---|---|

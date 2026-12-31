@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from copy import copy
-from typing import Any, Optional, Tuple, Union
+from typing import TYPE_CHECKING, Any, Optional, Tuple, Union, overload
 
 import numpy as np
 from scipy.sparse.linalg import LinearOperator
@@ -13,6 +13,10 @@ from schurilu._params import check_int, check_real
 
 from ._custom import CustomKernel
 from ._radial import KINDS, signal, signal_with_length
+
+if TYPE_CHECKING:
+    from schurilu.distributed import RowLayout
+    from ._distributed import DistributedKernel
 
 
 def _points(value, name):
@@ -90,6 +94,28 @@ class _ParameterSnapshot:
     def __delattr__(self, name):
         self._check_assignment(name)
         super().__delattr__(name)
+
+
+def on_vectors(product, n, x):
+    """Apply a product with columns to vectors (..., n), as SciPy 1.18 passes them.
+
+    Older versions of SciPy pass one vector or one column.
+    """
+    x = np.asarray(x)
+    if x.ndim < 2 or x.shape == (n, 1):
+        return product(x)
+    out = product(x.reshape(math.prod(x.shape[:-1]), n).T)
+    return out.T.reshape(x.shape[:-1] + (len(out),))
+
+
+def on_matrices(product, x):
+    """Apply a product with columns to matrices (..., n, k)."""
+    x = np.asarray(x)
+    if x.ndim < 3:
+        return product(x)
+    x = np.moveaxis(x, -2, 0)
+    out = product(x.reshape(len(x), math.prod(x.shape[1:])))
+    return np.moveaxis(out.reshape((len(out),) + x.shape[1:]), 0, -2)
 
 
 class KernelOperator(_ParameterSnapshot, LinearOperator):
@@ -492,46 +518,54 @@ class KernelOperator(_ParameterSnapshot, LinearOperator):
                     out[j] += tile.T @ b[i]
         return out[:, 0] if x.ndim == 1 else out
 
-    def _batch(self, x, transpose):
-        # Vectors (..., n), or one column for older versions of SciPy.
-        x = np.asarray(x)
-        n = self.shape[1 - transpose]
-        if x.ndim < 2 or x.shape == (n, 1):
-            return self._product(x, transpose)
-        out = self._product(x.reshape(math.prod(x.shape[:-1]), n).T, transpose)
-        return out.T.reshape(x.shape[:-1] + (len(out),))
-
-    def _stack(self, x, transpose):
-        # Matrices (..., n, k).
-        x = np.asarray(x)
-        if x.ndim < 3:
-            return self._product(x, transpose)
-        x = np.moveaxis(x, -2, 0)
-        out = self._product(x.reshape(len(x), math.prod(x.shape[1:])), transpose)
-        return np.moveaxis(out.reshape((len(out),) + x.shape[1:]), 0, -2)
-
     def _matvec(self, x):
-        return self._batch(x, False)
+        return on_vectors(lambda b: self._product(b, False), self.shape[1], x)
 
     def _matmat(self, X):
-        return self._stack(X, False)
+        return on_matrices(lambda b: self._product(b, False), X)
 
     def _rmatvec(self, x):
-        return self._batch(x, True)
+        return on_vectors(lambda b: self._product(b, True), self.shape[0], x)
 
     def _rmatmat(self, X):
-        return self._stack(X, True)
+        return on_matrices(lambda b: self._product(b, True), X)
+
+
+@overload
+def matrix(X, Y=None, *, kind: Union[str, CustomKernel] = ..., length_scale: Any = ...,
+           amplitude: float = ..., noise: float = ..., nu: Optional[float] = ..., dtype=...,
+           block_size: int = ..., engine: str = ..., compile: bool = ...,
+           direct: Optional[bool] = ..., layout: None = ..., column_layout: None = ...,
+           exchange: str = ...) -> KernelOperator: ...
+
+
+@overload
+def matrix(X, Y=None, *, kind: Union[str, CustomKernel] = ..., length_scale: Any = ...,
+           amplitude: float = ..., noise: float = ..., nu: Optional[float] = ..., dtype=...,
+           block_size: int = ..., engine: str = ..., compile: bool = ...,
+           direct: Optional[bool] = ..., layout: RowLayout,
+           column_layout: Optional[RowLayout] = ..., exchange: str = ...) -> DistributedKernel: ...
 
 
 def matrix(X, Y=None, *, kind: Union[str, CustomKernel] = "gaussian", length_scale: Any = 1.,
            amplitude: float = 1., noise: float = 0., nu: Optional[float] = None, dtype=None,
            block_size: int = 512, engine: str = "scipy", compile: bool = False,
-           direct: Optional[bool] = None) -> KernelOperator:
+           direct: Optional[bool] = None, layout=None, column_layout=None,
+           exchange: str = "ring") -> Any:
     """Kernel matrix of the points X, or cross-covariance of X and Y.
 
     X and Y have shape (points, coordinates). The options are those of
-    KernelOperator.
+    KernelOperator. With a RowLayout, X holds the points of the calling
+    process and the result is a RowOperator. `column_layout` then describes
+    the points Y if their layout differs from that of X.
     """
-    return KernelOperator(X, Y, kind=kind, length_scale=length_scale, amplitude=amplitude,
-                          noise=noise, nu=nu, dtype=dtype, block_size=block_size,
-                          engine=engine, compile=compile, direct=direct)
+    options: Any = dict(kind=kind, length_scale=length_scale, amplitude=amplitude,
+                        noise=noise, nu=nu, dtype=dtype, block_size=block_size,
+                        engine=engine, compile=compile, direct=direct)
+    if layout is None:
+        if exchange != "ring" or column_layout is not None:
+            raise ValueError("exchange and column_layout apply only with a layout")
+        return KernelOperator(X, Y, **options)
+    from ._distributed import DistributedKernel
+    return DistributedKernel(X, Y, layout=layout, column_layout=column_layout,
+                             exchange=exchange, **options)

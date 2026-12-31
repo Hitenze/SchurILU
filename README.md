@@ -127,8 +127,11 @@ With sparse LU it converges in **29 iterations**, before the first restart.
 | [Smallest or largest eigenpairs](https://github.com/Hitenze/SchurILU/blob/main/docs/extreme.md) of a symmetric or Hermitian operator or pencil | `eigen.extreme`, `eigen.trlan` |
 | [Eigenpairs closest to a shift](https://github.com/Hitenze/SchurILU/blob/main/docs/near.md) of a symmetric or Hermitian matrix or pencil | `eigen.near` |
 | [Selected eigenpairs](https://github.com/Hitenze/SchurILU/blob/main/docs/eigs.md) of a general matrix or operator | `eigen.eigs` |
+| [All eigenpairs in an interval](https://github.com/Hitenze/SchurILU/blob/main/docs/evsl.md) of a symmetric or Hermitian operator or pencil | `eigen.evsl` |
 | [Spectral bounds, density and eigenvalue counts](https://github.com/Hitenze/SchurILU/blob/main/docs/spectrum.md) | `eigen.spectrum_bounds`, `eigen.spectral_density`, `eigen.eigenvalue_count` |
 | [Kernel matrices](https://github.com/Hitenze/SchurILU/blob/main/docs/kernels.md) of point sets, without storing them | `kernels.matrix`, `kernels.CustomKernel` |
+| [Preconditioners for kernel matrices](https://github.com/Hitenze/SchurILU/blob/main/docs/kernel-preconditioners.md) | `kernels.nystrom`, `kernels.fsai`, `kernels.afn` |
+| [H² and HSS compression](https://github.com/Hitenze/SchurILU/blob/main/docs/kernel-hierarchies.md) of kernel matrices | `kernels.h2`, `kernels.hss` |
 | [Lanczos quadrature](https://github.com/Hitenze/SchurILU/blob/main/docs/lanczos.md) and [selected PCG iterates](https://github.com/Hitenze/SchurILU/blob/main/docs/pcg-snapshots.md) | `lanczos_tridiagonal`, `pcg_snapshots` |
 | [Matrices and vectors spread over MPI processes](https://github.com/Hitenze/SchurILU/blob/main/docs/distributed.md), with [FGMRES](https://github.com/Hitenze/SchurILU/blob/main/docs/distributed-fgmres.md) and [PCG](https://github.com/Hitenze/SchurILU/blob/main/docs/distributed-pcg.md) | `distributed.matrix`, `distributed.RowLayout`, `distributed.RowOperator`, `fgmres`, `pcg` |
 | [Reordering](https://github.com/Hitenze/SchurILU/blob/main/docs/usage.md#reordering-utilities) | `ddpq`, `rcm`, `amd`, `nested_dissection`, `permute` |

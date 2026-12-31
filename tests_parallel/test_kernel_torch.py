@@ -121,7 +121,7 @@ def test_inference_and_engine_validation():
     with pytest.raises(ValueError, match="engine"):
         kernels.matrix([[0.]], engine="unavailable")
     with pytest.raises(TypeError):
-        kernels.matrix([[0.]], engine="torch", direct="yes")  # type: ignore[arg-type]
+        kernels.matrix([[0.]], engine="torch", direct="yes")  # type: ignore[call-overload]
     with pytest.raises(ValueError):
         kernels.matrix([[0.]], engine="scipy", direct=True)
 
