@@ -9,6 +9,8 @@ from scipy.sparse import csc_matrix, csr_matrix
 from scipy.sparse.linalg import splu
 
 pytest.importorskip("mpi4py")
+from mpi4py import MPI
+
 import schurilu as si
 from schurilu import _operators
 from schurilu import distributed as dist
@@ -382,6 +384,25 @@ def test_failure_of_any_vector_operation(kind, monkeypatch, no_hang):
         with pytest.raises(MemoryError, match="no room"):
             run(limit)
         rows.comm.Barrier()
+
+
+def test_hermitian_check_with_a_pending_receive(no_hang):
+    # Large blocks travel in messages of their own. The caller waits for any message.
+    n = 40
+    rows = dist.RowLayout.from_global_size(n)
+    X = np.random.default_rng(2).normal(size=(n, 2*n)).view(complex)
+    A = X + X.conj().T
+    op = dist.RowOperator.from_local_matrix(rows, A[rows.rows])
+    b = rows.random(1)
+    expected = si.lanczos_tridiagonal(A, rows.allgather(b), m=3)
+    comm, received = rows.comm, np.zeros(1 << 14)
+    pending = comm.Irecv(received, MPI.ANY_SOURCE, MPI.ANY_TAG)
+    T = dist.lanczos_tridiagonal(op, b, m=3)
+    sent = comm.Isend(np.array([rows.rank + 1.]), (rows.rank + 1) % rows.size, 5)
+    pending.Wait()
+    sent.Wait()
+    np.testing.assert_allclose(T.d, expected.d, rtol=1e-12)
+    assert received[0] == (rows.rank - 1) % rows.size + 1
 
 
 @pytest.mark.parametrize("name", ["abs", "square"])
