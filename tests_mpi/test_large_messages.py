@@ -101,3 +101,57 @@ def test_bcast_buffer(comm):
     _messages.bcast_buffer(comm, x)
     np.testing.assert_array_equal(x, want)
     _messages.bcast_buffer(comm, np.zeros((0, 3)))
+
+
+@pytest.mark.skipif(COMM.size == 1, reason="needs several processes")
+@pytest.mark.parametrize("stage", ["packing", "buffers", "contents"])
+def test_memory_error_on_one_rank_ends_the_exchange_on_all(comm, monkeypatch, stage):
+    p, rank = comm.size, comm.rank
+    objects = [item(rank, b, 400) for b in range(p)]
+
+    def full(*args):
+        raise MemoryError("full")
+
+    with monkeypatch.context() as patch:
+        if rank == p - 1:
+            name = {"packing": "_Packed", "buffers": "bytearray", "contents": "_unpack"}[stage]
+            patch.setattr(_messages, name, full, raising=False)
+        with pytest.raises(MemoryError, match=f"message {stage} failed on rank {p - 1}"):
+            _messages.alltoall(comm, objects)
+    for b, got in enumerate(_messages.alltoall(comm, objects)):
+        same(got, item(b, rank, 400))
+
+
+@pytest.mark.parametrize("piece", [_messages.PIECE, 64])
+@pytest.mark.parametrize("name", ["alltoall", "gather", "scatter", "allgather", "bcast"])
+def test_failure_inside_a_message_reaches_all_ranks(monkeypatch, name, piece):
+    """No room for a buffer on one rank. The others must not wait for it."""
+    monkeypatch.setattr(_messages, "PIECE", piece)
+    x = np.arange(40.) + COMM.rank
+    many = [x + 100*r for r in range(COMM.size)]
+    call = {"alltoall": lambda: _messages.alltoall(COMM, many),
+            "gather": lambda: _messages.gather(COMM, x),
+            "scatter": lambda: _messages.scatter(COMM, many if COMM.rank == 0 else None),
+            "allgather": lambda: _messages.allgather(COMM, x),
+            "bcast": lambda: _messages.bcast(COMM, x if COMM.rank == 0 else None)}[name]
+    expected = call()
+    for bad in range(COMM.size):
+        for n in range(200):
+            left = [n if COMM.rank == bad else -1]
+
+            def small(data=b""):
+                left[0] -= 1
+                if left[0] == -1:
+                    raise MemoryError("no room")
+                return bytearray(data)
+            with monkeypatch.context() as m:
+                m.setattr(_messages, "bytearray", small, raising=False)
+                try:
+                    result, failed = call(), False
+                except MemoryError:
+                    result, failed = None, True
+            assert COMM.allgather(failed) == [failed]*COMM.size
+            if not failed:
+                break
+        assert n < 199
+        np.testing.assert_equal(result, expected)

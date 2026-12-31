@@ -22,6 +22,8 @@ assert info == 0 and rows.norm(b - op @ x) <= 1e-8 * rows.norm(b)
 `M` above factors `diag`, the diagonal block of each rank, which gives block Jacobi. Any
 function or `solve` method that maps local rows to local rows can be `M`. One
 with a `layout` may communicate, and must then do so on all ranks.
+`dist.block_jacobi`, `dist.ras` and `dist.schur` build such
+[preconditioners](distributed-preconditioners.md) from the SchurILU factorizations.
 
 `si.pcg` takes a `RowOperator` too and calls
 [`distributed.pcg`](distributed-pcg.md).
@@ -63,5 +65,6 @@ block if it has `accepts_blocks = True` or is a SchurILU factor. A column stores
 columns advance together, as in the serial solver, and all bases are stored at once.
 
 `method="auto"` and `method="pseudo"` select this solver. `method="block"` and
-the options `block_size` and `deflation` raise `NotImplementedError` for two or
-more columns.
+the options `block_size` and `deflation` use the block method of the serial solver if
+one process owns all rows. On several processes they raise `NotImplementedError` for
+two or more columns.

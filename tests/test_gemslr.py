@@ -1,8 +1,13 @@
 import numpy as np
 import pytest
+from scipy import sparse
 from scipy.sparse import csr_matrix, diags
+from scipy.sparse.linalg import splu
 
-from schurilu import GeMSLR, backend, fgmres, fgmrez, multilevel_partition
+from schurilu import (
+    GeMSLR, ILUResult, SuperLUResult, backend, factor_nnz, fgmres, fgmrez, ilut,
+    multilevel_partition, superlu,
+)
 from tests.conftest import assert_same, fd3d
 
 
@@ -519,3 +524,120 @@ def test_gemslr_seed_changes_start_vector(monkeypatch):
     assert len(starts) == 3
     assert_same(starts[0], starts[2])
     assert not np.allclose(starts[0], starts[1])
+
+
+def _direct(A):
+    return superlu(A, droptol=0)
+
+
+@pytest.mark.parametrize("backend_name", ["python", "cpp"])
+@pytest.mark.parametrize("dtype", [np.float32, np.float64, np.complex64, np.complex128])
+@pytest.mark.parametrize("nlev", [1, 2, 3])
+def test_direct_blocks_are_exact_with_full_rank(backend_name, dtype, nlev):
+    if backend_name == "cpp" and not backend.compiled_available():
+        pytest.skip("needs the compiled extension")
+    A = fd3d(6, 5, 4, dtype=dtype)
+    A.data *= 1 + 0.2 * np.random.default_rng(0).random(A.nnz)
+    if A.dtype.kind == "c":
+        A.data *= np.exp(0.1j * (np.arange(A.nnz) % 3)).astype(A.dtype)
+    M = GeMSLR(A, nlev=nlev, k=2, minsep=4, partition="spectral", rank_k=A.shape[0],
+               backend=backend_name, block_method=_direct, last_method=_direct)
+    assert isinstance(M.levels[-1]["ilu_C"], SuperLUResult)
+    b = np.random.default_rng(1).standard_normal((A.shape[0], 2)).astype(dtype)
+    limit = 1e3 * np.finfo(dtype).eps
+    assert np.linalg.norm(A @ M.solve(b) - b) < limit * np.linalg.norm(b)
+    np.testing.assert_allclose(M.solve(b[:, 0]), M.solve(b)[:, 0], rtol=limit, atol=limit)
+
+
+def test_methods_replace_the_ilu():
+    A = fd3d(12, 12)
+    options = dict(nlev=3, k=2, partition="spectral")
+    plain = GeMSLR(A, **options)
+    b = np.random.default_rng(1).standard_normal(A.shape[0])
+    same = GeMSLR(A, block_method=lambda B: ilut(B, 1e-2, 100),
+                  last_method=lambda C: ilut(C, 1e-2, 100), **options)
+    np.testing.assert_array_equal(same.solve(b), plain.solve(b))
+    assert factor_nnz(same) == factor_nnz(plain)
+
+    mixed = GeMSLR(A, block_method=_direct, **options)
+    kinds = [type(level.get("ilu_B", level.get("ilu_C"))) for level in mixed.levels]
+    assert kinds == [SuperLUResult, SuperLUResult, ILUResult]
+
+    class OnlySolve:
+        def __init__(self, block):
+            self.factors = _direct(block)
+
+        def solve(self, x):
+            return self.factors.solve(x)
+
+    bare = GeMSLR(A, block_method=OnlySolve, last_method=OnlySolve, **options)
+    direct = GeMSLR(A, block_method=_direct, last_method=_direct, **options)
+    np.testing.assert_array_equal(bare.solve(b), direct.solve(b))
+    assert "nnz_ilu" in repr(direct) and "nnz_ilu" not in repr(bare)
+
+
+@pytest.mark.parametrize("backend_name", ["python", "cpp"])
+@pytest.mark.parametrize("dtype", [np.float32, np.float64, np.complex64])
+def test_solvers_that_overwrite_their_input(backend_name, dtype):
+    """A method can work in place, return the same storage again or be SciPy's splu."""
+    if backend_name == "cpp" and not backend.compiled_available():
+        pytest.skip("needs the compiled extension")
+    A = sparse.csr_matrix(fd3d(8, 8), dtype=dtype)
+
+    class InPlace:
+        def __init__(self, block):
+            self.inverse = np.linalg.inv(block.toarray())
+            self.out = np.empty(block.shape[0], dtype=np.result_type(dtype, np.complex128))
+
+        def solve(self, x):
+            self.out[:] = self.inverse @ x
+            x[:] = 0
+            return self.out if np.iscomplexobj(self.inverse) or np.iscomplexobj(x) else self.out.real
+
+    options = dict(rank_k=64, nlev=3, k=2, partition="spectral", backend=backend_name)
+    limit = 1e3 * np.finfo(dtype).eps
+    for method in (InPlace, lambda block: splu(block.tocsc())):
+        M = GeMSLR(A, block_method=method, last_method=method, **options)
+        for kind in (dtype, np.complex128):
+            b = np.random.default_rng(1).standard_normal((64, 2)).astype(kind)
+            if np.iscomplexobj(b):
+                b += 1j
+            keep = b.copy()
+            x = M.solve(b)
+            np.testing.assert_array_equal(b, keep)
+            assert np.linalg.norm(A @ x - b) < limit * np.linalg.norm(b)
+            np.testing.assert_allclose(M.solve(b[:, 0]), x[:, 0], rtol=limit, atol=limit)
+
+
+@pytest.mark.parametrize("backend_name", ["python", "cpp"])
+def test_methods_that_change_their_matrix(backend_name):
+    """The hierarchy keeps its own blocks, since C is still needed for the correction."""
+    if backend_name == "cpp" and not backend.compiled_available():
+        pytest.skip("needs the compiled extension")
+
+    class Scaled:
+        def __init__(self, block):
+            block.data *= 2
+            self.lu = splu(block.tocsc())
+
+        def solve(self, x):
+            return self.lu.solve(2 * x)
+
+    A = fd3d(6, 6, 6)
+    keep = A.copy()
+    options = dict(nlev=2, k=2, rank_k=216, partition="spectral", backend=backend_name)
+    M = GeMSLR(A, block_method=Scaled, last_method=Scaled, **options)
+    plain = GeMSLR(A, **options)
+    for level, other in zip(M.levels, plain.levels):
+        for name in {"B", "E", "F", "C"} & set(level):
+            np.testing.assert_array_equal(level[name].toarray(), other[name].toarray())
+    np.testing.assert_array_equal(A.toarray(), keep.toarray())
+    np.testing.assert_allclose(A @ M.solve(np.ones(216)), 1, atol=1e-10)
+
+
+def test_singular_block_in_a_direct_method():
+    A = sparse.lil_matrix(fd3d(6, 6))
+    A[0, :18] = 0
+    A[0, 20] = 1
+    with pytest.raises(RuntimeError, match="interior block of level 0: Factor is exactly singular"):
+        GeMSLR(A.tocsr(), np.arange(36), [0, 18, 36], block_method=_direct)

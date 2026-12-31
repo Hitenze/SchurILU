@@ -13,6 +13,7 @@ from schurilu.distributed._pcg import _pcg
 from schurilu.krylov import pcg as serial_pcg
 from schurilu.krylov._shared import true_residual
 from schurilu.krylov._vectors import Vectors
+from schurilu.utils import fd3d
 
 COMM = MPI.COMM_WORLD
 
@@ -405,3 +406,14 @@ def test_integer_rows_on_one_rank(wrap):
     X, info = pcg(op, B, tol=1e-10)
     np.testing.assert_array_equal(info, 0)
     np.testing.assert_allclose(op @ X, B, atol=1e-9)
+
+
+def test_preconditioner_with_dtype_none():
+    # NumPy and the serial solver read None as double precision.
+    A = fd3d(6, 6, 6).astype(np.float32)
+    rows = RowLayout.from_global_size(A.shape[0])
+    op = RowOperator.from_local_matrix(rows, A[rows.rows])
+    b = rows.random(1).astype(np.float32)
+    x, info = pcg(op, b, M=SimpleNamespace(dtype=None, solve=lambda v: v/6), tol=1e-10)
+    assert info == 0 and x.dtype == np.float64
+    assert rows.norm(b - op @ x) <= 1.01e-10*rows.norm(b)

@@ -319,3 +319,29 @@ def test_conjugate_views():
                          M=lambda v: (v.conj_physical() / 6).conj())
         assert info == 0
         np.testing.assert_allclose(A @ np.asarray(x), B[:, 0].conj(), atol=1e-8)
+
+
+@pytest.mark.parametrize("layout", ["to_dense", "to_sparse_csr"])
+@pytest.mark.parametrize("solver", ["fgmres", "pcg"])
+def test_autocast_changes_nothing(solver, layout):
+    # Autocast would run the products of matrices in half precision.
+    A = fd3d(6, 6, 6).astype(np.float32).toarray()
+    A, P = (getattr(torch.from_numpy(X), layout)() for X in (A, np.diag(1 / A.diagonal())))
+    b = torch.from_numpy(np.random.default_rng(1).standard_normal((216, 2)).astype(np.float32))
+    seen = []
+
+    def inverse(x):
+        seen.append(torch.is_autocast_enabled("cpu"))
+        return x / 6
+    for M in (None, P, inverse):
+        def solve():
+            history: list = []
+            x, info = getattr(si, solver)(A, b, M=M, tol=1e-5, callback=history.append)
+            assert not info.any()
+            return x, history
+        x, history = solve()
+        with torch.autocast("cpu", dtype=torch.bfloat16):
+            y, same = solve()
+        assert torch.equal(x, y)
+        np.testing.assert_array_equal(history, same)
+    assert seen[-1] and not seen[0]    # a function of the user keeps the setting of the user
