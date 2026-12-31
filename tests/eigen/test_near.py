@@ -886,3 +886,19 @@ def test_shift_on_an_eigenvalue_with_very_light_masses(ratio, coupled):
         assert r.info["converged"]
         expected = np.sort(w[np.argsort(abs(w - w[i]))[:3]])
         np.testing.assert_allclose(r.eigenvalues, expected, rtol=0, atol=1e-9)
+
+
+def test_rows_without_stiffness_and_a_coupled_mass():
+    """The mass of a vector can cancel in the empty rows of A."""
+    M = np.array([[1.7664748939538306, -2.290861824055239], [-2.290861824055239, 5.978950340529554]])
+    r = eigen.near(np.diag([1., 0.]), 1, -0.011252127264833678, M=M)
+    assert r.info["converged"] and abs(r.eigenvalues[0]) < 1e-12
+    for seed in range(40):
+        rng = np.random.default_rng(seed)
+        B, C = rng.standard_normal((2, 4, 4))
+        A = B @ B.T + np.eye(4)
+        A[-1] = A[:, -1] = 0
+        M = C @ C.T + .1 * np.eye(4)
+        w = la.eigh(A, M, eigvals_only=True)
+        r = eigen.near(A, 1, -.1 * w[1], M=M)
+        assert r.info["converged"] and abs(r.eigenvalues[0]) < 1e-10 * w[-1]

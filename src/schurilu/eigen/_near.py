@@ -614,6 +614,8 @@ def _near(solver, options, v0):
         # Nothing is left to tell apart when these eigenvalues are all the same,
         # or differ by less than the rounding errors of A and of the distances.
         Ay, My = np.array(solver.A @ y)[rows], solver.mass(y)[rows]
+        if not My.any():    # the mass can cancel in rows without stiffness
+            return False
         rest = Ay - My * (np.vdot(My, Ay) / np.vdot(My, My))
         level = 64 * spread if reach < 1e-10 else min(spread, 100 * abs(sigma))
         errors = np.finfo(float).eps * level * la.norm(My)
