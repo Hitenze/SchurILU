@@ -144,3 +144,41 @@ def test_narrow_coordinates_do_not_stretch_the_clusters():
     assert H.check_error() < 1e-6
     stats = H.storage_stats()
     assert stats["total_bytes"] < .2*stats["dense_bytes"]
+
+
+def test_tolerance_below_single_precision():
+    X = np.random.default_rng(0).random((3000, 1))
+    size = [kernels.hss(kernels.matrix(X.astype(t), length_scale=.3, noise=.01),
+                        compression_tol=1e-7).storage_stats()["total_bytes"] for t in (np.float32, float)]
+    assert size[0] < 1.5*size[1]
+
+
+def test_check_of_the_first_solve_is_linear(monkeypatch):
+    X = np.linspace(0, 1, 4000)[:, None]
+    H = kernels.hss(kernels.matrix(X, length_scale=.3, noise=.5))
+    entries = []
+    evaluate = type(H._rep.eval).__call__
+
+    def count(self, x, y):
+        entries.append(len(x)*len(y))
+        return evaluate(self, x, y)
+    monkeypatch.setattr(type(H._rep.eval), "__call__", count)
+    monkeypatch.setattr(type(H.source), "__matmul__", None)
+    H.solve(np.ones(4000))
+    assert sum(entries) <= 1024*4000
+
+
+def test_poor_solution_in_single_precision_warns():
+    X = np.random.default_rng(5).random((300, 3)).astype(np.float32)
+    X[5] = X[200]
+    K = kernels.matrix(X, kind="matern32", length_scale=.3, noise=1e-10)
+    A = K.block(slice(None), slice(None)).astype(float)
+    b = np.random.default_rng(0).normal(size=300).astype(np.float32)
+    H = kernels.hss(K, compression_tol=1e-3)
+    with warnings.catch_warnings(record=True) as w:
+        warnings.simplefilter("always")
+        try:
+            x = H.solve(b)
+        except np.linalg.LinAlgError:
+            return
+    assert w or np.linalg.norm(A @ x - b) < .5*np.linalg.norm(b)

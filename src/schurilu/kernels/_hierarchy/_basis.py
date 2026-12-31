@@ -135,7 +135,9 @@ class NestedBasis:
         tol, eta, self.sample_size, self.max_rank, self.max_bytes = team.checked(
             "compression options", check)
         team.same((storage, tol, eta, self.sample_size, self.max_rank), "compression options")
-        self.tol = tol/max(tree.depth, 1)
+        # Samples are only as accurate as the source precision. A tighter
+        # tolerance would fit their rounding errors with full ranks.
+        self.tol = max(tol/max(tree.depth, 1), float(np.finfo(source.dtype).eps))
         self.nbytes = 0
         team.checked("hierarchy budget", self.reserve, tree.nbytes)
         self.links = team.checked("hierarchical partition", InteractionLists, tree, storage, eta)

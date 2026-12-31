@@ -206,27 +206,41 @@ class _HSS:
             warnings.warn(message, RuntimeWarning, stacklevel=2)
         return x
 
-    def _solution_warning(self, factor):
+    def _solution_warning(self, factor, count=1024):
         """A message if solutions of the compressed system miss the source by far.
 
         The compression error grows by up to the condition number. Compare
-        the solution for random signs with one product of the source.
+        the solution for random signs with the source on some of the rows.
         """
-        team = self._rep.team
+        rep = self._rep
+        tree, team = rep.tree, rep.team
         tol = self._options["compression_tol"]
-        n = len(self.X)
 
         def signs():
             stream = np.random.PCG64(0).advance(0 if team.rows is None else team.rows.start)
-            return np.where(np.random.Generator(stream).random(n) > .5, -1., 1.)
+            b = np.where(np.random.Generator(stream).random(len(self.X)) > .5, -1., 1.)
+            return b.astype(self.source.dtype)    # solutions are rounded to the dtype of B
         b = team.checked("HSS residual", signs)
         try:
-            x = np.asarray(factor.solve(b), dtype=float)
+            x = factor.solve(b)
         except FloatingPointError:    # out of range for this scale of B only
             return None
-        Kx = self.source @ x
-        square = team.checked("HSS residual", lambda: float(np.sum((Kx - b)**2)))
-        error = float(np.sqrt(team.total(square)/self._rep.tree.n))
+        pairs = tree.perm.pull(team.checked(
+            "HSS residual", lambda: np.column_stack((x, b)).astype(float)))
+        count = min(count, tree.n)
+        rows = (2*np.arange(count) + 1)*tree.n//(2*count)
+        points = tree.samples(rows)
+
+        def residual():
+            r = np.zeros(count)
+            for k in range(0, len(tree.X), 4096):    # bound the memory
+                r += rep.eval(points, tree.X[k:k+4096]) @ pairs[k:k+4096, 0]
+            own = np.flatnonzero((rows >= tree.start) & (rows < tree.stop))
+            mine = pairs[rows[own] - tree.start]
+            r[own] += rep.shift*mine[:, 0] - mine[:, 1]
+            return r
+        r = team.total(team.checked("HSS residual", residual))
+        error = float(np.sqrt(np.mean(r*r)))
         if error <= min(100*tol, .1):
             return None
         return (f"solutions of the HSS system leave a relative residual of about {error:.1g} "
