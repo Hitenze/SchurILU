@@ -157,6 +157,22 @@ class DistributedKernel(_ParameterSnapshot, RowOperator):
         if self.storage == "cached":
             self._cache = self._build_cache()
 
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+        # Share the read-only snapshots of the local operator again.
+        local = self._local
+        self.__dict__.update(X=local.X, Y=local.Y, length_scale=local.length_scale,
+                             _opts=local._options())
+        if self._cache is not None:
+            self._cache.setflags(write=False)
+
+    @property
+    def H(self):
+        """Adjoint, collectively constructed with swapped layouts."""
+        other: Any = super().H
+        other.is_symmetric = self.is_symmetric
+        return other
+
     @property
     def cache_bytes(self) -> int:
         return 0 if self._cache is None else self._cache.nbytes
@@ -199,6 +215,8 @@ class DistributedKernel(_ParameterSnapshot, RowOperator):
 
     def cached(self, *, max_bytes: int):
         limit = self.layout.checked("kernel cache", lambda: check_int(max_bytes, "max_bytes"))
+        if self._cache is not None and all(self.layout.comm.allgather(limit >= self.cache_bytes)):
+            return self
         return self._new(self.X, None if self.is_self else self.Y, self.layout, self.column_layout,
                          max_bytes=limit)
 
@@ -207,8 +225,18 @@ class DistributedKernel(_ParameterSnapshot, RowOperator):
         def validate():
             if not self.is_self or not isinstance(layout, RowLayout) or layout.n != self.shape[0]:
                 raise ValueError("redistribute requires a full layout for a self-covariance")
-            return np.arange(layout.start, layout.stop, dtype=np.intp)
-        ids = self.layout.checked("kernel redistribution", validate)
+            group = layout.comm.group
+            members = type(group).Translate_ranks(group, None, self.layout.comm.group)
+            return np.arange(layout.start, layout.stop, dtype=np.intp), list(members)
+        ids, members = self.layout.checked("kernel redistribution", validate)
+        groups = self.layout.comm.allgather(members)
+
+        def partition():
+            size = self.layout.size
+            if any(rank not in g or any(not 0 <= r < size or groups[r] != g for r in g)
+                   for rank, g in enumerate(groups)):
+                raise ValueError("the new layouts must split the processes into groups")
+        self.layout.checked("kernel redistribution", partition)
         X = _fetch(self.layout, self.X, ids)
         error = result = None
         try:
@@ -238,6 +266,12 @@ class DistributedKernel(_ParameterSnapshot, RowOperator):
 
     def diag(self):
         """Return the locally owned part of the global main diagonal."""
+        cache = self._cache
+        if cache is not None:
+            def stored():
+                i = np.arange(max(0, min(self.layout.stop, self.shape[1]) - self.layout.start))
+                return cache[i, self.layout.start + i]
+            return self.layout.checked("kernel diagonal", stored)
         if self.is_self:
             return self.layout.checked("kernel diagonal", self._local.diag)
         end = min(self.layout.stop, self.column_layout.n)
@@ -251,16 +285,27 @@ class DistributedKernel(_ParameterSnapshot, RowOperator):
 
     def block(self, rows, cols, *, include_noise=True):
         """Collective Cartesian block by global indices, which may differ across ranks."""
-        def indices():
-            return _indices(rows, self.shape[0]), _indices(cols, self.shape[1])
-        i, j = self.layout.checked("kernel indices", indices)
+        start, stop, cache = self.layout.start, self.layout.stop, self._cache
+
+        def request():
+            i, j = _indices(rows, self.shape[0]), _indices(cols, self.shape[1])
+            stored = (cache is not None and (include_noise or not self._shift)
+                      and (not i.size or (i.min() >= start and i.max() < stop)))
+            return i, j, bool(stored)
+        i, j, stored = self.layout.checked("kernel indices", request)
         if self.derivative_name == "noise":
             return self.layout.checked("noise block", self._noise_block, i, j, include_noise)
-        x = _fetch(self.layout, self.X, i)
-        y = _fetch(self.column_layout, self.Y, j)
+        if cache is not None and all(self.layout.comm.allgather(stored)):
+            return self.layout.checked("kernel block", lambda: cache[np.ix_(i - start, j)])
+
+        def unique():
+            return np.unique(i, return_inverse=True), np.unique(j, return_inverse=True)
+        (left, ri), (right, cj) = self.layout.checked("kernel indices", unique)
+        x = _fetch(self.layout, self.X, left)
+        y = _fetch(self.column_layout, self.Y, right)
 
         def compute():
-            v = self._pair(x, y).block(slice(None), slice(None))
+            v = self._pair(x[ri], y[cj]).block(slice(None), slice(None))
             if include_noise and self._shift:
                 v[i[:, None] == j[None, :]] += self._shift
             return v
