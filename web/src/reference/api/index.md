@@ -160,7 +160,7 @@ def ilut(
     *,
     drop_row: bool = True,
     row_scale: str = "mean",
-    drop_lower: str = "multiplier",
+    drop_lower: str = "coefficient",
     backend: Optional[str] = None,
     check_finite: bool = True,
     check_stability: bool = True,
@@ -179,7 +179,7 @@ Threshold ILU with a relative drop tolerance and a per-row fill limit.
 | `drop_fill` | `True` | Drop small fill as it is created. |
 | `drop_row` | `True` | Filter the completed row by the threshold. |
 | `row_scale` | `"mean"` | Row scale for the threshold: the mean magnitude of the row's stored entries in `A` (`"mean"`) or their 2-norm (`"l2"`). |
-| `drop_lower` | `"multiplier"` | Compare lower entries after (`"multiplier"`) or before (`"coefficient"`) division by the pivot. |
+| `drop_lower` | `"coefficient"` | Compare a lower entry with the row threshold before division by the pivot, or the multiplier with `droptol` (`"multiplier"`). |
 | `dtype`, `backend`, `check_finite`, `check_stability` | | As in `ilu0`. |
 
 **Returns** an [`ILUResult`](#iluresult).
