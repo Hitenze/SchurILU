@@ -181,6 +181,7 @@ NB_MODULE(_core, m) {
     m.doc() = "Compiled kernels for schurilu";
     bind_operators(m);
     bind_parallel(m);
+    bind_eigen(m);
     bind_krylov(m);
     bind_block_fgmres(m);
     bind_arms(m);

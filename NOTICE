@@ -38,6 +38,13 @@ src/schurilu/eigen/_krylov_schur.py implements the Krylov-Schur method of
 G. W. Stewart.
 https://doi.org/10.1137/S0895479800371529
 
+src/schurilu/eigen/_evsl/_solver.py, _solvers.py and _filter.py implement the
+polynomial filtered eigensolvers described by Ruipeng Li, Yuanzhe Xi,
+Lucas Erlandson and Yousef Saad, and by Haw-ren Fang and Yousef Saad. Their
+defaults follow the test drivers of EVSL 1.1.1.
+https://doi.org/10.1137/18M1170935
+https://doi.org/10.1137/110836535
+
 src/schurilu/eigen/spectrum.py implements the spectral density estimates
 described by Lin Lin, Yousef Saad and Chao Yang. Its options follow EVSL by
 Ruipeng Li, Yuanzhe Xi, Lucas Erlandson and Yousef Saad.
@@ -58,8 +65,8 @@ Reference software distributed separately
   https://www-users.cse.umn.edu/~saad/software/
 
 Native wheels
-The _core extension includes ARMS, ILUTP and the threaded k-way
-partitioner. Its C++ sources and CMake build file are in
+The _core extension includes ARMS, ILUTP, the threaded k-way
+partitioner and the kernels of eigen.evsl. Its C++ sources and CMake build file are in
 schurilu/_native_src. The source distribution includes the Python
 modules, C++ sources and build configuration for the same release.
 The extension also includes nanobind (BSD-3-Clause, LICENSE.nanobind)

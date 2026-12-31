@@ -9,21 +9,11 @@ import numpy as np
 import scipy.sparse as sp
 
 from schurilu.eigen._evsl._dos import Ends, bounds_or_point
-from schurilu.eigen._evsl._mass import (_mass_options, apply_series, check_probe, factor_probe,
-                                        mass_series, positive_bounds)
+from schurilu.eigen._evsl._mass import (PROBE_TOL, _mass_options, apply_series, check_probe,
+                                        factor_probe, mass_series, positive_bounds)
 from schurilu.eigen._evsl._operators import _columnwise
-from schurilu.eigen._evsl._ops import EPS, NEG_TOL, NotPositiveDefiniteError, Pencil, _factor_spd
-
-
-def norm_estimate(M, x):
-    """Euclidean norm of ``M`` from below, by a few power steps."""
-    size = 0.
-    for _ in range(10):
-        x = M @ (x / np.linalg.norm(x))
-        size = max(size, float(np.linalg.norm(x)))
-        if not size or not np.isfinite(size):
-            break
-    return size
+from schurilu.eigen._evsl._ops import (EPS, NEG_TOL, NotPositiveDefiniteError, Pencil, _factor_spd,
+                                      norm_estimate)
 
 
 def complex_norm(q, x, Bx, n, size):
@@ -97,7 +87,9 @@ class HermitianPencil(Pencil):
                 self._sqrt = factor_probe(self.B, self._lu)
             if self._sqrt is None:
                 self._sqrt = self._polynomial("bsqrt", -0.5)
-            check_probe(self.stats.get("bsqrt_err", 0.))
+            err = self.stats.get("bsqrt_err", 0.)
+            check_probe(err)
+            self.rough_sqrt = err > PROBE_TOL
         return self._sqrt
 
     def op(self, x):
@@ -112,8 +104,9 @@ class HermitianPencil(Pencil):
         self.solves += 1
         return self._solve(x)
 
-    def random(self, rng: np.random.Generator) -> np.ndarray:
-        return (rng.standard_normal(self.n) + 1j * rng.standard_normal(self.n)) / np.sqrt(2.)
+    def random(self, rng: np.random.Generator, k: Optional[int] = None) -> np.ndarray:
+        size = self.n if k is None else (self.n, k)
+        return (rng.standard_normal(size) + 1j * rng.standard_normal(size)) / np.sqrt(2.)
 
     def dot(self, X, Y):
         return X.conj().T @ Y

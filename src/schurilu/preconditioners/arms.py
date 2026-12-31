@@ -140,6 +140,10 @@ def _pilu(B, F, E, C, droptol, lfil, scaled, dtype):
     Brows = _rows_of(B)
     Frows = _rows_of(F)
 
+    def row_size(left, right):
+        # Scaled rows have size about one; other rows need the mean of |a_ij|.
+        return 1 if scaled else _row_mean_abs(np.concatenate([left, right]))
+
     for i in range(nB):
         bc, bv = Brows[i]
         if not np.any(bv != 0):
@@ -200,9 +204,7 @@ def _pilu(B, F, E, C, droptol, lfil, scaled, dtype):
         U_c.append(ucols)
         U_v.append(uvals.copy())
         if _vanishing(t, limits):
-            # Scaled rows have size about one; other rows need the mean of |a_ij|.
-            unit = 1 if scaled else _row_mean_abs(np.concatenate([bv, fv]))
-            t = _replacement_pivot(t, limits.dtype.type(0.0001 + drop1) * unit, limits)
+            t = _replacement_pivot(t, limits.dtype.type(0.0001 + drop1) * row_size(bv, fv), limits)
             replaced.append(i)
         piv[i] = t
         dinv[i] = _reciprocal(t)
@@ -282,7 +284,7 @@ def _pilu(B, F, E, C, droptol, lfil, scaled, dtype):
             tnorm = float(np.cumsum(a)[-1])
         if tnorm == 0.0:
             scols = np.array([i], dtype=np.int64)
-            svals = np.ones(1, dtype=dtype)
+            svals = np.full(1, row_size(ev, cv), dtype=dtype)
         else:
             tmax = float(a.max())
             tabs = drop4 * (tmax / tnorm) * tmax / a.size
