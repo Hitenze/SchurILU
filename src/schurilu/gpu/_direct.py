@@ -1,7 +1,6 @@
 """What the direct solvers share: devices, matrix input and right-hand sides."""
 from __future__ import annotations
 
-import warnings
 from typing import Any, NamedTuple, Optional, Tuple
 
 import numpy as np
@@ -9,44 +8,9 @@ from scipy.sparse import csr_matrix
 
 from schurilu.utils._helpers import _NONFINITE, _check_finite, ensure_csr
 
-try:
-    import torch
-except ModuleNotFoundError as exc:
-    if exc.name != "torch":
-        raise
-    raise ImportError("Install schurilu[gpu] to use the GPU solvers") from exc
-
-with warnings.catch_warnings():
-    # PyTorch warns once per process that CSR tensors are in beta.
-    warnings.simplefilter("ignore")
-    torch.zeros(0, 0, device="cpu").to_sparse_csr()
+from ._csr import DTYPES, full_precision, torch, torch_device
 
 _CHUNK = 2**20  # entries that are checked at once
-
-DTYPES = {
-    torch.float32: np.dtype(np.float32),
-    torch.float64: np.dtype(np.float64),
-    torch.complex64: np.dtype(np.complex64),
-    torch.complex128: np.dtype(np.complex128),
-}
-
-
-def torch_device(device) -> torch.device:
-    """The device with its index, after checking that it can be used."""
-    d = torch.device(device)
-    if d.type == "cpu":
-        return d
-    if d.type != "cuda":
-        raise ValueError(f"device must be 'cpu' or 'cuda', got {str(d)!r}")
-    if torch.version.cuda is None:
-        raise RuntimeError(f"device='cuda' needs a CUDA build of PyTorch, but torch "
-                           f"{torch.__version__} has no CUDA support")
-    if not torch.cuda.is_available():
-        raise RuntimeError("device='cuda': PyTorch finds no usable NVIDIA GPU")
-    index = torch.cuda.current_device() if d.index is None else d.index
-    if index >= torch.cuda.device_count():
-        raise ValueError(f"device {str(d)!r} does not exist, {torch.cuda.device_count()} GPU(s) found")
-    return torch.device("cuda", index)
 
 
 def unwrap(A, device) -> Tuple[Any, Any]:
@@ -155,6 +119,9 @@ class HostStream:
     def synchronize(self) -> None:
         pass
 
+    def __reduce__(self) -> str:
+        return "_host_stream"  # there is only one, also for copies of a solver
+
 
 _host_stream = HostStream()
 
@@ -243,10 +210,11 @@ class DirectSolver:
         """
         stream = current_stream(self.device)
         if stream == self._home:
-            return solve(B)
+            with full_precision(self.device):
+                return solve(B)
         self._home.wait_stream(stream)
         try:
-            with torch.cuda.stream(self._home):
+            with torch.cuda.stream(self._home), full_precision(self.device):
                 X = solve(B)
         finally:
             stream.wait_stream(self._home)
@@ -315,7 +283,8 @@ class DirectSolver:
         if not rows.numel():
             return self._leave(rows.clone(), like)
         self._visit()
-        return self._leave(self._solve(rows), like)
+        with full_precision(self.device):
+            return self._leave(self._solve(rows), like)
 
     def __call__(self, b) -> Any:
         return self.solve(b)

@@ -13,6 +13,7 @@ import numpy as np
 
 from schurilu._params import check_nB
 
+from ._csr import full_precision
 from ._direct import (
     Columns, DirectSolver, csr_tensor, current_stream, record, torch, torch_device, unwrap,
 )
@@ -200,14 +201,39 @@ class _Handle:
         return csr_tensor(S, self.device, False, copy=False)
 
 
-def _factor(lib, A, schur=None, wide=False) -> _Handle:
-    """Build a handle. If the card is full, return PyTorch's cached memory and try once more."""
+def _return_memory(*matrices) -> None:
+    """Give the memory that PyTorch caches back to the card, for cuDSS, which allocates there.
+
+    A cached segment stays if a tensor lives in it, so the CSR tensors go to the host meanwhile.
+    They must not share their memory with a tensor of the user.
+    """
+    stores = {}
+    for A in matrices:
+        for part in (A.crow_indices(), A.col_indices(), A.values()):
+            store = part.untyped_storage()
+            if store.resizable():
+                stores[store._cdata] = store
+    copies = [(store, store.clone() if store.device.type == "cpu" else store.cpu())
+              for store in stores.values()]
+    for store, _ in copies:
+        store.resize_(0)
+    if torch.cuda.is_initialized():
+        torch.cuda.empty_cache()
+    for store, copy in copies:
+        store.resize_(copy.nbytes())
+        store.copy_(copy)
+
+
+def _factor(lib, A, schur=None, wide=False, others=()) -> _Handle:
+    """Build a handle. If the card is full, return PyTorch's cached memory and try once more.
+
+    others holds further matrices of the caller on the card.
+    """
     try:
         return _Handle(lib, A, schur, wide)
     except torch.cuda.OutOfMemoryError:
         pass
-    if A.device.type == "cuda":
-        torch.cuda.empty_cache()
+    _return_memory(A, *others)
     return _Handle(lib, A, schur, wide)
 
 
@@ -235,6 +261,7 @@ class Eliminated(NamedTuple):
     owner: Any
     rows: torch.Tensor
     like: Columns
+    stream: Any  # where rows was computed
 
 
 class CuDSSResult(DirectSolver):
@@ -256,17 +283,18 @@ class CuDSSResult(DirectSolver):
         else:
             scaled = self._equilibrate(A)
             schur = np.arange(self.n) >= nB
-            self._handle = _factor(lib, scaled, schur)
+            self._handle = _factor(lib, scaled, schur, others=(A,))
             if self._handle.schur_shape()[1] > _INT32_MAX and self._handle._index == torch.int32:
                 self._handle.release()
-                self._handle = _factor(lib, scaled, schur, wide=True)
+                self._handle = _factor(lib, scaled, schur, wide=True, others=(A,))
             self.S = self._handle.schur_complement()
         self.n_pivot_replaced = self._handle.perturbed
         if self.n_pivot_replaced:
             warnings.warn(f"cudss: replaced {self.n_pivot_replaced} zero or tiny pivot(s)",
                           RuntimeWarning, stacklevel=3)
         if check_stability:
-            error = self._trial_error(A)
+            with full_precision(self.device):
+                error = self._trial_error(A)
             if not error <= torch.finfo(self._torch_dtype).eps ** 0.5:
                 warnings.warn(f"cudss: the factors are inaccurate, a trial solve has relative "
                               f"backward error {error:.1e}", RuntimeWarning, stacklevel=3)
@@ -371,7 +399,8 @@ class CuDSSResult(DirectSolver):
         rows, like = self._enter(b)
         self._visit()
         W = self._forward(rows) if rows.numel() else rows
-        return Eliminated(self, W, like), self._leave(W[:, self.nB:].clone(), like)
+        w = Eliminated(self, W, like, current_stream(self.device))
+        return w, self._leave(W[:, self.nB:].clone(), like)
 
     def back_substitute(self, w, y) -> Any:
         """Return [inv(B) (b_B - F y); y] for the w from eliminate(b)."""
@@ -381,6 +410,10 @@ class CuDSSResult(DirectSolver):
         W, like = w.rows, w.like
         Y, _ = self._enter(y, self.n - self.nB, like)
         self._visit()
+        stream = current_stream(self.device)
+        if stream != w.stream:
+            stream.wait_stream(w.stream)
+            record(stream, W)
         return self._leave(self._back(W, Y) if W.numel() else W, like)
 
     def with_schur_solver(self, solver) -> "TwoLevelSolver":

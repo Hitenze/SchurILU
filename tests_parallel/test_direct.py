@@ -1,7 +1,9 @@
 """Direct solvers in schurilu.gpu, on CPU tensors. cuDSS is replaced by fake_cudss."""
 import contextlib
+import copy
 import functools
 import gc
+import pickle
 import subprocess
 import sys
 import warnings
@@ -15,7 +17,7 @@ from scipy import sparse
 
 import schurilu as si
 import schurilu.parallel as sip
-from schurilu.gpu import _cudss, _dense, _direct, _gemslr
+from schurilu.gpu import GpuMatrix, _cudss, _dense, _direct, _gemslr
 from schurilu.preconditioners._storage import factor_nnz
 from schurilu.utils import fd3d
 
@@ -325,6 +327,98 @@ def test_users_solvers_run_on_the_stream_of_the_setup(cpu_as_gpu, monkeypatch):
         streams[:] = [first]
         log.clear()
         recorded.clear()
+
+
+def test_eliminate_and_back_substitute_on_different_streams(monkeypatch):
+    """The user cannot keep the vectors in w until the second stream has read them."""
+    log: list = []
+    first, second, third = (Stream(i, log) for i in (1, 2, 3))
+    current = first
+    recorded = []
+    for module in (_direct, _cudss):
+        monkeypatch.setattr(module, "current_stream", lambda device: current)
+        monkeypatch.setattr(module, "record", lambda stream, *v: recorded.append((stream.cuda_stream, v)))
+    A = matrix(20)
+    M = fake(A, 12)
+    S = _dense.dense_lu(M.S)
+    current = second
+    w, g = M.eliminate(torch.ones(20, dtype=torch.float64))
+    y = S.solve(g)
+    for current in (second, third):
+        log.clear()
+        recorded.clear()
+        np.testing.assert_allclose(A @ M.back_substitute(w, y).numpy(), 1)
+        kept = any(stream == 3 and v is w.rows for stream, group in recorded for v in group)
+        assert kept == ((3, "waits for", 2) in log) == (current is third)
+
+
+def test_memory_goes_back_to_the_card_before_the_second_try(monkeypatch):
+    """The matrix lives in a segment that PyTorch caches, so it moves out for a moment."""
+    A = torch.from_numpy(matrix(40).toarray())
+    expected = fake(A, 25)
+    emptied = []
+
+    def empty_cache():
+        frame: Any = sys._getframe(1)
+        emptied.append([store.nbytes() for store, _ in frame.f_locals["copies"]])
+
+    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.cuda, "empty_cache", empty_cache)
+    keep = A.clone()
+    for nB in (25, None):
+        fake_cudss.fail_next[:] = ["ALLOC_FAILED (2)"]
+        M = fake(A, nB)
+        b = np.ones(40)
+        np.testing.assert_array_equal(M.solve(b), (fake(A) if nB is None else expected).solve(b))
+        if nB:
+            np.testing.assert_array_equal(M.S.to_dense(), expected.S.to_dense())
+        torch.testing.assert_close(A, keep, rtol=0, atol=0)
+    # With nB, both A and the scaled matrix move. They share the integers.
+    assert [len(sizes) for sizes in emptied] == [4, 3] and not any(sum(emptied, []))
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.complex64])
+def test_autocast_changes_nothing(cpu_as_gpu, dtype):
+    A = fd3d(5, 5, 5, dtype=dtype)
+    b = torch.from_numpy(rhs(125, 3, dtype))
+    kinds = []
+
+    class Inverse:
+        device = "cuda"
+
+        def __init__(self, block):
+            self.inverse = torch.linalg.inv(getattr(block, "tensor", block).to_dense())
+
+        def solve(self, b):
+            x = self.inverse @ b
+            kinds.append(x.dtype)
+            return x
+
+    def results():
+        partial = fake(A, 80)
+        yield partial.S.values()
+        w, g = partial.eliminate(b)
+        yield partial.back_substitute(w, g)
+        for M in (fake(A), _dense.dense_lu(A), partial.with_schur_solver(Inverse(partial.S)),
+                  si.GeMSLR(A, device="cuda", rank_k=5, **options(2)),
+                  si.GeMSLR(A, device="cuda", block_method=Inverse, last_method=Inverse, **options(2))):
+            yield M.solve(b)
+
+    expected = list(results())
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        found = list(results())
+    for x, y in zip(found, expected):
+        assert x.dtype == y.dtype
+        np.testing.assert_array_equal(x, y)
+    assert set(kinds) == {b.dtype}
+
+
+def test_copies_of_solvers_on_the_cpu():
+    A = fd3d(8, 8)
+    b = np.ones(64)
+    for M in (_dense.dense_lu(A), si.GeMSLR(A, last_method=_dense.dense_lu)):
+        for other in (copy.deepcopy(M), pickle.loads(pickle.dumps(M)), copy.copy(M)):
+            np.testing.assert_array_equal(other.solve(b), M.solve(b))
 
 
 def test_out_of_memory():
@@ -875,3 +969,21 @@ def test_gemslr_checks_the_methods(cpu_as_gpu):
     assert "Factor it with a method for the GPU" in str(caught.value)
     M = si.GeMSLR(A, device="cuda", block_method=_dense.dense_lu, last_method=fake)
     assert isinstance(M.levels[0]["ilu_B"], _dense.DenseLU)
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_with_gpu_matrices(cpu_as_gpu, dtype):
+    """The solvers take the matrices of sip.SpMV, FGMRES takes the solvers, and ILU solves blocks."""
+    A = fd3d(6, 6, 6, dtype=dtype)
+    G: Any = GpuMatrix(A, device="cpu")
+    b = torch.from_numpy(rhs(216, 3, dtype))
+    tol = 10 * np.finfo(dtype).eps ** 0.8
+    partial = fake(G, 150)
+    methods = (si.ilu0, si.iluk, si.ilut, si.fsai0)
+    for M in (fake(G), _dense.dense_lu(G), partial.with_schur_solver(_dense.dense_lu(partial.S)),
+              si.GeMSLR(G, rank_k=5, **options(2)),
+              *(si.GeMSLR(G, block_method=f, last_method=f, rank_k=5, **options(2)) for f in methods)):
+        for right in (b, b[:, 0]):
+            x, info = si.fgmres(G, right, M=M, tol=tol)
+            assert not np.any(info) and x.shape == right.shape
+            assert (G @ x - right).norm() < 20 * tol * right.norm()

@@ -9,7 +9,7 @@ import torch
 from scipy import sparse
 
 import schurilu as si
-from schurilu.gpu import _dense, _direct, cudss, dense_lu
+from schurilu.gpu import _cudss, _dense, _direct, cudss, dense_lu
 from schurilu.utils import fd3d
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs an NVIDIA GPU")
@@ -327,16 +327,57 @@ def test_numpy_and_cpu_tensors_as_the_matrix():
     assert residual(A, G.solve(b), b) < 1e-11
 
 
-def test_memory_held_by_pytorch_is_returned():
-    """cuDSS allocates outside PyTorch's pool, so a full pool must be emptied for it."""
-    A = fd3d(30, 30, 30)
+@pytest.mark.parametrize("nB", [None, 100000])
+def test_memory_held_by_pytorch_is_returned(monkeypatch, nB):
+    """cuDSS allocates outside PyTorch's pool, so a full pool must be emptied for it.
+
+    The matrix itself lives in the pool, where it would hold back the whole segment.
+    """
+    A = fd3d(48, 48, 48)
     gc.collect()
     torch.cuda.empty_cache()
     free = torch.cuda.mem_get_info()[0]
-    held = torch.empty(int(free - 100e6), dtype=torch.uint8, device="cuda")
+    M = cudss(A, nB=nB)
+    torch.cuda.empty_cache()
+    needed = free - torch.cuda.mem_get_info()[0]
+    del M
+    outcomes = []
+
+    class Counted(_cudss._Handle):
+        def __init__(self, *args):
+            outcomes.append(False)
+            super().__init__(*args)
+            outcomes[-1] = True
+
+    monkeypatch.setattr(_cudss, "_Handle", Counted)
+    gc.collect()
+    torch.cuda.empty_cache()
+    held = torch.empty(int(torch.cuda.mem_get_info()[0] - needed / 2), dtype=torch.uint8, device="cuda")
     del held
-    b = rhs(27000, 1, np.float64)
-    assert residual(A, cudss(A).solve(b), b) < 1e-12
+    M = cudss(A, nB=nB)
+    assert outcomes == [False, True]
+    b = rhs(A.shape[0], 1, np.float64)
+    if nB is None:
+        assert residual(A, M.solve(b), b) < 1e-12
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.complex64])
+def test_autocast_changes_nothing(dtype):
+    A = fd3d(10, 10, 10, dtype=dtype)
+    b = rhs(1000, 3, dtype)
+
+    def results():
+        partial: Any = cudss(A, nB=700)
+        yield partial.S.values()
+        for M in (cudss(A), dense_lu(A, device="cuda"), partial.with_schur_solver(dense_lu(partial.S)),
+                  si.GeMSLR(A, nlev=2, k=2, rank_k=1000, device="cuda")):
+            yield M.solve(b)
+
+    expected = list(results())
+    with torch.autocast("cuda"):
+        found = list(results())
+    for x, y in zip(found, expected):
+        assert x.dtype == y.dtype and (x - y).norm() <= 1e-4 * y.norm()
 
 
 def test_many_columns_with_memory_held_by_pytorch():

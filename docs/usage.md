@@ -607,29 +607,27 @@ GPU and solves there. Right-hand sides are tensors on that device, of shape `(n,
 or `(n, k)`. Interior blocks use cuDSS. The last level uses dense LU up to order
 4096 and cuDSS above it. `ilu_type`, `droptol`, `lfil` and `level_k` have no effect
 on a GPU. The solve runs in the precision of `A`. `A` can also be a dense, CSR or
-COO tensor, and a tensor on a GPU needs no `device`.
+COO tensor or a matrix made by `sip.SpMV`. If it is on a GPU, it needs no `device`.
 
-`M.solve(b)` applies the preconditioner once. To solve a system, give FGMRES a
-function that moves the vector to the GPU and back:
+`M.solve(b)` applies the preconditioner once. FGMRES takes it as `M` for a matrix and
+right-hand sides on the same device:
 
 ```python
 import torch
+import schurilu.parallel as sip
 from schurilu import fgmres
 from schurilu.gpu import dense_lu
 
-M = GeMSLR(A, rank_k=20, device="cuda", last_method=dense_lu)
-
-def apply(v):
-    return M.solve(torch.from_numpy(v).cuda()).cpu().numpy()
-
-x, info = fgmres(A, b, M=apply, tol=1e-8)
+A_gpu = sip.SpMV(A, device="cuda")
+M = GeMSLR(A_gpu, rank_k=20, last_method=dense_lu)
+x, info = fgmres(A_gpu, torch.from_numpy(b).cuda(), M=M, tol=1e-8)
 ```
 
 A `block_method` or `last_method` of your own gets a block with `shape`, `dtype`,
 `device` and `tensor`, the block as a CSR tensor on the GPU. It returns an object
 whose `device` is that of the block and whose `solve` takes and returns tensors of
 shape `(m, k)` there, in the type of `A`. `solve` always runs on the CUDA stream on
-which `M` was built.
+which `M` was built. `ilu0`, `iluk`, `ilut` and `fsai0` also work as such methods.
 
 The solvers also work alone:
 
