@@ -268,10 +268,13 @@ def test_iluc_pivot_with_nothing_beyond_it(name):
 def test_iluc_replaces_the_rounding_error_of_a_zero_pivot(name, drop):
     A = np.array([[1, 1/3, 0], [1/3, 1/9, 1], [0, 1, 1]])
     x = np.array([1., 2, 3])
+    with pytest.warns(RuntimeWarning, match=r"replaced 1 zero or tiny pivot\(s\), first in row 1"):
+        M = iluc(A.astype(np.float32), droptol=0, drop=drop, backend=name)
+    np.testing.assert_allclose(M.solve((A @ x).astype(np.float32)), x, atol=2e-3)
     for c in np.linspace(1, 2, 11):
         with pytest.warns(RuntimeWarning, match=r"replaced 1 zero or tiny pivot\(s\), first in row 1"):
             M = iluc(c * A, droptol=0, drop=drop, backend=name)
-        np.testing.assert_allclose(np.abs(M.D[1] * c), 1e4, rtol=1e-12)
+        np.testing.assert_allclose(M.D[1] * c, 1e4, rtol=1e-12)
         np.testing.assert_allclose(M.solve(c * A @ x), x, atol=1e-3)
 
 

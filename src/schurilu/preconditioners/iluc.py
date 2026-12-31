@@ -147,7 +147,7 @@ def iluc(
     with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
         if _backend._use_compiled(dtype, backend):
             arrays = _backend._core.iluc(*_backend._csr_args(A), n, droptol, limit, rule,
-                                            float(np.finfo(dtype).max))
+                                            float(np.finfo(dtype).max), float(np.finfo(dtype).eps))
             result = _result_from_arrays(arrays, n, n, dtype)
         else:
             result = _factor(A, droptol, limit, rule, dtype)
@@ -194,7 +194,8 @@ def _factor(A: csr_matrix, tol: float, lfil: int, drop: int, dtype) -> ILUResult
     C = A.tocsc()
     C.sort_indices()
     piv = A.diagonal().copy()
-    limits, eps = np.finfo(dtype), np.finfo(A.dtype).eps
+    limits = np.finfo(dtype)
+    eps = np.float64(limits.eps)
     # All in units of eps: the largest entries of the rows and columns of A, and the sums of the
     # magnitudes of the terms of each pivot, which bound its rounding error.
     row_max, col_max = (_largest(X.data * eps, X.indptr) for X in (A, C))
@@ -260,6 +261,8 @@ def _factor(A: csr_matrix, tol: float, lfil: int, drop: int, dtype) -> ILUResult
             replace = (_buries(wl_eps, size_k, wu_eps, row_max)
                        and _buries(wu_eps, size_k, wl_eps, col_max))
         if replace:
+            if size_k < rounding:
+                pivot = piv.dtype.type(0)  # the sign of a rounding error is random
             factor, count = 1.0e-4 + tol, len(wl) + len(wu)
             rest = [vals[cols > k], entries[rows > k]]
             if not any(v.any() for v in rest):

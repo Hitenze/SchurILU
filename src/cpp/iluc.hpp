@@ -50,9 +50,10 @@ template <class T> class IlucEstimator {
 // Rounding error of a pivot in units of eps times the sum of the magnitudes of its terms.
 constexpr double iluc_rounding = 16;
 
+// `largest` and `eps` belong to the dtype of the stored factors, which can be single.
 template <class T, class I>
 Factor<T> iluc(idx_t n, const I *Ap, const I *Aj, const T *Aa, double droptol,
-               idx_t lfil, int drop, real_t<T> largest) {
+               idx_t lfil, int drop, real_t<T> largest, real_t<T> eps) {
     using R = real_t<T>;
     const idx_t nnz = idx_t(Ap[n]);
 
@@ -88,7 +89,6 @@ Factor<T> iluc(idx_t n, const I *Ap, const I *Aj, const T *Aa, double droptol,
     std::vector<KeepEntry<T>> ukeep, lkeep;
     TypicalSize<T> typical(Aa, nnz);
     const R smallest = R(1) / largest;  // smaller pivots have no finite reciprocal
-    const R eps = std::numeric_limits<R>::epsilon();
     // All in units of eps: the largest entries of the rows and columns of A, and the sums of the
     // magnitudes of the terms of each pivot, which bound its rounding error.
     std::vector<R> row_max(n, R(0)), col_max(n, R(0)), terms(n);
@@ -185,6 +185,7 @@ Factor<T> iluc(idx_t n, const I *Ap, const I *Aj, const T *Aa, double droptol,
             replace = buries(lpat, wl, size_k, largest_of(upat, wu), row_max) &&
                       buries(upat, wu, size_k, largest_of(lpat, wl), col_max);
         if (replace) {
+            if (size_k < rounding) pivot = T(0);  // the sign of a rounding error is random
             auto sum = [&](bool beyond, R scale) {
                 R upper = 0, lower = 0;
                 for (idx_t p = rs; p < re; ++p)

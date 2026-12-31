@@ -55,15 +55,15 @@ template <class T, class I> static void bind_type(nb::module_ &m) {
           nb::arg("coefficient") = true);
     m.def("iluc",
           [](In1<I> Ap, In1<I> Aj, In1<T> Aa, idx_t n, double droptol, idx_t lfil,
-             int drop, double largest) {
+             int drop, double largest, double eps) {
               check_csr<true>(n, n, Ap, Aj, Aa.shape(0));
               if (drop < -1 || drop > 4) throw nb::value_error("invalid iluc drop rule");
               auto F = run_factor(iluc<T, I>, n, Ap.data(), Aj.data(), Aa.data(),
-                                  droptol, lfil, drop, real_t<T>(largest));
+                                  droptol, lfil, drop, real_t<T>(largest), real_t<T>(eps));
               return factor_to_tuple(std::move(F));
           },
           nb::arg("indptr"), nb::arg("indices"), nb::arg("data"), nb::arg("n"),
-          nb::arg("droptol"), nb::arg("lfil"), nb::arg("drop"), nb::arg("largest"));
+          nb::arg("droptol"), nb::arg("lfil"), nb::arg("drop"), nb::arg("largest"), nb::arg("eps"));
     m.def("lu_solve",
           [](In1<I> Lp, In1<I> Lj, In1<T> La, In1<I> Up, In1<I> Uj, In1<T> Ua, In1<T> D,
              In1<T> b, idx_t m_, bool restrict_cols) {

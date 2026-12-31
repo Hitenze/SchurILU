@@ -128,7 +128,7 @@ compensation (its §4) is not implemented.
 ### Pivots, patterns and precision
 
 - **Zero and tiny pivots.** A pivot $d_k$ is replaced in four cases, with
-  $\epsilon = 2.2 \cdot 10^{-16}$:
+  $\epsilon$ the machine precision of `dtype`:
   - it is zero;
   - its reciprocal overflows (below about $5.6 \cdot 10^{-309}$ in double and
     $2.9 \cdot 10^{-39}$ in single precision);
@@ -146,8 +146,8 @@ compensation (its §4) is not implemented.
   rounding error and the smallest normal number. If those entries are all zero, it is
   $0.03$ times the mean magnitude of the other entries of row and column
   $k$ of $A$, or of all entries of $A$ if these are zero too and the pivot is exactly zero. A
-  nonzero pivot keeps its sign or complex phase. An exact zero becomes
-  positive. The routine warns, and
+  zero or a rounding error becomes positive, other pivots keep their sign or
+  complex phase. The routine warns, and
   replacements are counted in
   `M.n_pivot_replaced` and `M.first_pivot_replaced`.
 - **`symmetrize_pattern=True`** stores an explicit zero at $(j, i)$ for
