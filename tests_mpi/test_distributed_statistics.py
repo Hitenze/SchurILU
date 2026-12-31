@@ -364,11 +364,12 @@ def test_failure_of_any_vector_operation(kind, monkeypatch, no_hang):
         _operators.checked(*args, **kwargs)))
     for module in (_operators, _statistics):
         monkeypatch.setattr(module, "np", CountedNumpy())
-    for name in ("_Packed", "_unpack", "_allocate"):
-        def run_out(*args, func=getattr(_messages, name)):
+    for name, func in (("_Packed", _messages._Packed), ("_unpack", _messages._unpack),
+                       ("bytearray", bytearray)):
+        def run_out(*args, func=func):
             Counted.count()
             return func(*args)
-        monkeypatch.setattr(_messages, name, run_out)
+        monkeypatch.setattr(_messages, name, run_out, raising=False)
 
     def run(limit):
         Counted.calls, Counted.limit = 0, limit if rows.rank == rows.size-1 else 0
