@@ -56,10 +56,18 @@ class _ShiftedSolver:
         self.errors, self.level, self.moved_by = 0., 0, 0.
         self.softest = self.stiffest = 0.
         self.failure = ""
+        self.exact = False
         self.explicit = sp.issparse(A) and (M is None or sp.issparse(M))
         if self.explicit:
-            self.sizes, self.weights, moves = _row_sizes(A, M, sigma)
-            self.rows = np.finfo(float).eps * self.sizes    # rounding errors of A - sigma M
+            self.shifted = A - sigma * (sp.eye(A.shape[0], format="csr") if M is None else M)
+            sizes, self.weights, moves = _row_sizes(A, M, sigma)
+            self.units = moves
+            # A diagonal next to a large sigma cancels without rounding errors.
+            self.exact = M is None and _exact_shift(A.diagonal(), sigma)
+            if self.exact:
+                sizes, _, moves = _row_sizes(self.shifted, None, 0.)
+            self.sizes = sizes
+            self.rows = np.finfo(float).eps * sizes    # rounding errors of A - sigma M
             # Relative to the largest one, without underflow of their squares.
             self.roots = np.sqrt(self.weights) / np.sqrt(np.max(self.weights))
             self.softest, self.stiffest = float(np.min(moves)), float(np.max(moves))
@@ -76,8 +84,7 @@ class _ShiftedSolver:
         the eigenvalue off sigma. Moving sigma instead would shift all
         eigenvalues by what the stiffest row needs.
         """
-        M = sp.eye(self.A.shape[0], format="csr") if self.M is None else self.M
-        S = self.A - self.sigma * M
+        S = self.shifted
         while self.level < len(LEVELS):
             self.errors = LEVELS[self.level]
             self.level += 1
@@ -101,7 +108,7 @@ class _ShiftedSolver:
             if not np.isfinite(x).all():
                 return 0.
             x = scale_power2(x, -int(np.frexp(component_maximum(x))[1]))
-            error = np.finfo(float).eps * self.rounding(x[:, None])[0]
+            error = np.finfo(float).eps * self.blur(x[:, None])[0]
             ratio = float(la.norm(self.residual(0., x)) / error)
             if ratio > 8 * margin:
                 break
@@ -115,6 +122,18 @@ class _ShiftedSolver:
         """Rounding errors of (A - sigma M) u in units of eps."""
         return np.maximum(self._absolute("A", U), abs(self.sigma) * self._absolute("M", U))
 
+    def blur(self, U):
+        """The same for the matrix A - sigma M that has been formed."""
+        if self.exact:
+            return self._absolute("shifted", U)
+        return self.rounding(U)
+
+    def difference(self, X):
+        """(A - sigma M) X."""
+        if self.exact:
+            return np.array(self.shifted @ X)
+        return np.array(self.A @ X) - self.sigma * self.mass(X)
+
     def row_errors(self, w, distance, U):
         """Residuals of A u = w M u where each row counts relative to its own size.
 
@@ -122,7 +141,7 @@ class _ShiftedSolver:
         an error in the soft ones.
         """
         R = np.array(self.A @ U) - self.mass(U) * w
-        rows = (self.rows / (self.weights * np.finfo(float).eps))[:, None] + distance
+        rows = self.units[:, None] + distance
         root = np.sqrt(self.weights)[:, None]
         return _lengths(R / (rows * root)) / _lengths(root * U)
 
@@ -170,7 +189,7 @@ class _ShiftedSolver:
         return x
 
     def residual(self, b, x):
-        r = b - (np.array(self.A @ x) - self.sigma * self.mass(x))
+        r = b - self.difference(x)
         return r - self.errors * self.rows * x if self.errors else r
 
     def error(self, b, x):
@@ -226,6 +245,14 @@ def _row_sizes(A, M, sigma):
     # An empty row takes the smallest change of the others.
     moves[rows == 0] = np.min(moves[rows > 0]) if rows.any() else 1.
     return np.where(rows > 0, rows, moves * mass), mass, moves
+
+
+def _exact_shift(d, sigma):
+    """Whether d - sigma has no rounding errors."""
+    d = np.real(d)
+    s = d - sigma
+    back = s - d
+    return not np.any((d - (s - back)) - (sigma + back))
 
 
 def _lu(S, rows):
@@ -418,7 +445,7 @@ def _extract(solver, V, mix=True):
     AV = np.array(solver.A @ V)
     # An offset common to all eigenvalues hides their differences in the
     # projection. Subtract the shift unless it is the larger part.
-    B = AV - sigma * MV
+    B = solver.difference(V) if solver.exact else AV - sigma * MV
     shift = sigma if la.norm(_lengths(B)) < la.norm(_lengths(AV)) else 0.
     if not shift:
         B = AV
@@ -636,7 +663,7 @@ def _near(solver, options, v0):
         last = np.argsort(distance, kind="stable")[k - 1]
         # Nothing is closer if the k-th value is at sigma up to rounding errors.
         # Those of a stiff pair are no measure for softer ones.
-        rounded = 8 * eps * np.min(solver.rounding(U) / mass)
+        rounded = 8 * eps * np.min(solver.blur(U) / mass)
         if distance[last] <= min(rounded, 1e-12 * solver.softest):
             return False
         # Without an added diagonal only parts of very different stiffness matter.
@@ -664,8 +691,8 @@ def _near(solver, options, v0):
             if la.norm(np.sqrt(weights) * y) < .01 * la.norm(np.sqrt(weights) * x):
                 return False
         y = outside(y / la.norm(y))
-        rounded = 8 * eps * solver.rounding(y[:, None])[0]
-        return bool(la.norm(np.array(solver.A @ y) - sigma * solver.mass(y))
+        rounded = 8 * eps * solver.blur(y[:, None])[0]
+        return bool(la.norm(solver.difference(y))
                     < max(near * la.norm(solver.mass(y)), rounded))
 
     # The inverse equation and the original pencil have independent residual
@@ -763,6 +790,44 @@ def _near(solver, options, v0):
     return w[ok], U[:, ok] if eigvecs else None, res[ok], info
 
 
+def _extreme_units(A, M, sigma):
+    """Exponents of matrices whose products could leave the range, or None."""
+    if not (sp.issparse(A) and (M is None or sp.issparse(M))):
+        return None
+    a = int(np.frexp(np.max(np.abs(A.data), initial=0.))[1])
+    # An even one has an exact square root for the vectors.
+    b = 0 if M is None else int(np.frexp(np.max(np.abs(M.data), initial=0.))[1]) // 2 * 2
+    if max(abs(a), abs(b)) <= 200 or (sigma and np.frexp(sigma)[1] + b - a > 200):
+        return None
+    return a, b
+
+
+def _change_units(A, M, options, a, b):
+    """The problem (2^-a A) x = lambda 2^(b-a) (2^-b M) x."""
+    A = A.copy()
+    A.data = scale_power2(A.data, -a)
+    if M is not None:
+        M = M.copy()
+        M.data = scale_power2(M.data, -b)
+    k, sigma, m, tol, *rest = options
+    # The residuals belong to vectors of M-norm one.
+    tol = None if tol is None else float(np.ldexp(tol, b // 2 - a))
+    return A, M, (k, float(np.ldexp(sigma, b - a)), m, tol, *rest)
+
+
+def _restore_units(result, sigma, a, b):
+    result.eigenvalues = np.ldexp(result.eigenvalues, a - b)
+    if result.eigenvectors is not None:
+        result.eigenvectors = scale_power2(result.eigenvectors, -b // 2)
+    result.residuals = np.ldexp(result.residuals, a - b // 2)
+    info = result.info
+    info["sigma"], info["tol"] = sigma, float(np.ldexp(info["tol"], a - b // 2))
+    solves = info["shift_solver"]
+    solves["moved_by"] = float(np.ldexp(solves["moved_by"], a - b))
+    if info["inverse_scale_exponent"] is not None:
+        info["inverse_scale_exponent"] += a - b
+
+
 def near(A: Any, k: int, sigma: float, *, M: Any = None, n: Optional[int] = None,
          solve_shift: Any = None, shift_tol: float = 1e-8, tol: Optional[float] = None,
          m: Optional[int] = None, maxiter: int = 100, seed: int = 0, v0: Any = None,
@@ -803,8 +868,13 @@ def near(A: Any, k: int, sigma: float, *, M: Any = None, n: Optional[int] = None
         check_spd(M)
     options = _near_options(A.shape[0], k, sigma, m, tol, shift_tol, maxiter, seed,
                             check_multiplicity, eigvecs)
+    units = _extreme_units(A, M, options[1]) if solve_shift is None else None
+    if units:
+        A, M, options = _change_units(A, M, options, *units)
     solver = _ShiftedSolver(A, M, options[1], solve_shift, options[4])
     result = EigResult(*_near(solver, options, v0))
+    if units:
+        _restore_units(result, check_real(sigma, "sigma"), *units)
     if not result.info["converged"]:
         warnings.warn("shift-invert Lanczos did not converge, returning validated pairs only",
                       RuntimeWarning, stacklevel=2)
