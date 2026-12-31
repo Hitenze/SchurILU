@@ -327,6 +327,9 @@ def test_setup_on_another_device(method):
         x = M.solve(torch.from_numpy(b).to(G.device))
         assert torch.cuda.current_device() == 0 and x.device == G.device
         np.testing.assert_allclose(x.cpu().numpy(), method(A).solve(b), rtol=1e-11, atol=1e-12)
+        y = si.mixed(M)(torch.from_numpy(b).to(G.device))
+        assert torch.cuda.current_device() == 0 and y.device == G.device
+        np.testing.assert_allclose(y.cpu().numpy(), x.cpu().numpy(), rtol=1e-4, atol=1e-5)
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.float64])
