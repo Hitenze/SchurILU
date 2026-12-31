@@ -50,18 +50,63 @@ SuperLU with SuperLU's own column ordering turned off
 ```text
 p ← reorder(A, ordering), or perm if given
 B ← A(p, p)                         # duplicates summed, explicit zeros removed
-if droptol is 0 or None:  lu ← splu(B)                         # complete LU
-else:                     lu ← spilu(B, drop_tol, fill_factor)  # incomplete LU
-solve(b):  y ← lu.solve(b(p));  x(p) ← y
+if droptol is 0 or None:  lu ← splu(R B)                       # complete LU, R scales the rows
+else:                     lu ← spilu(B, drop_tol, fill_factor)  # incomplete LU, R = I
+solve(b):  y ← lu.solve(R b(p));  x(p) ← y
 ```
 
-SuperLU factors $P_r B = L U$, where $P_r$ is a row permutation from
+SuperLU factors $P_r R B = L U$, where $P_r$ is a row permutation from
 partial pivoting. `diag_pivot_thresh` is, in SciPy's words, the
 threshold used for a diagonal entry to be an acceptable pivot. In the
 incomplete case, `drop_tol` is the drop tolerance and `fill_factor` an
 upper bound on the fill ratio. SuperLU options that `superlu` does not
 pass (such as SciPy's `drop_rule` and the expert `options`) keep SciPy's
 defaults.
+
+### Row scaling
+
+Partial pivoting compares the entries of a column, which come from
+different rows. If the rows have very different units, it picks rows by
+their units and the solution loses accuracy. Before a complete LU,
+`superlu` therefore multiplies each row by the power of two that brings its
+largest entry into $[0.5, 1)$, if the smallest of these row maxima is below
+$0.1$ times the largest. SuperLU's expert driver `dgssvx` scales the rows
+under the same condition by default, and UMFPACK divides them by their sums.
+Powers of two keep the entries exact, and rows of similar size give the same
+factors as `splu`.
+
+If the columns have different units instead, the largest entries of the rows
+are in the large columns. Scaling the rows then moves pivots off the diagonal
+and brings more fill. Pass `scale=False` if the units of the rows are
+comparable, and check the residual:
+
+```python
+import numpy as np
+import schurilu as si
+from schurilu.utils import fd3d
+
+A = fd3d(30, 30)
+rng = np.random.default_rng(0)
+x, d = rng.standard_normal(900), 10.0 ** rng.uniform(-4, 4, 900)
+for name, B in [("rows", A.multiply(d[:, None])), ("columns", A.multiply(d))]:
+    B = B.tocsr()
+    for scale in (True, False):
+        M = si.superlu(B, droptol=0, scale=scale)
+        r = np.abs(B @ x - B @ M.solve(B @ x)) / (abs(B) @ np.abs(x))
+        print(f"{name:8} scale={scale!s:6} fill={si.factor_nnz(M) / A.nnz:5.2f}  "
+              f"residual={r.max():.0e}")
+```
+
+<!-- output -->
+```text
+rows     scale=True   fill= 5.16  residual=7e-16
+rows     scale=False  fill=14.65  residual=1e-12
+columns  scale=True   fill=11.72  residual=2e-14
+columns  scale=False  fill= 5.16  residual=7e-12
+```
+
+Incomplete LU does not scale the rows. If their units differ much, scale $A$
+and $b$ first: SuperLU can otherwise find the matrix singular.
 
 Before factoring, `superlu` rejects matrices that are singular by
 structure: an empty row or column, or a zero diagonal together with
@@ -187,6 +232,7 @@ with `superlu` in place of SciPy's `splu`, with the same 29 iterations.
 | `ordering` | `"nd"` | Symmetric ordering: `"nd"` (or `"nested_dissection"`), `"amd"`, `"rcm"` or `"natural"`. |
 | `perm` | `None` | Explicit new-to-old permutation; overrides `ordering`. |
 | `diag_pivot_thresh` | `None` | SuperLU's threshold for accepting the diagonal as pivot; `None` keeps SciPy's default. |
+| `scale` | `True` | Scale the rows before the complete LU if their sizes differ much; see [row scaling](#row-scaling). Not used for incomplete LU. |
 | `check_finite` | `True` | Check `A` for NaN and Inf; see [skipping the checks](/guide/backends/#skipping-the-checks). |
 
 `float32`, `float64`, `complex64` and `complex128` matrices keep their

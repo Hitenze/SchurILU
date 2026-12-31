@@ -279,6 +279,7 @@ def superlu(
     perm: Optional[npt.ArrayLike] = None,
     diag_pivot_thresh: Optional[float] = None,
     *,
+    scale: bool = True,
     check_finite: bool = True,
 ) -> SuperLUResult:
 ```
@@ -293,6 +294,7 @@ SciPy's SuperLU wrappers (`spilu`, `splu`). [Method page](/methods/superlu/)
 | `ordering` | `"nd"` | Symmetric ordering: `"nd"`, `"amd"`, `"rcm"` or `"natural"`. |
 | `perm` | `None` | Explicit permutation; overrides `ordering`. |
 | `diag_pivot_thresh` | `None` | Passed to SciPy when given. |
+| `scale` | `True` | Scale the rows before the complete LU if their sizes differ by more than a factor of 10. Not used for incomplete LU. |
 | `check_finite` | `True` | As in `ilu0`. |
 
 **Returns** a [`SuperLUResult`](#superluresult). There is no `backend`
@@ -515,12 +517,15 @@ Returned by [`arms`](#arms).
 
 <!-- no-run -->
 ```python
-class SuperLUResult(lu: Any, perm: npt.NDArray[np.int64], dtype: Any)
+class SuperLUResult(lu: Any, perm: npt.NDArray[np.int64], dtype: Any,
+                    row_scale: Optional[npt.NDArray[np.float64]] = None)
 ```
 
 Returned by [`superlu`](#superlu). `lu` is SciPy's `SuperLU` object for
-the permuted matrix, `perm` the symmetric permutation, plus `n`, `dtype`
-and `nnz` (`lu.L.nnz + lu.U.nnz`). `solve(b)`, `matvec(b)` and `M @ b`
+the permuted matrix, `perm` the symmetric permutation, `row_scale` the
+factors by which the rows of the permuted matrix were multiplied before
+the factorization (`None` if they were not scaled), plus `n`, `dtype` and
+`nnz` (`lu.L.nnz + lu.U.nnz`). `solve(b)`, `matvec(b)` and `M @ b`
 apply the factors to `(n,)` or `(n, k)` arrays. It has no `__call__` or
 `to_linear_operator`; SchurILU's solvers accept it directly through
 `solve`.

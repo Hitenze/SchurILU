@@ -18,10 +18,22 @@ def _worker():
 
     S = sparse.load_npz("schur.npz")
     result = superlu(S, droptol=float(sys.argv[1]) or None, check_finite=sys.argv[2] == "1")
+    L, U, rows, cols = export(result)
+    sparse.save_npz("lower.npz", L, compressed=False)
+    sparse.save_npz("upper.npz", U, compressed=False)
+    np.savez("perm.npz", rows=rows, cols=cols)
+
+
+def export(result):
+    """L, U and the permutations of rows and columns, with A[rows][:, cols] = L U."""
     lu = result.lu
-    sparse.save_npz("lower.npz", lu.L, compressed=False)
-    sparse.save_npz("upper.npz", lu.U, compressed=False)
-    np.savez("perm.npz", rows=result.perm[np.argsort(lu.perm_r)], cols=result.perm[np.argsort(lu.perm_c)])
+    L, U = lu.L, lu.U
+    order = np.argsort(lu.perm_r)
+    if result.row_scale is not None:
+        d = 1 / result.row_scale[order]
+        L = sparse.csc_matrix(sparse.diags(d) @ L @ sparse.diags(1 / d), dtype=L.dtype)
+        U = sparse.csc_matrix(sparse.diags(d) @ U, dtype=U.dtype)
+    return L, U, result.perm[order], result.perm[np.argsort(lu.perm_c)]
 
 
 class ExportedLU:

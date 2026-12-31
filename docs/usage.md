@@ -524,6 +524,8 @@ print(info)
 `superlu(A, droptol=1e-4, fill_factor=20.0, ordering="nd")` calls SciPy's
 `spilu`. Use `droptol=0` or `None` for complete LU via `splu`. Both backends
 offer AMD and nested dissection. An explicit `perm` overrides `ordering`.
+Complete LU first scales the rows if their largest entries differ by more than
+a factor of 10, as SuperLU's expert driver does. `scale=False` turns this off.
 
 ## Solvers and right-hand sides
 
