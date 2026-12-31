@@ -1,5 +1,6 @@
 """True block CG and independent confirmations on distributed rows."""
 
+import faulthandler
 from types import SimpleNamespace
 
 import numpy as np
@@ -8,7 +9,7 @@ import pytest
 pytest.importorskip("mpi4py")
 from mpi4py import MPI
 
-from schurilu.distributed import RowLayout, RowOperator, pcg
+from schurilu.distributed import RowLayout, RowOperator, _block_pcg, _pcg as _drivers, pcg
 from schurilu.distributed._pcg import _pcg
 from schurilu.krylov import pcg as serial_pcg
 
@@ -371,3 +372,61 @@ def test_definite_system_with_a_wide_range_stays_in_one_block():
                   callback=history.append)
     np.testing.assert_array_equal(info, 0)
     assert len(history) <= 60    # separate recurrences take more than n
+
+
+class FailingNumpy:
+    """NumPy whose functions run out of memory at a given count, unless they make no array."""
+    no_array = "copyto", "count_nonzero", "result_type"
+
+    def __init__(self, module=np):
+        self.module, self.calls, self.limit = module, 0, 0
+
+    def __getattr__(self, name):
+        value = getattr(self.module, name)
+        if name == "linalg":
+            return SimpleNamespace(LinAlgError=value.LinAlgError, norm=self.counted(value.norm))
+        if isinstance(value, type) or not callable(value) or name in self.no_array:
+            return value
+        return self.counted(value)
+
+    def counted(self, func):
+        def call(*args, **kwargs):
+            if kwargs.get("out") is None:
+                self.calls += 1
+                if self.calls == self.limit:
+                    raise MemoryError("no room")
+            return func(*args, **kwargs)
+        return call
+
+
+@pytest.mark.parametrize("singular", [False, True])
+def test_failure_of_any_small_array(singular, monkeypatch):
+    """The arrays of one number per column count too. The other ranks must not wait."""
+    n, k = 15, 3
+    rows = RowLayout.from_global_size(n)
+    A = 2*np.eye(n) - np.eye(n, k=1) - np.eye(n, k=-1)
+    B = np.random.default_rng(1).normal(size=(n, k))
+    if singular:    # the first column leaves the block
+        A[0, 0] = A[-1, -1] = 1.
+        B -= B.mean(axis=0)
+        B[:, 0] += 1.
+    op, b = RowOperator.from_local_matrix(rows, rows.local(A)), rows.local(B)
+    expected = pcg(op, b, maxiter=40)
+    arrays = FailingNumpy()
+    for module in (_block_pcg, _drivers):
+        monkeypatch.setattr(module, "np", arrays)
+
+    def run(limit):
+        arrays.calls, arrays.limit = 0, limit if rows.rank == rows.size-1 else 0
+        return pcg(op, b, maxiter=40)
+    X, info = run(0)
+    np.testing.assert_array_equal(info, expected[1])
+    np.testing.assert_array_equal(X, expected[0])
+    total = rows.comm.allgather(arrays.calls)[-1]
+    assert total > 20
+    faulthandler.dump_traceback_later(120, exit=True)    # if the ranks wait for each other
+    for limit in range(1, total+1):
+        with pytest.raises(MemoryError, match="no room"):
+            run(limit)
+        rows.comm.Barrier()
+    faulthandler.cancel_dump_traceback_later()

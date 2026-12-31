@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from math import isfinite
 from types import SimpleNamespace
 from typing import Any, Callable, Optional, Tuple
 
@@ -221,9 +222,12 @@ def _group(v, product, X, ids, R, powers, limit, precondition, finish, fresh):
 
     def back(old, sizes):
         """Take the iterates old, but the start of the block where no progress was made."""
-        lost = sizes > first
-        v.attempt(v.put, X, ids, old)
-        v.attempt(lambda: v.put(X, ids[lost], v.take(start, lost)))
+        def put():
+            v.put(X, ids, old)
+            lost = sizes > first
+            v.put(X, ids[lost], v.take(start, lost))
+
+        v.attempt(put)
 
     def direction_product(S):
         # A common exponent preserves Hermitian symmetry of Sᴴ A S.
@@ -236,52 +240,61 @@ def _group(v, product, X, ids, R, powers, limit, precondition, finish, fresh):
             with np.errstate(all="ignore"):
                 if state is None:
                     shift = v.powers(R)
-                    R, powers = v.attempt(v.scale, R, -shift, default=R), powers + shift
-                    state = BlockCG(v, psolve, R)
+                    R = v.attempt(lambda: v.scale(R, -shift), default=R)
+                    # A column that fails the check of its true residual stays in the
+                    # block until the others are done. A restart would slow them down.
+                    powers, pending = v.checked("block PCG", lambda: (
+                        powers + shift, np.zeros(len(ids), dtype=bool)))
                     base = powers
-                    largest = growth * state.lengths()
-                    first = last = np.sqrt(v.square_norms(R))
+                    state = BlockCG(v, psolve, R)
+                    largest = state.lengths(lambda sizes: growth * sizes)
+                    first = last = state.sums.norms(R)
                     # Add up the updates first. After a restart they are small, and
                     # so are their rounding errors.
                     start, D, unit = v.pick(X, ids), v.attempt(np.zeros_like, R, default=R), None
                     current = start
-                    # A column that fails the check of its true residual stays in the
-                    # block until the others are done. A restart would slow them down.
-                    pending = np.zeros(len(ids), dtype=bool)
                 delta, a_shift, residual = state.step(direction_product)
                 unit = a_shift if unit is None else unit
-                D, candidate = v.attempt(advance, start, D, delta, unit - a_shift, base - unit,
+                D, candidate = v.attempt(lambda: advance(start, D, delta, unit - a_shift, base - unit),
                                          default=(D, start))
-                norms = np.sqrt(v.square_norms(residual, candidate))
-            if not np.isfinite(norms).all():
+                # The next reduction reports a failure here. After it nothing is allocated.
+                scales, sizes, positive = v.attempt(lambda: (
+                    base.copy(), np.empty(len(ids)), np.ones(len(ids), dtype=bool)),
+                    default=(None, None, None))
+                norms = v.square_norms(residual, candidate)
+                np.sqrt(norms, out=norms)
+            if not all(map(isfinite, norms)):
                 raise _Breakdown
-            before, current, previous, last = current, candidate, last, norms.copy()
+            np.copyto(sizes, norms)
+            before, current, previous, last = current, candidate, last, sizes
             v.attempt(v.put, X, ids, candidate)
-            R, powers = residual, base.copy()
-            positive = np.ones(len(ids), dtype=bool)
+            R, powers = residual, scales
             keep, check = finish(step, ids, R, powers, positive, norms, pending)
-            if step == limit or not keep.any():
+            count = np.count_nonzero(keep)
+            if step == limit or not count:
                 break
             step += 1
-            ids, R, powers = ids[keep], v.pick(R, keep), powers[keep]
-            base, pending, largest = base[keep], (pending | check)[keep], largest[keep]
-            if not keep.all():
-                start, D = v.pick(start, keep), v.pick(D, keep)
-                before, current = v.pick(before, keep), v.pick(current, keep)
-                first, previous, last = first[keep], previous[keep], last[keep]
-            if check[keep].all():
+            np.logical_or(pending, check, out=pending)
+            restart = all(done for done, kept in zip(check, keep) if kept)
+            if count < len(ids):
+                ids, powers, base, pending, largest, first, previous, last = v.checked(
+                    "block PCG", lambda: [x[keep] for x in (
+                        ids, powers, base, pending, largest, first, previous, last)])
+                R, start, D, before, current = (
+                    v.pick(B, keep) for B in (R, start, D, before, current))
+            if restart:
                 state = None    # R holds the true residuals
                 continue
             with np.errstate(all="ignore"):
                 left = state.follow(keep)
-            grown = state.lengths() > largest if left else np.zeros(len(ids), dtype=bool)
-            if grown.any():
+            grown: Any = state.lengths(lambda sizes: sizes > largest) if left else ()
+            if any(grown):
                 back(before, previous)
-                apart.append((ids[grown], step))
-                ids = ids[~grown]
+                lost, ids = v.checked("block PCG", lambda: (ids[grown], ids[~grown]))
+                apart.append((lost, step))
                 if not len(ids):
                     break
-            if not left or grown.any():
+            if not left or any(grown):
                 state = None
                 ids, R, powers = fresh(ids)
                 if not len(ids):
@@ -289,7 +302,7 @@ def _group(v, product, X, ids, R, powers, limit, precondition, finish, fresh):
     except _Breakdown:
         # Isolate negative curvature or an unusable block without redoing a
         # successful step or a callback.
-        if state is not None and (last > first).any():
+        if state is not None and any(x > y for x, y in zip(last, first)):
             back(current, last)
             ids, R, powers = fresh(ids)
         if len(ids):
