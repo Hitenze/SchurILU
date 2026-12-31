@@ -102,7 +102,8 @@ class Mixed:
         peak = _peaks(b)
         fits = np.isfinite(peak) & (peak > 0)
         exponent = np.where(fits, np.frexp(peak)[1], 0)
-        x = self._apply_array(_times_power2(b, -exponent, self.dtype)).reshape(b.shape)
+        with np.errstate(over="ignore", invalid="ignore"):    # a result out of range is solved again
+            x = self._apply_array(_times_power2(b, -exponent, self.dtype)).reshape(b.shape)
         size, half = _peaks(x), self._half
         high, low = fits & ~np.isfinite(size), fits & (size < 2. ** -half)
         if np.any(high | low):    # the result is out of range or loses digits, unlike that of b itself

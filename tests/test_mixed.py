@@ -275,3 +275,19 @@ def test_one_more_solve_only_out_of_range():
         assert len(calls) == count
         np.testing.assert_allclose(x[:, 0], float(np.float32(factor))**2 * b[:, 0], rtol=1e-6)
         assert not x[:, 1].any() and not np.isfinite(x[:, 2]).all()
+
+
+def test_overflow_of_the_first_solve_is_silent():
+    """NumPy reports an overflow only if the result does not fit at the second scale either."""
+    A = sparse.csr_matrix(np.array([[1, -5], [0, 1]], np.float32) * np.float32(2.**-126))
+    M = si.mixed(si.ilu0(A, backend="python"))
+    b = np.array([61., 57.]) * 2.**-105
+    with np.errstate(over="raise", invalid="raise"), warnings.catch_warnings():
+        warnings.simplefilter("error")
+        for v in (b, np.c_[b, b * 2.**200, 0 * b]):
+            np.testing.assert_array_equal(A.astype(np.float64) @ M.solve(v), v)
+    A = sparse.csr_matrix(np.array([[1e-38, -1e38], [0, 1e-38]], np.float32))
+    with pytest.warns(RuntimeWarning, match="tiny pivot"):
+        M = si.mixed(si.ilu0(A, backend="python"))
+    with np.errstate(over="raise"), pytest.raises(FloatingPointError):
+        M.solve(np.ones(2))
