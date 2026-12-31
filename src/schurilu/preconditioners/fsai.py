@@ -384,7 +384,8 @@ def _checked_factor(A, repair, factor, curvature_test=None, stacklevel=3):
     delta = (A - adjoint).tocoo()
     size = _magnitudes(delta.data)
     asymmetry = np.bincount(delta.row, size, A.shape[0]) if size.any() else 0.
-    scale = np.sqrt(_magnitudes(A.diagonal()))
+    diag = A.diagonal()
+    scale = np.sqrt(_magnitudes(diag))
     if np.any(size > 64 * eps * scale[delta.row] * scale[delta.col]):
         if not repair:
             raise LinAlgError("fsai0 requires a Hermitian matrix")
@@ -392,11 +393,15 @@ def _checked_factor(A, repair, factor, curvature_test=None, stacklevel=3):
                       stacklevel=stacklevel)
         A = (0.5 * A + 0.5 * adjoint).tocsr()
         A.sort_indices()
+        diag = A.diagonal()
         asymmetry = 0.
 
-    diag = A.diagonal().real
+    diag = diag.real
     off = _off_diagonal(A)
-    radii = np.asarray(off.sum(axis=1)).ravel()
+    if off.dtype == np.float64:
+        radii = off @ np.ones(len(diag))    # faster than sum
+    else:    # rounded as a diagonal made with sum
+        radii = np.asarray(off.sum(axis=1)).ravel()
     try:
         if not _is_positive_definite(A, diag, off, radii, curvature_test, asymmetry):
             kind = "Hermitian" if np.iscomplexobj(A) else "symmetric"
