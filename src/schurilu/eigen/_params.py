@@ -6,6 +6,7 @@ from __future__ import annotations
 from typing import Any, Optional, Tuple
 
 import numpy as np
+import scipy.linalg as la
 import scipy.sparse as sp
 
 from schurilu._params import check_int as check_int, check_real as _check_real
@@ -39,10 +40,12 @@ def check_operator_metadata(op: Any, name: str) -> None:
         raise ValueError(f"{name} must be {required}, operator declares {flag}=False")
 
 
-def as_symmetric_csr(A: Any, name: str = "A", *, hermitian: bool = False) -> sp.csr_matrix:
+def as_symmetric_csr(A: Any, name: str = "A", *, hermitian: bool = False,
+                     option: str = "hermitian=True") -> sp.csr_matrix:
     """Check shape, finiteness and symmetry or Hermiticity before solving.
 
     Without explicit Hermitian mode, every imaginary part must be zero.
+    ``option`` names the caller's way to pass a complex matrix.
     """
     A = ensure_csr(A)
     if A.ndim != 2 or A.shape[0] != A.shape[1]:
@@ -51,8 +54,7 @@ def as_symmetric_csr(A: Any, name: str = "A", *, hermitian: bool = False) -> sp.
         raise ValueError(f"{name} must be nonempty")
     if A.dtype.kind == "c" and not hermitian:
         if np.any(A.data.imag != 0):
-            raise TypeError(f"{name} is complex, use method='lobpcg' in eigen.extreme or "
-                            "hermitian=True in the spectral estimates")
+            raise TypeError(f"{name} is complex, use {option} for a Hermitian matrix")
         A = A.real
     if A.dtype.kind not in "fiubc":
         raise TypeError(f"{name} must have numeric entries, got dtype {A.dtype}")
@@ -70,6 +72,37 @@ def as_symmetric_csr(A: Any, name: str = "A", *, hermitian: bool = False) -> sp.
     return A
 
 
+def check_spd(M: sp.csr_matrix, name: str = "M") -> None:
+    """Raise ``ValueError`` when the symmetric ``M`` is clearly not positive definite.
+
+    A positive diagonal is checked exactly. Then the smallest eigenvalue of
+    the diagonally scaled ``D^{-1/2} M D^{-1/2}`` is computed for small
+    matrices and estimated by Lanczos for the others. A Ritz value is never
+    below the smallest eigenvalue, so a negative one proves that ``M`` is not
+    positive definite. The estimate needs no factorization and can miss a small
+    negative eigenvalue.
+    """
+    d = M.diagonal().real
+    if np.any(d <= 0):
+        j = int(np.flatnonzero(d <= 0)[0])
+        raise ValueError(f"{name} must be symmetric positive definite; "
+                         f"its diagonal entry {j} is {d[j]:g}")
+    n = M.shape[0]
+    s = sp.diags(1.0 / np.sqrt(d))
+    Ms = (s @ M @ s).tocsr()
+    if n <= 200:
+        w = np.linalg.eigvalsh(Ms.toarray())
+    else:
+        from schurilu.krylov import lanczos_tridiagonal
+
+        T = lanczos_tridiagonal(Ms, np.random.default_rng(0).standard_normal(n), m=60)
+        w = la.eigvalsh_tridiagonal(T.d, T.e)
+    # An ill-conditioned M is accepted down to the rounding level.
+    if w[0] <= 8 * np.finfo(float).eps * w[-1]:
+        raise ValueError(f"{name} must be symmetric positive definite; the smallest "
+                         f"eigenvalue of its diagonally scaled form is about {w[0]:.3g}")
+
+
 def check_interval(interval: Any, name: str = "interval") -> Tuple[float, float]:
     try:
         a, b = interval
@@ -82,7 +115,7 @@ def check_interval(interval: Any, name: str = "interval") -> Tuple[float, float]
 
 
 def check_real(value: Any, name: str) -> float:
-    # Intervals can extend below zero.
+    # Intervals and shifts can extend below zero.
     return _check_real(value, name, minimum=-np.inf)
 
 
