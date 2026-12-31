@@ -594,3 +594,19 @@ def test_fsai_small_matrices_need_no_iteration(monkeypatch):
     diag = np.nextafter(np.asarray(W.sum(axis=1)).ravel(), np.inf)
     fsai0(sparse.csr_matrix(W + sparse.diags(diag)))
     assert not _fsai_accepts(diag - 1e-9, W)
+
+
+@pytest.mark.parametrize("n", [65, 255])
+@pytest.mark.parametrize("dtype", [np.float32, np.complex64])
+def test_fsai_singular_star_in_single_precision(n, dtype):
+    """The center holds the exact sum of the leaves, which single precision rounds."""
+    w = np.full(n - 1, 2.**-24)
+    w[1:3] = 1, 2.**-23
+    A = np.diag(np.r_[w.sum(), w])
+    A[0, 1:] = A[1:, 0] = -w
+    S = A.astype(dtype)
+    assert np.array_equal(S, A) and not (A @ np.ones(n)).any()
+    with pytest.raises(np.linalg.LinAlgError, match="positive definite"):
+        fsai0(S)
+    S[0, 0] = 1.001
+    fsai0(S)

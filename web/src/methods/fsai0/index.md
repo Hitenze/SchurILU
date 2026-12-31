@@ -107,9 +107,10 @@ before it starts:
    $64\,\varepsilon$ (double precision). For $n \le 64$ it is computed
    densely; larger matrices with bandwidth at most 16 or $n \le 256$ are
    tested with a banded or dense Cholesky factorization. In single precision,
-   a matrix with more than 64 rows and a wider band is accepted earlier, if it
+   a matrix with more than 256 rows and a wider band is accepted earlier, if it
    is weakly dominant with rounded row sums and has a strictly dominant row in
-   each connected component, because the tests that follow are slow there. The rest are tested with CG from a random
+   each connected component, because the tests that follow are slow there. A singular matrix can
+   pass this way. The rest are tested with CG from a random
    vector, where a direction of nonpositive curvature proves that the matrix
    is not positive definite and convergence accepts it (the chance that the
    start hides a negative eigenvalue is about $10^{-6}$). If CG does not

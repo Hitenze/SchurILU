@@ -263,8 +263,9 @@ def _is_positive_definite(A, diag, off, radii, curvature_test=None, asymmetry=0.
         return True
     n = A.shape[0]
     single = diag.dtype == np.float32
-    if single and n > 64 and np.all(diag >= radii):
-        # Dominant up to the rounding of the sums. To tell more can take minutes for a wide band.
+    if single and n > 256 and np.all(diag >= radii):
+        # Dominant up to the rounding of the sums. To tell more can take minutes for a wide band,
+        # so a singular matrix can pass.
         wide = np.max(np.arange(n) - A.indices[A.indptr[:-1]]) > 16
         if wide and _every_component(off, diag > radii):
             return True
