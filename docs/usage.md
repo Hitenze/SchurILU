@@ -494,10 +494,11 @@ leaves the cycle count unrestricted within the `maxiter=600` budget.
 `fsai0(A)` builds a factorized sparse approximate inverse on the lower
 triangular pattern. It stores the factor as `M.L` and applies
 `M.L.conj().T @ M.L`. The default `repair=False` raises `LinAlgError`
-when the Hermitian positive definiteness check fails. A matrix that is singular
-up to the rounding of its diagonal, such as a graph Laplacian, fails it too. With
-`repair=True`, the routine can take the Hermitian part and shift the
-diagonal to strict dominance. Each correction emits a warning. These corrections affect only the preconditioner.
+when the Hermitian positive definiteness check fails. In double precision, a
+graph Laplacian usually fails it too, also where the rounded row sums on its
+diagonal make it barely definite. With `repair=True`, the routine can take the
+Hermitian part and shift the diagonal to strict dominance. Each correction emits
+a warning. These corrections affect only the preconditioner.
 
 ```python
 import numpy as np

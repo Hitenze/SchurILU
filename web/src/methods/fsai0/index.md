@@ -93,10 +93,16 @@ before it starts:
 1. **Hermitian.** Every stored pair must satisfy
    $\lvert a_{ij} - \bar a_{ji} \rvert \le 64\,\varepsilon \sqrt{\lvert a_{ii} a_{jj} \rvert}$,
    where $\varepsilon$ is the machine epsilon of the matrix type.
-2. **Positive definite.** All diagonal entries must be positive. Strict
-   diagonal dominance in every row proves positive definiteness, and so
-   does weak dominance with at least one strictly dominant row in each
-   connected component of the graph. Otherwise the matrix is scaled to
+2. **Positive definite.** All diagonal entries must be positive. Diagonal
+   dominance is tested first, with exact row sums. A row with $k$
+   off-diagonal entries counts as strictly dominant if its diagonal entry
+   exceeds the sum of their magnitudes by more than
+   $(k + 1)\,\varepsilon\,a_{ii}$, since the diagonal is often a rounded row
+   sum. $A$ is accepted if every row is strictly dominant. It is also
+   accepted if no row misses dominance by more than that rounding, each
+   connected component of the graph has a strictly dominant row, and
+   elimination along a spanning tree from these rows shows that they make
+   up for what the other rows miss. Otherwise the matrix is scaled to
    unit diagonal and its smallest eigenvalue must exceed
    $64\,\varepsilon$ (double precision). For $n \le 64$ it is computed
    densely; larger matrices with bandwidth at most 16 are tested with a

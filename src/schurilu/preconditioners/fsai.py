@@ -8,7 +8,8 @@ import numpy as np
 import numpy.typing as npt
 from scipy.linalg import LinAlgError, cholesky, cholesky_banded, eigvalsh, solve_triangular
 from scipy.sparse import csr_matrix, spmatrix
-from scipy.sparse.csgraph import connected_components, dijkstra, reverse_cuthill_mckee
+from scipy.sparse.csgraph import (breadth_first_order, connected_components, dijkstra,
+                                  reverse_cuthill_mckee)
 from scipy.sparse.linalg import LinearOperator, splu
 
 from schurilu import backend as _backend
@@ -165,43 +166,81 @@ def _dominance(diag, off):
     return gap
 
 
-def _is_dominant(diag, off):
+def _is_dominant(diag, off, exact=True):
     """Whether diagonal dominance alone shows that the matrix is positive definite.
 
     The diagonal is often a rounded row sum, also that of a singular matrix. So a row counts as
     strictly dominant only beyond that rounding, and may fall short of dominance within it if
-    the strict rows make up for that. For a path from a strict row with excess e to row i along
-    entries w, |x_i|^2 <= (1 / e + sum 1 / w) x^H A x if no row falls short.
+    the strict rows make up for that. `exact` is False if the entries of `off` are rounded.
     """
     n = len(diag)
     if not n:
         return True
     gap = _dominance(diag, off)
     rounding = (np.diff(off.indptr) + 1) * np.finfo(diag.dtype).eps * diag
-    excess = gap - rounding
-    strict = np.flatnonzero(excess > 0)
-    if strict.size == n:
-        return True
-    if not strict.size or not np.all(gap >= -rounding):
+    if not np.all(gap >= -rounding):
         return False
-    short = np.flatnonzero(gap < 0)
-    if not short.size:
-        ncomp, labels = connected_components(off, directed=False)
-        return np.unique(labels[strict]).size == ncomp
-    # Shortest paths from an extra node that is joined to the strict rows. Rows out of reach are inf.
+    if not exact:
+        gap -= 2 * np.finfo(np.float64).eps * diag
+    excess = gap - rounding
+    if np.all(excess > 0):
+        return True
+    ncomp, labels = connected_components(off, directed=False)
+    largest = np.zeros(ncomp)
+    np.maximum.at(largest, labels, excess)
+    if not largest.min() > 0:
+        return False
+    # On a path of entries w from a row with excess e, |x_i|^2 <= (1 / e + sum 1 / w) x^H A x if no
+    # row falls short. The rows that do must not use up x^H A x, and half is left for rounding.
+    # A path has fewer than n entries. If that is too crude, take the shortest paths.
+    missing = -gap[gap < 0].sum()
+    if not missing:
+        return True
     with np.errstate(over="ignore"):
-        length = np.concatenate([1 / off.data, 1 / excess[strict]])
-        cols = np.concatenate([off.indices, strict])
-        ptr = np.concatenate([off.indptr, [len(cols)]])
-        graph = csr_matrix((length, cols, ptr), shape=(n + 1, n + 1))
-        distance = dijkstra(graph, indices=n)[:n]
-        return bool(np.isfinite(distance).all() and -gap[short] @ distance[short] < .5)
+        if missing * (1 / largest.min() + n / off.data.min()) < .5:
+            return True
+    return _is_tree_definite(gap, excess, off)
+
+
+def _is_tree_definite(gap, excess, off):
+    """Whether x^H A x > 0 follows from the edges of a spanning tree alone.
+
+    x^H A x is at least the sum of gap_i |x_i|^2 and w |x_i - x_j|^2 over the edges. The tree has
+    the shortest paths of lengths 1 / w from an extra node, where x = 0, joined to the strict rows
+    by their excess. Leaves are eliminated first: a row with the gap g on the edge w to its parent
+    needs g + w > 0 and adds g w / (g + w) to the gap of the parent.
+    """
+    n = len(gap)
+    strict = np.flatnonzero(excess > 0)
+    with np.errstate(over="ignore"):
+        lengths = np.concatenate([1 / off.data, 1 / excess[strict]])
+    ptr = np.concatenate([off.indptr, [len(lengths)]])
+    graph = csr_matrix((lengths, np.concatenate([off.indices, strict]), ptr), shape=(n + 1, n + 1))
+    distance, parent = (v[:n] for v in dijkstra(graph, indices=n, return_predecessors=True))
+    if parent.min() < 0:    # a length overflowed
+        return False
+    if -np.minimum(gap, 0) @ distance < .5:    # the bound of _is_dominant
+        return True
+    rows = np.arange(n)
+    weight = np.asarray(off[rows, np.minimum(parent, n - 1)], dtype=np.float64).ravel()
+    weight = np.where(parent == n, excess, weight).tolist()
+    tree = csr_matrix((np.ones(n), (parent, rows)), shape=(n + 1, n + 1))
+    order = breadth_first_order(tree, n, return_predecessors=False)[:0:-1]
+    # A strict row has its gap in the edge to the extra node.
+    rest = np.append(np.where(excess > 0, 0, gap), 0).tolist()
+    up = parent.tolist()
+    for i in order.tolist():
+        g, w = rest[i], weight[i]
+        if g <= -.5 * w:    # half of w is left for rounding
+            return False
+        rest[up[i]] += g * w / (g + w)
+    return True
 
 
 def _is_positive_definite(A, diag, off):
     if np.any(diag <= 0):
         return False
-    if _is_dominant(diag, off):
+    if _is_dominant(diag, off, not np.iscomplexobj(A)):
         return True
     n = A.shape[0]
     scale = 1.0 / np.sqrt(diag.astype(np.float64))
@@ -302,7 +341,8 @@ def fsai0(A: Union[spmatrix, npt.ArrayLike], *, repair: bool = False,
         A.sort_indices()
 
     diag = A.diagonal().real
-    off = csr_matrix((_magnitudes(A.data), A.indices, A.indptr), shape=A.shape, copy=True)
+    wide = A.data.astype(np.complex128, copy=False) if np.iscomplexobj(A) else A.data
+    off = csr_matrix((_magnitudes(wide), A.indices, A.indptr), shape=A.shape, copy=True)
     off.setdiag(0)
     off.eliminate_zeros()
     radii = np.asarray(off.sum(axis=1)).ravel()

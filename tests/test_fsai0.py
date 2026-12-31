@@ -455,3 +455,62 @@ def test_fsai_shortfall_far_from_the_strict_row():
     A = sparse.csr_matrix(sparse.diags(diag) - W)
     assert np.ones(n - 1) @ (A[1:, 1:] @ np.ones(n - 1)) < 0
     assert not _fsai_accepts(diag, W)
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.complex64, np.complex128])
+def test_fsai_dominance_in_other_types(monkeypatch, dtype):
+    """A large grid held along one side needs no further check. A grid held nowhere is singular."""
+    from schurilu.preconditioners import fsai
+
+    monkeypatch.setattr(fsai, "_curvature_test", None)
+    monkeypatch.setattr(fsai, "eigvalsh", None)
+    m = 200
+    rng = np.random.default_rng(0)
+    nodes = np.arange(m * m).reshape(m, m)
+    rows = np.r_[nodes[:-1].ravel(), nodes[:, :-1].ravel()]
+    cols = np.r_[nodes[1:].ravel(), nodes[:, 1:].ravel()]
+    weights = -10.**rng.uniform(-1, 1, len(rows))
+    if np.dtype(dtype).kind == "c":
+        weights = weights * np.exp(2j * np.pi * rng.random(len(rows)))
+    W = sparse.coo_matrix((weights.astype(dtype), (rows, cols)), shape=(m * m, m * m)).tocsr()
+    W = W + W.conj().T
+    diag = np.asarray(abs(W).sum(axis=1), dtype=np.zeros(1, dtype).real.dtype).ravel()
+    off = abs(W.astype(np.result_type(dtype, np.float64)))
+    exact = np.dtype(dtype).kind != "c"
+    assert not fsai._is_dominant(diag, off, exact)
+    assert not fsai._is_dominant(np.nextafter(diag, diag.dtype.type(np.inf)), off, exact)
+    diag[nodes[0]] += 1
+    assert (fsai._dominance(diag, off) < 0).any()
+    fsai0(sparse.csr_matrix(W + sparse.diags(diag), dtype=dtype))
+
+
+def test_fsai_dominance_needs_a_strict_row_in_each_component():
+    from schurilu.preconditioners.fsai import _is_dominant
+
+    path = sparse.diags([np.ones(99), np.ones(99)], [-1, 1], format="csr")
+    diag = np.asarray(path.sum(axis=1)).ravel()
+    held = diag.copy()
+    held[40] += 1
+    assert _is_dominant(held, path)
+    assert not _is_dominant(diag, path)
+    assert not _is_dominant(np.r_[held, diag], sparse.block_diag([path, path], format="csr"))
+
+
+@pytest.mark.parametrize("dtype", [np.complex64, np.complex128])
+def test_fsai_counts_the_rounding_of_complex_magnitudes(dtype):
+    """Each row of this star is dominant in terms of rounded magnitudes, but the star is indefinite."""
+    real = np.zeros(1, dtype).real.dtype
+    leaves, weak = 16, 1e-3 * np.finfo(dtype).eps
+    units = np.exp(2j * np.pi * np.random.default_rng(0).random(4000)).astype(dtype)
+    squares = [Fraction(float(z.real))**2 + Fraction(float(z.imag))**2 for z in units]
+    rounded = np.hypot(units.real, units.imag)
+    a = max(range(len(units)), key=lambda i: squares[i] - Fraction(float(rounded[i]))**2)
+    n = leaves + 2
+    A = np.zeros((n, n), dtype)
+    A[0, 1:-1] = units[a]
+    A[-2, -1] = weak
+    A += A.conj().T
+    A[np.arange(n), np.arange(n)] = np.r_[leaves * rounded[a], np.full(leaves, rounded[a]), 1]
+    A[-2, -2] = np.nextafter(rounded[a], real.type(2))
+    with pytest.raises(np.linalg.LinAlgError, match="positive definite"):
+        fsai0(sparse.csr_matrix(A))
