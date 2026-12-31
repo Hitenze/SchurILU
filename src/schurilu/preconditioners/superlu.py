@@ -34,12 +34,11 @@ class SuperLUResult:
         if b.ndim not in (1, 2) or b.shape[0] != self.n:
             raise ValueError(f"b must have shape (n,) or (n, k) with n={self.n}, got {b.shape}")
         b = b[self.perm]
-        shift = None
-        if self.row_scale is not None:
-            b, shift = _scale_rhs(b, self.row_scale)
-        y = superlu_solve(self.lu.solve, self.dtype, b)
-        if shift is not None:
-            y = scale_power2(y, shift)
+        if self.row_scale is None:
+            y = superlu_solve(self.lu.solve, self.dtype, b)
+        else:
+            y = sum(scale_power2(superlu_solve(self.lu.solve, self.dtype, part), shift)
+                    for part, shift in _scale_rhs(b, self.row_scale, self.dtype))
         x = np.empty(y.shape, dtype=y.dtype)
         x[self.perm] = y
         return x
@@ -51,16 +50,32 @@ class SuperLUResult:
         return self.solve(b)
 
 
-def _scale_rhs(b, row_scale):
-    """b with scaled rows, divided by a power of two per column that keeps the entries in range."""
+def _scale_rhs(b, row_scale, dtype):
+    """Parts of b with scaled rows, and the exponent of the power of two that divides each.
+
+    There is one part and no such power if the scaled entries are in the range of dtype.
+    Other columns are split by the size of the entries, so that no entry is lost.
+    """
     b = b.astype(np.result_type(b.dtype, np.float64), copy=False)
     exponents = np.frexp(row_scale)[1] - 1
     if b.ndim == 2:
         exponents = exponents[:, None]
-    size = np.maximum(np.abs(b.real), np.abs(b.imag))
-    top = np.where(size > 0, np.frexp(size)[1] + exponents, -10000).max(axis=0, initial=-10000)
-    top = np.where(top > -10000, top, 0)
-    return scale_power2(b, exponents - top), top
+    limits = np.finfo(dtype)
+    sizes = [np.where(v != 0, np.frexp(v)[1] + exponents, 0)
+             for v in ((b.real, b.imag) if np.iscomplexobj(b) else (b,))]
+    low, high = np.min(sizes, axis=(0, 1)), np.max(sizes, axis=(0, 1))
+    split = (low <= limits.minexp) | (high > limits.maxexp - 8)
+    if not split.any():
+        yield scale_power2(b, exponents), 0
+        return
+    # Each part spans half of the range of dtype, around 1.
+    width = limits.maxexp
+    numbers = [np.where(split, (high - v) // width, 0) for v in sizes]
+    for k in range(np.max(numbers) + 1):
+        shift = np.where(split, high - k * width - width // 2, 0)
+        part = [np.where(number == k, v, 0) for number, v in zip(numbers, (b.real, b.imag))]
+        yield scale_power2(part[0] + 1j * part[1] if len(part) == 2 else part[0],
+                           exponents - shift), shift
 
 
 def _scale_rows(B):
@@ -70,16 +85,21 @@ def _scale_rows(B):
     differ by a factor of at most 10, as in SuperLU's dgssvx, if every diagonal entry is the
     largest of its column and so a good pivot already, or if entries would underflow.
     """
-    size = _magnitudes(B.data)
+    # SuperLU returns zeros if the modulus of a complex entry exceeds the largest number.
+    with np.errstate(over="ignore"):
+        half = np.isinf(_magnitudes(B.data)).any()
+    size = _magnitudes(B.data * .5 if half else B.data)
     rows = np.zeros(B.shape[0], dtype=size.dtype)
     np.maximum.at(rows, B.indices, size)
-    if not np.isfinite(rows).all() or rows.min() >= 0.1 * rows.max():
+    if not np.isfinite(rows).all():
         return None
-    if np.all(_magnitudes(B.diagonal()) >= np.maximum.reduceat(size, B.indptr[:-1])):
+    if not half and (rows.min() >= 0.1 * rows.max() or np.all(
+            _magnitudes(B.diagonal()) >= np.maximum.reduceat(size, B.indptr[:-1]))):
         return None
     exponents = np.clip(-np.frexp(rows)[1], -1022, 1022)
     if np.any(np.ldexp(size, exponents[B.indices]) < np.finfo(size.dtype).tiny):
         return None
+    exponents -= half
     return scale_power2(B.data, exponents[B.indices]).astype(B.dtype, copy=False), np.ldexp(1.0, exponents)
 
 

@@ -43,7 +43,9 @@ class ExportedLU:
 
         self.rows, self.cols = rows, cols
         with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
-            dinv = 1.0 / U.diagonal()
+            d = U.diagonal()
+            # The modulus of a complex pivot can exceed the largest number.
+            dinv = np.where(np.isinf(abs(d)), .5 / (d * .5), 1.0 / d)
         if not all(np.isfinite(a).all() for a in (dinv, L.data, U.data)):
             raise RuntimeError("SuperLU produced a zero pivot or non-finite factors")
         self.dtype = L.dtype

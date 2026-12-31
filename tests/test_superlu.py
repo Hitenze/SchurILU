@@ -187,6 +187,32 @@ def test_scaled_right_hand_sides_do_not_underflow():
     np.testing.assert_allclose(M.solve(B[:, 1]), X[1], rtol=1e-14)
 
 
+@pytest.mark.parametrize("dtype,p,q", [(np.float32, 60, 100), (np.complex64, 60, 100),
+                                       (np.float64, 500, 900), (np.complex128, 500, 900)])
+def test_scaled_right_hand_sides_keep_small_entries(dtype, p, q):
+    """Entries far below the largest one of their column, also farther than dtype reaches."""
+    A = sp.csr_matrix(np.array([[1, 2.**p, 0], [0, 2.**(p - 1), 0], [0, 0, 1]], dtype=dtype))
+    M = schurilu.superlu(A, droptol=0)
+    assert M.row_scale is not None
+    unit = 1j if np.iscomplexobj(A) else 1
+    b = unit * np.array([[1, 0, 2.**q], [2.**-q, 0, 2.**q], [0, 0, 0]], dtype=dtype).T
+    np.testing.assert_array_equal(M.solve(b), b)
+    for column in b.T:
+        np.testing.assert_array_equal(M.solve(column), column)
+
+
+@pytest.mark.parametrize("dtype,p", [(np.float32, 80), (np.complex64, 80),
+                                     (np.float64, 550), (np.complex128, 550)])
+def test_solutions_with_entries_of_very_different_size(dtype, p):
+    A = sp.csr_matrix(np.array([[0, 1], [64, 0]], dtype=dtype))
+    M = schurilu.superlu(A, droptol=0)
+    assert M.row_scale is not None
+    x = np.array([[2.**p, 2.**-p, 1, 0], [2.**-p, 2.**p, 2.**-p, 2.**-p]], dtype=dtype)
+    np.testing.assert_array_equal(M.solve(A @ x), x)
+    for column in x.T:
+        np.testing.assert_array_equal(M.solve(A @ column), column)
+
+
 def test_scale_must_be_a_boolean():
     with pytest.raises(TypeError, match="scale must be a boolean"):
         schurilu.superlu(sp.eye(3), droptol=0, scale="rows")
@@ -198,3 +224,16 @@ def test_armsc_last_level_with_uneven_rows(dtype):
     M = schurilu.arms(A, variant="armsc", nlev=0, droptol_last=0)
     assert M.last_solver == "splu"
     np.testing.assert_allclose(M.solve(A @ x), x, rtol=0, atol=1e-5)
+
+
+@pytest.mark.parametrize("dtype,z", [(np.complex64, 3e38 + 3e38j), (np.complex128, 1.5e308 + 1.5e308j)])
+def test_entries_whose_modulus_overflows(dtype, z):
+    """SuperLU itself returns zeros here."""
+    B = np.array([[1, .1, 0], [.1, -1, .2], [0, .2, 1]])
+    b = np.array([64, 128, -64], dtype=dtype)
+    A = (B * z).astype(dtype)
+    x = np.linalg.solve(B, b) * 2.**-10 / (z * 2.**-10)
+    for M in (schurilu.superlu(A, droptol=0),
+              schurilu.arms(A, variant="armsc", nlev=0, droptol_last=0)):
+        np.testing.assert_allclose(M.solve(b) / abs(x).max(), x / abs(x).max(),
+                                   atol=100 * np.finfo(dtype).eps)
