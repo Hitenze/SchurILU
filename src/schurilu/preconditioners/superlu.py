@@ -11,6 +11,7 @@ from scipy.sparse.linalg import spilu, splu
 from schurilu._operators import permutation, scale_power2, superlu_solve
 from schurilu.utils._helpers import _check_finite, ensure_csr
 from schurilu._params import check_real
+from schurilu.preconditioners._base import _magnitudes
 from schurilu.reordering import ordering as _ordering
 
 
@@ -33,9 +34,12 @@ class SuperLUResult:
         if b.ndim not in (1, 2) or b.shape[0] != self.n:
             raise ValueError(f"b must have shape (n,) or (n, k) with n={self.n}, got {b.shape}")
         b = b[self.perm]
+        shift = None
         if self.row_scale is not None:
-            b = b * (self.row_scale if b.ndim == 1 else self.row_scale[:, None])
+            b, shift = _scale_rhs(b, self.row_scale)
         y = superlu_solve(self.lu.solve, self.dtype, b)
+        if shift is not None:
+            y = scale_power2(y, shift)
         x = np.empty(y.shape, dtype=y.dtype)
         x[self.perm] = y
         return x
@@ -47,15 +51,36 @@ class SuperLUResult:
         return self.solve(b)
 
 
-def _row_exponents(B):
-    """Powers of two that bring the largest entry of each row into [0.5, 1).
+def _scale_rhs(b, row_scale):
+    """b with scaled rows, divided by a power of two per column that keeps the entries in range."""
+    b = b.astype(np.result_type(b.dtype, np.float64), copy=False)
+    exponents = np.frexp(row_scale)[1] - 1
+    if b.ndim == 2:
+        exponents = exponents[:, None]
+    size = np.maximum(np.abs(b.real), np.abs(b.imag))
+    top = np.where(size > 0, np.frexp(size)[1] + exponents, -10000).max(axis=0, initial=-10000)
+    top = np.where(top > -10000, top, 0)
+    return scale_power2(b, exponents - top), top
 
-    None if the row sizes differ by a factor of at most 10, as in SuperLU's dgssvx.
+
+def _scale_rows(B):
+    """Scale the rows of B by powers of two that bring their largest entries into [0.5, 1).
+
+    Return the entries and the powers, or None if the rows stay as they are: if their sizes
+    differ by a factor of at most 10, as in SuperLU's dgssvx, if every diagonal entry is the
+    largest of its column and so a good pivot already, or if entries would underflow.
     """
-    size = abs(B).max(axis=1).toarray().ravel()
-    if not np.isfinite(size).all() or size.min() >= 0.1 * size.max():
+    size = _magnitudes(B.data)
+    rows = np.zeros(B.shape[0], dtype=size.dtype)
+    np.maximum.at(rows, B.indices, size)
+    if not np.isfinite(rows).all() or rows.min() >= 0.1 * rows.max():
         return None
-    return np.clip(-np.frexp(size)[1], -1022, 1022)
+    if np.all(_magnitudes(B.diagonal()) >= np.maximum.reduceat(size, B.indptr[:-1])):
+        return None
+    exponents = np.clip(-np.frexp(rows)[1], -1022, 1022)
+    if np.any(np.ldexp(size, exponents[B.indices]) < np.finfo(size.dtype).tiny):
+        return None
+    return scale_power2(B.data, exponents[B.indices]).astype(B.dtype, copy=False), np.ldexp(1.0, exponents)
 
 
 def superlu(
@@ -76,6 +101,8 @@ def superlu(
     if getattr(A, "tensors", False) is True:
         device = getattr(A, "device", "a GPU")
         raise TypeError(f"superlu: expected a matrix on the CPU, got one on {device}")
+    if not isinstance(scale, (bool, np.bool_)):
+        raise TypeError("scale must be a boolean")
     A = ensure_csr(A, finite=check_finite)
     n = A.shape[0]
     if A.shape[0] != A.shape[1]:
@@ -105,11 +132,13 @@ def superlu(
             raise RuntimeError("Factor is exactly singular (structural rank deficient)")
     row_scale = None
     if not droptol and scale and n:
-        exponents = _row_exponents(B)
-        if exponents is not None:
-            B.data = scale_power2(B.data, exponents[B.indices]).astype(dtype, copy=False)
-            row_scale = np.ldexp(1.0, exponents)
+        scaled = _scale_rows(B)
+        if scaled is not None:
+            B.data, row_scale = scaled
     opts = {}
+    if row_scale is not None:
+        # The largest entries of the scaled rows differ by a factor of up to 2.
+        opts["diag_pivot_thresh"] = 0.5
     if diag_pivot_thresh is not None:
         opts["diag_pivot_thresh"] = check_real(diag_pivot_thresh, "diag_pivot_thresh")
     if droptol is None or droptol == 0:

@@ -293,8 +293,8 @@ SciPy's SuperLU wrappers (`spilu`, `splu`). [Method page](/methods/superlu/)
 | `fill_factor` | `20.0` | Fill limit passed to `spilu` (at least 1). |
 | `ordering` | `"nd"` | Symmetric ordering: `"nd"`, `"amd"`, `"rcm"` or `"natural"`. |
 | `perm` | `None` | Explicit permutation; overrides `ordering`. |
-| `diag_pivot_thresh` | `None` | Passed to SciPy when given. |
-| `scale` | `True` | Scale the rows before the complete LU if their sizes differ by more than a factor of 10. Not used for incomplete LU. |
+| `diag_pivot_thresh` | `None` | Passed to SciPy when given; 0.5 if the rows are scaled. |
+| `scale` | `True` | Scale the rows before the complete LU if their sizes differ by more than a factor of 10 and the diagonal entries are not the largest in their columns. Not used for incomplete LU. |
 | `check_finite` | `True` | As in `ilu0`. |
 
 **Returns** a [`SuperLUResult`](#superluresult). There is no `backend`

@@ -1,3 +1,5 @@
+from fractions import Fraction
+
 import numpy as np
 import pytest
 import scipy.sparse as sp
@@ -127,6 +129,67 @@ def test_when_rows_are_scaled():
     M = schurilu.superlu(uneven, droptol=0)
     size = abs(uneven).max(axis=1).toarray().ravel()[M.perm] * M.row_scale
     assert .5 <= size.min() and size.max() < 1
+
+
+def diffusion(m, seed=0):
+    """-div(k grad u) on a cube with random k, symmetric positive definite."""
+    k = 10.**np.random.default_rng(seed).normal(size=(m, m, m))
+    index = np.arange(m**3).reshape(k.shape)
+    diag, rows, cols, entries = np.zeros(m**3), [], [], []
+    for axis in range(3):
+        K, i = np.moveaxis(k, axis, 0), np.moveaxis(index, axis, 0)
+        w = (2 / (1 / K[1:] + 1 / K[:-1])).ravel()
+        i, j, ends = i[1:].ravel(), i[:-1].ravel(), i[[0, -1]].ravel()
+        rows, cols, entries = rows + [i, j], cols + [j, i], entries + [-w, -w]
+        for at, value in ((i, w), (j, w), (ends, 2 * K[[0, -1]].ravel())):
+            np.add.at(diag, at, value)
+    A = sp.coo_matrix((np.concatenate(entries), (np.concatenate(rows), np.concatenate(cols))))
+    return (A.tocsr() + sp.diags(diag)).tocsr()
+
+
+def test_rows_stay_as_they_are_if_the_diagonal_is_largest_in_its_columns():
+    """Scaling the rows would move pivots off the diagonal and nearly double the fill here."""
+    A = diffusion(12)
+    M = schurilu.superlu(A, droptol=0)
+    assert M.row_scale is None
+    np.testing.assert_array_equal(M.lu.perm_r, np.arange(12**3))
+
+
+def test_scaled_rows_keep_diagonal_pivots():
+    """Powers of two leave a factor of up to 2 between the rows, which must not cost fill."""
+    rng = np.random.default_rng(0)
+    A = convdiff(30, beta=0.)
+    M = schurilu.superlu(sp.diags(10.**rng.uniform(-4, 4, 900)) @ A, droptol=0)
+    assert M.row_scale is not None
+    assert M.nnz == schurilu.superlu(A, droptol=0).nnz
+
+
+@pytest.mark.parametrize("dtype,units", [
+    (np.float32, [1e20, 1e10, 1e-5, 1e-20]), (np.complex64, [1e20, 1e10, 1e-5, 1e-20]),
+    (np.float64, [1e160, 1, 1e-150, 1e-165]), (np.complex128, [1e160, 1, 1e-150, 1e-165])])
+def test_scaling_does_not_underflow(dtype, units):
+    A = (np.array([[4, 1, 0, 1], [1, 5, 1, 0], [0, 1, .02, .005], [0, 0, .01, .03]]) * units).astype(dtype)
+    x = np.arange(1, 5) / units
+    M = schurilu.superlu(sp.csr_matrix(A), droptol=0)
+    np.testing.assert_allclose(M.solve(A.astype(complex) @ x) * units, np.arange(1, 5),
+                               rtol=1e4 * np.finfo(dtype).eps)
+
+
+def test_scaled_right_hand_sides_do_not_underflow():
+    A = np.array([[1e200, 1e100], [1e202, 5e102]])
+    B = np.array([[3e-115, 3e-120, 0, 3], [5e-115, 5e-120, 0, 5]])
+    M = schurilu.superlu(sp.csr_matrix(A), droptol=0, ordering="natural")
+    assert M.row_scale is not None
+    (a, b), (c, d) = [[Fraction(v) for v in row] for row in A.tolist()]
+    X = [[float((d * f - b * g) / (a * d - b * c)), float((a * g - c * f) / (a * d - b * c))]
+         for f, g in zip(*[[Fraction(v) for v in row] for row in B.tolist()])]
+    np.testing.assert_allclose(M.solve(B).T, X, rtol=1e-14)
+    np.testing.assert_allclose(M.solve(B[:, 1]), X[1], rtol=1e-14)
+
+
+def test_scale_must_be_a_boolean():
+    with pytest.raises(TypeError, match="scale must be a boolean"):
+        schurilu.superlu(sp.eye(3), droptol=0, scale="rows")
 
 
 @pytest.mark.parametrize("dtype", [np.float32, np.complex64])
