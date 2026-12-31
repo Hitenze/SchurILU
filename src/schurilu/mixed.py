@@ -143,6 +143,11 @@ class Mixed:
         return f"mixed({self.M!r})"
 
 
+def is_mixed(M) -> bool:
+    """Whether M comes from mixed and has the solve of this module, so M.M can stand for it."""
+    return isinstance(M, Mixed) and type(M).solve is Mixed.solve and "solve" not in vars(M)
+
+
 def _is_tensor(b) -> bool:
     torch = sys.modules.get("torch")    # a tensor exists only if its module is loaded
     return torch is not None and isinstance(b, torch.Tensor)

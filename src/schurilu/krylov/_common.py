@@ -11,7 +11,7 @@ from schurilu._operators import (
     _ParallelPlan, checked, native, python_action, scale_power2, takes_blocks, vector, vectors,
 )
 from schurilu._params import check_int
-from schurilu.mixed import Mixed
+from schurilu.mixed import is_mixed
 
 
 class _Solver(Protocol):
@@ -309,7 +309,7 @@ def on_apple_gpu(op) -> bool:
 # yields (iterations, scaled residual norm, exponent, done) first at the start and then after
 # each iteration, and returns (x, info). Without reports a breakdown yields no valid norm.
 def run_solver(steps, A, M, b, x0, dtype, tol, atol, maxiter, restart, callback, backend):
-    if backend is None and b.ndim == 1 and isinstance(M, Mixed) and on_apple_gpu(M.M):
+    if backend is None and b.ndim == 1 and is_mixed(M) and on_apple_gpu(M.M):
         from schurilu.gpu._krylov import corrected
 
         x0, info, used = corrected(A, M, b, x0, dtype, tol, atol, maxiter, restart, callback)

@@ -18,11 +18,11 @@ from schurilu.krylov._common import (
     Tolerance, check_tolerances, initial_state, iteration_limit, parallel_inputs,
 )
 from schurilu.krylov._vectors import columns_only
-from schurilu.mixed import Mixed, _exponents, _times_power2
+from schurilu.mixed import Mixed, _exponents, _times_power2, is_mixed
 from schurilu.preconditioners._base import _on_gpu
 
 from ._csr import (
-    Csr, common_dtype, exponents, full_precision, is_gpu_matrix, power2, tensor, torch,
+    Csr, GpuMatrix, common_dtype, exponents, full_precision, is_gpu_matrix, power2, tensor, torch,
 )
 from ._metal import CGNumbers, add_rows, dots
 
@@ -43,6 +43,9 @@ _PATIENCE = 5000
 _FAR = 60
 
 _EPS = float(np.finfo(np.float32).eps)
+
+# The exponent field of 2**-90 in float32.
+_TINY = 127 - 90
 
 
 class _Cycle(NamedTuple):
@@ -402,7 +405,8 @@ class _Action:
         where = getattr(M, "device", None)
         if where is not None and torch.empty(0, device=where).device != device:
             raise ValueError(f"preconditioner must be on {device}, got {where}")
-        self.own = type(M).__module__.startswith("schurilu.")
+        # A solve that the user has put on the instance is not ours: it can overwrite its input.
+        self.own = type(M).__module__.startswith("schurilu.") and "solve" not in getattr(M, "__dict__", ())
         if self.own and not getattr(M, "tensors", False):
             raise TypeError(f"preconditioner must be on {device}; make it from the matrix on the GPU")
         self.apply, self.device = action(M), device
@@ -461,6 +465,8 @@ def corrected(A, M: Mixed, b, x0, dtype, tol, atol, maxiter, restart, callback):
     if state is None or state.lift or state.x.dtype not in (np.float32, np.float64):
         return x0, None, 0
     A = csr_matrix(A)
+    if A.dtype.kind not in "fc":
+        A = A.astype(np.float64)
     device, scale = torch.device(M.M.device), _scale(A)
     with np.errstate(over="ignore", under="ignore"):
         single = csr_matrix((_times_power2(A.data, -scale, np.float32), A.indices, A.indptr), A.shape)
@@ -489,10 +495,17 @@ def _vector(v, n, device, name):
             raise NotImplementedError("the solvers on an Apple GPU take one right-hand side at a time")
         raise ValueError(f"{name} must have shape ({n},), got {tuple(v.shape)}")
     v = v.reshape(n).to(common_dtype(v, torch.float32, device, name))
-    v, norm, exponent, _ = _scaled(v.resolve_neg()) if n else (v, 0., 0, 0.)
+    v, lift = v.resolve_neg(), 0
+    # The GPU takes numbers below 2**-126 for 0, also when it compares them, so their bits tell the
+    # largest one. Below 2**-90 the numbers that it would lose matter, and the CPU scales the vector.
+    if n and int(v.view(torch.int32).bitwise_and(0x7fffffff).amax()) >> 23 < _TINY:
+        host = v.cpu().numpy()
+        lift = int(_exponents(host))
+        v = tensor(_times_power2(host, -lift, np.float32), device)
+    v, norm, exponent, _ = _scaled(v) if n else (v, 0., 0, 0.)
     if not np.isfinite(norm):
         raise ValueError(f"{name} contains NaN or Inf")
-    return v, norm, exponent
+    return v, norm, exponent + lift
 
 
 def single(A, b, x0, M, tol, atol, maxiter, restart, callback, backend, **options):
@@ -500,11 +513,13 @@ def single(A, b, x0, M, tol, atol, maxiter, restart, callback, backend, **option
     _on_gpu(A, backend)
     if not is_gpu_matrix(A):
         raise TypeError(f'A must be a matrix from sip.SpMV(A, device="mps"), got {type(A).__name__}')
+    if "matvec" in vars(A) or getattr(type(A), "matvec", None) is not GpuMatrix.matvec:
+        raise TypeError("the solvers on an Apple GPU take no matrix with a product of its own")
     maxiter = iteration_limit(maxiter, "maxiter", 0)
     columns_only("A solver on an Apple GPU", 1, **options)
     n, device, host = A.shape[0], A.device, A._matrix
     check_shape(A, n)
-    if isinstance(M, Mixed) and getattr(M.M, "tensors", False):
+    if is_mixed(M) and getattr(M.M, "tensors", False):
         M = M.M
     if M is not None:
         check_shape(M, n)

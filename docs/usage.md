@@ -352,16 +352,19 @@ Apart from these solvers, the interface is that of the
 - `M.S` and the `L` of `fsai0` are COO tensors, since PyTorch has no CSR tensors
   there.
 - Numbers below `1.2e-38` in magnitude count as zero, also within a solve and as
-  reciprocals of pivots above `8.5e37`. `si.mixed` scales the vectors. Scale a
-  matrix with such entries yourself.
+  reciprocals of pivots above `8.5e37`. `si.mixed` scales the vectors, and so do
+  `pcg` and `fgmres` for a `b` and an `x0` on the GPU. A solution with such entries
+  comes back with zeros in their place, and `info` tells whether it still meets
+  `tol`. Scale a matrix with such entries yourself.
 
 ### Solvers on the Apple GPU
 
 `pcg` and `fgmres` take one real right-hand side there. With `G`, a `b` of shape
 `(n, k)` raises `NotImplementedError`, and complex vectors, `fgmrez` and `backend=`
-raise `TypeError`. With `si.mixed`, a solve with several right-hand sides, a complex
-system, `backend=` or an `A` that is not a sparse matrix iterates on the CPU. Each
-step then copies a vector to the GPU and back, which is several times slower.
+raise `TypeError`. So does a `G` whose `matvec` has been replaced, because the solver
+works on the stored matrix. With `si.mixed`, a solve with several right-hand sides, a
+complex system, `backend=` or an `A` that is not a sparse matrix iterates on the CPU.
+Each step then copies a vector to the GPU and back, which is several times slower.
 
 The results differ from those of the CPU in these ways:
 

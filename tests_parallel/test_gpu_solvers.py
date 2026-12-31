@@ -1,4 +1,5 @@
 """PCG and FGMRES on an Apple GPU against the solvers on the CPU."""
+import functools
 import os
 import subprocess
 import sys
@@ -483,3 +484,67 @@ def test_fast_math():
                              __file__, "-k", "test_accurate_residual or test_limit"],
                             env={**os.environ, "PYTORCH_MPS_FAST_MATH": "1"}, capture_output=True, text=True)
     assert result.returncode == 0, result.stdout
+
+
+@both
+def test_replaced_solve(solver):
+    """A solve that the user has replaced is called, and it can overwrite its input."""
+    A = grid(8)
+    G, b, solve = matrix(A), rhs(512), getattr(si, solver)
+    calls: list = []
+
+    def replace(M):
+        own = M.solve
+
+        @functools.wraps(own)    # it keeps the name of our module
+        def overwrites(r):
+            calls.append(None)
+            z = own(r)
+            r[...] = 0
+            return z
+
+        M.solve = overwrites
+        return M
+
+    for M in (replace(si.mixed(METHODS[solver](G))), si.mixed(replace(METHODS[solver](G)))):
+        calls.clear()
+        x, info = solve(A, b, M=M, tol=1e-9)
+        assert info == 0 and calls and error(A, x, b) <= 1.001e-9
+    for M in (replace(si.mixed(METHODS[solver](G))), replace(METHODS[solver](G))):
+        calls.clear()
+        y, info = solve(G, tensor(b), M=M, tol=1e-4)
+        assert info == 0 and calls and error(A, array(y), b) <= 1.001e-4
+
+
+@both
+def test_replaced_product(solver):
+    G = matrix(grid(6))
+    G.matvec = lambda x: 2 * x
+    with pytest.raises(TypeError, match="product of its own"):
+        getattr(si, solver)(G, tensor(rhs(216)))
+
+
+@both
+def test_boolean_matrix(solver):
+    A, b = sparse.eye(50, format="csr"), rhs(50)
+    x, info = getattr(si, solver)(A.astype(bool), b, M=si.mixed(METHODS[solver](matrix(A))), tol=1e-10)
+    assert info == 0 and np.linalg.norm(x - b) <= 1.001e-10 * np.linalg.norm(b)
+
+
+@both
+@pytest.mark.parametrize("size", [1e-37, 1e-39, 1e-42])
+def test_small_right_hand_side(solver, size):
+    """The GPU takes subnormal numbers for 0, but b and x0 with such entries are not 0."""
+    A = sparse.csr_matrix(1e-30 * grid(8)).astype(np.float32)
+    G, b = matrix(A), (size * rhs(512)).astype(np.float32)
+    x, info = getattr(si, solver)(G, tensor(b), M=METHODS[solver](G), tol=1e-4)
+    assert info == 0 and error(A.astype(np.float64), array(x), b.astype(np.float64)) <= 1.001e-4
+
+
+@both
+def test_small_solution(solver):
+    """The GPU cannot hold a solution below 1.2e-38, and no solve says that it has found one."""
+    A = grid(8)
+    G, b = matrix(A), (1e-39 * rhs(512)).astype(np.float32)
+    x, info = getattr(si, solver)(G, tensor(b), M=METHODS[solver](G), tol=1e-4, maxiter=100)
+    assert info != 0 or error(A, array(x), b.astype(np.float64)) <= 1.001e-4
