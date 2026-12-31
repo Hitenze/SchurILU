@@ -17,7 +17,9 @@ assert np.all(info == 0)
 np.testing.assert_allclose(K @ U, B, atol=1e-7)
 ```
 
-[Preconditioners](kernel-preconditioners.md) reduce the number of products.
+[Preconditioners](kernel-preconditioners.md) reduce the number of products, and
+[H² and HSS compression](kernel-hierarchies.md) makes each product cheaper for
+many points.
 
 The matrix is `K = f² k(X, X) + s I`, where `f` is `amplitude` and `s` is
 `noise`, a variance. `r` is the Euclidean distance divided by `length_scale`.
