@@ -54,6 +54,18 @@ def layout_of(A) -> Any:
     return rows if module is not None and isinstance(rows, module.RowLayout) else None
 
 
+def require_serial(advice, **operators):
+    """Reject operators with rows on several processes, on all of them before any communicates.
+
+    A process with all rows would pass every other check of a serial method and then wait in a
+    product for the others.
+    """
+    for name, op in operators.items():
+        rows = layout_of(getattr(op, "__self__", op))
+        if rows is not None and rows.size > 1:
+            raise TypeError(f"{name} is distributed over {rows.size} processes, {advice}")
+
+
 class OneProcess:
     """The part of RowLayout that the iterations use, for vectors that are not distributed."""
 
