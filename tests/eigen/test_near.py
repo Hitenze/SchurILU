@@ -848,3 +848,41 @@ def test_masses_of_very_different_size(ratio, sigma):
             assert r.info["converged"]
             true = closest(w, sigma, k)
             np.testing.assert_allclose(r.eigenvalues, true, rtol=1e-8, atol=1e-14)
+
+
+@pytest.mark.parametrize("seed", range(3))
+@pytest.mark.parametrize("ratio", [1e-120, 1e-200, 1e-280])
+def test_eigenvalue_of_a_very_light_mass(ratio, seed):
+    d = np.r_[.9999, 1., 1., np.geomspace(1.05, 1e4, 45)]
+    m = np.r_[ratio, np.ones(47)]
+    r = eigen.near(sp.diags(d * m), 1, 0., M=sp.diags(m), seed=seed)
+    assert r.info["converged"]
+    np.testing.assert_allclose(r.eigenvalues, .9999, rtol=1e-12)
+
+
+def test_a_mass_too_light_to_judge_is_not_converged():
+    d = np.r_[.9999, 1., 1., np.geomspace(1.05, 1e4, 45)]
+    m = np.r_[1e-300, np.ones(47)]
+    with pytest.warns(RuntimeWarning, match="did not converge"):
+        r = eigen.near(sp.diags(d * m), 1, 0., M=sp.diags(m))
+    assert r.info["status"] == "order_open"
+
+
+@pytest.mark.parametrize("coupled", [False, True])
+@pytest.mark.parametrize("ratio", [1e-60, 1e-200])
+def test_shift_on_an_eigenvalue_with_very_light_masses(ratio, coupled):
+    """Rows of light masses are as soft as the others here, whatever their entries."""
+    n = 40
+    rng = np.random.default_rng(3)
+    c = rng.random(n - 1) + .1
+    B = sp.diags([np.r_[c, 0] + np.r_[0, c] + .01, -c, -c], [0, 1, -1])
+    C = sp.diags([np.ones(n), .2 * c, .2 * c], [0, 1, -1]) if coupled else sp.eye(n)
+    w = la.eigh(B.toarray(), C.toarray(), eigvals_only=True)
+    root = np.ones(n)
+    root[[4, 17, 30]] = 2.**np.round(np.log2(ratio) / 2)
+    D = sp.diags(root)
+    for i in (0, 12, 25):
+        r = eigen.near(D @ B @ D, 3, w[i], M=D @ C @ D)
+        assert r.info["converged"]
+        expected = np.sort(w[np.argsort(abs(w - w[i]))[:3]])
+        np.testing.assert_allclose(r.eigenvalues, expected, rtol=0, atol=1e-9)

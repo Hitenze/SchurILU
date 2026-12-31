@@ -31,6 +31,9 @@ ROW_TOL = 1e-4
 # Smaller inverse Ritz values, relative to the largest, wait for a search in the
 # complement of the pairs already found.
 DEFER = 1e-3
+# The smallest square root of a mass, relative to the largest one, that a random vector
+# takes into account. The squares of its entries must not overflow.
+LIGHTEST = 1e-145
 # Added to the diagonal next to an eigenvalue, in rounding errors of each row.
 LEVELS = (0., 2., -2., 8., -8., 32., -32., 128.)
 # Further pairs to show that these errors have not hidden a closer one.
@@ -55,8 +58,10 @@ class _ShiftedSolver:
         self.failure = ""
         self.explicit = sp.issparse(A) and (M is None or sp.issparse(M))
         if self.explicit:
-            rows, self.weights, moves = _row_sizes(A, M, sigma)
-            self.rows = np.finfo(float).eps * rows    # rounding errors of A - sigma M
+            self.sizes, self.weights, moves = _row_sizes(A, M, sigma)
+            self.rows = np.finfo(float).eps * self.sizes    # rounding errors of A - sigma M
+            # Relative to the largest one, without underflow of their squares.
+            self.roots = np.sqrt(self.weights) / np.sqrt(np.max(self.weights))
             self.softest, self.stiffest = float(np.min(moves)), float(np.max(moves))
         if callback is None:
             if not self._factor():
@@ -77,7 +82,8 @@ class _ShiftedSolver:
             self.errors = LEVELS[self.level]
             self.level += 1
             try:
-                self.lu = _lu(S + sp.diags(self.errors * self.rows) if self.errors else S)
+                self.lu = _lu(S + sp.diags(self.errors * self.rows) if self.errors else S,
+                              self.sizes)
             except (RuntimeError, la.LinAlgWarning) as exc:
                 self.failure = str(exc)
                 continue
@@ -202,23 +208,38 @@ class _ShiftedSolver:
 
 
 def _row_sizes(A, M, sigma):
-    """Sizes of the rows of A - sigma M and of M, and the former as a change of sigma."""
+    """Sizes of the rows of A - sigma M and of M, and the former as a change of sigma.
+
+    The size of a row is the sum of its entries, or less if they are large only because the
+    unknowns of other rows have a larger mass.
+    """
     n = A.shape[0]
-    mass = np.ones(n) if M is None else np.asarray(abs(M).sum(axis=1)).ravel()
-    rows = np.maximum(np.asarray(abs(A).sum(axis=1)).ravel(), abs(sigma) * mass)
+    mass = np.ones(n) if M is None else np.real(M.diagonal())
+    root = np.sqrt(mass)
+
+    def size(X):
+        X = abs(X)
+        return np.minimum(X @ np.ones(n), root * (X @ (1 / root)))
+
+    rows = np.maximum(size(A), abs(sigma) * (mass if M is None else size(M)))
     moves = rows / mass
     # An empty row takes the smallest change of the others.
     moves[rows == 0] = np.min(moves[rows > 0]) if rows.any() else 1.
     return np.where(rows > 0, rows, moves * mass), mass, moves
 
 
-def _lu(S):
+def _lu(S, rows):
     """The solve with S. Many entries are faster as a dense matrix."""
+    # Pivots are chosen among rows of similar size.
+    exponents = np.zeros(len(rows), dtype=np.int64)
+    if np.max(rows) > 1e6 * np.min(rows):
+        exponents -= np.frexp(np.sqrt(rows))[1]
+    S = sp.coo_matrix(S)
+    S = sp.csr_matrix((scale_power2(S.data, exponents[S.row] + exponents[S.col]),
+                       (S.row, S.col)), shape=S.shape)
     # Some BLAS libraries divide by |pivot|**2 in complex arithmetic. The scaling
     # keeps the squares of the entries finite.
-    largest = np.max(np.abs(S.data), initial=0.)
-    exponent = 500 - int(np.frexp(largest)[1])
-    S = S.copy()
+    exponent = 500 - int(np.frexp(np.max(np.abs(S.data), initial=0.))[1])
     S.data = scale_power2(S.data, exponent)
     if S.nnz < .2 * S.shape[0]**2:
         solve = splu(S.tocsc()).solve
@@ -230,7 +251,7 @@ def _lu(S):
         def solve(b):
             return la.lu_solve(factors, b)
 
-    return lambda b: scale_power2(solve(b), exponent)
+    return lambda b: scale_power2(solve(scale_power2(b, exponents)), exponents + exponent)
 
 
 class _ShiftSpace:
@@ -274,8 +295,7 @@ class _ShiftSpace:
             x = x + 1j * (self.rng.random(self.nloc) - .5)
         if self.solver.explicit and self.solver.M is not None:
             # The part in a few huge masses would hide the rest.
-            weights = self.solver.weights / np.max(self.solver.weights)
-            x = x / np.sqrt(np.maximum(weights, 1e-100))
+            x = x / np.maximum(self.solver.roots, LIGHTEST)
         if self.locked.shape[1]:
             for _ in range(2):
                 x = x - self.locked @ (self.locked.conj().T @ self.solver.mass(x))
@@ -687,7 +707,7 @@ def _near(solver, options, v0):
         refinements += products - before
         if w.size == wanted and np.all(res <= limit):
             complete = pairs, limit
-            too_far = far(U)
+            too_far = far(U) or (solver.explicit and np.min(solver.roots) < LIGHTEST)
             undecided = too_far or order_open(pairs)
             if too_far or not undecided or wanted >= min(k + EXTRA, n - 1):
                 break
