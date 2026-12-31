@@ -4,7 +4,8 @@ For matrices spread over MPI processes see [distributed matrices](distributed.md
 [FGMRES](distributed-fgmres.md) and [PCG](distributed-pcg.md). For the smallest or largest
 eigenpairs of a symmetric or Hermitian operator see [extreme eigenpairs](extreme.md), and for
 a general matrix see [Krylov–Schur](eigs.md). Bounds and eigenvalue counts are in
-[spectral density](spectrum.md).
+[spectral density](spectrum.md). Covariance matrices of point sets are in
+[kernel matrices](kernels.md).
 
 ## Choosing the kernels
 
