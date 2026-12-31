@@ -548,6 +548,13 @@ def test_small_right_hand_side(solver, size):
     assert info == 0 and error(A.astype(np.float64), array(x), b.astype(np.float64)) <= 1.001e-4
 
 
+def test_nothing_is_left_at_exit():
+    """With the overloads of Mixed.solve registered at run time, nanobind reported a thread pool left over."""
+    run = subprocess.run([sys.executable, "-c", "import schurilu.parallel, schurilu.kernels"],
+                         timeout=120, capture_output=True, text=True)
+    assert run.returncode == 0 and "leaked" not in run.stderr, run.stderr
+
+
 @both
 @pytest.mark.parametrize("size", [1e-30, 1e-36, 1e-39])
 def test_small_start(solver, size):

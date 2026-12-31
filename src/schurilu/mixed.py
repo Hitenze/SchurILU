@@ -37,11 +37,14 @@ class Mixed:
             if hasattr(M, flag):
                 setattr(self, flag, getattr(M, flag))
 
-    @overload
-    def solve(self, b: npt.NDArray[Any] | Sequence[Any]) -> npt.NDArray[Any]: ...
+    if TYPE_CHECKING:
+        # Not at run time: `overload` registers what it decorates, and with these two registered
+        # the thread pool of schurilu.parallel was left over at exit, which nanobind reports.
+        @overload
+        def solve(self, b: npt.NDArray[Any] | Sequence[Any]) -> npt.NDArray[Any]: ...
 
-    @overload
-    def solve(self, b: torch.Tensor) -> torch.Tensor: ...
+        @overload
+        def solve(self, b: torch.Tensor) -> torch.Tensor: ...
 
     def solve(self, b):
         """Apply M to b of shape (n,) or (n, k). The result has the dtype and the device of b."""
