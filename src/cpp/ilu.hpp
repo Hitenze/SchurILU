@@ -66,8 +66,9 @@ template <bool WithLevels, class T> struct FixedWork {
     std::vector<idx_t> level, lower, upper;
     std::vector<std::pair<idx_t, T>> kept_entries;
     PivotQueue pending;
+    TypicalSize<T> typical;
 
-    explicit FixedWork(idx_t n) : row(n), level(n, -1) {}
+    FixedWork(idx_t n, TypicalSize<T> typical) : row(n), level(n, -1), typical(typical) {}
 
     // Retry an overflowing MILU sum with room for every dropped product.
     template <class Output> T scaled_diagonal(idx_t i, const Output &out) {
@@ -186,7 +187,7 @@ template <bool WithLevels, class T> struct FixedWork {
         if (i < nB) {
             bool replaced;
             out.D[i] = inverse_pivot(row[i], val + start, end - start, 0., replaced,
-                                   modified && !WithLevels);
+                                     typical, modified && !WithLevels);
             out.pivot(i, replaced);
             T sum = 0;
             idx_t smallest = std::numeric_limits<idx_t>::max() / 4;
@@ -210,20 +211,23 @@ template <bool WithLevels, class T> struct FixedWork {
 
 template <bool WithLevels, class T, class I>
 Factor<T> fixed_pattern(idx_t n, idx_t nB, const I *ptr, const I *col, const T *val,
-                        idx_t fillB, idx_t fillEF, idx_t fillS, bool modified) {
+                        idx_t fillB, idx_t fillEF, idx_t fillS, bool modified,
+                        const idx_t *order = nullptr) {
     Factor<T> f(n, nB, nB + ptr[n] / 2);
+    f.order = order;
     SerialRows<T> out(f);
     out.size_for(nB, modified, WithLevels);
     if constexpr (WithLevels) out.levels.reserve(f.U.idx.capacity());
-    FixedWork<WithLevels, T> work(n);
+    FixedWork<WithLevels, T> work(n, {val, idx_t(ptr[n])});
     for (idx_t i = 0; i < n; ++i)
         work.factor(i, nB, ptr, col, val, fillB, fillEF, fillS, modified, out);
     return f;
 }
 
 template <class T, class I>
-Factor<T> ilu0(idx_t n, idx_t nB, const I *ptr, const I *col, const T *val, bool modified) {
-    return fixed_pattern<false>(n, nB, ptr, col, val, 0, 0, 0, modified);
+Factor<T> ilu0(idx_t n, idx_t nB, const I *ptr, const I *col, const T *val, bool modified,
+               const idx_t *order = nullptr) {
+    return fixed_pattern<false>(n, nB, ptr, col, val, 0, 0, 0, modified, order);
 }
 
 template <class T, class I>
@@ -303,9 +307,11 @@ template <class T> struct ThresholdWork {
     std::vector<idx_t> mark, lower, upper, interior, coupling;
     std::vector<KeepEntry<T>> kept_l, kept_u, kept_f;
     PivotSet pending;
+    TypicalSize<T> typical;
 
-    ThresholdWork(idx_t n, idx_t nB, bool track_magnitude)
-        : row(n), lower_magnitude(track_magnitude ? nB : 0), mark(n, -1), pending(nB) {}
+    ThresholdWork(idx_t n, idx_t nB, bool track_magnitude, TypicalSize<T> typical)
+        : row(n), lower_magnitude(track_magnitude ? nB : 0), mark(n, -1), pending(nB),
+          typical(typical) {}
 
     template <class I, class Output>
     void factor(idx_t i, idx_t n, idx_t nB, const I *ptr, const I *col, const T *val,
@@ -370,7 +376,9 @@ template <class T> struct ThresholdWork {
             keep_entries(cols.data(), idx_t(cols.size()), row, drop_row ? threshold : R(0),
                          limit, kept, false, nullptr, weight);
         };
-        keep_entries(lower.data(), idx_t(lower.size()), row, drop_row ? left : R(0),
+        // A multiplier has no unit, so it is compared with the tolerance itself.
+        const R lower_tol = lower_magnitude.empty() ? R(i < nB ? tolB : tolEF) * weight : left;
+        keep_entries(lower.data(), idx_t(lower.size()), row, drop_row ? lower_tol : R(0),
                      i < nB ? fillB : fillEF, kept_l, false,
                      lower_magnitude.empty() ? nullptr : lower_magnitude.data(), weight);
         if (i >= nB) {
@@ -401,7 +409,7 @@ template <class T> struct ThresholdWork {
         for (const auto &e : kept_l) out.lower(i, e.col, row[e.col]);
         if (i < nB) {
             bool replaced;
-            out.D[i] = inverse_pivot(row[i], val + start, end - start, tolB, replaced);
+            out.D[i] = inverse_pivot(row[i], val + start, end - start, tolB, replaced, typical);
             out.pivot(i, replaced);
             for (const auto &e : kept_u) out.upper(i, e.col, row[e.col]);
             if (modified) {
@@ -424,12 +432,12 @@ template <class T, class I>
 Factor<T> ilut(idx_t n, idx_t nB, const I *ptr, const I *col, const T *val,
                double tolB, double tolEF, double tolS, idx_t fillB,
                idx_t fillEF, idx_t fillS, bool modified, bool drop_fill = true,
-               bool drop_row = true, bool l2 = false, bool coefficient = false) {
+               bool drop_row = true, bool l2 = false, bool coefficient = true) {
     const idx_t nnz = ptr[n];
     const idx_t estimate = nB * fillB + (n - nB) * fillEF;
     Factor<T> f(n, nB, std::clamp(estimate, nnz, 4 * nnz + n));
     SerialRows<T> out(f);
-    ThresholdWork<T> work(n, nB, drop_row && coefficient);
+    ThresholdWork<T> work(n, nB, drop_row && coefficient, {val, nnz});
     std::vector<T> upper_sum(modified ? nB : 0);
     for (idx_t i = 0; i < n; ++i)
         work.factor(i, n, nB, ptr, col, val, tolB, tolEF, tolS, fillB, fillEF, fillS,

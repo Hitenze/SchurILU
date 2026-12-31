@@ -6,7 +6,7 @@ from typing import Any, Optional, Tuple
 import numpy as np
 import numpy.typing as npt
 from scipy import sparse
-from scipy.sparse import csr_matrix, diags
+from scipy.sparse import csr_matrix, diags, identity
 from scipy.sparse.linalg import LinearOperator
 
 from schurilu import backend as _backend
@@ -35,6 +35,15 @@ def _factor_input(A, dtype, *, double_work=False,
     return A, dtype
 
 
+def _on_gpu(A, backend=None) -> bool:
+    """Whether A is a matrix on a GPU, whose vectors are tensors."""
+    if getattr(A, "tensors", False) is not True:
+        return False
+    if backend is not None:
+        raise TypeError("backend= selects CPU kernels; remove it for a matrix on a GPU")
+    return True
+
+
 def _magnitudes(entries):
     if np.iscomplexobj(entries):
         return np.hypot(entries.real, entries.imag)
@@ -50,13 +59,14 @@ def _subtract_scaled(w, columns, multiplier, row):
         w[columns] -= multiplier * row
 
 
-def _pivot_floor(entries):
+def _pivot_floor(entries, typical):
     precision = np.finfo(entries.dtype)
     with np.errstate(over="ignore"):
         scale = np.max(_magnitudes(entries), initial=0)
     if np.isinf(scale):
         return np.max(_magnitudes(entries * precision.eps))
-    return max(precision.tiny, precision.eps * (scale or 1))
+    size = precision.eps * scale if scale else precision.dtype.type(typical.times(precision.eps))
+    return max(precision.tiny, size)
 
 
 def _row_mean_abs(row):
@@ -90,14 +100,43 @@ def _row_norm2(values, factor=1):
         return (scale * factor) * root if np.isinf(length) else factor * length
 
 
-def _replacement_pivot_size(row, droptol):
+# The pivot of an all-zero row, relative to the mean magnitude of the entries of A.
+_ZERO_ROW_PIVOT = 0.03
+
+
+class _TypicalSize:
+    """The mean magnitude of the entries of A, or 1 if they are all zero."""
+
+    def __init__(self, entries):
+        self._entries = entries
+        self._mean, self._scale = None, 1.
+
+    def _scaled_mean(self):
+        entries = self._entries
+        wide = np.complex128 if entries.dtype.kind == "c" else np.float64
+        with np.errstate(over="ignore"):
+            total = np.cumsum(_magnitudes(entries.astype(wide) * self._scale))
+        return total[-1] / total.size if total.size else 0.
+
+    def times(self, factor):
+        """factor times the mean, which can itself exceed the largest number."""
+        if self._mean is None:
+            self._mean = self._scaled_mean()
+            if np.isinf(self._mean):
+                self._scale = np.finfo(np.float64).tiny
+                self._mean = self._scaled_mean()
+            self._mean = float(self._mean) if self._mean > 0 else 1.
+        return float(factor) * self._mean / self._scale
+
+
+def _replacement_pivot_size(row, droptol, typical):
     real = np.finfo(row.dtype).dtype.type
-    floor = _pivot_floor(row)
-    if row.size:
-        mean = _row_mean_abs(row)
+    floor = _pivot_floor(row, typical)
+    mean = _row_mean_abs(row)
+    if mean:
         size = real(1e-4 + droptol) * mean
     else:
-        size = real(0)
+        size = max(real(typical.times(_ZERO_ROW_PIVOT)), floor)
     if not (size > 0 and np.isfinite(size)):
         size = real(1)
     if size < floor:
@@ -112,8 +151,8 @@ def _reciprocal(pivot):
     return pivot.dtype.type(1) / pivot
 
 
-def _inverse_pivot(pivot, row, droptol=0.0, floor_only=False):
-    floor = _pivot_floor(row)
+def _inverse_pivot(pivot, row, typical, droptol=0.0, floor_only=False):
+    floor = _pivot_floor(row, typical)
     if np.iscomplexobj(pivot):
         if max(abs(pivot.real), abs(pivot.imag)) >= floor:
             return _reciprocal(row.dtype.type(pivot)), False
@@ -126,7 +165,7 @@ def _inverse_pivot(pivot, row, droptol=0.0, floor_only=False):
         if floor_only:
             size = np.finfo(row.dtype).dtype.type(floor)
         else:
-            size = _replacement_pivot_size(row, droptol)
+            size = _replacement_pivot_size(row, droptol, typical)
         pivot = _resize_pivot(pivot, magnitude, size)
     return _reciprocal(row.dtype.type(pivot)), replaced
 
@@ -165,18 +204,42 @@ def _warn_replaced_pivots(count: int, first: int, name: str) -> None:
         )
 
 
-def _warn_unstable_solve(result, name: str) -> None:
-    """Warn when finite factors still overflow in the triangular solves (pivot growth).
+def _factor_block(method, block, values, **options):
+    """ILU of a block of a matrix with the given values.
 
-    The right-hand side has the size of the pivots, so that the scaling of A cancels.
+    An all-zero block has no size of its own, so its pivots follow the size of these values.
     """
+    n = block.shape[0]
+    if n == 0 or block.data.any():
+        return method(block, **options)
+    # Not below the smallest pivot that the method keeps.
+    size = max(_TypicalSize(values).times(_ZERO_ROW_PIVOT), np.finfo(block.dtype).tiny)
+    M = method(identity(n, dtype=block.dtype, format="csr") * block.dtype.type(size), **options)
+    M.n_pivot_replaced, M.first_pivot_replaced = n, 0
+    _warn_replaced_pivots(n, 0, method.__name__)
+    return M
+
+
+def _warn_unstable_solve(result, name: str) -> None:
+    """Warn when finite factors still overflow in the triangular solves (pivot growth)."""
+    if result._overflows():
+        warnings.warn(
+            f"{name}: the factors are finite but the triangular solves overflow "
+            "(unstable factorization: pivot growth)",
+            RuntimeWarning,
+            stacklevel=3,
+        )
+
+
+def _overflows(result) -> bool:
+    """Solve for a right-hand side of the size of the pivots, so that the scaling of A cancels."""
     n = result.nB
     if n == 0:
-        return
+        return False
     D = result._diagonal()
     if not (np.isfinite(D).all() and np.isfinite(result.L.data).all()
             and np.isfinite(result.U.data).all()):
-        return
+        return False
     dtype = result.dtype
     precision = np.finfo(dtype)
 
@@ -201,17 +264,9 @@ def _warn_unstable_solve(result, name: str) -> None:
             # No common scale leaves room for sums of large pivots and keeps
             # the small ones normal. Probe the two groups separately.
             small = pivots < np.ldexp(precision.tiny, shift)
-            bad = (unstable(np.where(small, 0, pivots), shift)
-                   or unstable(np.where(small, pivots, 0), 0))
-        else:
-            bad = unstable(pivots, shift)
-    if bad:
-        warnings.warn(
-            f"{name}: the factors are finite but the triangular solves overflow "
-            "(unstable factorization: pivot growth)",
-            RuntimeWarning,
-            stacklevel=3,
-        )
+            return (unstable(np.where(small, 0, pivots), shift)
+                    or unstable(np.where(small, pivots, 0), 0))
+        return unstable(pivots, shift)
 
 
 _INT32_MAX = np.iinfo(np.int32).max
@@ -251,6 +306,7 @@ class ILUResult:
     """Unit lower L, reciprocal pivots D, strict upper U and optional Schur blocks."""
 
     _nonfinite_message = "ILU factors contain NaN or Inf"
+    _overflows = _overflows
 
     def __init__(
         self,

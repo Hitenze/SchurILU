@@ -34,18 +34,59 @@ def _invoke(fn, x, n, dtype):
     return y
 
 
+def _tensor_rows(x, n, ndim, device):
+    import torch
+
+    if not isinstance(x, torch.Tensor) or x.device != device:
+        where = f"a tensor on {x.device}" if isinstance(x, torch.Tensor) else type(x).__name__
+        raise TypeError(f"expected a torch tensor on {device}, got {where}")
+    if x.requires_grad:
+        raise ValueError("autograd is unsupported, pass a detached tensor")
+    if x.ndim not in ndim or x.shape[0] != n:
+        raise ValueError(f"expected {n} local rows and dimension in {ndim}, got {tuple(x.shape)}")
+    if not torch.isfinite(x).all():
+        raise ValueError("local rows must be finite")
+    return x.resolve_conj()
+
+
+def _invoke_tensor(fn, x, n, dtype):
+    import torch
+
+    shape = (n,) + tuple(x.shape[1:])
+    out = fn(x)
+    if not isinstance(out, torch.Tensor) or out.device != x.device:
+        raise TypeError(f"the callback must return a torch tensor on {x.device}")
+    if tuple(out.shape) != shape:
+        raise ValueError(f"expected local result shape {shape}, got {tuple(out.shape)}")
+    if not torch.can_cast(out.dtype, dtype):
+        raise TypeError(f"callback result {out.dtype} cannot be used as {dtype}")
+    y = out.resolve_conj().to(dtype, copy=True)
+    if not torch.isfinite(y).all():
+        raise ValueError("callback result must be finite")
+    return y
+
+
+def _torch_device(device):
+    """The device with its index, so that "cuda" compares equal to a tensor's device."""
+    if device is None:
+        return None
+    import torch
+    return torch.empty(0, device=device).device
+
+
 class RowOperator:
     """Collective linear map between two row layouts.
 
     Callbacks map local rows to local rows and perform their own exchanges.
     `shape` is global. For a rectangular matrix supply the input layout as
     `column_layout`. The `rmatvec` and `rmatmat` callbacks apply the adjoint.
+    With a `device` all vectors are torch tensors on it instead of arrays.
     """
 
     def __init__(self, layout: RowLayout, matvec: Callable, *,
                  matmat: Optional[Callable] = None, rmatvec: Optional[Callable] = None,
                  rmatmat: Optional[Callable] = None, column_layout: Optional[RowLayout] = None,
-                 dtype: Any = float):
+                 dtype: Any = float, device: Any = None):
         if not isinstance(layout, RowLayout):
             raise TypeError("layout must be a RowLayout")
         source = layout if column_layout is None else column_layout
@@ -61,17 +102,38 @@ class RowOperator:
             dt = np.dtype(dtype)
             if not dt.isnative or dt.char not in "fdFD":
                 raise TypeError("dtype must be float32, float64, complex64 or complex128")
-            return dt
+            return dt, _torch_device(device)
 
-        self.dtype = layout.checked("operator setup", validate)
-        layout.require_same((layout.counts, source.counts, self.dtype.str, matmat is not None,
-                             rmatvec is not None, rmatmat is not None), "operator metadata")
+        self.dtype, self.device = layout.checked("operator setup", validate)
+        layout.require_same(self.dtype.str, "operator dtype")
+        layout.require_same((layout.counts, source.counts, matmat is not None,
+                             rmatvec is not None, rmatmat is not None,
+                             None if self.device is None else self.device.type),
+                            "operator metadata")
         self.layout, self.column_layout = layout, source
         self.shape = (layout.n, source.n)
         self._mv, self._mm = matvec, matmat
         self._rmv, self._rmm = rmatvec, rmatmat
         # Sparse or dense local rows, when they are the whole product.
         self._local_rows: Any = None
+        # Whether the products use stored numbers on all ranks, in the precision of the vector.
+        self._stored = False
+
+    def _input(self, x, src, ndim, reverse=False, convert=True):
+        """Validate local rows of x and convert them to the dtype of the product."""
+        def prepare():
+            if self.device is None:
+                a = _numeric(x, src.nloc, ndim)
+                dtype = np.result_type(a.dtype, self.dtype) if convert else a.dtype
+                return np.asarray(a, dtype), (reverse, a.shape[1:], dtype.str)
+            import torch
+            a = _tensor_rows(x, src.nloc, ndim, self.device)
+            if convert:
+                own = torch.from_numpy(np.empty(0, self.dtype)).dtype
+                a = a.to(torch.promote_types(a.dtype, own))
+            return a, (reverse, tuple(a.shape[1:]), str(a.dtype))
+
+        return _checked_same(src.comm, "operator input", prepare)
 
     def _apply(self, x, ndim, reverse=False):
         src, dst = self.column_layout, self.layout
@@ -80,26 +142,22 @@ class RowOperator:
         if reverse:
             src, dst = dst, src
             mv, mm = self._rmv, self._rmm
-
-        def prepare():
-            a = _numeric(x, src.nloc, ndim)
-            dtype = np.result_type(a.dtype, self.dtype)
-            return np.asarray(a, dtype), (reverse, a.shape[1:], dtype.str)
-
-        a = _checked_same(src.comm, "operator input", prepare)
+        a = self._input(x, src, ndim, reverse)
         dtype = a.dtype
         if mv is None:
             raise NotImplementedError("this operator has no adjoint callback")
+        invoke = _invoke if self.device is None else _invoke_tensor
         if a.ndim == 1:
-            return dst.checked("matvec", _invoke, mv, a, dst.nloc, dtype)
+            return dst.checked("matvec", invoke, mv, a, dst.nloc, dtype)
         if mm is not None and a.shape[1]:
-            return dst.checked("matmat", _invoke, mm, a, dst.nloc, dtype)
-        out = dst.checked("block allocation", np.empty, (dst.nloc, a.shape[1]), dtype)
+            return dst.checked("matmat", invoke, mm, a, dst.nloc, dtype)
+        empty = np.empty if self.device is None else a.new_empty
+        out = dst.checked("block allocation", empty, (dst.nloc, a.shape[1]), dtype=dtype)
         for j in range(a.shape[1]):
-            out[:, j] = dst.checked("matvec", _invoke, mv, a[:, j], dst.nloc, dtype)
+            out[:, j] = dst.checked("matvec", invoke, mv, a[:, j], dst.nloc, dtype)
         return out
 
-    def matvec(self, x: Any) -> np.ndarray:
+    def matvec(self, x: Any) -> Any:
         return self._apply(x, (1,))
 
     @property
@@ -107,16 +165,16 @@ class RowOperator:
         """Whether all ranks supplied a block product callback."""
         return self._mm is not None
 
-    def matmat(self, x: Any) -> np.ndarray:
+    def matmat(self, x: Any) -> Any:
         return self._apply(x, (2,))
 
-    def rmatvec(self, x: Any) -> np.ndarray:
+    def rmatvec(self, x: Any) -> Any:
         return self._apply(x, (1,), True)
 
-    def rmatmat(self, x: Any) -> np.ndarray:
+    def rmatmat(self, x: Any) -> Any:
         return self._apply(x, (2,), True)
 
-    def __matmul__(self, x: Any) -> np.ndarray:
+    def __matmul__(self, x: Any) -> Any:
         return self._apply(x, (1, 2))
 
     @property
@@ -124,8 +182,11 @@ class RowOperator:
         """Adjoint, collectively constructed with swapped layouts."""
         if self._rmv is None:
             raise NotImplementedError("this operator has no adjoint callback")
-        return RowOperator(self.column_layout, self._rmv, matmat=self._rmm, rmatvec=self._mv,
-                           rmatmat=self._mm, column_layout=self.layout, dtype=self.dtype)
+        H = RowOperator(self.column_layout, self._rmv, matmat=self._rmm, rmatvec=self._mv,
+                        rmatmat=self._mm, column_layout=self.layout, dtype=self.dtype,
+                        device=self.device)
+        H._stored = self._stored_everywhere()
+        return H
 
     @property
     def T(self) -> RowOperator:
@@ -134,22 +195,38 @@ class RowOperator:
             return self.H
 
         def conjugate(fn):
-            if fn is not None:
-                return lambda x: np.conj(fn(np.conj(x)))
-            return None
+            if fn is None:
+                return None
 
-        return RowOperator(self.column_layout, conjugate(self._rmv), matmat=conjugate(self._rmm),
-                           rmatvec=conjugate(self._mv), rmatmat=conjugate(self._mm),
-                           column_layout=self.layout, dtype=self.dtype)
+            # fn can communicate, so agree on a failed copy before the call.
+            def product(x):
+                if self.device is None:
+                    return np.conj(fn(self.layout.checked("conjugate", np.conj, x)))
+                return fn(self.layout.checked("conjugate", lambda: x.conj().resolve_conj())).conj()
+            return product
+
+        T = RowOperator(self.column_layout, conjugate(self._rmv), matmat=conjugate(self._rmm),
+                        rmatvec=conjugate(self._mv), rmatmat=conjugate(self._mm),
+                        column_layout=self.layout, dtype=self.dtype, device=self.device)
+        T._stored = self._stored_everywhere()
+        return T
+
+    def _stored_everywhere(self):
+        own = self._stored or self._local_rows is not None
+        return bool(self.layout.sum(int(own)) == self.layout.size)
+
+    def _with_rows(self, matrix: Any) -> RowOperator:
+        """An operator of the same kind for other explicit local rows."""
+        return type(self).from_local_matrix(self.layout, matrix, column_layout=self.column_layout)
 
     @classmethod
     def from_local_matrix(cls, layout: RowLayout, matrix: Any, *,
                           column_layout: Optional[RowLayout] = None) -> RowOperator:
         """Wrap local rows of a dense or sparse matrix, with global column indices.
 
-        This reference path collects full RHS vectors on every process. For
-        operators that can exploit sparsity or geometry directly, supply a
-        callback with a more selective exchange pattern.
+        This reference path collects full RHS vectors on every process. Use
+        `distributed.matrix` for sparse rows. For operators that can exploit
+        geometry directly, supply a callback with a selective exchange.
         """
         import scipy.sparse as sp
 

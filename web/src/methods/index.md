@@ -159,11 +159,11 @@ for name, M in methods.items():
 ```text
 ilu0     ILUResult      fill=1.00  iterations=20
 iluk     ILUResult      fill=1.72  iterations=11
-ilut     ILUResult      fill=3.90  iterations=6
+ilut     ILUResult      fill=4.16  iterations=6
 iluc     ILUResult      fill=4.39  iterations=5
 ilutp    ILUTPResult    fill=4.55  iterations=5
 arms     ARMSResult     fill=4.35  iterations=6
-gemslr   GeMSLR         fill=1.95  iterations=10
+gemslr   GeMSLR         fill=2.14  iterations=9
 fsai0    FSAI0Result    fill=0.61  iterations=30
 superlu  SuperLUResult  fill=3.12  iterations=3
 ```

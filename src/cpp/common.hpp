@@ -91,8 +91,56 @@ template <class T> inline T reciprocal(T pivot) {
     return T(1) / pivot;
 }
 
+template <class T> inline real_t<T> row_mean_abs(const T *row, idx_t len) {
+    using R = real_t<T>;
+    R sum = R(0);
+    for (idx_t k = 0; k < len; ++k) sum += absval(row[k]);
+    if (std::isinf(sum)) {
+        const R tiny = std::numeric_limits<R>::min();
+        sum = R(0);
+        for (idx_t k = 0; k < len; ++k) sum += absval(row[k] * tiny);
+        return (sum / R(len)) / tiny;
+    }
+    return len ? sum / R(len) : R(0);
+}
+
+// The mean magnitude of the entries of A, or 1 if they are all zero.
+// Only zero rows and pivots ask for it.
+template <class T> class TypicalSize {
+    const T *val;
+    idx_t nnz;
+    double mean = 0, scale = 1;
+
+    double scaled_mean() const {
+        double sum = 0;
+        for (idx_t k = 0; k < nnz; ++k) {
+            if constexpr (is_complex<T>::value)
+                sum += absval(std::complex<double>(val[k]) * scale);
+            else
+                sum += absval(double(val[k]) * scale);
+        }
+        return nnz ? sum / double(nnz) : 0.;
+    }
+
+  public:
+    TypicalSize(const T *val, idx_t nnz) : val(val), nnz(nnz) {}
+
+    // factor times the mean, which can itself exceed the largest number.
+    real_t<T> times(double factor) {
+        if (mean == 0) {
+            mean = scaled_mean();
+            if (std::isinf(mean)) {
+                scale = std::numeric_limits<double>::min();
+                mean = scaled_mean();
+            }
+            if (!(mean > 0)) mean = 1;
+        }
+        return real_t<T>(factor * mean / scale);
+    }
+};
+
 template <class T>
-inline real_t<T> pivot_floor(const T *row, idx_t len) {
+inline real_t<T> pivot_floor(const T *row, idx_t len, TypicalSize<T> &typical) {
     using R = real_t<T>;
     R scale = R(0);
     for (idx_t k = 0; k < len; ++k) {
@@ -107,7 +155,7 @@ inline real_t<T> pivot_floor(const T *row, idx_t len) {
         for (idx_t k = 0; k < len; ++k) floor = std::max(floor, absval(row[k] * eps));
         return floor;
     }
-    const R scaled = eps * ((scale != R(0)) ? scale : R(1));
+    const R scaled = scale != R(0) ? eps * scale : typical.times(eps);
     return (scaled > tiny) ? scaled : tiny;
 }
 
@@ -119,18 +167,8 @@ template <class T> inline real_t<T> drop_weight(real_t<T> mean, idx_t count) {
     return R(1);
 }
 
-template <class T> inline real_t<T> row_mean_abs(const T *row, idx_t len) {
-    using R = real_t<T>;
-    R sum = R(0);
-    for (idx_t k = 0; k < len; ++k) sum += absval(row[k]);
-    if (std::isinf(sum)) {
-        const R tiny = std::numeric_limits<R>::min();
-        sum = R(0);
-        for (idx_t k = 0; k < len; ++k) sum += absval(row[k] * tiny);
-        return (sum / R(len)) / tiny;
-    }
-    return len ? sum / R(len) : R(0);
-}
+// The pivot of an all-zero row, relative to the mean magnitude of the entries of A.
+constexpr double zero_row_pivot = 0.03;
 
 // Give a nonzero pivot a new magnitude and keep its phase; an exact zero becomes positive.
 template <class T> inline T resize_pivot(T pivot, real_t<T> size) {
@@ -158,15 +196,17 @@ inline T replacement_pivot(T pivot, real_t<T> size,
 
 template <class T>
 inline T inverse_pivot(T pivot, const T *row, idx_t len, double droptol,
-                       bool &replaced, bool floor_only = false) {
+                       bool &replaced, TypicalSize<T> &typical, bool floor_only = false) {
     using R = real_t<T>;
-    const R floor = pivot_floor(row, len);
+    const R floor = pivot_floor(row, len, typical);
     const R magnitude = absval(pivot);
     replaced = magnitude < floor;
     if (replaced) {
         R size = floor;
         if (!floor_only) {
-            size = R(1e-4 + droptol) * row_mean_abs(row, len);
+            const R mean = row_mean_abs(row, len);
+            size = mean > R(0) ? R(1e-4 + droptol) * mean
+                               : std::max(typical.times(zero_row_pivot), floor);
             if (!(size > R(0) && std::isfinite(size))) size = R(1);
             if (size < floor) size = floor;
         }
@@ -232,10 +272,12 @@ template <class T> struct Factor {
     std::vector<T> D;
     idx_t npiv = 0;
     idx_t first = -1;
+    const idx_t *order = nullptr; // the numbers of the rows for `first`
 
     void note_pivot(bool replaced, idx_t i) {
         if (!replaced) return;
-        if (npiv == 0) first = i;
+        if (order) i = order[i];
+        if (npiv == 0 || i < first) first = i;
         ++npiv;
     }
 

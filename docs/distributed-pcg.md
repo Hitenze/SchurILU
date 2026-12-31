@@ -40,13 +40,14 @@ scalar or an array of global residual norms, keeping the final values for
 finished columns. Recurrence norms are used between direct residual checks.
 
 In single precision, the direct check multiplies the local rows of
-`RowOperator.from_local_matrix` in double precision, as the serial solver
-does. The products of your own callback are rounded to the dtype of the
-operator. With a single-precision callback the residual is only known up to
-this rounding, so choose `tol` well above `eps * norm(A) * norm(x) / norm(b)`.
+`dist.matrix` and `RowOperator.from_local_matrix` in double precision, as
+the serial solver does. The products of your own callback are rounded to the
+dtype of the operator. With a single-precision callback the residual is only
+known up to this rounding, so choose `tol` well above
+`eps * norm(A) * norm(x) / norm(b)`.
 
-Rows from `from_local_matrix` with entries near the smallest or largest
-floating point numbers are scaled by a power of two during the iteration.
+Explicit rows with entries near the smallest or largest floating point
+numbers are scaled by a power of two during the iteration.
 A callback has to return products within the range of its dtype.
 
 ## Choosing a block method
@@ -107,7 +108,10 @@ and use the same layout as the operator. A preconditioner declaring a
 `shape` must be square, with the global dimension for a distributed
 `layout` or the local dimension for a rank-local preconditioner.
 
-The collective iteration uses NumPy and mpi4py. The optional `backend`
+If the operator takes tensors on a PyTorch device, so do `pcg` and `M`, and
+`"auto"` and `"pseudo"` both run independent recurrences there. `"block"`,
+`pcg_snapshots` and `lanczos_tridiagonal` need an operator on NumPy arrays and
+raise `NotImplementedError` for one on a device. The optional `backend`
 argument selects the usual SchurILU backend context for local operations.
 All ranks must agree on options, including callback presence and whether
 a preconditioner supports blocks. Exceptions in local callbacks propagate
