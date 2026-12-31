@@ -230,8 +230,8 @@ M = si.ilu0(A)
 r = b - A @ M.solve(b)
 ```
 
-The Krylov solvers run on the CPU and refuse a matrix on an NVIDIA GPU. Write an
-iteration on the GPU with `A @ x` and `M.solve(r)`.
+`pcg`, `fgmres` and `fgmrez` take such a matrix with `b` as a tensor on its device
+and iterate there, as for other [tensors](#tensors): `x, info = si.fgmres(A, b, M=M)`.
 
 Vectors are tensors of shape `(n,)` or `(n, k)` on the device of the matrix,
 and the results have the same shape and device. A NumPy array or a tensor on
@@ -372,8 +372,8 @@ The results differ from those of the CPU in these ways:
   or earlier when the residual has fallen by a factor of `1e4`. Well-conditioned
   problems take the steps of the CPU. Others take more: up to 74% in the first table
   below, twice as many for FGMRES with ILU(0) on bcsstk14 (700 against 341 steps to
-  `1e-4`), and four times as many in one random test with a singular matrix (148
-  against 35).
+  `1e-4`), and more than three times as many in one random test with a singular
+  matrix (118 against 35).
 - The callback gets the norms of a look together, after its steps. The last norm of a
   cycle is that of `b - A x`. If single precision made a cycle useless, its steps
   count, but `x` stays as it was before them.
@@ -389,7 +389,9 @@ The results differ from those of the CPU in these ways:
 - For badly scaled matrices, a solve with all vectors on the GPU can end early with
   `info != 0` where single precision on the CPU converges. Scale the matrix, or use
   `si.mixed`. In our tests it converged for the problems that double precision
-  solved, given a `maxiter` with room for its additional steps.
+  solved, given a `maxiter` with room for its additional steps. The one exception was
+  PCG for a random matrix that is not symmetric, which reported a breakdown where the
+  CPU converged.
 
 Milliseconds and steps of PCG with FSAI(0) for a random right-hand side on an Apple
 M4 Pro, to relative residuals of `1e-8` and `1e-4`. The CPU solves in double
@@ -405,7 +407,7 @@ the smallest relative residual with all vectors on the GPU.
 | apache2 | 715,176 | 3382 (1975) | 1966 (2872) | 1535 (1110) | 773 (1123) | 757 (1180) | `4.5e-5` |
 | parabolic_fem | 525,825 | 1640 (1465) | 893 (1656) | 940 (814) | 432 (791) | 437 (866) | `9.3e-6` |
 | bcsstk18 | 11,948 | 91 (546) | 56 (616) | 58 (357) | 32 (362) | 35 (379) | `9.1e-5` |
-| bcsstk17 | 10,974 | 109 (632) | 122 (1098) | 89 (515) | 64 (527) | not reached | `1.6e-4` |
+| bcsstk17 | 10,974 | 109 (632) | 122 (1098) | 89 (515) | 64 (527) | not reached | `1.7e-4` |
 | bcsstk14 | 1,806 | 6.7 (116) | 16 (132) | 4.7 (82) | 10 (84) | 9.9 (84) | `7.4e-6` |
 
 FGMRES with restart 50 to `1e-8`, the CPU against `si.mixed`:
@@ -414,24 +416,24 @@ FGMRES with restart 50 to `1e-8`, the CPU against `si.mixed`:
 |---|---|---|---|---|
 | 7-point Laplacian, 100³ | 1,000,000 | ILU(0) | 874 (138) | 682 (138) |
 | | | ILU(0), multicolor | 1540 (234) | 751 (234) |
-| | | ILUT | 565 (76) | 898 (82) |
+| | | ILUT | 503 (61) | 990 (71) |
 | torso2 | 115,967 | ILU(0) | 25 (8) | 42 (8) |
 | | | ILU(0), multicolor | 19 (10) | 9.9 (10) |
-| af23560 | 23,560 | ILUT | 131 (126) | 655 (125) |
-| sherman3 | 5,005 | ILU(0) | 16 (200) | 111 (199) |
-| | | ILUT | 86 (1019) | 411 (1321) |
+| af23560 | 23,560 | ILUT | 34 (24) | 70 (27) |
+| sherman3 | 5,005 | ILU(0) | 17 (200) | 111 (198) |
+| | | ILUT | 4.3 (42) | 39 (75) |
 | bcsstk14 | 1,806 | ILU(0) | 118 (1447) | 797 (1378) |
 
 For PCG on the matrices with half a million rows or more, `si.mixed` was 1.3 to 2.1
 times as fast as the CPU to `1e-8`, and 1.6 to 2.8 times to `1e-4`. Near ten thousand
-rows the additional steps decide, and bcsstk14 is faster on the CPU. With all vectors
-on the GPU, a solve to `1e-4` took about the time of `si.mixed`, except for the
-Laplacian. FGMRES gained on the large grid with ILU(0), and for the two largest
-matrices with multicolor ILU(0), whose solves have few levels. It lost with ILUT,
-whose factors have many levels, and for the small matrices. A solve that fails also costs more: FGMRES with ILU(0) for
-af23560 does not converge, and its 20,000 steps took 10 s on the CPU and 64 s with
-`si.mixed`, because the solver on the CPU went on with a copy to the GPU and back in
-each step.
+rows the additional steps decide, and bcsstk14 is faster on the CPU. With all vectors on
+the GPU, a solve to `1e-4` took about the time of `si.mixed`, except for the Laplacian.
+FGMRES gained on the large grid with ILU(0), and for the two largest matrices with
+multicolor ILU(0), whose solves have few levels. It lost with ILUT, whose factors have
+many levels, and for the small matrices. A solve that fails also costs more: FGMRES with
+ILU(0) for af23560 does not converge, and its 20,000 steps took 11 s on the CPU and 58 s
+with `si.mixed`, because the solver on the CPU went on with a copy to the GPU and back
+in each step.
 
 ## ILU factorizations
 
@@ -830,14 +832,14 @@ side and FGMRES with restart 50:
 |---|---|---|---|---|
 | 7-point Laplacian, 32³ | FGMRES, `ilu0` | 49 | 49 | 49 |
 | 7-point Laplacian, 32³ | PCG, `fsai0` | 91 | 91 | 91 |
-| af23560 | FGMRES, `ilut` | 137 | 137 | 137 |
-| bcsstk14 | FGMRES, `ilut` | 142 | 142 | 142 |
+| af23560 | FGMRES, `ilut` | 29 | 29 | 29 |
+| bcsstk14 | FGMRES, `ilut` | 20 | 20 | 20 |
 | sherman3 | FGMRES, `ilu0` | 263 | 263 | 263 |
-| sherman3 | FGMRES, `ilut` | 1286 | 1393 | 1226 |
+| sherman3 | FGMRES, `ilut` | 45 | 45 | 45 |
 
-The last case is sensitive to rounding. Close to the accuracy of double precision,
-single precision can also cost some steps: with a right-hand side of ones, PCG takes
-75 steps in double precision and 81 with `si.mixed`.
+Close to the accuracy of double precision, single precision can cost some steps: with
+a right-hand side of ones, PCG takes 75 steps in double precision and 81 with
+`si.mixed`.
 
 The solvers call `si.mixed(M)` as a Python function, which costs a few copies of the
 vector in each step. On the CPU, factors in double precision were faster in our tests.
@@ -886,6 +888,10 @@ and the matrices of schurilu are scaled when their entries are near the limits o
 the dtype, other objects are used as they are. A SciPy matrix, a NumPy array or a CPU plan of
 `schurilu.parallel` keeps the solvers for host memory, which return NumPy arrays
 for a CPU tensor `b` as well.
+
+These solvers take their sums in double precision, so on an Apple GPU they raise
+`NotImplementedError`. A matrix from `sip.SpMV(A, device="mps")` has
+[solvers of its own](#solvers-on-the-apple-gpu) there.
 
 ### Several right-hand sides
 
