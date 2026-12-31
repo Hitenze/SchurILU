@@ -588,15 +588,38 @@ def test_options_are_checked_on_all_ranks():
             si.fgmres(op, b, **bad)
     with pytest.raises(ValueError, match="local rows"):
         si.fgmres(op, np.ones(rows.nloc + 1))
-    with pytest.raises(NotImplementedError, match='use method="pseudo"'):
-        si.fgmres(op, B, method="block")
-    with pytest.raises(NotImplementedError, match="block_size"):
-        si.fgmres(op, B, block_size=4)
+    if rows.size > 1:
+        with pytest.raises(NotImplementedError, match='use method="pseudo"'):
+            si.fgmres(op, B, method="block")
+        with pytest.raises(NotImplementedError, match="block_size"):
+            si.fgmres(op, B, block_size=4)
     for kind in (np.float64, float, "float64"):
         assert si.fgmres(op, b, M=SimpleNamespace(dtype=kind, solve=np.copy))[1] == 0
     # As in the serial solver, one column has nothing to share.
     x, info = si.fgmres(op, b, method="block", block_size=4)
     assert info == 0
+
+
+@pytest.mark.parametrize("dtype", [np.float64, np.complex128])
+def test_block_method_on_one_process(dtype):
+    # Separate recurrences with restarts do not converge here.
+    m = 40
+    T = sp.diags([-1., 2., -1.], [-1, 0, 1], shape=(m, m))
+    I = sp.identity(m)
+    A = sp.csr_matrix(sp.kron(I, T) + sp.kron(T, I) - .15 * sp.identity(m * m), dtype=dtype)
+    B = right_sides(m * m, 8, dtype)
+    rows = RowLayout.from_global_size(m * m, MPI.COMM_SELF)
+    M = si.ilu0(A)
+    solver = si.fgmrez if np.dtype(dtype).kind == "c" else si.fgmres
+    op = dist.matrix(A, layout=rows)
+    X, info = solver(op, B, M=M, tol=1e-8, method="block")
+    assert not info.any()
+    assert (rows.column_norms(B - op @ X) <= 1.01e-8 * rows.column_norms(B)).all()
+    for options in ({"block_size": 4}, {"deflation": "restart"}):
+        X, info = solver(op, B, M=M, tol=1e-8, maxiter=60, **options)
+        Y, same = solver(A, B, M=M, tol=1e-8, maxiter=60, **options)
+        np.testing.assert_array_equal(info, same)
+        np.testing.assert_allclose(X, Y, atol=1e-6 * abs(Y).max())
 
 
 def test_preconditioners_get_blocks():

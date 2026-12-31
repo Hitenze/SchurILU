@@ -122,7 +122,9 @@ def _prepare(v, A, op, b, x0, M, tol, maxiter, atol, callback, method, block_siz
             raise TypeError("callback must be callable")
     maxiter = iteration_limit(maxiter, "maxiter", 0)
     b, x0, preconditioner = _local_inputs(v, A, op, b, x0, M)
-    kinds = [v.dtype_of(x) for x in (b, op, M, x0) if getattr(x, "dtype", None) is not None]
+    # NumPy reads dtype None as double precision, and so does the serial solver.
+    kinds = [v.dtype_of(x) for x in (b, op, M, x0) if hasattr(x, "dtype")
+             and (x.dtype is not None or v.device is None)]
     if M is not None:
         _require_hermitian(M, v.dtype_of(M) if hasattr(M, "dtype") else op.dtype,
                            "PCG requires a Hermitian positive definite preconditioner")
