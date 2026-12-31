@@ -736,8 +736,10 @@ def test_a_closer_eigenvalue_in_a_stiff_part(own):
 
 
 def test_order_in_a_cluster_of_inverse_values():
-    r = eigen.near(np.diag(1e14 + np.arange(16.)), 1, 0., v0=np.eye(16)[0])
-    assert r.info["converged"] and abs(r.eigenvalues[0] - 1e14) < 3.
+    # From sigma = 0 these are at the same distance up to rounding errors.
+    with pytest.warns(RuntimeWarning, match="did not converge"):
+        r = eigen.near(np.diag(1e14 + np.arange(16.)), 1, 0., v0=np.eye(16)[0])
+    assert r.info["status"] == "order_open"
     w = np.array([-3., -2., -2.*(1 - 1e-15), 1., 2., 3.*(1 + 1e-14)])
     space = _near._ShiftSpace.__new__(_near._ShiftSpace)
     out, Z = space.eigh(np.diag(w))
@@ -798,3 +800,51 @@ def test_an_empty_row_with_a_tiny_mass(mass):
     r = eigen.near(sp.diags(np.arange(10.)), 1, 0., M=sp.diags(np.r_[mass, np.ones(9)]))
     assert r.info["converged"]
     np.testing.assert_allclose(r.eigenvalues, 0., atol=1e-15)
+
+
+@pytest.mark.parametrize("offset", [0., 1e3, 1e6])
+@pytest.mark.parametrize("distance", [1e2, 1e5, 1e7, 1e9, 1e11, 1e13])
+def test_far_shifts_give_the_right_eigenvalues_or_a_warning(offset, distance):
+    """Limits relative to sigma let through errors of the size of the spectrum."""
+    for seed in range(8):
+        rng = np.random.default_rng(seed)
+        d = np.sort(offset - 10**rng.uniform(-3, 0, 60))
+        Q = la.qr(rng.standard_normal((60, 60)))[0]
+        A = Q * d @ Q.T
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            r = eigen.near((A + A.T) / 2, 3, offset + distance * (-1)**seed)
+        assert bool(caught) != r.info["converged"]
+        if distance <= 1e7:
+            assert r.info["converged"]
+        if r.info["converged"]:
+            np.testing.assert_allclose(r.eigenvalues, d[:3] if seed % 2 else d[-3:], atol=1e-7)
+
+
+def test_shift_on_a_repeated_eigenvalue():
+    """The first search finds the copies, whose inverse values are the largest by far."""
+    rng = np.random.default_rng(0)
+    d = np.r_[np.full(4, 1.), rng.uniform(2, 9, 56)]
+    Q = la.qr(rng.standard_normal((60, 60)))[0]
+    A = Q * d @ Q.T
+    for sigma in (1., 1. + 1e-15, 1. - 1e-15):
+        for k in (5, 6, 8):
+            r = eigen.near((A + A.T) / 2, k, sigma)
+            assert r.info["converged"]
+            np.testing.assert_allclose(r.eigenvalues, np.sort(d)[:k], atol=1e-13)
+
+
+@pytest.mark.parametrize("ratio,sigma", [(1e4, 0.), (1e8, 0.), (1e12, 0.), (1e18, 0.), (1e4, .5), (1e8, .5)])
+def test_masses_of_very_different_size(ratio, sigma):
+    """Eigenvalues of size 1 must not spoil those of size 1 / ratio in one projection."""
+    K = laplacian(40)
+    for seed in range(5):
+        m = np.ones(40)
+        m[np.random.default_rng(seed).permutation(40)[:4]] = ratio
+        q = m**-.5
+        w = la.eigvalsh(q[:, None] * K.toarray() * q)
+        for k in (3, 5, 8):
+            r = eigen.near(K, k, sigma, M=sp.diags(m))
+            assert r.info["converged"]
+            true = closest(w, sigma, k)
+            np.testing.assert_allclose(r.eigenvalues, true, rtol=1e-8, atol=1e-14)

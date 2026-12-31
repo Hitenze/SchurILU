@@ -42,8 +42,11 @@ closest, and corrects the result by two steps with `A` if it has changed the
 diagonal. When the stiffness differs by `1e7` or more this can take up to 3 times
 the solves, and up to 12 times from `1e13` on. If the order stays open within the
 rounding errors of `A`, `info["converged"]` is false. That also happens for a
-shift more than `1e10` times larger than the matrix, which sees all eigenvalues
-at the same distance.
+shift whose distance from the spectrum is more than about `1e10` times the width of the
+spectrum, because all eigenvalues are then at the same distance up to rounding
+errors. Farther than about `1e7` times the width the search needs more digits and up to
+10 times the solves. For the ends of the spectrum use
+[`eigen.extreme`](extreme.md) instead of a far shift.
 
 ## Functions and your own solver
 
@@ -86,8 +89,10 @@ do, because the rounding errors in these rows can be as large. For sparse and de
 matrices a second test therefore divides each entry of the residual by the size of its
 row, and the result must stay below `1e-4`. From a stiffness of about `1e12` on it
 also leaves out pairs that are right to a few digits. The distance
-`|λ - sigma|` replaces `|λ|` where it is smaller, down to `1e-12 |λ|`. Pairs above a limit are left out with a warning,
-and `info["converged"]` is false.
+`|λ - sigma|` or the width of the spectrum replaces `|λ|` where it is smaller, down to
+`1e-12 |λ|`, and the second limit stays below `1e-6` times that width, or ten rounding
+errors if they are larger. The width is estimated with one random vector. Pairs above a
+limit are left out with a warning, and `info["converged"]` is false.
 
 `m` is the number of Lanczos steps between restarts, with `k <= m < n`. At most
 `maxiter * m` solves are used, not counting the corrections of your own solver
