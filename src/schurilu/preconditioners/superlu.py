@@ -25,6 +25,15 @@ class SuperLUResult:
         self.n = int(perm.shape[0])
         self.dtype = np.dtype(dtype)
 
+    def _solve_part(self, part, shift):
+        """Solve for part * 2**shift. A smaller part prevents an overflow in the solution."""
+        step = np.finfo(self.dtype).maxexp // 2
+        for down in (0, step, 2 * step):
+            y = superlu_solve(self.lu.solve, self.dtype, scale_power2(part, -down) if down else part)
+            if np.isfinite(y).all():
+                break
+        return scale_power2(y, shift + down)
+
     @property
     def nnz(self) -> int:
         return int(self.lu.L.nnz + self.lu.U.nnz)
@@ -37,8 +46,12 @@ class SuperLUResult:
         if self.row_scale is None:
             y = superlu_solve(self.lu.solve, self.dtype, b)
         else:
-            y = sum(scale_power2(superlu_solve(self.lu.solve, self.dtype, part), shift)
-                    for part, shift in _scale_rhs(b, self.row_scale, self.dtype))
+            scaled = _scale_ordinary_rhs(b, self.row_scale, self.dtype)
+            if scaled is not None:
+                y = superlu_solve(self.lu.solve, self.dtype, scaled)
+            else:
+                y = sum(self._solve_part(part, shift)
+                        for part, shift in _scale_rhs(b, self.row_scale, self.dtype))
         x = np.empty(y.shape, dtype=y.dtype)
         x[self.perm] = y
         return x
@@ -48,6 +61,37 @@ class SuperLUResult:
 
     def __matmul__(self, b: npt.ArrayLike) -> npt.NDArray[Any]:
         return self.solve(b)
+
+
+def _scale_ordinary_rhs(b, row_scale, dtype):
+    """b with scaled rows in the precision of dtype, or None if entries leave its range.
+
+    Most right-hand sides need no more, and this takes a fraction of the time of a solve.
+    """
+    limits = np.finfo(dtype)
+    wide = np.result_type(b.dtype, np.float64)
+    if not b.size or wide not in (np.float64, np.complex128):
+        return None
+    if not (b.dtype.kind == "c" or b.dtype == np.float64):
+        b = b.astype(wide)
+    b = np.ascontiguousarray(b)
+    out = np.empty(b.shape, np.result_type(limits.dtype, np.complex64) if b.dtype.kind == "c" else limits.dtype)
+    source, target = (x.view(x.real.dtype).reshape(len(b), -1) for x in (b, out))    # real and imaginary
+    # Blocks that fit in the cache
+    rows = max(1, 8192 // source.shape[1])
+    size = np.empty((min(rows, len(b)), source.shape[1]), limits.dtype)
+    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+        for i in range(0, len(b), rows):
+            x, y = source[i:i+rows], target[i:i+rows]
+            np.multiply(x, row_scale[i:i+rows, None], out=y, casting="unsafe")
+            a = np.abs(y, out=size[:len(y)])
+            if not a.max() < 2.**(limits.maxexp - 8):
+                return None
+            # Zeros may stay, other entries must not become too small.
+            small = np.count_nonzero(a < 2. * limits.tiny)
+            if small and small != x.size - np.count_nonzero(x):
+                return None
+    return out
 
 
 def _scale_rhs(b, row_scale, dtype):

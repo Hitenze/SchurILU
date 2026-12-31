@@ -99,13 +99,13 @@ A = fd3d(30, 30).multiply(d[:, None]).tocsr()     # each row in its own unit
 for scale in (True, False):
     M = si.superlu(A, droptol=0, scale=scale)
     r = np.abs(A @ x - A @ M.solve(A @ x)) / (abs(A) @ np.abs(x))
-    print(f"scale={scale!s:6} fill={si.factor_nnz(M) / A.nnz:5.2f}  residual={r.max():.0e}")
+    print(f"scale={scale!s:6} fill={si.factor_nnz(M) / A.nnz:3.0f}  accurate={r.max() < 1e-14}")
 ```
 
 <!-- output -->
 ```text
-scale=True   fill= 5.16  residual=7e-16
-scale=False  fill=14.65  residual=1e-12
+scale=True   fill=  5  accurate=True
+scale=False  fill= 15  accurate=False
 ```
 
 Incomplete LU does not scale the rows. If their units differ much, scale $A$

@@ -902,3 +902,52 @@ def test_rows_without_stiffness_and_a_coupled_mass():
         w = la.eigh(A, M, eigvals_only=True)
         r = eigen.near(A, 1, -.1 * w[1], M=M)
         assert r.info["converged"] and abs(r.eigenvalues[0]) < 1e-10 * w[-1]
+
+
+@pytest.mark.parametrize("kind", ["diagonal", "chain", "dense"])
+def test_closest_next_to_a_large_shift(kind):
+    # The differences are a few rounding errors of the eigenvalues, but exact in A - sigma I.
+    for seed in range(40):
+        rng = np.random.default_rng(seed)
+        n = int(rng.choice([2, 5, 40]))
+        k = 1 if n == 2 else 2
+        if kind == "dense":
+            B = np.triu(rng.integers(-5, 6, (n, n)), 1).astype(float)
+        else:
+            B = np.diag(rng.integers(-5, 6, n - 1) * (kind == "chain"), 1).astype(float)
+        B = B + B.T + np.diag(rng.integers(-30, 31, n))
+        r = eigen.near(sp.csr_matrix(B + 2.**52 * np.eye(n)), k, 2.**52, seed=seed)
+        assert r.info["converged"]
+        V = r.eigenvectors
+        found = np.sort(abs(np.sum(V * (B @ V), axis=0)))
+        np.testing.assert_allclose(found, np.sort(abs(la.eigvalsh(B)))[:k], atol=1e-10)
+    r = eigen.near(sp.diags([2.**52 + 1, 2.**52 - 4]), 1, 2.**52)
+    assert r.info["converged"] and r.eigenvalues[0] == 2.**52 + 1
+
+
+@pytest.mark.parametrize("hermitian", [False, True])
+@pytest.mark.parametrize("a, b", [(0, 0), (900, 0), (-900, 0), (0, 951), (0, -951),
+                                  (900, 500), (-600, 401), (-900, -900)])
+def test_near_in_extreme_units(a, b, hermitian):
+    A, M = random_pencil(6, 5, seed=3)
+    if hermitian:
+        q = sp.diags(np.exp(1j * np.arange(30.)))
+        A, M = (q @ A @ q.conj()).tocsr(), (q @ M @ q.conj()).tocsr()
+    w = la.eigvalsh(A.toarray(), M.toarray())
+    sigma = .6 * w[10] + .4 * w[11]
+
+    def scale(X, e):
+        return X * 2.**(e // 2) * 2.**(e - e // 2)
+
+    r = eigen.near(scale(A, a), 3, np.ldexp(sigma, a - b), M=scale(M, b), hermitian=hermitian)
+    assert r.info["converged"] and r.info["sigma"] == np.ldexp(sigma, a - b)
+    values = np.ldexp(r.eigenvalues, b - a)
+    np.testing.assert_allclose(values, np.sort(w[np.argsort(abs(w - sigma))[:3]]), rtol=1e-10)
+    V = scale(r.eigenvectors, b // 2) * np.sqrt(2.)**(b % 2)
+    np.testing.assert_allclose(V.conj().T @ (M @ V), np.eye(3), atol=1e-12)
+    # residuals and limit in the units of the caller
+    unit = 2.**(a - b / 2)
+    assert np.all(r.residuals <= r.info["tol"]) and 1e-14 < r.info["tol"] / unit < 1e-6
+    if not b:
+        R = scale(A, a) @ r.eigenvectors - (M @ r.eigenvectors) * r.eigenvalues
+        np.testing.assert_allclose(la.norm(R / unit, axis=0), r.residuals / unit, atol=1e-13)

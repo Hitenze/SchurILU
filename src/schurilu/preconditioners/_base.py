@@ -215,7 +215,8 @@ def _factor_block(method, block, values, **options):
     if n == 0 or block.data.any():
         return method(block, **options)
     # The modulus of a complex entry can exceed the largest number, the pivot does not.
-    sizes = _magnitudes(values[values != 0] * _ZERO_ROW_PIVOT)
+    with np.errstate(under="ignore"):
+        sizes = _magnitudes(values[values != 0] * _ZERO_ROW_PIVOT)
     middle = sizes.size // 2
     size = np.partition(sizes, middle)[middle] if sizes.size else _ZERO_ROW_PIVOT
     # Not below the smallest pivot that the method keeps.

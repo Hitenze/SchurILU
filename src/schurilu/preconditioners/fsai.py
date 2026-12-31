@@ -244,7 +244,7 @@ def _is_tree_definite(gap, excess, off):
         g, w = rest[i], weight[i]
         if g <= -.5 * w:    # half of w is left for rounding
             return False
-        rest[up[i]] += g * w / (g + w)
+        rest[up[i]] += g * (w / (g + w))    # g * w can leave the range
     return True
 
 

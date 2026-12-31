@@ -506,3 +506,13 @@ def test_zero_block_next_to_entries_whose_modulus_overflows(name, dtype, z):
                 p=[0, 1], rank_k=0, backend=name).solve(b) for v in (z, z / 2)]
     assert x[1].all()
     np.testing.assert_allclose(2 * x[0], x[1], rtol=100 * np.finfo(dtype).eps)
+
+
+@pytest.mark.filterwarnings("ignore:.*zero or tiny pivot")
+@pytest.mark.parametrize("name", BACKENDS)
+@pytest.mark.parametrize("dtype,small", [(np.float32, 2e-38), (np.float64, 1e-307), (np.complex128, 1e-307)])
+def test_zero_block_next_to_tiny_entries_with_strict_underflow(name, dtype, small):
+    A = np.array([[1, small, 1, 0], [0, 1, 0, 1], [1, 0, 0, 0], [0, 1, 0, 0]], dtype=dtype)
+    with np.errstate(under="raise"):
+        M = GeMSLR(sparse.csr_matrix(A), lev_ptr=[0, 2, 4], p=np.arange(4), rank_k=0, backend=name)
+    np.testing.assert_allclose(1 / M.levels[-1]["ilu_C"].D, .03, rtol=1e-6)
