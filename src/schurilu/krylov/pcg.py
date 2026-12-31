@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, Callable, Optional, Tuple, overload
+from typing import Any, Callable, Optional, Tuple
 
 import numpy as np
 import numpy.typing as npt
@@ -26,26 +26,6 @@ from ._common import (
 from ._vectors import layout_of, torch_module
 
 
-if TYPE_CHECKING:
-    import torch
-
-    from schurilu.gpu import GpuMatrix
-
-
-@overload
-def pcg(
-    A: GpuMatrix,
-    b: torch.Tensor,
-    x0: Optional[torch.Tensor] = None,
-    M: Any = None,
-    tol: float = 1e-6,
-    maxiter: int = 1000,
-    atol: Optional[float] = None,
-    callback: Optional[Callable[[Any], None]] = None,
-) -> Tuple[torch.Tensor, int]: ...
-
-
-@overload
 def pcg(
     A: Operator,
     b: npt.ArrayLike,
@@ -59,23 +39,7 @@ def pcg(
     method: str = "auto",
     block_size: Optional[int] = None,
     backend: Optional[str] = None,
-) -> Tuple[npt.NDArray[Any], Any]: ...
-
-
-def pcg(
-    A: Any,
-    b: Any,
-    x0: Any = None,
-    M: Any = None,
-    tol: npt.ArrayLike = 1e-6,
-    maxiter: int = 1000,
-    atol: Optional[npt.ArrayLike] = None,
-    callback: Optional[Callable[[Any], None]] = None,
-    *,
-    method: str = "auto",
-    block_size: Optional[int] = None,
-    backend: Optional[str] = None,
-) -> Tuple[Any, Any]:
+) -> Tuple[npt.NDArray[Any], Any]:
     """Solve a positive definite Hermitian system with preconditioned CG. Return (x, info).
 
     For b of shape (n, k), return X of this shape and an array info of length k. tol and atol
@@ -104,7 +68,7 @@ def pcg(
     definite. "block" detects an M that is not Hermitian, such as ILUT, and orthogonalizes
     explicitly. This often converges, but there is no guarantee.
 
-    A can be a matrix on an Apple GPU, from ``sip.SpMV(A, device="mps")``. Then b, x0 and x are
+    On an Apple GPU, A is a matrix from ``sip.SpMV(A, device="mps")``. Then b, x0 and x are
     float32 tensors of shape (n,) there, M is a preconditioner there or None, and all vectors
     stay on the GPU. With b in double precision on the CPU and ``M=si.mixed(M)`` for such an M,
     the iterations run on the GPU and x has the accuracy of double precision. This is for one

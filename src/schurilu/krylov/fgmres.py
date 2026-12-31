@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, Callable, Optional, Tuple, overload
+from typing import Any, Callable, Optional, Tuple
 
 import numpy as np
 import numpy.typing as npt
@@ -22,12 +22,6 @@ from ._common import (
     use_block,
 )
 from ._vectors import layout_of, torch_module
-
-
-if TYPE_CHECKING:
-    import torch
-
-    from schurilu.gpu import GpuMatrix
 
 
 def _rotation(a, b):
@@ -72,21 +66,6 @@ def _coefficients(R, g, k, breakdown, eps):
     return _back_substitute(R, y, k)
 
 
-@overload
-def fgmres(
-    A: GpuMatrix,
-    b: torch.Tensor,
-    x0: Optional[torch.Tensor] = None,
-    M: Any = None,
-    tol: float = 1e-6,
-    maxiter: int = 1000,
-    restart: int = 20,
-    atol: Optional[float] = None,
-    callback: Optional[Callable[[Any], None]] = None,
-) -> Tuple[torch.Tensor, int]: ...
-
-
-@overload
 def fgmres(
     A: Operator,
     b: npt.ArrayLike,
@@ -102,25 +81,7 @@ def fgmres(
     block_size: Optional[int] = None,
     deflation: Optional[str] = None,
     backend: Optional[str] = None,
-) -> Tuple[npt.NDArray[Any], Any]: ...
-
-
-def fgmres(
-    A: Any,
-    b: Any,
-    x0: Any = None,
-    M: Any = None,
-    tol: npt.ArrayLike = 1e-6,
-    maxiter: int = 1000,
-    restart: int = 20,
-    atol: Optional[npt.ArrayLike] = None,
-    callback: Optional[Callable[[Any], None]] = None,
-    *,
-    method: str = "auto",
-    block_size: Optional[int] = None,
-    deflation: Optional[str] = None,
-    backend: Optional[str] = None,
-) -> Tuple[Any, Any]:
+) -> Tuple[npt.NDArray[Any], Any]:
     """Solve Ax = b by restarted flexible GMRES. Return (x, info).
 
     For b of shape (n, k), return X of this shape and an array info of length k. tol and atol
@@ -151,7 +112,7 @@ def fgmres(
     run longer cycles in them. M may change between steps. info is 0 for a column whose
     recomputed residual meets its tolerance, otherwise the number of iterations used.
 
-    A can be a matrix on an Apple GPU, from ``sip.SpMV(A, device="mps")``. Then b, x0 and x are
+    On an Apple GPU, A is a matrix from ``sip.SpMV(A, device="mps")``. Then b, x0 and x are
     float32 tensors of shape (n,) there, M is a preconditioner there or None, and all vectors
     stay on the GPU. With b in double precision on the CPU and ``M=si.mixed(M)`` for such an M,
     the iterations run on the GPU and x has the accuracy of double precision. This is for one

@@ -40,10 +40,7 @@ def test_signatures():
         parameters = inspect.signature(f).parameters
         names = [n for n in parameters if parameters[n].kind is not inspect.Parameter.KEYWORD_ONLY]
         assert names == [n for n in common if f is not pcg or n != "restart"]
-    # The annotations differ, since fgmres also takes a matrix and tensors on an Apple GPU.
-    real, complex_ = ([(p.name, p.kind, p.default) for p in inspect.signature(f).parameters.values()]
-                      for f in (fgmres, fgmrez))
-    assert real == complex_
+    assert inspect.signature(fgmres) == inspect.signature(fgmrez)
 
 
 def results(f, B, **options):
