@@ -8,7 +8,7 @@ from scipy.sparse import csr_matrix
 
 from schurilu.utils._helpers import _NONFINITE, _check_finite, ensure_csr
 
-from ._csr import DTYPES, full_precision, torch, torch_device
+from ._csr import DTYPES, full_precision, ldexp, torch, torch_device
 
 _CHUNK = 2**20  # entries that are checked at once
 
@@ -176,7 +176,7 @@ def limited(exponent, dtype):
 
 def powers(exponent, dtype):
     """2**exponent in a real type."""
-    return torch.ldexp(torch.ones_like(exponent, dtype=dtype), exponent)
+    return ldexp(torch.ones_like(exponent, dtype=dtype), exponent)
 
 
 def shifted(x, exponent, dtype):

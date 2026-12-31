@@ -429,3 +429,20 @@ def test_memory_is_released():
     gc.collect()
     torch.cuda.empty_cache()
     assert before - torch.cuda.mem_get_info()[0] < 50e6
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs two NVIDIA GPUs")
+@pytest.mark.parametrize("nB", [400, 500])
+def test_factor_on_another_device(nB):
+    """The caller can keep its current device while using factors on a second GPU."""
+    A = matrix(500)
+    with torch.cuda.device(0):
+        cudss(sparse.eye(3, format="csr"))
+        b = rhs(500, 2, np.float64).to("cuda:1")
+        M = cudss(A, nB=nB, device="cuda:1")
+        assert torch.cuda.current_device() == 0
+        assert M.device == b.device and M.n_pivot_replaced == 0
+        solver = M if M.S is None else M.with_schur_solver(dense_lu(M.S))
+        x = solver.solve(b)
+        assert torch.cuda.current_device() == 0
+        assert x.device == b.device and residual(A, x, b) < 1e-11

@@ -234,6 +234,20 @@ def test_default_device_does_not_matter(device):
         torch.set_default_device(None)
 
 
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs two NVIDIA GPUs")
+@pytest.mark.parametrize("method", [si.fsai0, si.ilu0])
+def test_setup_on_another_device(method):
+    A = fd3d(9, 9)
+    b = rhs(81)
+    with torch.cuda.device(0):
+        G = GpuMatrix(A, device="cuda:1")
+        M = method(G)
+        assert torch.cuda.current_device() == 0
+        x = M.solve(torch.from_numpy(b).to(G.device))
+        assert torch.cuda.current_device() == 0 and x.device == G.device
+        np.testing.assert_allclose(x.cpu().numpy(), method(A).solve(b), rtol=1e-11, atol=1e-12)
+
+
 @pytest.mark.parametrize("dtype", [torch.float16, torch.float64])
 def test_default_dtype_does_not_matter(device, dtype):
     A = fd3d(9, 9)
