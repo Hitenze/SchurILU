@@ -549,6 +549,21 @@ def test_small_right_hand_side(solver, size):
 
 
 @both
+@pytest.mark.parametrize("size", [1e-30, 1e-36, 1e-39])
+def test_small_start(solver, size):
+    """An x0 that solves the system counts as far as the GPU can give it back."""
+    A = grid(8)
+    G, x0 = matrix(A), (size * rhs(512)).astype(np.float32)
+    b = (A @ x0.astype(np.float64)).astype(np.float32)
+    steps: list = []
+    x, info = getattr(si, solver)(G, tensor(b), x0=tensor(x0), M=METHODS[solver](G), tol=1e-4,
+                                  maxiter=100, callback=steps.append)
+    if size == 1e-30:
+        assert info == 0 and not steps and (array(x) == x0).all()
+    assert info != 0 or error(A, array(x), b.astype(np.float64)) <= 1.001e-4
+
+
+@both
 def test_small_solution(solver):
     """The GPU cannot hold a solution below 1.2e-38, and no solve says that it has found one."""
     A = grid(8)

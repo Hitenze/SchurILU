@@ -240,9 +240,15 @@ def _iterate(cycles, system, x, tolerance, limit, callback):
     r, norm, exponent, _ = system.residual(x)
     if not np.isfinite(norm):
         raise ValueError("the residual contains NaN or Inf")
-    best, unit, share = norm, exponent, 1.
     if norm <= tolerance(exponent):
-        return x, 0, 0
+        after, power = system.returned(x, norm, exponent)
+        if after <= tolerance(power):
+            return x, 0, 0
+        # x0 solves the system, but not as the caller gets it back: rounded, and from an Apple GPU
+        # without its numbers below 2**-126. The cycles go on from that x.
+        x = system.kept(x)
+        r, norm, exponent, _ = system.residual(x)
+    best, unit, share = norm, exponent, 1.
     if not limit:
         return x, 1, 0
     while True:
@@ -331,7 +337,11 @@ class _OnCpu:
         """The residual of x as the caller gets it, from that of x here."""
         if self.dtype == x.dtype:
             return norm, exponent
-        return self.residual(self.rounded(x).astype(x.dtype))[1:3]
+        return self.residual(self.kept(x))[1:3]
+
+    def kept(self, x):
+        """x as the caller gets it, in the form that the cycles correct."""
+        return self.rounded(x).astype(x.dtype)
 
     def rounded(self, x):
         with np.errstate(over="ignore", under="ignore"):
@@ -365,7 +375,10 @@ class _OnGpu:
         return _add(high, rest if low is None else low + rest)
 
     def returned(self, x, norm, exponent):
-        return self.residual((_ldexp(self.rounded(x), -self.shift), None))[1:3]
+        return self.residual(self.kept(x))[1:3]
+
+    def kept(self, x):
+        return _ldexp(self.rounded(x), -self.shift), None
 
     def rounded(self, x):
         return _ldexp(x[0], self.shift)
