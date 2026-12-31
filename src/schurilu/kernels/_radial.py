@@ -264,9 +264,13 @@ def signal(X, Y, kind, length, amplitude, derivative, dtype, *, paired=False,
         if derivative == "xy":
             i, j = axis
             h, q = _profile(radius, kind, nu, "mixed")
-            u = direction(i)
-            v = u if i == j else direction(j)
-            value = (h if i == j else 0.) - q * u * v
+            if i == j and kind == "gaussian":
+                u = np.clip(_difference(x, y, scales, i, paired), -cut, cut)
+                value = h * (1. - u) * (1. + u)    # exactly zero at one length scale
+            else:
+                u = direction(i)
+                v = u if i == j else direction(j)
+                value = (h if i == j else 0.) - q * u * v
         elif derivative in ("x", "y", "length_scale"):
             if derivative == "length_scale":
                 value = (matern(radius, nu, "length") if kind == "matern"
