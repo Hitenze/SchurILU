@@ -110,8 +110,12 @@ class AFN(KernelFSAI):
     def _neighborhoods(self, ids, valid, active):
         blocks = _blocks(self.kernel, ids, self.jitter)
         V = _gather_blocks(self.layout, self._V, ids)
-        return _checked(self.layout, "Schur complement neighborhoods",
-                        lambda: blocks - V @ V.swapaxes(1, 2))
+
+        def schur():
+            # Next to a copy of a landmark the difference is a rounding error.
+            size = np.where(valid, np.diagonal(blocks, axis1=1, axis2=2), 1.)
+            return blocks - V @ V.swapaxes(1, 2), size
+        return _checked(self.layout, "Schur complement neighborhoods", schur)
 
     @property
     def factor_bytes(self):

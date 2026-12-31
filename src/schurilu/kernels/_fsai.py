@@ -44,7 +44,7 @@ def _batches(pattern, batch_size, rank=0):
     if batch_size is None:
         # About 32 MB for the dense blocks of a batch.
         width = pattern.indices.shape[1]
-        batch_size = min(64, max(1, 2**22 // (width * max(width, rank))))
+        batch_size = min(512, max(1, 2**22 // (width * max(width, rank))))
 
     def neighborhoods(start):
         end = min(len(pattern.X), start+batch_size)
@@ -88,22 +88,26 @@ def _complete(blocks, mask, *, derivative=False):
     return _symmetric(blocks)
 
 
-def _cholesky(blocks):
-    """Lower factors. A pivot of the size of its rounding errors counts as zero."""
+def _cholesky(blocks, size=None):
+    """Lower factors. A pivot of the size of its rounding errors counts as zero.
+
+    `size` is the diagonal from which the blocks were computed, if they are
+    differences and their own diagonal can be a rounding error."""
     L = np.linalg.cholesky(blocks)
     pivots = np.diagonal(L, axis1=-2, axis2=-1)**2
-    size = np.diagonal(blocks, axis1=-2, axis2=-1)
+    if size is None:
+        size = np.diagonal(blocks, axis1=-2, axis2=-1)
     if (pivots <= L.shape[-1] * np.finfo(float).eps * size).any():
         raise np.linalg.LinAlgError("matrix is singular up to rounding errors")
     return L
 
 
-def _normalize(blocks):
+def _normalize(blocks, size=None):
     # g = L^-T e_last. Use a final singleton axis for NumPy 1.x and 2.x.
     rhs = np.zeros(blocks.shape[:2] + (1,))
     rhs[:, -1] = 1.
     try:
-        L = _cholesky(blocks)
+        L = _cholesky(blocks, size)
         G = np.linalg.solve(L.swapaxes(1, 2), rhs)[:, :, 0]
     except np.linalg.LinAlgError as exc:
         raise np.linalg.LinAlgError(
@@ -138,18 +142,19 @@ class KernelFSAI(_Preconditioner):
                 f"dtype={self.dtype})")
 
     def _neighborhoods(self, ids, valid, active):
-        return _blocks(self.kernel, ids, self.jitter)
+        """Blocks to factor, and the size of their entries before any subtraction."""
+        return _blocks(self.kernel, ids, self.jitter), None
 
     def _assemble(self):
         rows = self.layout
         values = _checked(rows, "FSAI allocation", np.zeros, self.pattern.indices.shape)
         for active, ids, valid in _batches(self.pattern, self.batch_size,
                                           getattr(self, "rank", 0)):
-            blocks = self._neighborhoods(ids, valid, active)
+            blocks, size = self._neighborhoods(ids, valid, active)
 
             def compute():
                 if len(active):
-                    values[active] = _normalize(_complete(blocks, valid))
+                    values[active] = _normalize(_complete(blocks, valid), size)
             _checked(rows, "FSAI rows", compute)
         self._G = _Lower(self.pattern, values)
 
