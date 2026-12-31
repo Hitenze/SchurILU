@@ -22,6 +22,8 @@ assert info == 0 and rows.norm(b - op @ x) <= 1e-8 * rows.norm(b)
 `M` above factors `diag`, the diagonal block of each rank, which gives block Jacobi. Any
 function or `solve` method that maps local rows to local rows can be `M`. One
 with a `layout` may communicate, and must then do so on all ranks.
+`dist.block_jacobi`, `dist.ras` and `dist.schur` build such
+[preconditioners](distributed-preconditioners.md) from the SchurILU factorizations.
 
 `si.pcg` takes a `RowOperator` too and calls
 [`distributed.pcg`](distributed-pcg.md).
