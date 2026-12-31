@@ -144,6 +144,13 @@ def full_precision(device: torch.device):
     return torch.autocast(device.type, enabled=False)
 
 
+def ldexp(x: torch.Tensor, exponent: torch.Tensor) -> torch.Tensor:
+    """Scale by powers of two on the device holding the operands."""
+    # On CUDA, torch.ldexp can launch on the current device even if both tensors are on another.
+    with torch.cuda.device_of(x):
+        return torch.ldexp(x, exponent)
+
+
 class Csr:
     """Rows, columns and values on a device. A wider dtype is made on first use and kept."""
 

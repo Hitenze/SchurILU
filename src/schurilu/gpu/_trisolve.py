@@ -12,7 +12,7 @@ from typing import NamedTuple, Optional
 import numpy as np
 
 from ._csr import (
-    TORCH_DTYPES, Csr, GpuFactor, apply, exponents, full_precision, pointers, rows_of, settle,
+    TORCH_DTYPES, Csr, GpuFactor, apply, exponents, full_precision, ldexp, pointers, rows_of, settle,
     subtract_product, torch, widest,
 )
 
@@ -107,7 +107,7 @@ class _Plan:
             # The magnitude of a complex number is up to sqrt(2) times its larger part.
             exponent = exponents(C.clamp(min=tiny)) + int(D.is_complex())
             fits = torch.isfinite(size) & (C < limits.max / 4)
-            C = torch.ldexp(torch.ones_like(C), torch.where(fits, exponent, 0))
+            C = ldexp(torch.ones_like(C), torch.where(fits, exponent, 0))
             before = D / C
             val = A.val * C[cols] * before[rows]
             size = _magnitude(val)
@@ -338,7 +338,7 @@ class LU(GpuFactor):
         shift = max(0, int(exponents(pivots.max())) - maxexp // 2)
 
         def overflows(rhs, shift):
-            z = torch.ldexp(rhs, torch.tensor(-shift, device=self.device)).to(D.dtype)
+            z = ldexp(rhs, torch.tensor(-shift, device=self.device)).to(D.dtype)
             z = z[torch.argsort(self._last)[self._first]]    # from the order of U to that of L
             with full_precision(self.device):
                 self._L.solve_(z)
