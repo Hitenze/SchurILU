@@ -83,6 +83,10 @@ class RowOperator:
     With a `device` all vectors are torch tensors on it instead of arrays.
     """
 
+    # Subclasses with exchanges that depend on their parameters set this, so
+    # that a product of different operators on different ranks raises.
+    _key: bytes = b""
+
     def __init__(self, layout: RowLayout, matvec: Callable, *,
                  matmat: Optional[Callable] = None, rmatvec: Optional[Callable] = None,
                  rmatmat: Optional[Callable] = None, column_layout: Optional[RowLayout] = None,
@@ -125,13 +129,13 @@ class RowOperator:
             if self.device is None:
                 a = _numeric(x, src.nloc, ndim)
                 dtype = np.result_type(a.dtype, self.dtype) if convert else a.dtype
-                return np.asarray(a, dtype), (reverse, a.shape[1:], dtype.str)
+                return np.asarray(a, dtype), (reverse, a.shape[1:], dtype.str, self._key)
             import torch
             a = _tensor_rows(x, src.nloc, ndim, self.device)
             if convert:
                 own = torch.from_numpy(np.empty(0, self.dtype)).dtype
                 a = a.to(torch.promote_types(a.dtype, own))
-            return a, (reverse, tuple(a.shape[1:]), str(a.dtype))
+            return a, (reverse, tuple(a.shape[1:]), str(a.dtype), self._key)
 
         return _checked_same(src.comm, "operator input", prepare)
 
@@ -182,10 +186,13 @@ class RowOperator:
         """Adjoint, collectively constructed with swapped layouts."""
         if self._rmv is None:
             raise NotImplementedError("this operator has no adjoint callback")
-        H = RowOperator(self.column_layout, self._rmv, matmat=self._rmm, rmatvec=self._mv,
-                        rmatmat=self._mm, column_layout=self.layout, dtype=self.dtype,
-                        device=self.device)
+        H: Any = RowOperator(self.column_layout, self._rmv, matmat=self._rmm, rmatvec=self._mv,
+                             rmatmat=self._mm, column_layout=self.layout, dtype=self.dtype,
+                             device=self.device)
         H._stored = self._stored_everywhere()
+        H._key = self._key
+        if hasattr(self, "is_symmetric"):
+            H.is_symmetric = self.is_symmetric
         return H
 
     @property
