@@ -214,11 +214,12 @@ def _factor_block(method, block, values, **options):
     n = block.shape[0]
     if n == 0 or block.data.any():
         return method(block, **options)
-    sizes = _magnitudes(values[values != 0]).astype(np.float64)
+    # The modulus of a complex entry can exceed the largest number, the pivot does not.
+    sizes = _magnitudes(values[values != 0] * _ZERO_ROW_PIVOT)
     middle = sizes.size // 2
-    typical = np.partition(sizes, middle)[middle] if sizes.size else 1.
+    size = np.partition(sizes, middle)[middle] if sizes.size else _ZERO_ROW_PIVOT
     # Not below the smallest pivot that the method keeps.
-    size = max(_ZERO_ROW_PIVOT * typical, np.finfo(block.dtype).tiny)
+    size = max(size, np.finfo(block.dtype).tiny)
     M = method(identity(n, dtype=block.dtype, format="csr") * block.dtype.type(size), **options)
     M.n_pivot_replaced, M.first_pivot_replaced = n, 0
     _warn_replaced_pivots(n, 0, method.__name__)

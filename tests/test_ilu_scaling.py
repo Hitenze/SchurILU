@@ -418,3 +418,13 @@ def test_gemslr_zero_block_with_tiny_entries(name, ilu_type, dtype):
     assert messages == [f"{ilu_type}: replaced 1 zero or tiny pivot(s), first in row 0"] * 2
     for ilu in (M.levels[0]["ilu_B"], M.levels[1]["ilu_C"]):
         np.testing.assert_allclose(1 / ilu.D, tiny)
+
+
+@pytest.mark.parametrize("name", BACKENDS)
+@pytest.mark.parametrize("dtype,z", [(np.complex64, 3e38 + 3e38j), (np.complex128, 1.5e308 + 1.5e308j)])
+def test_zero_block_next_to_entries_whose_modulus_overflows(name, dtype, z):
+    b = np.array([1, 2], dtype=dtype)
+    x = [GeMSLR(sparse.csr_matrix(np.array([[0, v], [v, 0]], dtype=dtype)), lev_ptr=[0, 1, 2],
+                p=[0, 1], rank_k=0, backend=name).solve(b) for v in (z, z / 2)]
+    assert x[1].all()
+    np.testing.assert_allclose(2 * x[0], x[1], rtol=100 * np.finfo(dtype).eps)
