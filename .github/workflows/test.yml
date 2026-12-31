@@ -14,7 +14,7 @@ env:
   OPENBLAS_NUM_THREADS: '1'
   OMP_NUM_THREADS: '1'
   VECLIB_MAXIMUM_THREADS: '1'
-  MPI_MODULES: '*/schurilu/distributed/*'
+  MPI_MODULES: '*/schurilu/distributed/*,*/schurilu/kernels/_distributed.py'
   GPU_MODULES: '*/schurilu/gpu/*'
 
 jobs:

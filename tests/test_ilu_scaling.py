@@ -233,6 +233,7 @@ def test_multiplier_is_compared_with_the_tolerance(name, nB, tol):
 @pytest.mark.parametrize("dtype", [np.float32, np.float64, np.complex64, np.complex128])
 @pytest.mark.parametrize("factor, options", [
     (ilu0, {}), (ilu0, {"modified": True}), (iluk, {"lfil": 1}), (ilut, {"droptol": .05}),
+    (ilutp, {"droptol": .05}), (ilutp, {"droptol": .05, "permtol": 0}),
     *((iluc, {"droptol": .05, "drop": drop}) for drop in (0, 1, 2, 3, 4, "matlab")),
 ])
 def test_replaced_pivots_do_not_depend_on_units(name, dtype, factor, options):
@@ -260,6 +261,71 @@ def test_iluc_pivot_with_nothing_beyond_it(name):
     with pytest.warns(RuntimeWarning, match="replaced 2 zero or tiny pivot"):
         M = iluc(A, droptol=0, backend=name)
     np.testing.assert_allclose(1 / M.D, [2., .03 * 7.5 / 4, .03 * 2.], rtol=1e-14)
+
+
+@pytest.mark.parametrize("name", BACKENDS)
+@pytest.mark.parametrize("drop", [0, 1, 2, 3, 4, "matlab"])
+def test_iluc_replaces_the_rounding_error_of_a_zero_pivot(name, drop):
+    A = np.array([[1, 1/3, 0], [1/3, 1/9, 1], [0, 1, 1]])
+    x = np.array([1., 2, 3])
+    for c in np.linspace(1, 2, 11):
+        with pytest.warns(RuntimeWarning, match=r"replaced 1 zero or tiny pivot\(s\), first in row 1"):
+            M = iluc(c * A, droptol=0, drop=drop, backend=name)
+        np.testing.assert_allclose(np.abs(M.D[1] * c), 1e4, rtol=1e-12)
+        np.testing.assert_allclose(M.solve(c * A @ x), x, atol=1e-3)
+
+
+@pytest.mark.parametrize("name", BACKENDS)
+@pytest.mark.parametrize("A, pivots", [
+    ([[1, 0], [1e20, 1]], [1, 1]), ([[1, 1e20], [0, 1]], [1, 1]),
+    ([[1, 2, 0], [1e20, 3e20, 1e20], [0, 1, 4]], [1, 1e20, 3]),
+], ids=["lower", "upper", "row"])
+def test_iluc_keeps_pivots_next_to_large_entries(name, A, pivots):
+    M = iluc(np.array(A, dtype=float), droptol=0, backend=name)
+    assert M.n_pivot_replaced == 0
+    np.testing.assert_allclose(1 / M.D, pivots, rtol=1e-14)
+
+
+@pytest.mark.parametrize("name", BACKENDS)
+@pytest.mark.parametrize("dtype", [np.float64, np.complex128])
+def test_iluc_keeps_accurate_pivots_in_badly_scaled_matrices(name, dtype):
+    rng = np.random.default_rng(0)
+    n, d = 12, np.array([1, 1, 2.**60, 1, 2.**60, 1])
+    T = 4*np.eye(6) - np.eye(6, k=1) - np.eye(6, k=-1)
+    cases = [(np.array([[4, 1e17], [1e17, 1e36]]), np.ones(2), np.array([1, 1e-17])),
+             (d[:, None] * T * d, 1 / d, 1 / d)]
+    for _ in range(20):
+        row, col = 10.**rng.uniform(-12, 12, (2, n))
+        B = rng.uniform(-1, 1, (n, n)) + n*np.eye(n)
+        cases.append((row[:, None] * B * col, 1 / row, 1 / col))
+    for A, row, col in cases:
+        A, y = A.astype(dtype), np.ones(len(A), dtype)
+        M = iluc(A, droptol=0, lfil=None, backend=name)
+        assert M.n_pivot_replaced == 0
+        np.testing.assert_allclose(M.solve(A @ (col * y)) / col, y, rtol=1e-12)
+
+
+@pytest.mark.parametrize("name", BACKENDS)
+@pytest.mark.parametrize("A", [[[1e-20, 1], [1, 1]], [[1e-20, 1], [1, 0]], [[1e-10, 1e10], [1e10, 1]]])
+def test_iluc_replaces_pivots_that_bury_the_rest(name, A):
+    A, x = np.array(A, dtype=float), np.array([1., 2.])
+    with pytest.warns(RuntimeWarning, match=r"replaced 1 zero or tiny pivot\(s\), first in row 0"):
+        M = iluc(A, droptol=0, backend=name)
+    np.testing.assert_allclose(M.solve(A @ x), x, rtol=1e-3)
+
+
+@pytest.mark.parametrize("name", BACKENDS)
+@pytest.mark.parametrize("k", [4, 20])
+def test_iluc_finds_singular_leading_blocks(name, k):
+    # The pivot k-1 is zero, but many products cancel in it.
+    rng, n = np.random.default_rng(k), k + 6
+    for _ in range(20):
+        A = rng.uniform(-1, 1, (n, n)) + n*np.eye(n)
+        A[k-1, :k] = rng.uniform(-1, 1, k-1) @ A[:k-1, :k]
+        x = rng.standard_normal(n)
+        with pytest.warns(RuntimeWarning, match=f"first in row {k-1}"):
+            M = iluc(A, droptol=0, lfil=None, backend=name)
+        assert np.linalg.norm(A @ (M.solve(A @ x) - x)) < .02 * np.linalg.norm(A @ x)
 
 
 def _saddle_point(m, k, coupling):
@@ -382,13 +448,13 @@ def test_iluc_replaced_pivot_near_the_overflow_limit(name, scale):
 
 
 @pytest.mark.parametrize("name", BACKENDS)
-@pytest.mark.parametrize("factor", [ilu0, iluk, ilut, iluc])
+@pytest.mark.parametrize("factor", [ilu0, iluk, ilut, ilutp, iluc])
 @pytest.mark.parametrize("dtype, scale", [(np.complex64, 3e38), (np.complex128, 1.5e308)])
 def test_zero_row_next_to_unrepresentable_modulus(name, factor, dtype, scale):
-    A = sparse.csr_matrix(np.diag([dtype(complex(scale, scale)), 0]))
-    A.eliminate_zeros()
+    A = sparse.csr_matrix(np.diag([complex(scale, scale), 0]).astype(dtype))
     with pytest.warns(RuntimeWarning, match="replaced 1 zero or tiny pivot"):
         M = factor(A, backend=name)
+    assert M.D.dtype == dtype
     np.testing.assert_allclose(1 / M.D[1], .03 * scale * 2**.5, rtol=1e-6)
 
 
@@ -418,6 +484,18 @@ def test_gemslr_zero_block_with_tiny_entries(name, ilu_type, dtype):
     assert messages == [f"{ilu_type}: replaced 1 zero or tiny pivot(s), first in row 0"] * 2
     for ilu in (M.levels[0]["ilu_B"], M.levels[1]["ilu_C"]):
         np.testing.assert_allclose(1 / ilu.D, tiny)
+
+
+@pytest.mark.parametrize("name", BACKENDS)
+@pytest.mark.parametrize("dtype", [np.float32, np.float64, np.complex128])
+@pytest.mark.parametrize("scale", [2.**-30, 1., 2.**30])
+def test_arms_zero_schur_row_follows_the_units(name, dtype, scale):
+    # The first two pivots cancel the last row exactly.
+    A = scale * np.array([[8., 0., 1.], [0., 8., 1.], [1., 1., .25]], dtype=dtype)
+    options = dict(nlev=1, bsize=1, tol_dd=.5, last_ordering=False, backend=name)
+    M = arms(A.astype(dtype), scale=False, **options)
+    assert [(level.n, level.nB) for level in M.levels] == [(3, 2)]
+    np.testing.assert_allclose(M.last.piv, scale * 2.25 / 3, rtol=1e-6)
 
 
 @pytest.mark.parametrize("name", BACKENDS)
