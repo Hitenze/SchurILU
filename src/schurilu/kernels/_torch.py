@@ -117,7 +117,7 @@ def _partial(x, y, length, r2, kind, extreme, derivative, axis):
     if derivative == "xy":
         j = axis[1]
         if i == j and kind == "gaussian":
-            return h * (1. - di) * (1. + di)    # exactly zero at one length scale
+            return h * ((1. - di) * (1. + di))    # symmetric, exact zeros
         dj = di if i == j else _scaled_delta(x, y, length, j, extreme).clamp_(-1.e4, 1.e4)
         divisor = torch.where(r == 0., 1., r)
         return (h if i == j else 0.) - q * (di / divisor) * (dj / divisor)
