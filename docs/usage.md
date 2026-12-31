@@ -1,9 +1,10 @@
 # Using SchurILU
 
 For matrices spread over MPI processes see [distributed matrices](distributed.md), with
-[FGMRES](distributed-fgmres.md) and [PCG](distributed-pcg.md). For the smallest or largest
-eigenpairs of a symmetric or Hermitian operator see [extreme eigenpairs](extreme.md), for
-those closest to a given number [shift-invert Lanczos](near.md), for all in an interval
+[preconditioners](distributed-preconditioners.md), [FGMRES](distributed-fgmres.md) and
+[PCG](distributed-pcg.md). For the smallest or largest eigenpairs of a symmetric or
+Hermitian operator see [extreme eigenpairs](extreme.md), for those closest to a given
+number [shift-invert Lanczos](near.md), for all in an interval
 [spectrum slicing](evsl.md), and for a general matrix [Krylov–Schur](eigs.md). Bounds and
 eigenvalue counts are in
 [spectral density](spectrum.md). Covariance matrices of point sets are in
