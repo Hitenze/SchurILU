@@ -88,13 +88,13 @@ class BlockCG:
         return _basis(T, scale, self.psolve, norms=s.norms, product=s.product, once=s.once,
                       attempt=self.v.attempt)
 
-    def lengths(self, function):
-        """The function of the residual norms in the inner product of M^-1, the same on all ranks.
+    def lengths(self):
+        """Norms of the residuals in the inner product of M^-1. Call it in sums.once.
 
         All ranks hold the same sigma, but one can run out of memory, and another kind of
         processor can round the norms differently.
         """
-        return self.sums.once(lambda: function(np.linalg.norm(self.sigma, axis=0)))
+        return np.linalg.norm(self.sigma, axis=0)
 
     def step(self, product):
         """Return the updates of the solutions, the exponent of A in them and the residuals."""

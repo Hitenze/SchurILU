@@ -249,7 +249,7 @@ def _group(v, product, X, ids, R, powers, limit, precondition, finish, fresh):
                         powers + shift, np.zeros(len(ids), dtype=bool)))
                     base = powers
                     state = BlockCG(v, psolve, R)
-                    largest = state.lengths(lambda sizes: growth * sizes)
+                    largest = state.sums.once(lambda: growth * state.lengths())
                     first = last = state.sums.norms(R)
                     # Add up the updates first. After a restart they are small, and
                     # so are their rounding errors.
@@ -257,8 +257,9 @@ def _group(v, product, X, ids, R, powers, limit, precondition, finish, fresh):
                     current = start
                 delta, a_shift, residual = state.step(direction_product)
                 unit = a_shift if unit is None else unit
-                D, candidate = v.attempt(lambda: advance(start, D, delta, unit - a_shift, base - unit),
-                                         default=(D, start))
+                D, candidate = v.attempt(
+                    lambda: advance(start, D, delta, unit - a_shift, base - unit),
+                    default=(D, start))
                 # The next reduction reports a failure here. After it nothing is allocated.
                 scales, sizes, positive = v.attempt(lambda: (
                     base.copy(), np.empty(len(ids)), np.ones(len(ids), dtype=bool)),
@@ -289,7 +290,7 @@ def _group(v, product, X, ids, R, powers, limit, precondition, finish, fresh):
                 continue
             with np.errstate(all="ignore"):
                 left = state.follow(keep)
-            grown: Any = state.lengths(lambda sizes: sizes > largest) if left else ()
+            grown: Any = state.sums.once(lambda: state.lengths() > largest) if left else ()
             if any(grown):
                 back(before, previous)
                 lost, ids = v.checked("block PCG", lambda: (ids[grown], ids[~grown]))
