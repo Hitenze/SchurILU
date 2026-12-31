@@ -324,9 +324,12 @@ Check `M.n_pivot_replaced` and `M.first_pivot_replaced` (zero-based, `-1` if
 none).
 
 Crout ILU, ILUTP and ARMS replace a pivot if it is zero or so small that its
-reciprocal overflows. Crout ILU also replaces pivots below `eps` times the
-smaller of the largest magnitudes in the row and the column of `A`, which can
-be the rounding error of a zero. The new magnitude is `1e-4 + t` times the mean
+reciprocal overflows. Crout ILU also replaces two kinds of small pivots. One is
+below `16 * eps` times the sum of the magnitudes of the terms it was computed
+from, so that it can be the rounding error of a zero. The other is so small that
+elimination with it would bury the entries of a later row and of a later column
+of `A` under rounding errors. Other small pivots stay, also in badly scaled
+matrices. The new magnitude is `1e-4 + t` times the mean
 magnitude of the entries of the row (Crout ILU: of the entries right of and
 below the pivot, or `0.03` times the mean of the other entries of the row and
 column if these are all zero). An all-zero row of ILUTP gets the same pivot as

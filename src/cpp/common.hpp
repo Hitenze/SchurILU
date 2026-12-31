@@ -179,8 +179,8 @@ template <class T> inline T resize_pivot(T pivot, real_t<T> size) {
     return (pivot / magnitude) * size;
 }
 
-// The factorizations with their own pivot rules (ILUC, ILUTP, ARMS) replace only pivots
-// that are zero or so small that the reciprocal would exceed `largest`.
+// Whether a pivot is zero or so small that the reciprocal would exceed `largest`.
+// ILUTP and ARMS replace only these. ILUC also tests for rounding errors.
 template <class T>
 inline bool vanishing(T pivot, real_t<T> largest = std::numeric_limits<real_t<T>>::max()) {
     return absval(pivot) <= real_t<T>(1) / largest;

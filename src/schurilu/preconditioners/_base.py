@@ -174,7 +174,7 @@ def _resize_pivot(pivot, magnitude, size):
 def _vanishing(pivot, limits):
     """Whether a pivot is zero or so small that its reciprocal exceeds limits.max.
 
-    The factorizations with their own pivot rules (iluc, ilutp, arms) replace only these.
+    ilutp and arms replace only these. iluc also tests for rounding errors.
     """
     return abs(pivot) <= pivot.real.dtype.type(1) / pivot.real.dtype.type(limits.max)
 

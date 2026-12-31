@@ -286,6 +286,48 @@ def test_iluc_keeps_pivots_next_to_large_entries(name, A, pivots):
     np.testing.assert_allclose(1 / M.D, pivots, rtol=1e-14)
 
 
+@pytest.mark.parametrize("name", BACKENDS)
+@pytest.mark.parametrize("dtype", [np.float64, np.complex128])
+def test_iluc_keeps_accurate_pivots_in_badly_scaled_matrices(name, dtype):
+    rng = np.random.default_rng(0)
+    n, d = 12, np.array([1, 1, 2.**60, 1, 2.**60, 1])
+    T = 4*np.eye(6) - np.eye(6, k=1) - np.eye(6, k=-1)
+    cases = [(np.array([[4, 1e17], [1e17, 1e36]]), np.ones(2), np.array([1, 1e-17])),
+             (d[:, None] * T * d, 1 / d, 1 / d)]
+    for _ in range(20):
+        row, col = 10.**rng.uniform(-12, 12, (2, n))
+        B = rng.uniform(-1, 1, (n, n)) + n*np.eye(n)
+        cases.append((row[:, None] * B * col, 1 / row, 1 / col))
+    for A, row, col in cases:
+        A, y = A.astype(dtype), np.ones(len(A), dtype)
+        M = iluc(A, droptol=0, lfil=None, backend=name)
+        assert M.n_pivot_replaced == 0
+        np.testing.assert_allclose(M.solve(A @ (col * y)) / col, y, rtol=1e-12)
+
+
+@pytest.mark.parametrize("name", BACKENDS)
+@pytest.mark.parametrize("A", [[[1e-20, 1], [1, 1]], [[1e-20, 1], [1, 0]], [[1e-10, 1e10], [1e10, 1]]])
+def test_iluc_replaces_pivots_that_bury_the_rest(name, A):
+    A, x = np.array(A, dtype=float), np.array([1., 2.])
+    with pytest.warns(RuntimeWarning, match=r"replaced 1 zero or tiny pivot\(s\), first in row 0"):
+        M = iluc(A, droptol=0, backend=name)
+    np.testing.assert_allclose(M.solve(A @ x), x, rtol=1e-3)
+
+
+@pytest.mark.parametrize("name", BACKENDS)
+@pytest.mark.parametrize("k", [4, 20])
+def test_iluc_finds_singular_leading_blocks(name, k):
+    # The pivot k-1 is zero, but many products cancel in it.
+    rng, n = np.random.default_rng(k), k + 6
+    for _ in range(20):
+        A = rng.uniform(-1, 1, (n, n)) + n*np.eye(n)
+        A[k-1, :k] = rng.uniform(-1, 1, k-1) @ A[:k-1, :k]
+        x = rng.standard_normal(n)
+        with pytest.warns(RuntimeWarning, match=f"first in row {k-1}"):
+            M = iluc(A, droptol=0, lfil=None, backend=name)
+        assert np.linalg.norm(A @ (M.solve(A @ x) - x)) < .02 * np.linalg.norm(A @ x)
+
+
 def _saddle_point(m, k, coupling):
     """A grid Laplacian with k constraints and a zero block; nonsingular."""
     rng = np.random.default_rng(1)
