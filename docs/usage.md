@@ -256,8 +256,8 @@ left of the diagonal needs a dense block of order `m`, and temporary memory of
 three to four times its size.
 
 `A` also keeps the matrix in host memory for the steps on the CPU.
-`sip.prepare(M, device="cuda")` copies any factors from the CPU to the GPU,
-also those of `iluc`, `ilutp` and `GeMSLR`.
+`sip.prepare(M, device="cuda")` copies the factors of this package to the GPU,
+also those of `iluc`, `ilutp` and `GeMSLR`, but not those of `superlu`.
 
 ILU(0) keeps the order of the matrix, so the factors and the iterations are those
 of the CPU. The rows of one level are eliminated together. With fewer than 10,000

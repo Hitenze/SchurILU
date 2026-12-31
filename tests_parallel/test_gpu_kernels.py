@@ -2,6 +2,7 @@
 
 Every test runs on CPU tensors, and once more on the first NVIDIA GPU where there is one.
 """
+import copy
 import gc
 import re
 import threading
@@ -218,6 +219,37 @@ def test_device_argument():
             sip.SpMV(A, device=f"cuda:{torch.cuda.device_count()}")
     with pytest.raises(TypeError, match="backend="):
         sip.SpMV(A, device="cuda", backend="cpp")
+
+
+class NamedProduct(sip.SpMV):
+    def __init__(self, name, A, shift=0., backend=None, **options):
+        super().__init__(A + shift * sparse.eye(A.shape[0], format="csr"), **options)
+        self.name = name, backend
+
+
+def test_classes_derived_from_spmv():
+    """Their constructors can take other arguments, and they stay on the CPU."""
+    A = fd3d(4, 4)
+    x = np.arange(16.)
+    for M in (NamedProduct("a", A), NamedProduct("a", A, shift=2., backend="b"),
+              NamedProduct(name="a", A=A, device="cpu"), copy.copy(NamedProduct("a", A))):
+        assert type(M) is NamedProduct and M.name[0] == "a"
+    np.testing.assert_allclose(NamedProduct("a", A, shift=2.) @ x, A @ x + 2 * x, rtol=1e-14)
+    with pytest.raises(TypeError, match="NamedProduct runs on the CPU"):
+        NamedProduct("a", A, device="cuda")
+
+    class Plain(sip.SpMV):
+        pass
+
+    G: Any = SimpleNamespace(tensors=True, device="cuda:0", _matrix=A)
+    with pytest.raises(TypeError, match="Plain runs on the CPU"):
+        Plain(G)
+    wrong: Any = sip.SpMV
+    for device in (None, "cuda"):
+        with pytest.raises(TypeError, match="positional"):
+            wrong(A, 3, device=device)
+        with pytest.raises(TypeError, match="unexpected keyword"):
+            wrong(A, name=3, device=device)
 
 
 def test_default_device_does_not_matter(device):
@@ -841,6 +873,30 @@ def test_factors_of_both_backends_move(device, backend):
             _prepare.prepare(schur.with_schur_solver(solver), device)
     with pytest.raises(TypeError, match="Halved is a Python function"):
         _prepare.prepare(own, device)
+
+
+def doubled(cls):
+    """A class derived from cls whose solve is twice as large."""
+    return type("Doubled", (cls,), {"solve": lambda self, b: 2 * cls.solve(self, b)})
+
+
+@pytest.mark.parametrize("backend", ["cpp", "python"])
+def test_solves_replaced_by_the_user_do_not_move(device, backend):
+    """The copy on the device would silently go back to the solve of the package."""
+    A = fd3d(8, 8)
+    F = si.ilut(A, backend=backend)
+    schur = si.ilut(A, nB=40, backend=backend)
+    inner = si.ilut(schur.S, backend="cpp")
+    inner.__class__ = doubled(si.ILUResult)
+    replaced = [doubled(sip.GeMSLR)(A), doubled(sip.Prepared)(F), schur.with_schur_solver(inner)]
+    for M in (si.ilu0(A, backend=backend), si.arms(A, 2, backend=backend), si.GeMSLR(A, backend=backend),
+              sip.ilu0(A), sip.prepare(F, readonly=False)):
+        assert _prepare.prepare(M, device).n == 64
+        setattr(M, "solve", lambda b, solve=M.solve: 2 * solve(b))
+        replaced.append(M)
+    for M in replaced:
+        with pytest.raises(TypeError, match="Python function"):
+            _prepare.prepare(M, device)
 
 
 def test_factors_in_long_double(device):

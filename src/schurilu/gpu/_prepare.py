@@ -282,11 +282,19 @@ def _description(factor, dtype):
         describe_python.reset(token)
 
 
+def _check_solve(factor) -> None:
+    """Refuse a solve that a derived class or the user has replaced. The descriptor leaves it out."""
+    if not has_own_solve(factor):
+        raise TypeError(f"the solve of {type(factor).__name__} is a Python function and cannot move to a GPU")
+
+
 def prepare(factor, device="cuda") -> GpuFactor:
     """Copy factors from the CPU to the device and build the schedule of their solves."""
     device = torch_device(device)
     p: Optional[np.ndarray] = None
     host, op = factor, None
+    if hasattr(factor, "_native"):
+        _check_solve(factor)
     if getattr(factor, "backend", None) == "parallel" and hasattr(factor, "factor"):
         # With readonly=False the plan has a copy of its own, and `factor` can have changed since.
         host, p, op = getattr(factor, "_own", factor.factor), factor.p, factor._op
@@ -294,8 +302,7 @@ def prepare(factor, device="cuda") -> GpuFactor:
         return from_factor(host, device, p)
     if not hasattr(host, "_native"):
         raise TypeError("expected SchurILU factors with a native solve")
-    if not has_own_solve(host):
-        raise TypeError(f"the solve of {type(host).__name__} is a Python function and cannot move to a GPU")
+    _check_solve(host)
     dtype = np.dtype(host.dtype)
     if isinstance(host, ARMSResult):
         dtype = np.result_type(dtype, np.float64)

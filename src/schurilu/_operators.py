@@ -209,7 +209,11 @@ def native(op, n, dtype, inverse=True, *, compact=False):
         raise TypeError("complex operator in a real solve; use fgmrez")
     if inverse and hasattr(op, "_native"):
         kind = getattr(op, "backend", None)
-        if kind in ("cpp", "parallel") or (kind == "python" and describe_python.get() and has_own_solve(op)):
+        if describe_python.get():    # a solve that the user has replaced must not get lost
+            described = kind in ("cpp", "parallel", "python") and has_own_solve(op)
+        else:
+            described = kind in ("cpp", "parallel")
+        if described:
             return op._native(dtype)
     if issparse(op):
         return ("csr", csr(op, dtype, compact=compact))
