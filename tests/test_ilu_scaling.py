@@ -526,7 +526,8 @@ def test_arms_zero_schur_row_follows_the_units(name, dtype, scale):
     # The first two pivots cancel the last row exactly.
     A = scale * np.array([[8., 0., 1.], [0., 8., 1.], [1., 1., .25]], dtype=dtype)
     options = dict(nlev=1, bsize=1, tol_dd=.5, last_ordering=False, backend=name)
-    M = arms(A.astype(dtype), scale=False, **options)
+    with pytest.warns(RuntimeWarning, match="arms: replaced 1 zero or tiny .* in row 2"):
+        M = arms(A.astype(dtype), scale=False, **options)
     assert [(level.n, level.nB) for level in M.levels] == [(3, 2)]
     np.testing.assert_allclose(M.last.piv, scale * 2.25 / 3, rtol=1e-6)
 
@@ -558,3 +559,30 @@ def test_ilutp_zero_row_ignores_unused_storage(name):
     with pytest.warns(RuntimeWarning, match="zero or tiny pivot"):
         M = ilutp(A, backend=name)
     np.testing.assert_allclose(1 / M.D, [2, .06])
+
+
+@pytest.mark.parametrize("name", BACKENDS)
+@pytest.mark.parametrize("scale", [False, True])
+def test_arms_schur_row_of_rounding_errors(name, scale):
+    A = np.array([[3., 0., 3.], [0., 4., 2.], [2., .5, 2.]])
+    options = dict(nlev=1, bsize=1, tol_dd=.5, last_ordering=False, droptol=.2, scale=scale, backend=name)
+    for c in range(1, 20):
+        with pytest.warns(RuntimeWarning, match="arms: replaced 1 zero or tiny .* in row 2"):
+            M = arms(c * A, **options)
+        assert np.abs(M.solve(c * A[:, 2])).max() < 2
+
+
+@pytest.mark.parametrize("name", BACKENDS)
+def test_arms_keeps_a_small_schur_entry_next_to_cancelled_ones(name):
+    # Column 2 cancels to rounding, column 3 has entries in units 1e20 times smaller.
+    A = 11 * np.array([[3., 0, 3, 0], [0, 4, 2, 1e-20], [2, 0, 2, 1e-20], [0, 1, 1, 3e-20]])
+    M = arms(A, nlev=1, bsize=1, tol_dd=.5, last_ordering=False, droptol=0, scale=False, backend=name)
+    assert M.levels[0].nB == 2 and M.n_pivot_replaced == 0
+
+
+@pytest.mark.parametrize("name", BACKENDS)
+def test_arms_schur_row_emptied_by_dropping(name):
+    with pytest.warns(RuntimeWarning, match="arms: replaced 1 zero or tiny .* in row 1"):
+        M = arms(np.array([[8., 1.], [1., 1.]]), nlev=1, bsize=1, scale=False, last_ordering=False,
+                 droptol=[0, 0, 0, 0, 1, 0, 0], backend=name)
+    np.testing.assert_array_equal(M.last.piv, 1)

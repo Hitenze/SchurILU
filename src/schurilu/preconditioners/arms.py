@@ -119,6 +119,7 @@ def ddpq_ordering(S: spmatrix, tol: float, scan: str = "c") -> Tuple[np.ndarray,
 def _pilu(B, F, E, C, droptol, lfil, scaled, dtype):
     limits = np.finfo(dtype)
     replaced = []
+    coupling_noise: List[Any] = []  # eps times the sums of the rows of W
     nB = B.shape[0]
     nC = C.shape[0]
     drop0, drop1, drop2, drop3, drop4 = droptol[:5]
@@ -143,6 +144,16 @@ def _pilu(B, F, E, C, droptol, lfil, scaled, dtype):
     def row_size(left, right):
         # Scaled rows have size about one; other rows need the mean of |a_ij|.
         return 1 if scaled else _row_mean_abs(np.concatenate([left, right]))
+
+    def cancelled(cols, vals, cc, cv, multipliers):
+        # Whether each entry is at most the rounding error of its own terms.
+        noise = np.zeros(nC, dtype=limits.dtype)
+        noise[cc] += _magnitudes(cv * limits.eps)
+        for j, fact in multipliers:
+            term = np.zeros_like(W_v[j])
+            _subtract_scaled(term, slice(None), fact, W_v[j])
+            noise[W_c[j]] += _magnitudes(term * limits.eps)
+        return bool((_magnitudes(vals) <= noise[cols]).all())
 
     for i in range(nB):
         bc, bv = Brows[i]
@@ -214,6 +225,7 @@ def _pilu(B, F, E, C, droptol, lfil, scaled, dtype):
         wcols, wvals = _keep_largest(wcols[keep], wvals[keep], fil2)
         W_c.append(wcols)
         W_v.append(wvals.copy())
+        coupling_noise.append(_magnitudes(wvals).sum() * limits.eps)
         mark[i] = False
         w[i] = 0
         if upper:
@@ -262,7 +274,10 @@ def _pilu(B, F, E, C, droptol, lfil, scaled, dtype):
         mark2[cc] = True
         w2[cc] = cv
         touched2 = cc.tolist()
-        for j, fact in zip(gcols.tolist(), gvals.tolist()):
+        multipliers = list(zip(gcols.tolist(), gvals.tolist()))
+        noise = _magnitudes(cv).sum() * limits.eps
+        for j, fact in multipliers:
+            noise += abs(fact) * coupling_noise[j]
             wc, wv = W_c[j], W_v[j]
             if wc.size:
                 new = wc[~mark2[wc]]
@@ -279,18 +294,23 @@ def _pilu(B, F, E, C, droptol, lfil, scaled, dtype):
         with np.errstate(over="ignore"):
             a = _magnitudes(svals)
             tnorm = float(np.cumsum(a)[-1]) if a.size else 0.
+        if tnorm <= 2 * noise and cancelled(scols, svals, cc, cv, multipliers):
+            tnorm = 0.
         if np.isinf(tnorm):
             a = _magnitudes(svals * np.finfo(dtype).tiny)
             tnorm = float(np.cumsum(a)[-1])
         if tnorm == 0.0:
-            scols = np.array([i], dtype=np.int64)
-            svals = np.full(1, row_size(ev, cv), dtype=dtype)
+            scols, svals = scols[:0], svals[:0]
         else:
             tmax = float(a.max())
             tabs = drop4 * (tmax / tnorm) * tmax / a.size
             keep = a > tabs
             scols, svals = scols[keep], svals[keep]
         scols, svals = _keep_largest(scols, svals, fil4)
+        if not scols.size:
+            scols = np.array([i], dtype=np.int64)
+            svals = np.full(1, row_size(ev, cv), dtype=dtype)
+            replaced.append(nB + i)
         S_c.append(scols)
         S_v.append(svals)
 

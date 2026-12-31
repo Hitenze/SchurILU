@@ -159,8 +159,11 @@ template <class T> struct BlockRows {
     BlockRows(CsrBuilder<T> &matrix, bool parallel)
         : matrix(matrix), rows(parallel ? matrix.ptr.size() - 1 : 0) {}
 
-    void store(idx_t i, std::vector<RowEntry<T>> &row, idx_t cap) {
+    // Returns the sum of the magnitudes.
+    real_t<T> store(idx_t i, std::vector<RowEntry<T>> &row, idx_t cap) {
         keep_largest(row, cap);
+        real_t<T> sum = 0;
+        for (const auto &e : row) sum += e.magnitude;
         if (rows.empty()) {
             for (const auto &e : row) matrix.push(e.col, e.value);
             matrix.ptr[i + 1] = idx_t(matrix.idx.size());
@@ -168,6 +171,7 @@ template <class T> struct BlockRows {
             rows[i] = row;
         }
         row.clear();
+        return sum;
     }
 
     template <class F> void visit(idx_t i, const F &apply) const {
@@ -220,12 +224,15 @@ CsrBuilder<T> reduce(const CsrBuilder<Scaled<T>> &A, Level<T> &level, const Opti
         std::vector<T> values;
         std::vector<idx_t> mark, above, interface_cols;
         std::priority_queue<idx_t, std::vector<idx_t>, std::greater<idx_t>> pending;
-        std::vector<Entry> entries;
-        explicit Work(idx_t n) : values(n), mark(n, -1) {}
+        std::vector<Entry> entries, multipliers;
+        std::vector<R> noise;
+        explicit Work(idx_t n) : values(n), mark(n, -1), noise(n) {}
     };
 
+    const R eps = std::numeric_limits<R>::epsilon();
+    std::vector<R> coupling_noise(k);  // eps times the sums of the rows of W
     FirstFailure zero_b_row;
-    std::vector<unsigned char> replaced(k, 0);
+    std::vector<unsigned char> replaced(n, 0);
     // Scaled rows have size about one; other rows need the mean of |a_ij|.
     auto row_size = [&](idx_t i) {
         if (opt.scale) return R(1);
@@ -296,12 +303,17 @@ CsrBuilder<T> reduce(const CsrBuilder<Scaled<T>> &A, Level<T> &level, const Opti
                 R mag = absval(w[c]);
                 if (mag > R(drop[2]) * size) row.push_back({c - k, w[c], mag});
             }
-            W.store(i, row, fill[2]);
+            coupling_noise[i] = W.store(i, row, fill[2]) * eps;
             return;
         }
 
         keep_largest(row, fill[3]);
-        for (const auto &e : row) subtract(W, e.col, e.value, k);
+        R noise = 0;
+        for (const auto &e : row) {
+            subtract(W, e.col, e.value, k);
+            noise += e.magnitude * coupling_noise[e.col];
+        }
+        work.multipliers.swap(row);
         row.clear();
         std::sort(border.begin(), border.end());
         R sum = 0, peak = 0, weight = 1;
@@ -318,17 +330,35 @@ CsrBuilder<T> reduce(const CsrBuilder<Scaled<T>> &A, Level<T> &level, const Opti
             weight = std::numeric_limits<R>::min();
             measure();
         }
-        if (sum == 0) {
-            const R size = row_size(i);
-            row.push_back({i - k, T(size), size});
-        } else {
+        // Whether each entry is at most the rounding error of its own terms.
+        auto cancelled = [&]() {
+            for (idx_t c : border) work.noise[c] = 0;
+            for (idx_t j = A.ptr[i]; j < A.ptr[i + 1]; ++j)
+                if (A.idx[j] >= k) work.noise[A.idx[j]] += absval(T(A.val[j]) * eps);
+            for (const auto &e : work.multipliers)
+                W.visit(e.col, [&](idx_t column, T value) {
+                    work.noise[k + column] += absval(mul(e.value, value) * eps);
+                });
+            for (idx_t c : border)
+                if (!(absval(w[c]) <= work.noise[c])) return false;
+            return true;
+        };
+        for (idx_t j = A.ptr[i]; j < A.ptr[i + 1]; ++j)
+            if (A.idx[j] >= k) noise += absval(T(A.val[j]) * eps);
+        if (sum != 0 && (weight != 1 || sum > 2 * noise || !cancelled())) {
             R threshold = R(drop[4] * (double(peak) / sum) * peak / border.size());
             for (idx_t c : border) {
                 R mag = absval(w[c] * weight);
                 if (mag > threshold) row.push_back({c - k, w[c], mag});
             }
         }
-        S.store(i - k, row, fill[4]);
+        keep_largest(row, fill[4]);
+        if (row.empty()) {
+            const R size = row_size(i);
+            row.push_back({i - k, T(size), size});
+            replaced[i] = 1;
+        }
+        S.store(i - k, row, idx_t(row.size()));
     };
     if (parallel) {
         auto schedule = factor_levels(n, k, A.ptr.data(), A.idx.data(), true);
@@ -343,7 +373,7 @@ CsrBuilder<T> reduce(const CsrBuilder<Scaled<T>> &A, Level<T> &level, const Opti
     if (zero_b_row.failed())
         throw std::invalid_argument("arms: zero row " + std::to_string(zero_b_row.code.load()) +
                                     " in a B block");
-    for (idx_t i = 0; i < k; ++i)
+    for (idx_t i = 0; i < n; ++i)
         if (replaced[i]) f.note_zero(i);
     return schur;
 }
