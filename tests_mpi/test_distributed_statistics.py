@@ -14,7 +14,7 @@ from mpi4py import MPI
 import schurilu as si
 from schurilu import _operators
 from schurilu import distributed as dist
-from schurilu.distributed import _messages, _statistics
+from schurilu.distributed import _layout, _messages, _statistics
 
 
 def problem(n=17, dtype=np.float64):
@@ -312,16 +312,20 @@ def counted(func):
 
 
 class CountedNumpy:
-    """NumPy with copies and random numbers that are counted."""
+    """NumPy with functions that are counted, unless they write into a given array."""
     random = SimpleNamespace(PCG64=np.random.PCG64, Generator=lambda bits: SimpleNamespace(
         random=counted(np.random.Generator(bits).random)))
 
     def __getattr__(self, name):
-        return getattr(np, name)
+        value = getattr(np, name)
+        if isinstance(value, type) or not callable(value) or name == "copyto":
+            return value
 
-    def array(self, x, *args, **kwargs):
-        Counted.count()
-        return np.array(x, *args, **kwargs)
+        def call(*args, **kwargs):
+            if kwargs.get("out") is None:
+                Counted.count()
+            return value(*args, **kwargs)
+        return call
 
 
 class CountedOperator(dist.RowOperator):
@@ -382,6 +386,29 @@ def test_failure_of_any_vector_operation(kind, monkeypatch, no_hang):
     total = rows.comm.allgather(Counted.calls)[-1]
     assert total > 5
     for limit in range(1, total+1):
+        with pytest.raises(MemoryError, match="no room"):
+            run(limit)
+        rows.comm.Barrier()
+
+
+@pytest.mark.parametrize("name", ["max", "norm", "column_norms", "sum", "dot"])
+@pytest.mark.parametrize("dtype", [np.float64, np.complex64, bool])
+def test_failure_after_a_reduction(name, dtype, monkeypatch, no_hang):
+    """A rank that runs out of memory between or after reductions would leave the others there."""
+    rows = dist.RowLayout.from_global_size(12)
+    X = (rows.random(1, 4) - .5).astype(dtype)
+    if name == "max":
+        X = X.real[0:0].max(axis=0, initial=rows.rank) if dtype is not bool else np.ones(4, bool)
+    args = (X, X) if name == "dot" else (X,)
+    call = getattr(rows, name)
+    expected = call(*args)
+    monkeypatch.setattr(_layout, "np", CountedNumpy())
+
+    def run(limit):
+        Counted.calls, Counted.limit = 0, limit if rows.rank == rows.size-1 else 0
+        return call(*args)
+    np.testing.assert_array_equal(run(0), expected)
+    for limit in range(1, rows.comm.allgather(Counted.calls)[-1] + 1):
         with pytest.raises(MemoryError, match="no room"):
             run(limit)
         rows.comm.Barrier()

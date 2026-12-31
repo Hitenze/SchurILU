@@ -5,6 +5,7 @@ from __future__ import annotations
 import pickle
 from dataclasses import dataclass
 from itertools import accumulate
+from math import prod, sqrt
 from typing import Any, Callable, Optional, Sequence, Tuple, TypeVar, cast
 
 import numpy as np
@@ -279,7 +280,7 @@ class RowLayout:
         if root is None:
             self._allgather_rows(a, out)
         elif self.n and all(a.shape[1:]):
-            with row_type(int(np.prod(a.shape[1:])), a.itemsize) as kind:
+            with row_type(prod(a.shape[1:]), a.itemsize) as kind:
                 rows = None if out is None else [out, (self.counts, self.offsets[:-1]), kind]
                 self.comm.Gatherv([a, self.nloc, kind], rows, root=root)
         return out
@@ -306,7 +307,7 @@ class RowLayout:
 
         out = self.checked("scatter allocation", prepare)
         if self.n and all(tail):
-            with row_type(int(np.prod(tail)), out.itemsize) as kind:
+            with row_type(prod(tail), out.itemsize) as kind:
                 rows = None if a is None else [a, (self.counts, self.offsets[:-1]), kind]
                 self.comm.Scatterv(rows, [out, self.nloc, kind], root=root)
         return out
@@ -320,7 +321,10 @@ class RowLayout:
         if name == "max" and dtype.kind == "c":
             raise TypeError("max requires real inputs")
 
+        # The caller can go on to another collective. A rank that ran out of memory after
+        # this one would leave the others waiting there, so nothing is allocated then.
         def buffers(a):
+            marks = None
             if name != "max":
                 a = np.asarray(np.sum(a, axis=()))    # in the dtype of np.sum
             elif dtype.kind == "b":
@@ -329,12 +333,17 @@ class RowLayout:
                 # MPI leaves the maximum with a NaN undefined.
                 nan = np.isnan(a)
                 a = np.stack([np.where(nan, -np.inf, a).astype(dtype), nan])
-            return a, np.empty_like(a)
-        a, out = self.checked("reduction allocation", buffers, a)
+                marks = np.empty(nan.shape, bool), np.zeros((), dtype), np.array(np.nan, dtype)
+            return a, np.empty_like(a), marks
+        a, out, marks = self.checked("reduction allocation", buffers, a)
         self.comm.Allreduce(a, out, op=op)
-        if name == "max" and dtype.kind == "f":
-            out = np.where(out[1] > 0, np.nan, out[0])
-        out = out.astype(dtype if name == "max" else out.dtype, copy=False)
+        if marks is not None:
+            nan, zero, value = marks
+            np.greater(out[1, ...], zero, out=nan)
+            out = out[0, ...]
+            np.copyto(out, value, where=nan)
+        elif name == "max":
+            out = out.view(dtype)
         return out[()] if out.ndim == 0 else out
 
     def sum(self, x: Any) -> Any:
@@ -388,7 +397,12 @@ class RowLayout:
         axis = 0 if columns else None
         real, imag, top = self.checked("norm argument", components)
         scale = self._reduce(top, _mpi().MAX, "max", real.shape[1:])
-        return scale * np.sqrt(self.sum(squares))
+        q = self.sum(squares)
+        if not columns:
+            return scale * sqrt(q)
+        np.sqrt(q, out=q)
+        q *= scale
+        return q
 
     def norm(self, x: Any) -> float:
         """Scaled Euclidean vector norm, or Frobenius norm for a block."""

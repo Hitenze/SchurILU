@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import suppress
+from math import prod
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
@@ -82,14 +83,16 @@ class Halo:
                    for r, a, b in self.sends]
         pending += [comm.Isend([ghosts[a:b], MPI.INT64_T], r, TAG) for r, a, b in self.receives]
         MPI.Request.Waitall(pending)
-        self.positions -= layout.start
         self._width = 0
         self._ghost: Any = None
         self._send: Any = None
         self._memory: Any = None    # the same two buffers, as MPI takes them
-        self.index: Any = None
-        if device is not None:
-            self.index = layout.checked("exchange plan", self._to_device, self.positions)
+
+        def local_positions():
+            self.positions -= layout.start
+            return None if device is None else self._to_device(self.positions)
+
+        self.index = layout.checked("exchange plan", local_positions)
 
     def _to_device(self, a):
         import torch
@@ -189,4 +192,4 @@ class Halo:
 
 
 def row_items(x: Any) -> int:
-    return int(np.prod(x.shape[1:], dtype=np.int64))
+    return prod(x.shape[1:])

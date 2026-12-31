@@ -1,7 +1,10 @@
 """Collective Krylov data with local vectors and replicated scalar statistics."""
 from __future__ import annotations
 
+from array import array
+from cmath import isfinite
 from collections import deque
+from math import frexp, ldexp, sqrt
 from typing import Any, Optional
 
 import numpy as np
@@ -74,7 +77,7 @@ def _local(rows, func):
 def _scaled(rows, compute):
     """Return x = compute() and the exponent of its largest component on all ranks."""
     x = error = None
-    peak = np.zeros(2)    # the second number tells the other ranks of a failure
+    peak = array("d", (0., 0.))    # the second number tells the other ranks of a failure
     try:
         with np.errstate(all="ignore"):
             x = compute()
@@ -88,7 +91,7 @@ def _scaled(rows, compute):
         rows.comm.Allreduce(mpi.IN_PLACE, peak, op=mpi.MAX)
     if peak[1]:
         rows.agree(error, "Lanczos vectors")
-    return x, int(np.frexp(peak[0])[1])
+    return x, frexp(peak[0])[1]
 
 
 def _check_row_entries(A, name):
@@ -116,7 +119,7 @@ def _check_row_entries(A, name):
     with np.errstate(all="ignore"):
         blocks, adjoints = rows.checked("Hermitian check", split)
         received = _messages.alltoall(private_comm(rows.comm), adjoints)
-        skew, size = np.sqrt(rows.sum(rows.checked("Hermitian check", squares, received)))
+        skew, size = map(sqrt, rows.sum(rows.checked("Hermitian check", squares, received)))
     if skew > .05 * size:
         raise ValueError(f"{name} must be Hermitian")
 
@@ -137,15 +140,23 @@ def _rounding_error(rows, apply, x):
         return rows.norm(lambda: y - yu - yv)
 
 
+def _ldexp(x, exponent):
+    """x * 2**exponent without an array. A rank that ran out of memory for one would be alone."""
+    try:
+        return ldexp(x, exponent)
+    except OverflowError:
+        return x * np.inf
+
+
 def _is_real(rows, value, x, y, apply, exponent=0, definite=False):
     """Accept rounding in value = x* y for y = apply(x) / 2**exponent."""
     imag, size = abs(value.imag), rows.norm(x)
     # The rounding of a solve has a complex part of about a tenth of eps * cond.
     limit = .5 * (abs(value.real) if definite else size * rows.norm(y))
-    if not np.isfinite(value) or imag <= limit:
-        return bool(np.isfinite(value))
+    if not isfinite(value) or imag <= limit:
+        return isfinite(value)
     # For x close to the null space y is only rounding error.
-    return bool(imag <= 10. * size * np.ldexp(_rounding_error(rows, apply, x), -exponent))
+    return bool(imag <= 10. * size * _ldexp(_rounding_error(rows, apply, x), -exponent))
 
 
 def _direction(rows, compute, solve):
@@ -184,11 +195,10 @@ def _direction(rows, compute, solve):
     half, odd = divmod(f, 2)
     # Reductions accumulate in float64. Do not silently promote q and z,
     # which would apply a double-precision check to a single-precision M.
-    length = float(np.sqrt(np.ldexp(energy.real, odd)))
+    length = sqrt(_ldexp(energy.real, odd))
     q, z = _local(rows, lambda: (scale_power2(q / length, -half),
                                  scale_power2(z / length, f-half)))
-    with np.errstate(all="ignore"):
-        return q, z, float(np.ldexp(length, e+half))
+    return q, z, _ldexp(length, e+half)
 
 
 def lanczos_tridiagonal(A, v0, M=None, m: int = 50, *, reorth: Optional[int] = None,
@@ -269,7 +279,12 @@ def lanczos_tridiagonal(A, v0, M=None, m: int = 50, *, reorth: Optional[int] = N
     reason = "invariant_subspace" if len(d) < limit else (
         "dimension" if limit == rows.n else "steps")
     dt = np.finfo(v.dtype).dtype
-    diag, offdiag = np.asarray(d, dtype=dt), np.asarray(e, dtype=dt)
-    if not (np.isfinite(diag).all() and np.isfinite(offdiag).all()):
-        raise FloatingPointError("Lanczos coefficients are not finite")
+
+    def coefficients():
+        diag, offdiag = np.asarray(d, dtype=dt), np.asarray(e, dtype=dt)
+        if not (np.isfinite(diag).all() and np.isfinite(offdiag).all()):
+            raise FloatingPointError("Lanczos coefficients are not finite")
+        return diag, offdiag
+
+    diag, offdiag = rows.checked("Lanczos coefficients", coefficients)
     return LanczosResult(diag, offdiag, weight, reason, window, "mpi")
