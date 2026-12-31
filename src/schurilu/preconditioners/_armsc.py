@@ -11,7 +11,7 @@ from scipy.sparse import csr_matrix
 
 from schurilu._operators import csr, described, native, native_solve
 from schurilu._params import check_int, check_real
-from schurilu.preconditioners._arms_superlu import ExportedLU
+from schurilu.preconditioners._arms_superlu import ExportedLU, export
 from schurilu.preconditioners._base import ILUResult, _factor_block
 from schurilu.preconditioners.arms import ARMSResult, _coupling
 from schurilu.preconditioners.ilut import ilut
@@ -99,11 +99,9 @@ def _last_level(S, values, last, droptol, lfil, drop_fill, check_finite=True,
             try:
                 result = factor(S, droptol=dt, check_finite=check_finite)
                 if not np.iscomplexobj(S.data):
-                    lu = result.lu
-                    if not np.isfinite(lu.U.data).all():
+                    if not np.isfinite(result.lu.U.data).all():
                         raise RuntimeError("SuperLU produced non-finite factors")
-                    result = ExportedLU(lu.L, lu.U, result.perm[np.argsort(lu.perm_r)],
-                                        result.perm[np.argsort(lu.perm_c)])
+                    result = ExportedLU(*export(result))
             except RuntimeError as exc:
                 errors.append(str(exc))
                 continue

@@ -228,12 +228,11 @@ from schurilu.utils import fd3d
 
 A = sip.SpMV(fd3d(64, 64, 64), device="cuda")
 b = torch.ones(A.shape[0], dtype=torch.float64, device="cuda")
-M = si.ilu0(A)
-r = b - A @ M.solve(b)
+x, info = si.pcg(A, b, M=si.fsai0(A), tol=1e-8)
 ```
 
-`pcg`, `fgmres` and `fgmrez` take such a matrix with `b` as a tensor on its device
-and iterate there, as for other [tensors](#tensors): `x, info = si.fgmres(A, b, M=M)`.
+`fgmres`, `fgmrez`, `pcg` and `solve` run on the GPU with such a matrix, see
+[Tensors](#tensors). `A @ x` and `M.solve(b)` also work on their own.
 
 Vectors are tensors of shape `(n,)` or `(n, k)` on the device of the matrix,
 and the results have the same shape and device. A NumPy array or a tensor on
@@ -543,8 +542,9 @@ for ILU(0) and ILU(k), or the leading block's drop tolerance for ILUT.
 In an all-zero row the pivot becomes `0.03 * mean`, where `mean` is the mean
 magnitude of all stored entries of `A`, or 1 if they are all zero, and `mean`
 replaces `row_max`. `GeMSLR` and `arms(variant="armsc")` factor blocks and
-take the mean over the block, or over the whole matrix if the block is zero. A
-nonpositive or nonfinite replacement size defaults to one before applying the
+take the mean over the block. If the block is zero, they use the median magnitude of
+the nonzero entries of the whole matrix instead, which a few huge entries do not
+change. A nonpositive or nonfinite replacement size defaults to one before applying the
 floor. Nonzero pivots retain their sign or complex phase. Exact zeros receive a
 positive real value.
 
@@ -827,9 +827,13 @@ leaves the cycle count unrestricted within the `maxiter=600` budget.
 `fsai0(A)` builds a factorized sparse approximate inverse on the lower
 triangular pattern. It stores the factor as `M.L` and applies
 `M.L.conj().T @ M.L`. The default `repair=False` raises `LinAlgError`
-when the Hermitian positive definiteness check fails. With
-`repair=True`, the routine can take the Hermitian part and shift the
-diagonal to strict dominance. Each correction emits a warning. These corrections affect only the preconditioner.
+when the Hermitian positive definiteness check fails. In single precision, a
+matrix with more than 256 rows can pass although it is singular: with rounded row
+sums, the check cannot tell a barely definite matrix from a singular one. In double precision, a
+graph Laplacian usually fails it too, also where the rounded row sums on its
+diagonal make it barely definite. With `repair=True`, the routine can take the
+Hermitian part and shift the diagonal to strict dominance. Each correction emits
+a warning. These corrections affect only the preconditioner.
 
 ```python
 import numpy as np
@@ -845,6 +849,9 @@ print(info)
 `superlu(A, droptol=1e-4, fill_factor=20.0, ordering="nd")` calls SciPy's
 `spilu`. Use `droptol=0` or `None` for complete LU via `splu`. Both backends
 offer AMD and nested dissection. An explicit `perm` overrides `ordering`.
+Complete LU first scales the rows if their largest entries differ by more than
+a factor of 10, unless each diagonal entry is the largest in its column.
+`scale=False` turns this off.
 
 ## Solvers and right-hand sides
 
