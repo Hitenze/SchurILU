@@ -169,7 +169,7 @@ def test_inexact_mass_solves(hermitian):
             eigen.slice_spectrum(d, 101., 112., 4)
         count = eigen.eigenvalue_count(A, M, 101., 104., bounds=bounds, **solve(8))
         assert abs(count - np.count_nonzero((w >= 101) & (w <= 104))) < 6
-    with pytest.warns(RuntimeWarning, match="error of bsolve"):
+    with pytest.warns(RuntimeWarning, match="errors of the solves with M"):
         eigen.eigenvalue_count(A, M, 101., 104., method="lanczos", nvec=2, hermitian=hermitian,
                                bsolve=lambda x: 1.003*exact.solve(x))
     with pytest.raises(ValueError, match="bsolve does not apply"):

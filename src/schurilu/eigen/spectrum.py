@@ -306,8 +306,9 @@ def _density(P, rng, *, method, interval, npts, msteps, nvec, deg,
         return result
     shift = P.solve_error * max(abs(lmin), abs(lmax))
     if shift > 0.02 * (lmax - lmin):
-        warnings.warn(f"the error of bsolve moves the eigenvalues by up to {shift:.2g}, the "
-                      f"spectrum has width {lmax - lmin:.2g}", RuntimeWarning, stacklevel=3)
+        warnings.warn("the errors of the solves with M move the eigenvalues by up to "
+                      f"{shift:.2g}, the spectrum has width {lmax - lmin:.2g}",
+                      RuntimeWarning, stacklevel=3)
     if method == "kpm":
         cc, dd = kpm_interval(lmin, lmax, deg)
         try:

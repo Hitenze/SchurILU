@@ -71,20 +71,40 @@ class _Emptiness:
 class Sides:
     """Points whose side an eigenvalue must be on before its pair is accepted.
 
-    An error below ``strict`` is always enough. The Rayleigh quotient of the final vector then
-    decides.
+    An error below ``strict`` or 10 times the rounding errors is always enough. The Rayleigh
+    quotient of the final vector then decides.
     """
 
     points: Tuple[float, ...] = ()
     strict: float = 0.
+    size: float = 0.                      # spectral radius
+    norm: float = 0.                      # of B scaled to a unit diagonal
+    condition: float = 0.                 # of the same matrix
+    diagonal: Optional[np.ndarray] = None    # square roots of that of B
 
-    def settled(self, pencil: Pencil, lam: np.ndarray, R: np.ndarray) -> np.ndarray:
+    def rounding_errors(self, X: np.ndarray, ritz: bool = True) -> np.ndarray:
+        """Rounding errors of Ritz values, for their vectors ``X`` with ``x^H B x = 1``.
+
+        Those of a Rayleigh quotient are relative to ``|x|^H |B| |x|``, which reaches the condition
+        number of ``B`` only for some vectors. In a Ritz value (``ritz``) these also change the
+        other ones.
+        """
+        if self.diagonal is None:
+            return np.zeros(X.shape[1])
+        growth = self.norm * column_norms(X * self.diagonal[:, None]) ** 2
+        if ritz:
+            growth += np.sqrt(growth * self.condition)
+        # From a condition number of about 1e13 on there is a warning.
+        return self.size * np.fmin(2. * EPS * growth, 1e-3)
+
+    def settled(self, pencil: Pencil, lam: np.ndarray, R: np.ndarray, fuzz: np.ndarray
+                ) -> np.ndarray:
         """Whether the residuals ``R`` exclude an eigenvalue on the other side."""
         if not self.points or not lam.size:
             return np.ones(lam.size, dtype=bool)
         away = np.min(np.abs(np.subtract.outer(self.points, lam)), axis=0)
         error = _error_bounds(pencil, R)
-        return (away > error) | (error < self.strict)
+        return (away > error) | (error < np.maximum(self.strict, 10. * fuzz))
 
 
 def _error_bounds(pencil: Pencil, R: np.ndarray) -> np.ndarray:
@@ -139,9 +159,10 @@ def _rayleigh_ritz(pencil: Pencil, Y: np.ndarray, a: float, b: float, tol: float
     lam, Z, R = project(pencil.A @ Y, Y, BY, H)
     pencil.matvecs += Y.shape[1]
     X, res = Y @ Z, pencil.residual_norms(R)
-    slack = 10 * EPS * max(abs(a), abs(b))
+    fuzz = sides.rounding_errors(X)
+    slack = 10 * EPS * max(abs(a), abs(b)) + fuzz
     inside = (lam >= a - slack) & (lam <= b + slack)
-    good = (res < tol) & sides.settled(pencil, lam, R)
+    good = (res < tol) & sides.settled(pencil, lam, R, fuzz)
     ok = inside & good
     return SliceSolve(lam[ok], X[:, ok], res[ok], 0, True, int(inside.sum()), X[:, good])
 
@@ -454,9 +475,10 @@ def subspace_iteration(pencil: Pencil, f: Any, a: float, b: float, *, nev: int, 
         lam, Z, R = project(pencil.A @ X, X, pencil.bmul(X), np.eye(X.shape[1]))
         pencil.matvecs += X.shape[1]
         X, res = X @ Z, pencil.residual_norms(R)
-        slack = 10 * EPS * max(abs(a), abs(b))
+        fuzz = sides.rounding_errors(X)
+        slack = 10 * EPS * max(abs(a), abs(b)) + fuzz
         inside = (lam >= a - slack) & (lam <= b + slack)
-        good = (res < tol) & sides.settled(pencil, lam, R)
+        good = (res < tol) & sides.settled(pencil, lam, R, fuzz)
         if np.all(good[inside]) and (inside.any() or it >= min(max_its, 10)):
             if (full_band or inside.sum() >= X.shape[1]) and grown < X.shape[1] < n:
                 # Every vector of the block is inside, so there may be more eigenvalues.
