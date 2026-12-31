@@ -272,10 +272,12 @@ template <class T> struct Factor {
     std::vector<T> D;
     idx_t npiv = 0;
     idx_t first = -1;
+    const idx_t *order = nullptr; // the numbers of the rows for `first`
 
     void note_pivot(bool replaced, idx_t i) {
         if (!replaced) return;
-        if (npiv == 0) first = i;
+        if (order) i = order[i];
+        if (npiv == 0 || i < first) first = i;
         ++npiv;
     }
 

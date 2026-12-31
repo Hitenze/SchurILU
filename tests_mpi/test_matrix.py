@@ -258,7 +258,7 @@ def test_solvers_refuse_operators_on_tensors():
     rows = RowLayout.from_global_size(9)
     A = dist.RowOperator(rows, lambda x: 2 * x, device="cpu")
     for b in (np.ones(rows.nloc), torch.ones(rows.nloc, dtype=torch.float64)):
-        for solve in (dist.pcg, dist.lanczos_tridiagonal,
+        for solve in (dist.lanczos_tridiagonal,
                       lambda A, b: dist.pcg_snapshots(A, b, base=2, maxiter=4)):
             with pytest.raises(NotImplementedError, match="NumPy arrays, got one on cpu"):
                 solve(A, b)

@@ -1,5 +1,10 @@
-"""Solvers on an NVIDIA GPU. Needs PyTorch with CUDA support."""
+"""Matrices, preconditioners and direct solvers on an NVIDIA GPU. Needs PyTorch with CUDA support."""
+from ._csr import GpuMatrix
 from ._cudss import cudss
 from ._dense import dense_lu
+from ._fsai import FSAI0
+from ._ilu0 import ILU0
+from ._prepare import HostFactor
+from ._trisolve import LU
 
-__all__ = ["cudss", "dense_lu"]
+__all__ = ["FSAI0", "GpuMatrix", "HostFactor", "ILU0", "LU", "cudss", "dense_lu"]

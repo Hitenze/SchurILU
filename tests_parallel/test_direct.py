@@ -867,7 +867,7 @@ def test_gemslr_checks_the_methods(cpu_as_gpu):
         si.GeMSLR(A, block_method=lambda B: exact_lu(sparse.identity(3, format="csr")))
     with pytest.raises(ValueError, match="last_method must return a solver whose device is cpu"):
         si.GeMSLR(A, device="cuda", last_method=lambda C: exact_lu(C._matrix))
-    for method in (exact_lu, si.ilut, si.iluk, si.fsai0):
+    for method in (exact_lu, si.iluc, si.ilutp):
         with pytest.raises(TypeError, match="expected a matrix on the CPU, got one on cpu"):
             si.GeMSLR(A, device="cuda", last_method=method)
     with pytest.raises(TypeError) as caught:

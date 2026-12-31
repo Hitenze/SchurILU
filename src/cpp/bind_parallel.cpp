@@ -309,6 +309,20 @@ void bind_parallel(nb::module_ &m) {
         }();
         return nb::make_tuple(to_numpy(std::move(colors.order)), to_numpy(std::move(colors.ptr)));
     });
+    // The level of each row of a strictly triangular pattern: one more than those it needs.
+    cls.def("levels", [](Executor, In1<idx_t> p, In1<idx_t> j, idx_t n, bool lower) {
+        check_csr(n, n, p, j, j.shape(0));
+        std::vector<idx_t> level(n);
+        {
+            nb::gil_scoped_release release;
+            const idx_t *ptr = p.data(), *col = j.data();
+            for (idx_t t = 0; t < n; ++t) {
+                const idx_t i = lower ? t : n - 1 - t;
+                for (idx_t k = ptr[i]; k < ptr[i + 1]; ++k) level[i] = std::max(level[i], level[col[k]] + 1);
+            }
+        }
+        return to_numpy(std::move(level));
+    });
     // For tests: the subdomain schedule the fill factorizations use, as
     // (groups, separator chains, chain heights, separator rows); zeros without one.
     cls.def("_subdomains", [](Executor, In1<idx_t> p, In1<idx_t> j, idx_t n, idx_t nB) {

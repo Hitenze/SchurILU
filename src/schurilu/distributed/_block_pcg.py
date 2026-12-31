@@ -7,35 +7,32 @@ from scipy.linalg import cho_factor, cho_solve
 
 from schurilu.krylov._block_pcg import _basis, _Breakdown
 
-from ._layout import _mpi
-
 
 class _Reductions:
     """Inner products of local rows, and small factorizations shared by all ranks."""
 
-    def __init__(self, rows):
-        self.rows = rows
+    def __init__(self, v):
+        self.v = v
+        self.rows = v.rows
 
     def product(self, X, Y):
         wide = np.result_type(X.dtype, Y.dtype, np.float64)
-        G = X.astype(wide, copy=False).conj().T @ Y.astype(wide, copy=False)
-        if self.rows.size > 1:
-            mpi = _mpi()
-            self.rows.comm.Allreduce(mpi.IN_PLACE, G, op=mpi.SUM)
-        return G
+        shape = X.shape[1], Y.shape[1]
+
+        def local():
+            G = X.astype(wide, copy=False).conj().T @ Y.astype(wide, copy=False)
+            return np.ascontiguousarray(G).ravel().view(np.float64)
+
+        size = shape[0] * shape[1] * (2 if wide.kind == "c" else 1)
+        return self.v.sums("block inner products", size, local).view(wide).reshape(shape)
 
     def norms(self, V):
-        v = V.astype(np.result_type(V, np.float64), copy=False)
-        total = np.einsum("ij,ij->j", v.conj(), v).real.copy()
-        if self.rows.size > 1:
-            mpi = _mpi()
-            self.rows.comm.Allreduce(mpi.IN_PLACE, total, op=mpi.SUM)
-        return np.sqrt(total)
+        return np.sqrt(self.v.sums("norms", V.shape[1], self.v.squares, V))
 
     def once(self, factor, *args):
         """Factor on rank zero, so that all ranks use the same numbers and rank decisions."""
-        out = self.rows.checked("block PCG projection",
-                                lambda: factor(*args) if self.rows.rank == 0 else None)
+        out = self.v.checked("block PCG projection",
+                             lambda: factor(*args) if self.rows.rank == 0 else None)
         return self.rows.comm.bcast(out, root=0) if self.rows.size > 1 else out
 
 
@@ -66,8 +63,10 @@ class BlockCG:
     or M is not positive definite on the block.
     """
 
-    def __init__(self, rows, psolve, R):
-        self.sums = _Reductions(rows)
+    def __init__(self, v, psolve, R):
+        self.v = v
+        self.spare = R    # stands in for a result that a rank failed to compute
+        self.sums = _Reductions(v)
         self.psolve = psolve
         self.Q, self.Z, self.sigma = self._basis(R, np.zeros(R.shape[1]))
         self.S = self.Z
@@ -82,7 +81,8 @@ class BlockCG:
 
     def _basis(self, T, scale):
         s = self.sums
-        return _basis(T, scale, self.psolve, norms=s.norms, product=s.product, once=s.once)
+        return _basis(T, scale, self.psolve, norms=s.norms, product=s.product, once=s.once,
+                      attempt=self.v.attempt)
 
     def step(self, product):
         """Return the updates of the solutions, the exponent of A in them and the residuals."""
@@ -92,8 +92,10 @@ class BlockCG:
         if self.xi is None:
             raise _Breakdown
         size = self.xi @ self.sums.product(S, Q) if self.flexible else self.xi
-        self.T = (Q - self.W @ size).astype(Q.dtype)
-        return S @ (size @ self.sigma), shift, (self.T @ self.sigma).astype(Q.dtype)
+        attempt, spare = self.v.attempt, self.spare[:, :self.sigma.shape[1]]
+        self.T = attempt(lambda: (Q - self.W @ size).astype(Q.dtype), default=Q)
+        return (attempt(lambda: S @ (size @ self.sigma), default=spare), shift,
+                attempt(lambda: (self.T @ self.sigma).astype(Q.dtype), default=spare))
 
     def follow(self, columns):
         """Prepare the next step for some columns. Return whether a residual is left."""
@@ -101,6 +103,7 @@ class BlockCG:
         if not Q.shape[1]:
             return False
         turn = -self.xi @ self.sums.product(self.W, Z) if self.flexible else zeta.conj().T
-        self.S = Z + (self.S @ turn).astype(Q.dtype)
+        S = self.S
+        self.S = self.v.attempt(lambda: Z + (S @ turn).astype(Q.dtype), default=Z)
         self.Q, self.Z, self.sigma = Q, Z, zeta @ self.sigma[:, columns]
         return True

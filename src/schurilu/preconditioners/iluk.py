@@ -11,6 +11,7 @@ from schurilu._params import check_levels, check_nB
 from schurilu.preconditioners._base import (
     ILUResult,
     _factor_input,
+    _on_gpu,
     _result_from_arrays,
     _warn_replaced_pivots,
     _warn_unstable_solve,
@@ -30,6 +31,11 @@ def iluk(
     check_stability: bool = True,
 ) -> ILUResult:
     """Compute level-of-fill ILU, eliminating the first nB rows."""
+    if _on_gpu(A, backend):
+        from schurilu import parallel
+
+        return parallel.iluk(A, lfil, nB, modified, dtype, check_finite=check_finite,
+                             check_stability=check_stability)  # type: ignore[return-value]
     A, dtype = _factor_input(A, dtype, check_finite=check_finite)
     n = A.shape[0]
     nB = check_nB(nB, n)
