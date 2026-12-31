@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Any, Callable, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Optional, Tuple, overload
 
 import numpy as np
 import numpy.typing as npt
@@ -15,11 +15,18 @@ from ._common import (
     block_rhs,
     iteration_limit,
     iteration_matrix,
+    on_apple_gpu,
     operators,
     run_solver,
     true_residual,
     use_block,
 )
+
+
+if TYPE_CHECKING:
+    import torch
+
+    from schurilu.gpu import GpuMatrix
 
 
 def _rotation(a, b):
@@ -64,6 +71,21 @@ def _coefficients(R, g, k, breakdown, eps):
     return _back_substitute(R, y, k)
 
 
+@overload
+def fgmres(
+    A: GpuMatrix,
+    b: torch.Tensor,
+    x0: Optional[torch.Tensor] = None,
+    M: Any = None,
+    tol: float = 1e-6,
+    maxiter: int = 1000,
+    restart: int = 20,
+    atol: Optional[float] = None,
+    callback: Optional[Callable[[Any], None]] = None,
+) -> Tuple[torch.Tensor, int]: ...
+
+
+@overload
 def fgmres(
     A: Operator,
     b: npt.ArrayLike,
@@ -79,7 +101,25 @@ def fgmres(
     block_size: Optional[int] = None,
     deflation: Optional[str] = None,
     backend: Optional[str] = None,
-) -> Tuple[npt.NDArray[Any], Any]:
+) -> Tuple[npt.NDArray[Any], Any]: ...
+
+
+def fgmres(
+    A: Any,
+    b: Any,
+    x0: Any = None,
+    M: Any = None,
+    tol: npt.ArrayLike = 1e-6,
+    maxiter: int = 1000,
+    restart: int = 20,
+    atol: Optional[npt.ArrayLike] = None,
+    callback: Optional[Callable[[Any], None]] = None,
+    *,
+    method: str = "auto",
+    block_size: Optional[int] = None,
+    deflation: Optional[str] = None,
+    backend: Optional[str] = None,
+) -> Tuple[Any, Any]:
     """Solve Ax = b by restarted flexible GMRES. Return (x, info).
 
     For b of shape (n, k), return X of this shape and an array info of length k. tol and atol
@@ -104,6 +144,12 @@ def fgmres(
     A block cycle stores up to 2 * restart * block_size vectors. Blocks narrowed by deflation
     run longer cycles in them. M may change between steps. info is 0 for a column whose
     recomputed residual meets its tolerance, otherwise the number of iterations used.
+
+    A can be a matrix on an Apple GPU, from ``sip.SpMV(A, device="mps")``. Then b, x0 and x are
+    float32 tensors of shape (n,) there, M is a preconditioner there or None, and all vectors
+    stay on the GPU. With b in double precision on the CPU and ``M=si.mixed(M)`` for such an M,
+    the iterations run on the GPU and x has the accuracy of double precision. This is for one
+    right-hand side at a time and can take more iterations than a solve on the CPU.
     """
     return _fgmres(A, b, x0, M, tol, maxiter, restart, atol, callback,
                    complex_work=False, method=method, block_size=block_size, deflation=deflation,
@@ -113,6 +159,14 @@ def fgmres(
 def _fgmres(A, b, x0, M, tol, maxiter, restart, atol, callback, *, complex_work, method,
             block_size, deflation, backend):
     restart = iteration_limit(restart, "restart", 1)
+    if on_apple_gpu(A):
+        from schurilu.gpu._krylov import single
+
+        if complex_work:
+            raise TypeError("fgmrez works in complex double precision, which an Apple GPU does not "
+                            "have; use fgmres")
+        return single(A, b, x0, M, tol, atol, maxiter, restart, callback, backend, method=method,
+                      block_size=block_size, deflation=deflation)
     maxiter = iteration_limit(maxiter, "maxiter", 0)
     b = block_rhs(b)
     complex_basis = complex_work or any(np.iscomplexobj(v) for v in (A, M, x0))

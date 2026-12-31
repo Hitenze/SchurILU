@@ -180,10 +180,20 @@ class Csr:
         if not self.nnz or not x.numel():
             return x.new_zeros((self.shape[0], *x.shape[1:]))
         if x.device.type == "mps":
-            if self._rows is None:
-                self._rows = self._metal_rows(self.ptr)
-            return self._rows @ x
+            return self._all_rows() @ x
         return self.handle(x.dtype) @ x
+
+    def subtract_from(self, b: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
+        """b - A x on an Apple GPU, with the product as good as in double precision."""
+        if not self.nnz:
+            return b.clone()
+        high, low = self._all_rows().accurate(x)
+        return b - high - low
+
+    def _all_rows(self) -> Rows:
+        if self._rows is None:
+            self._rows = self._metal_rows(self.ptr)
+        return self._rows
 
     def _metal_rows(self, ptr) -> Rows:
         if self._long is None:    # once, since each answer waits for the GPU

@@ -1,0 +1,453 @@
+"""PCG and FGMRES on an Apple GPU against the solvers on the CPU."""
+import os
+import subprocess
+import sys
+from typing import Any
+
+import numpy as np
+import pytest
+import torch
+from scipy import sparse
+from scipy.sparse.linalg import splu
+
+import schurilu as si
+import schurilu.parallel as sip
+from schurilu.gpu import _krylov
+from schurilu.utils import fd3d
+
+from test_gpu_kernels import no_mps
+
+pytestmark = no_mps
+METHODS: Any = {"pcg": si.fsai0, "fgmres": si.ilu0}
+both = pytest.mark.parametrize("solver", ["pcg", "fgmres"])
+
+
+def rhs(n, seed=0):
+    return np.random.default_rng(seed).standard_normal(n)
+
+
+def matrix(A):
+    return sip.SpMV(A.astype(np.float32), device="mps")
+
+
+def tensor(v):
+    return torch.from_numpy(np.asarray(v, np.float32)).to("mps")
+
+
+def array(x):
+    return x.cpu().numpy().astype(np.float64)
+
+
+def error(A, x, b):
+    return np.linalg.norm(b - A @ x) / np.linalg.norm(b)
+
+
+def grid(n):
+    return fd3d(n, n, n)
+
+
+def ill_conditioned(n=12, ratio=1e6):
+    """Diffusion on a grid with coefficients between 1 and ratio."""
+    D, I = sparse.diags([np.ones(n), -np.ones(n)], [0, -1], shape=(n + 1, n)), sparse.eye(n)
+    D = sparse.vstack([sparse.kron(sparse.kron(X, Y), Z) for X, Y, Z in ((D, I, I), (I, D, I), (I, I, D))])
+    k = ratio ** np.random.default_rng(3).random(D.shape[0])
+    return sparse.csr_matrix(D.T @ sparse.diags(k) @ D)
+
+
+@both
+@pytest.mark.parametrize("tol", [1e-3, 1e-8, 1e-12])
+def test_double_results(solver, tol):
+    A = fd3d(18, 17, 16)
+    b, solve, method = rhs(A.shape[0]), getattr(si, solver), METHODS[solver]
+    norms: list = []
+    x, info = solve(A, b, M=si.mixed(method(matrix(A))), tol=tol, callback=norms.append)
+    assert info == 0 and x.dtype == np.float64 and x.shape == b.shape
+    assert error(A, x, b) <= 1.001 * tol
+    np.testing.assert_allclose(norms[-1], np.linalg.norm(b - A @ x), rtol=1e-2)
+    expected: list = []
+    solve(A, b, M=method(A), tol=tol, callback=expected.append)
+    assert abs(len(norms) - len(expected)) <= 3 + .25 * len(expected)
+
+
+@both
+@pytest.mark.parametrize("tol", [1e-2, 1e-5])
+@pytest.mark.parametrize("preconditioned", [True, False])
+def test_single_results(solver, tol, preconditioned):
+    A = fd3d(18, 17, 16)
+    G, b, solve = matrix(A), rhs(A.shape[0]).astype(np.float32), getattr(si, solver)
+    M = METHODS[solver](G) if preconditioned else None
+    norms: list = []
+    x, info = solve(G, tensor(b), M=M, tol=tol, callback=norms.append)
+    assert info == 0 and x.dtype == torch.float32 and x.device == G.device and x.shape == b.shape
+    assert error(A, array(x), b) <= 1.001 * tol
+    np.testing.assert_allclose(norms[-1], np.linalg.norm(b - A @ array(x)), rtol=1e-2)
+    expected: list = []
+    M = METHODS[solver](A) if preconditioned else None
+    solve(A, b, M=M, tol=tol, callback=expected.append)
+    assert abs(len(norms) - len(expected)) <= 3 + .25 * len(expected)
+
+
+@both
+def test_vectors_do_not_change(solver):
+    A = grid(8)
+    G, b, x0 = matrix(A), tensor(rhs(512)), tensor(rhs(512, 1))
+    before = b.clone(), x0.clone()
+    M = METHODS[solver](G)
+
+    def overwrites(r):
+        z = M.solve(r)
+        r.zero_()
+        return z
+
+    x, info = getattr(si, solver)(G, b, x0=x0, M=overwrites, tol=1e-4)
+    assert info == 0 and error(A, array(x), array(b)) < 1.001e-4
+    assert torch.equal(b, before[0]) and torch.equal(x0, before[1])
+
+
+@both
+def test_starting_vector(solver):
+    A = grid(10)
+    G, b, solve = matrix(A), rhs(1000), getattr(si, solver)
+    M = METHODS[solver](G)
+    good = splu(A.tocsc()).solve(b)
+    norms: list = []
+    x, info = solve(A, b, x0=good, M=si.mixed(M), tol=1e-10, callback=norms.append)
+    assert info == 0 and not norms and np.array_equal(x, good)
+    y, info = solve(G, tensor(b), x0=tensor(good), M=M, tol=1e-4, callback=norms.append)
+    assert info == 0 and not norms and torch.equal(y, tensor(good))
+    solve(G, tensor(b), M=M, tol=1e-4, callback=norms.append)
+    steps = len(norms)
+    norms.clear()
+    solve(G, tensor(b), x0=tensor(1e30 * rhs(1000, 2)), M=M, tol=1e-4, callback=norms.append)
+    assert len(norms) == steps    # no digit of b is left in b - A x0, so x starts from zero
+    for start in (good + 1e-3 * rhs(1000, 2), 1e4 * rhs(1000, 2)):
+        x, info = solve(A, b, x0=start, M=si.mixed(M), tol=1e-9)
+        assert info == 0 and error(A, x, b) <= 1.001e-9
+        y, info = solve(G, tensor(b), x0=tensor(start), M=M, tol=1e-4)
+        assert info == 0 and error(A, array(y), b) <= 1.001e-4
+
+
+@both
+def test_zero_right_hand_side(solver):
+    A = grid(6)
+    G, solve = matrix(A), getattr(si, solver)
+    M = METHODS[solver](G)
+    x, info = solve(A, np.zeros(216), M=si.mixed(M))
+    assert info == 0 and not x.any()
+    y, info = solve(G, torch.zeros(216, device="mps"), M=M)
+    assert info == 0 and not y.any()
+    y, info = solve(G, torch.zeros(216, device="mps"), x0=tensor(rhs(216)), M=M, atol=1e-3)
+    assert info == 0 and np.linalg.norm(A @ array(y)) <= 1.01e-3
+
+
+@both
+@pytest.mark.parametrize("maxiter", [0, 1, 7, 12])
+def test_iteration_limit(solver, maxiter):
+    A = grid(16)
+    G, b, solve = matrix(A), rhs(4096), getattr(si, solver)
+    M = METHODS[solver](G)
+    expected: list = []
+    solve(A, b, M=METHODS[solver](A), tol=1e-12, maxiter=maxiter, callback=expected.append)
+    options = dict(tol=1e-12, maxiter=maxiter)
+    for run in (lambda f: solve(A, b, M=si.mixed(M), callback=f, **options),
+                lambda f: solve(G, tensor(b), M=M, callback=f, **options)):
+        norms: list = []
+        x, info = run(norms.append)
+        assert info == max(maxiter, 1) and len(norms) == maxiter
+        np.testing.assert_allclose(norms, expected, rtol=1e-2)
+        x = array(x) if isinstance(x, torch.Tensor) else x
+        assert np.any(x) == (maxiter > 0)
+
+
+@pytest.mark.parametrize("restart", [1, 4, 30])
+def test_restarts(restart):
+    A = grid(12)
+    G, b = matrix(A), rhs(1728)
+    M, counts = si.ilu0(G), []
+    for op, vector, P in ((A, b, si.ilu0(A)), (A, b, si.mixed(M)), (G, tensor(b), M)):
+        norms: list = []
+        x, info = si.fgmres(op, vector, M=P, tol=1e-4, restart=restart, callback=norms.append)
+        assert info == 0
+        counts.append(len(norms))
+    assert max(counts) <= 1.1 * min(counts) + 2
+
+
+def test_absolute_tolerance():
+    A = grid(10)
+    G, b = matrix(A), rhs(1000)
+    M = si.fsai0(G)
+    x, info = si.pcg(A, b, M=si.mixed(M), tol=0, atol=1e-7)
+    assert info == 0 and 1e-9 < np.linalg.norm(b - A @ x) <= 1.001e-7
+    y, info = si.pcg(G, tensor(b), M=M, tol=0, atol=1e-2)
+    assert info == 0 and 1e-4 < np.linalg.norm(b - A @ array(y)) <= 1.001e-2
+
+
+@both
+def test_ill_conditioned(solver):
+    """Double precision is reached far beyond the accuracy of single precision."""
+    A = ill_conditioned()
+    b = rhs(1728)
+    x, info = getattr(si, solver)(A, b, M=si.mixed(METHODS[solver](matrix(A))), tol=1e-10, maxiter=20000)
+    assert info == 0 and error(A, x, b) <= 1.001e-10
+
+
+def test_long_cycle():
+    """The basis stays orthogonal, else this takes 600 steps without convergence."""
+    A = ill_conditioned()
+    b, diagonal = rhs(1728), tensor(1 / A.diagonal())
+    norms: list = []
+    x, info = si.fgmres(matrix(A), tensor(b), M=lambda r: diagonal * r, tol=1e-3, restart=200,
+                        callback=norms.append)
+    assert info == 0 and error(A, array(x), b) <= 1.01e-3 and len(norms) < 180
+
+
+@both
+@pytest.mark.parametrize("ratio", [1, 1e4])
+def test_limit_of_single_precision(solver, ratio):
+    """An unreachable tolerance ends the solve early, with about the best x that float32 can hold."""
+    A = ill_conditioned(16, ratio).astype(np.float32).astype(np.float64)
+    G, b = matrix(A), rhs(4096).astype(np.float32)
+    best = splu(A.tocsc()).solve(b.astype(np.float64)).astype(np.float32)
+    norms: list = []
+    x, info = getattr(si, solver)(G, tensor(b), M=METHODS[solver](G), tol=1e-12, maxiter=5000,
+                                  callback=norms.append)
+    assert 0 < info == len(norms) < 150
+    assert error(A, array(x), b) < 1.5 * error(A, best.astype(np.float64), b)
+    np.testing.assert_allclose(norms[-1], np.linalg.norm(b - A @ array(x)), rtol=1e-2)
+
+
+def test_float32_arrays():
+    A = grid(10).astype(np.float32)
+    b = rhs(1000).astype(np.float32)
+    x, info = si.pcg(A, b, M=si.mixed(si.fsai0(matrix(A))), tol=1e-5)
+    assert info == 0 and x.dtype == np.float32
+    assert error(A.astype(np.float64), x.astype(np.float64), b) <= 1.001e-5
+
+
+@both
+def test_float32_arrays_at_the_iteration_limit(solver):
+    """info counts the steps, also if the last one reaches the accuracy of x in float32."""
+    A = grid(12).astype(np.float32)
+    b, M = rhs(1728).astype(np.float32), si.mixed(METHODS[solver](matrix(A)))
+    for maxiter in range(15, 31):
+        norms: list = []
+        x, info = getattr(si, solver)(A, b, M=M, tol=1e-12, maxiter=maxiter, callback=norms.append)
+        assert 0 < info == len(norms) <= maxiter
+
+
+@both
+@pytest.mark.parametrize("size", [1e-30, 1e-12, 1e12, 1e30])
+def test_scaling(solver, size):
+    """The sizes of A, M and b do not matter as long as float32 holds the solution."""
+    A, b, solve = grid(9), rhs(729), getattr(si, solver)
+    S = sparse.csr_matrix(size * A)
+    G = matrix(S)
+    M = METHODS[solver](G)
+    for c in (1e-150, 1., 1e150):
+        x, info = solve(S, c * b, M=si.mixed(M), tol=1e-9)
+        assert info == 0 and error(S, x, c * b) <= 1.001e-9
+    y, info = solve(G, tensor(size * b), M=M, tol=1e-4)
+    assert info == 0 and error(S, array(y), size * b) <= 1.001e-4
+
+
+@both
+def test_solution_beyond_float32(solver):
+    """x overflows in float32, or underflows to zero."""
+    A = sparse.csr_matrix(1e-25 * grid(8))
+    G, b = matrix(A), 1e20 * rhs(512)
+    M = METHODS[solver](G)
+    x, info = getattr(si, solver)(A, b, M=si.mixed(M), tol=1e-9)
+    assert info == 0 and error(A, x, b) <= 1.001e-9
+    with pytest.raises(ValueError, match="too large for float32"):
+        getattr(si, solver)(G, tensor(b), M=M, tol=1e-4)
+    G = matrix(1e50 * A)
+    x, info = getattr(si, solver)(G, tensor(1e-40 * b), M=METHODS[solver](G), tol=1e-4)
+    assert info != 0 and not x.any()
+
+
+def test_breakdown():
+    A = grid(8)
+    shifted = sparse.csr_matrix(A - 2 * sparse.eye(512))
+    G, b = matrix(shifted), rhs(512)
+    _, expected = si.pcg(shifted, b, tol=1e-10)
+    assert expected < 0
+    norms: list = []
+    for run in (lambda: si.pcg(shifted, b, M=si.mixed(si.fsai0(matrix(A))), callback=norms.append),
+                lambda: si.pcg(G, tensor(b), callback=norms.append),
+                lambda: si.pcg(matrix(A), tensor(b), M=lambda r: -r, callback=norms.append)):
+        norms.clear()
+        x, info = run()
+        assert info < 0 and len(norms) == -info
+        assert np.isfinite(array(x) if isinstance(x, torch.Tensor) else x).all()
+
+
+def test_singular_matrix():
+    """A graph Laplacian with a right-hand side in its range and with one outside of it."""
+    n = 400
+    A = sparse.diags([-np.ones(n - 1), np.r_[1, 2 * np.ones(n - 2), 1], -np.ones(n - 1)], [-1, 0, 1],
+                     format="csr")
+    G, b = matrix(A), rhs(n)
+    b -= b.mean()
+    x, info = si.pcg(G, tensor(b), tol=1e-3, maxiter=4000)
+    assert info == 0 and error(A, array(x), b) <= 1.001e-3
+    for solver in ("pcg", "fgmres"):
+        x, info = getattr(si, solver)(G, tensor(b + 1), tol=1e-3, maxiter=2000)
+        assert info != 0
+
+
+def test_solver_on_the_cpu_goes_on(monkeypatch):
+    """Without progress on the GPU the solver on the CPU continues with x and the step count."""
+    monkeypatch.setattr(_krylov, "_PATIENCE", 0)
+    A = grid(12)
+    b, M = rhs(1728), si.mixed(si.fsai0(matrix(A)))
+    norms: list = []
+    x, info = si.pcg(A, b, M=M, tol=1e-10, callback=norms.append)
+    assert info == 0 and error(A, x, b) <= 1.001e-10 and len(norms) < 60
+    norms.clear()
+    x, info = si.pcg(A, b, M=M, tol=1e-15, maxiter=20, callback=norms.append)
+    assert info == len(norms) == 20
+
+
+class Script:
+    """Cycles with given norms and changes, for A = 1 and vectors of one entry."""
+
+    drop, patience = .1, 1000
+
+    def __init__(self, b, *cycles, fresh=True, rounding=0.):
+        self.b, self.cycles, self.fresh, self.rounding = b, list(cycles), fresh, rounding
+        self.forgets = 0
+
+    def run(self, r, norm, exponent, goal, limit, report):
+        self.goal = goal
+        steps, norm, change = self.cycles.pop(0)
+        report([norm] * (steps - 1))
+        return _krylov._Cycle(change, steps, norm, fresh=self.fresh)
+
+    def residual(self, x):
+        r = self.b - x
+        return r, abs(r), 0, self.rounding
+
+    def add(self, x, d, exponent):
+        return x + d
+
+    def returned(self, x, norm, exponent):
+        return np.hypot(norm, self.rounding), exponent
+
+    def forget(self):
+        self.forgets += 1
+
+    def solve(self, tol, limit=100):
+        norms: list = []
+        x, info, used = _krylov._iterate(self, self, 0., lambda exponent: tol, limit, norms.append)
+        assert len(norms) == used and np.isclose(norms[-1], self.returned(x, abs(self.b - x), 0)[0])
+        return x, info, used
+
+
+def test_cycles_with_wrong_residuals():
+    """The search direction is dropped where a cycle misses the true residual by more than 2%."""
+    good = Script(1., (5, .1, .9), (5, .01, .09))
+    assert good.solve(.0101)[1:] == (0, 10) and good.forgets == 0
+    drifts = Script(1., (5, .1, .85), (5, .01, .14))
+    assert drifts.solve(.0101)[1:] == (0, 10) and drifts.forgets == 1
+
+
+def test_cycles_that_fail():
+    worse = Script(1., (5, .1, .9), (5, .01, 7.), (5, .01, 7.), fresh=False)
+    norms: list = []
+    x, info, used = _krylov._iterate(worse, worse, 0., lambda exponent: 1e-3, 100, norms.append)
+    assert (x, info, used) == (.9, None, 15)    # a second try is without the old direction
+    worse = Script(1., (5, .1, .9), (5, .01, np.inf))
+    assert _krylov._iterate(worse, worse, 0., lambda exponent: 1e-3, 100, None) == (.9, None, 10)
+    slow = Script(1., *[(5, .9 ** (i + 1), .9 ** i - .9 ** (i + 1)) for i in range(20)])
+    slow.patience = 12
+    assert slow.solve(1e-3)[1:] == (None, 15)
+
+
+def test_cycles_beyond_the_rounding_of_x():
+    held = Script(1., (5, .1, .9), (5, .01, .09), (5, .001, .009), rounding=.02)
+    assert held.solve(.001)[1:] == (None, 10)
+    close = Script(1., (5, .1, .9), (5, .021, .079), (5, .009, .012), rounding=.02)
+    assert close.solve(.022)[1:] == (0, 15) and np.isclose(close.goal, .011)
+    last = Script(1., (5, .1, .9), (5, .01, .09), rounding=.02)
+    assert last.solve(.001, limit=10)[1:] == (10, 10)    # no step is left for another solver
+
+
+@both
+def test_backend_keeps_the_loop_on_the_cpu(monkeypatch, solver):
+    def refuse(*args):
+        raise AssertionError("ran on the GPU")
+
+    monkeypatch.setattr(_krylov, "corrected", refuse)
+    A = grid(8)
+    b, M = rhs(512), si.mixed(METHODS[solver](matrix(A)))
+    for backend in ("python", "cpp"):
+        x, info = getattr(si, solver)(A, b, M=M, tol=1e-9, backend=backend)
+        assert info == 0 and error(A, x, b) <= 1.001e-9
+    B = np.stack([b, 2 * rhs(512, 1)], axis=1)
+    X, block = getattr(si, solver)(A, B, M=M, tol=1e-9)
+    assert not block.any() and np.linalg.norm(B - A @ X) <= 1.001e-9 * np.linalg.norm(B)
+
+
+@both
+def test_wrong_inputs(solver):
+    A = grid(6)
+    G, solve = matrix(A), getattr(si, solver)
+    b, M = tensor(rhs(216)), METHODS[solver](G)
+    host = METHODS[solver](A.astype(np.float32))
+    for args, options, kind, message in (
+            ((G, rhs(216)), {}, TypeError, "b must be a torch tensor on mps"),
+            ((G, b.cpu()), {}, ValueError, "b must be on mps"),
+            ((G, b[:-1]), {}, ValueError, "b must have shape"),
+            ((G, torch.stack([b, b], 1)), {}, NotImplementedError, "one right-hand side"),
+            ((G, b * float("nan")), {}, ValueError, "b contains NaN"),
+            ((G, b.to(torch.complex64)), {}, TypeError, "complex"),
+            ((G, b.clone().requires_grad_()), {}, ValueError, "autograd"),
+            ((G, b), {"x0": b.cpu()}, ValueError, "x0 must be on mps"),
+            ((G, b), {"M": host}, TypeError, "preconditioner must be on mps"),
+            ((G, b), {"M": METHODS[solver](matrix(grid(5)))}, ValueError, "shape"),
+            ((G, b), {"M": lambda r: r.cpu()}, TypeError, "must return a torch tensor on mps"),
+            ((G, b), {"M": lambda r: r[:-1]}, ValueError, "output must have shape"),
+            ((G, b), {"M": lambda r: r * float("nan")}, ValueError, "preconditioner returned NaN"),
+            ((G, b), {"tol": -1.}, ValueError, "tol must be"),
+            ((G, b), {"maxiter": -1}, ValueError, "maxiter")):
+        with pytest.raises(kind, match=message):
+            solve(*args, **options)
+    x, info = solve(G, b[:, None], M=si.mixed(M), tol=1e-4)
+    assert info == 0 and x.shape == (216,)
+    with pytest.raises(TypeError, match="use fgmres"):
+        si.fgmrez(G, b)
+
+
+def test_callback_errors_pass_through():
+    A = grid(8)
+    G = matrix(A)
+
+    def stop(norm):
+        raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        si.pcg(G, tensor(rhs(512)), M=si.fsai0(G), callback=stop)
+
+
+@pytest.mark.parametrize("long", [False, True])
+def test_accurate_residual(long):
+    """b - A x for x near the solution keeps its digits, also in rows with thousands of entries."""
+    n = 3000
+    A = sparse.csr_matrix(fd3d(10, 15, 20), dtype=np.float32).tolil()
+    if long:
+        A[7] = rhs(n).astype(np.float32)
+    A = sparse.csr_matrix(A)
+    x = rhs(n, 1).astype(np.float32)
+    exact = A.astype(np.longdouble) @ x.astype(np.longdouble)
+    b = (exact * (1 + 1e-7 * rhs(n, 2))).astype(np.float32)
+    r = matrix(A)._csr.subtract_from(tensor(b), tensor(x)).cpu().numpy()
+    expected = (b - exact).astype(np.float64)
+    np.testing.assert_allclose(r, expected, rtol=0, atol=1e-5 * np.abs(expected).max())
+
+
+def test_fast_math():
+    """The accurate residual does not depend on a switch of PyTorch that allows inexact sums."""
+    result = subprocess.run([sys.executable, "-m", "pytest", "-q", "-o", "addopts=", "-p", "no:cacheprovider",
+                             __file__, "-k", "test_accurate_residual or test_limit"],
+                            env={**os.environ, "PYTORCH_MPS_FAST_MATH": "1"}, capture_output=True, text=True)
+    assert result.returncode == 0, result.stdout

@@ -229,8 +229,8 @@ M = si.ilu0(A)
 r = b - A @ M.solve(b)
 ```
 
-The Krylov solvers run on the CPU and refuse a matrix on a GPU. Write an iteration
-on the GPU with `A @ x` and `M.solve(r)`.
+The Krylov solvers run on the CPU and refuse a matrix on an NVIDIA GPU. Write an
+iteration on the GPU with `A @ x` and `M.solve(r)`.
 
 Vectors are tensors of shape `(n,)` or `(n, k)` on the device of the matrix,
 and the results have the same shape and device. A NumPy array or a tensor on
@@ -301,8 +301,8 @@ on the CPU threads.
 ## Matrices on an Apple GPU
 
 Pass `device="mps"` on a Mac with Apple silicon. An Apple GPU has only single
-precision, so the matrix must be `float32`. The solver stays in double precision
-on the CPU and takes the factors through
+precision, so the matrix must be `float32`. For a solution in double precision,
+keep `A` and `b` on the CPU and pass the factors through
 [`si.mixed`](#preconditioners-in-single-precision):
 
 ```python
@@ -317,8 +317,26 @@ G = sip.SpMV(A.astype(np.float32), device="mps")
 x, info = si.pcg(A, b, M=si.mixed(si.fsai0(G)), tol=1e-10)
 ```
 
-The interface is that of the [NVIDIA GPU](#matrices-on-an-nvidia-gpu), with these
-differences:
+`pcg` and `fgmres` then iterate on the GPU in single precision, a cycle at a time.
+After each cycle the CPU computes `b - A x` in double precision, and the next cycle
+solves for a correction of `x`. So the tolerances of double precision are within
+reach, and `info=0` means what it does on the CPU.
+
+If single precision is enough, keep the vectors on the GPU as well:
+
+```python
+import torch
+
+g = torch.ones(A.shape[0], device="mps")
+y, info = si.pcg(G, g, M=si.fsai0(G), tol=1e-4)
+```
+
+`g`, `x0` and `y` are `float32` tensors of shape `(n,)` on the GPU, and `M` is a
+preconditioner of `G`, a function of such a tensor, or `None`. See
+[below](#solvers-on-the-apple-gpu) for what the two ways reach and cost.
+
+Apart from these solvers, the interface is that of the
+[NVIDIA GPU](#matrices-on-an-nvidia-gpu), with these differences:
 
 - A matrix, factors or a vector in `float64` or a complex matrix raise `TypeError`
   instead of being rounded. Complex vectors in `complex64` work. An integer matrix
@@ -332,9 +350,81 @@ differences:
   reciprocals of pivots above `8.5e37`. `si.mixed` scales the vectors. Scale a
   matrix with such entries yourself.
 
-Each step of a solver on the CPU copies a vector to the GPU and back, so compare the
-total time with factors on the CPU. A method that stops at single precision can run
-on the GPU as a whole, with `G @ x` and `M.solve(r)`.
+### Solvers on the Apple GPU
+
+`pcg` and `fgmres` take one real right-hand side there. With `G`, a `b` of shape
+`(n, k)` raises `NotImplementedError`, and complex vectors, `fgmrez` and `backend=`
+raise `TypeError`. With `si.mixed`, a solve with several right-hand sides, a complex
+system, `backend=` or an `A` that is not a sparse matrix iterates on the CPU. Each
+step then copies a vector to the GPU and back, which is several times slower.
+
+The results differ from those of the CPU in these ways:
+
+- The step count. Each look at the residual norms waits for the GPU, so the solver
+  runs up to 10 steps between two looks and can take a few steps more than it needs.
+  PCG starts a new cycle when the residual has fallen by a factor of 10 and keeps its
+  search direction. FGMRES starts one at `restart`, or earlier when the residual has
+  fallen by a factor of `1e4`. Well-conditioned problems take the steps of the CPU.
+  Others take more: up to 74% in the first table below, and twice as many in our
+  worst case, FGMRES with ILU(0) for bcsstk14 (700 against 341 steps to `1e-4`).
+- The callback gets the norms of a look together, after its steps. The last norm of a
+  cycle is that of `b - A x`. If single precision made a cycle useless, its steps
+  count, but `x` stays as it was before them.
+- With `si.mixed`, the solver on the CPU goes on from the current `x` if the cycles
+  make no progress. `info` and the callback count the steps of both.
+- With all vectors on the GPU, `y` holds seven digits, and the system is the one with
+  the rounded matrix `G`. For bcsstk18, a solve to `1e-4` leaves `3.5e-4` with the
+  matrix in double precision. The smallest relative residual lies between `1e-7` for
+  a Laplacian on a grid and `1e-3` for the ill-conditioned matrices below, two of
+  which do not reach `1e-4`. A solve with such a `tol` ends once rounding `y` would
+  undo further progress. `info` is then its number of steps, which can be far below
+  `maxiter`. A solution outside the range of `float32` raises `ValueError`.
+- For badly scaled matrices, a solve with all vectors on the GPU can end early with
+  `info != 0` where single precision on the CPU converges. Scale the matrix, or use
+  `si.mixed`. In our tests it converged for the problems that double precision
+  solved, given a `maxiter` with room for its additional steps.
+
+Milliseconds and steps of PCG with FSAI(0) for a random right-hand side on an Apple
+M4 Pro, to relative residuals of `1e-8` and `1e-4`. The CPU solves in double
+precision on 10 threads, with `sip.SpMV(A)` and `sip.prepare`. The last column is
+the smallest relative residual with all vectors on the GPU.
+
+| Matrix | Rows | CPU, `1e-8` | `si.mixed`, `1e-8` | CPU, `1e-4` | `si.mixed`, `1e-4` | All on the GPU, `1e-4` | Smallest |
+|---|---|---|---|---|---|---|---|
+| 7-point Laplacian, 100³ | 1,000,000 | 364 (182) | 232 (182) | 223 (104) | 142 (105) | 104 (105) | `1.5e-7` |
+| G3_circuit | 1,585,478 | 4535 (1718) | 2256 (1728) | 1920 (743) | 924 (752) | 890 (752) | `2.3e-5` |
+| thermal2 | 1,228,045 | 9502 (2737) | 4549 (3700) | 6465 (1866) | 2324 (1882) | 2278 (1946) | `6.5e-5` |
+| ecology2 | 999,999 | 5907 (3425) | 4401 (5379) | 3585 (2230) | 1843 (2239) | not reached | `8.7e-4` |
+| apache2 | 715,176 | 3382 (1975) | 1966 (2872) | 1535 (1110) | 773 (1123) | 757 (1180) | `4.5e-5` |
+| parabolic_fem | 525,825 | 1640 (1465) | 893 (1656) | 940 (814) | 432 (791) | 437 (866) | `9.3e-6` |
+| bcsstk18 | 11,948 | 91 (546) | 56 (616) | 58 (357) | 32 (362) | 35 (379) | `9.1e-5` |
+| bcsstk17 | 10,974 | 109 (632) | 122 (1098) | 89 (515) | 64 (527) | not reached | `1.6e-4` |
+| bcsstk14 | 1,806 | 6.7 (116) | 16 (132) | 4.7 (82) | 10 (84) | 9.9 (84) | `7.4e-6` |
+
+FGMRES with restart 50 to `1e-8`, the CPU against `si.mixed`:
+
+| Matrix | Rows | Factors | CPU | `si.mixed` |
+|---|---|---|---|---|
+| 7-point Laplacian, 100³ | 1,000,000 | ILU(0) | 874 (138) | 682 (138) |
+| | | ILU(0), multicolor | 1540 (234) | 751 (234) |
+| | | ILUT | 565 (76) | 898 (82) |
+| torso2 | 115,967 | ILU(0) | 25 (8) | 42 (8) |
+| | | ILU(0), multicolor | 19 (10) | 9.9 (10) |
+| af23560 | 23,560 | ILUT | 131 (126) | 655 (125) |
+| sherman3 | 5,005 | ILU(0) | 16 (200) | 111 (199) |
+| | | ILUT | 86 (1019) | 411 (1321) |
+| bcsstk14 | 1,806 | ILU(0) | 118 (1447) | 797 (1378) |
+
+For PCG on the matrices with half a million rows or more, `si.mixed` was 1.3 to 2.1
+times as fast as the CPU to `1e-8`, and 1.6 to 2.8 times to `1e-4`. Near ten thousand
+rows the additional steps decide, and bcsstk14 is faster on the CPU. With all vectors
+on the GPU, a solve to `1e-4` took about the time of `si.mixed`, except for the
+Laplacian. FGMRES gained on the large grid with ILU(0), and for the two largest
+matrices with multicolor ILU(0), whose solves have few levels. It lost with ILUT,
+whose factors have many levels, and for the small matrices. A solve that fails also costs more: FGMRES with ILU(0) for
+af23560 does not converge, and its 20,000 steps took 10 s on the CPU and 64 s with
+`si.mixed`, because the solver on the CPU went on with a copy to the GPU and back in
+each step.
 
 ## ILU factorizations
 
@@ -732,6 +822,14 @@ single precision can also cost some steps: with a right-hand side of ones, PCG t
 
 The solvers call `si.mixed(M)` as a Python function, which costs a few copies of the
 vector in each step. On the CPU, factors in double precision were faster in our tests.
+
+For an `M` on an Apple GPU, `pcg` and `fgmres` do not call it step by step. They
+iterate on the GPU and compute only the residuals on the CPU, which changes the
+step counts and the callback, see
+[solvers on the Apple GPU](#solvers-on-the-apple-gpu). With `backend=`, several
+right-hand sides, a complex system or an `A` that is not a sparse matrix they call
+`si.mixed(M)` in every step as above, and each call also copies a vector to the GPU
+and back.
 
 ### Several right-hand sides
 

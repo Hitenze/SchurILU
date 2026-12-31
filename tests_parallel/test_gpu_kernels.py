@@ -1171,14 +1171,14 @@ def test_mixed_complex_factors(device, dtype):
 @pytest.mark.parametrize("solver,name,tol", [("fgmres", "ilu0", 1e-10), ("fgmres", "ilut", 1e-10),
                                              ("pcg", "fsai0", 1e-12)])
 def test_mixed_step_counts(device, solver, name, tol):
-    """The solver runs in double precision on the CPU, whatever the device of M."""
+    """With a backend given, the solver runs on the CPU, whatever the device of M."""
     A = fd3d(14, 13, 12)
     b = rhs(A.shape[0])
     method, solve = getattr(si, name), getattr(si, solver)
     counts = []
     for M in (method(A), si.mixed(method(GpuMatrix(A.astype(np.float32), device=device)))):
         steps: list[float] = []
-        x, info = solve(A, b, M=M, tol=tol, callback=steps.append)
+        x, info = solve(A, b, M=M, tol=tol, callback=steps.append, backend="cpp")
         assert info == 0 and np.linalg.norm(A @ x - b) <= 1.01 * tol * np.linalg.norm(b)
         counts.append(len(steps))
     assert abs(counts[0] - counts[1]) <= 1
