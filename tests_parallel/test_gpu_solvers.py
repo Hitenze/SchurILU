@@ -70,6 +70,16 @@ def test_double_results(solver, tol):
 
 
 @both
+def test_duplicate_entries(solver):
+    """A can hold an entry in parts. An Apple GPU gets their sums in single precision."""
+    A = grid(6)
+    parts = (np.repeat(A.data / 2, 2), np.repeat(A.indices, 2), 2 * A.indptr)
+    b, M = rhs(216), si.mixed(METHODS[solver](matrix(A)))
+    x, info = getattr(si, solver)(sparse.csr_matrix(parts, shape=A.shape), b, M=M, tol=1e-10)
+    assert info == 0 and error(A, x, b) <= 1.001e-10
+
+
+@both
 @pytest.mark.parametrize("tol", [1e-2, 1e-5])
 @pytest.mark.parametrize("preconditioned", [True, False])
 def test_single_results(solver, tol, preconditioned):
@@ -409,13 +419,21 @@ def test_wrong_inputs(solver):
             ((G, b), {"M": lambda r: r[:-1]}, ValueError, "output must have shape"),
             ((G, b), {"M": lambda r: r * float("nan")}, ValueError, "preconditioner returned NaN"),
             ((G, b), {"tol": -1.}, ValueError, "tol must be"),
-            ((G, b), {"maxiter": -1}, ValueError, "maxiter")):
+            ((G, b), {"maxiter": -1}, ValueError, "maxiter"),
+            ((G, b), {"method": "one"}, ValueError, "method must be"),
+            ((G, b), {"block_size": 0}, ValueError, "block_size must be"),
+            ((G, b), {"method": "pseudo", "block_size": 4}, ValueError, "not an option")):
         with pytest.raises(kind, match=message):
             solve(*args, **options)
-    x, info = solve(G, b[:, None], M=si.mixed(M), tol=1e-4)
+    x, info = solve(G, b[:, None], M=si.mixed(M), tol=1e-4, method="block", block_size=4)
     assert info == 0 and x.shape == (216,)
     with pytest.raises(TypeError, match="use fgmres"):
         si.fgmrez(G, b)
+    with pytest.raises(ValueError, match="deflation must be"):
+        si.fgmres(G, b, deflation="one")
+    with pytest.raises(NotImplementedError, match="MPS devices have no double precision"):
+        solve(torch.eye(216, device="mps"), b)    # only a matrix from sip.SpMV iterates there
+    assert si.fgmres(G, b, M=M, tol=1e-4, deflation="rank")[1] == 0
 
 
 def test_callback_errors_pass_through():

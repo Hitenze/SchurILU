@@ -15,8 +15,9 @@ from scipy.sparse import csr_matrix, issparse
 
 from schurilu._operators import action, check_shape, csr
 from schurilu.krylov._common import (
-    Tolerance, check_tolerances, initial_state, iteration_limit, parallel_inputs, use_block,
+    Tolerance, check_tolerances, initial_state, iteration_limit, parallel_inputs,
 )
+from schurilu.krylov._vectors import columns_only
 from schurilu.mixed import Mixed, _exponents, _times_power2
 from schurilu.preconditioners._base import _on_gpu
 
@@ -499,7 +500,7 @@ def single(A, b, x0, M, tol, atol, maxiter, restart, callback, backend, **option
     if not is_gpu_matrix(A):
         raise TypeError(f'A must be a matrix from sip.SpMV(A, device="mps"), got {type(A).__name__}')
     maxiter = iteration_limit(maxiter, "maxiter", 0)
-    use_block(np.empty(0), None, np.dtype(np.float32), **options)    # checks the options
+    columns_only("A solver on an Apple GPU", 1, **options)
     n, device, host = A.shape[0], A.device, A._matrix
     check_shape(A, n)
     if isinstance(M, Mixed) and getattr(M.M, "tensors", False):
