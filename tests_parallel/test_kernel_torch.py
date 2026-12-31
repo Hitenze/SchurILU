@@ -487,8 +487,9 @@ def test_error_of_the_dot_product_identity(d):
     """The bound that the default uses, also on other processors."""
     rng = np.random.default_rng(d)
     # Equal coordinates round in the same direction, and the errors add up.
+    # Up to 64 of them the BLAS may add every product to the sum of the norms.
     for x, bound in ((rng.normal(size=(30, d)), max(8, min(d, 16 + d/32))),
-                     (np.repeat(rng.normal(size=(30, 1)), d, axis=1), max(d, 64) / 2)):
+                     (np.repeat(rng.normal(size=(30, 1)), d, axis=1), d if d <= 64 else d/2)):
         x = x / np.linalg.norm(x, axis=1).max()
         exact = ((x[:, None].astype(np.longdouble) - x[None])**2).sum(axis=2)
         k = kernels.matrix(x, engine="torch", direct=False)
