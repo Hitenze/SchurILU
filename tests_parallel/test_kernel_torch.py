@@ -542,6 +542,10 @@ def test_curvature_of_the_gaussian_vanishes_at_one_length_scale(engine):
     x = np.array([[0.], [2.**-50]], dtype=np.float32)
     k = kernels.matrix(x, length_scale=2.**-50, amplitude=1e13, engine=engine)
     assert k.derivative("xy", axis=(0, 0)).block([0], [1]) == 0.
+    points = np.random.default_rng(0).random((40, 2))
+    K = kernels.matrix(points, length_scale=.4, engine=engine)
+    curvature = K.derivative("xy", axis=(0, 0)).block(range(40), range(40))
+    np.testing.assert_array_equal(curvature, curvature.T)
 
 
 def test_partials_do_not_depend_on_the_rest_of_the_block():
