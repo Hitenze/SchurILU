@@ -144,7 +144,8 @@ class _Plan:
             if dense:
                 one = torch.eye(b - a, dtype=val.dtype, device=val.device)
                 T = one.clone()
-                T[rows[e0:e1] - a, cols[e0:e1] - a] = val[e0:e1]
+                i, j = rows[e0:e1] - a, cols[e0:e1] - a
+                T[i, j] = val[e0:e1]
                 V = torch.linalg.solve_triangular(T, one, upper=False, unitriangular=True)
                 inverses[a] = (T, V)
                 size, s = V.abs().to(scale.dtype), scale[a:b]
@@ -177,20 +178,22 @@ class Triangle:
     """The factor I + A or, with reciprocal pivots D, inv(D) + A, for a strictly lower triangular A.
 
     The levels are contiguous ranges of rows. `scale` estimates the sizes of the right-hand
-    side for D, or of the unknowns without, up to a common factor.
+    side for D, or of the unknowns without, up to a common factor. `dtype` is that of the
+    factors if A holds its values in a wider one.
     """
 
     def __init__(self, A: Csr, level_ptr, scale: Optional[torch.Tensor] = None,
-                 D: Optional[torch.Tensor] = None) -> None:
+                 D: Optional[torch.Tensor] = None, dtype: Optional[torch.dtype] = None) -> None:
         self.n = A.shape[0]
         self.nnz = A.nnz
         self.largest = _magnitude(A.val).max() if A.nnz else A.val.real.new_zeros(())
         self._level_ptr = [int(v) for v in level_ptr]
         self._factors: Optional[tuple] = (A, D, scale)
         self._plans: dict[torch.dtype, _Plan] = {}
-        self.blocks = self._plan(A.val.dtype).blocks
-        if A.val.dtype == widest(A.val.dtype, A.val.device):
-            self._factors = None
+        dtype = dtype or A.val.dtype
+        self.blocks = self._plan(dtype).blocks
+        if dtype == widest(dtype, A.val.device):
+            self._factors = None    # there is no wider dtype
 
     def _plan(self, dtype) -> _Plan:
         if dtype not in self._plans:

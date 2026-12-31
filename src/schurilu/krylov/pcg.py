@@ -23,6 +23,7 @@ from ._common import (
     vector_exponent,
     working_dtype,
 )
+from ._vectors import layout_of, torch_module
 
 
 if TYPE_CHECKING:
@@ -82,6 +83,10 @@ def pcg(
     vectors at once if they are a LinearOperator with matmat or have a true attribute
     ``accepts_blocks``.
 
+    A can also be a RowOperator of schurilu.distributed, with the local rows of b, or a matrix
+    on a PyTorch device, with b as a tensor there. x is a tensor if A takes tensors. On a
+    device only "pseudo" is available.
+
     Parameters that matter only for k >= 2:
 
     method : {"auto", "pseudo", "block"}
@@ -105,11 +110,19 @@ def pcg(
     the iterations run on the GPU and x has the accuracy of double precision. This is for one
     right-hand side at a time and can take more iterations than a solve on the CPU.
     """
-    if on_apple_gpu(A):
+    solvers: Any = None
+    if layout_of(A) is not None:
+        from schurilu.distributed import _pcg as solvers
+    elif on_apple_gpu(A):    # before the tensors of other devices, whose sums take double precision
         from schurilu.gpu._krylov import single
 
         return single(A, b, x0, M, tol, atol, maxiter, 0, callback, backend, method=method,
                       block_size=block_size)
+    elif torch_module(A, b) is not None:
+        from . import _tensors as solvers
+    if solvers is not None:
+        return solvers.pcg(A, b, x0, M, tol, maxiter, atol, callback, method=method,
+                           block_size=block_size, backend=backend)
     maxiter = iteration_limit(maxiter, "maxiter", 0)
     right = block_rhs(b)
     dtype = working_dtype(A, right, M)

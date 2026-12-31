@@ -479,7 +479,7 @@ def iluk(A: _Matrix, lfil: int | Sequence[int] = 1, nB: int | None = None,
 def ilut(A: _Matrix, droptol: float | Sequence[float] = 1e-2, lfil: int | Sequence[int] = 100,
          nB: int | None = None, modified: bool = False, dtype: _DType = None,
          drop_fill: bool = True, *, drop_row: bool = True, row_scale: str = "mean",
-         drop_lower: str = "multiplier", ordering: str = "wavefront",
+         drop_lower: str = "coefficient", ordering: str = "wavefront",
          leaf_size: int = 64, readonly: bool = True,
          check_finite: bool = True, check_stability: bool = True) -> _PreparedILU:
     return _ilu(si.ilut, A, nB, ordering, leaf_size, readonly, check_finite, droptol=droptol,

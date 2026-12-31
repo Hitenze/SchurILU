@@ -1,10 +1,11 @@
 # Using SchurILU
 
-For rows spread over MPI ranks see [distributed rows](distributed.md) and
-[PCG over distributed rows](distributed-pcg.md). For the smallest or largest
+For matrices spread over MPI processes see [distributed matrices](distributed.md), with
+[FGMRES](distributed-fgmres.md) and [PCG](distributed-pcg.md). For the smallest or largest
 eigenpairs of a symmetric or Hermitian operator see [extreme eigenpairs](extreme.md), and for
 a general matrix see [Krylov–Schur](eigs.md). Bounds and eigenvalue counts are in
-[spectral density](spectrum.md).
+[spectral density](spectrum.md). Covariance matrices of point sets are in
+[kernel matrices](kernels.md).
 
 ## Choosing the kernels
 
@@ -237,8 +238,9 @@ and the results have the same shape and device. A NumPy array or a tensor on
 another device raises an error instead of being copied. The dtype follows the
 promotion rules of the CPU version, so a `float32` factor applied to a
 `float64` vector computes in double precision. Products and solves don't look
-for NaN or Inf, because that would wait for the GPU. The first use of a wider
-dtype keeps a copy of the values in it on the GPU, also for factors.
+for NaN or Inf, because that would wait for the GPU. Subnormal numbers can become
+zero in both, so `float32` vectors below about `1e-35` lose digits. The first use
+of a wider dtype keeps a copy of the values in it on the GPU, also for factors.
 `torch.autocast` changes no result. If you solve on several CUDA streams, keep
 the matrix and the factors until all of them have finished.
 
@@ -259,11 +261,13 @@ three to four times its size.
 also those of `iluc`, `ilutp` and `GeMSLR`.
 
 ILU(0) keeps the order of the matrix, so the factors and the iterations are those
-of the CPU. The rows of one level are eliminated together. With fewer than 32
-rows per level on average, the factors are computed on the CPU and moved. The
-solves still run on the GPU level by level, which is slow for band matrices and
-1D problems: a tridiagonal matrix of order 100,000 needs 6250 steps for each of L
-and U (`M.levels`). Take `"nd"` or `"multicolor"` there, or solve on the CPU.
+of the CPU. The rows of one level are eliminated together. With fewer than 10,000
+entries of the matrix per level on average, the factors are computed on the CPU
+and moved, which is faster there: a 64³ grid is factored on the CPU, a 96³ grid
+on the GPU. The solves still run on the GPU level by level, which is slow for
+band matrices and 1D problems: a tridiagonal matrix of order 100,000 needs 6250
+steps for each of L and U (`M.levels`). Take `"nd"` or `"multicolor"` there, or
+solve on the CPU.
 `sip.ilu0(A, ordering="multicolor")` gives a few wide levels, and with them the
 fastest setup and solves, but often needs many more iterations. Take it for
 matrices from regular grids and compare the total time. `"nd"` often lies in
@@ -283,10 +287,11 @@ direction.
 
 A triangular solve takes one sparse product per level. Consecutive small levels
 are merged into dense blocks of up to 256 rows, whose inverses are computed at
-setup. They take memory, most where the levels are narrow: a factor in double
-precision keeps 1.2 times its own size for a 64³ grid and 9 times for a chain. A
-factor in single precision applied to vectors in double precision needs a second
-set of inverses, 3.4 and 25 times its size in all.
+setup. They take memory, most where the levels are narrow. Compared with the
+arrays of the ILU(0) factors on the CPU, those on the GPU take 1.7 times as much
+for a 64³ grid in double precision and 8 times for a chain. Factors in single
+precision applied to vectors in double precision need a second set of inverses
+and take 5 and 18 to 23 times as much.
 
 A block whose inverse has large entries gets a refinement step, or goes back to
 levels, so the solves are nearly as accurate as on the CPU. For very
@@ -475,16 +480,21 @@ entries. They also support partial factorization through `nB`. The default
   scale zero. By default, ILUT drops small fill as it is created and filters
   the completed row. With `drop_row=False`, the threshold only screens new
   fill, as in hypre. With `drop_fill=False`, small fill can contribute to
-  later updates before the row is filtered. To reproduce the threshold
-  convention in 0.1.3, use `row_scale="l2", drop_fill=False`. The fill
-  limits for the factor, coupling and Schur blocks apply independently of
-  these choices, even at `droptol=0`.
+  later updates before the row is filtered. The fill limits for the factor,
+  coupling and Schur blocks apply independently of these choices, even at
+  `droptol=0`.
 
-  The completed row filter compares lower multipliers to the threshold by
-  default. For a threshold in the original matrix units, use
-  `drop_lower="coefficient"`. This compares each lower entry before division
-  by its pivot, so uniform rescaling preserves the drop decision. The fill
-  limit still ranks the surviving multipliers by magnitude.
+  The completed row filter compares each lower entry with the threshold
+  before division by its pivot (`drop_lower="coefficient"`), as MATLAB's
+  `ilu` does with column norms. Multiplying the matrix or one of its rows by a
+  constant does not change which entries fall below the threshold.
+  `drop_lower="multiplier"` drops multipliers below `droptol` itself, the
+  threshold of SPARSKIT's `ilut` and of ILUTP. Those skip a small multiplier
+  before it updates the row; `ilut` drops it afterwards. The fill limit ranks
+  the surviving multipliers by magnitude.
+
+  Columns of very different size, such as unknowns in different units, weaken
+  the factorization with either rule. Scale them to a similar size first.
 - **Crout ILU** uses the pivot-based rule `drop=0` (alias `"itsol"`).
   Rule `1` uses row and column averages. Rules `2`, `3` and `4` use inverse
   norm estimates. Use `drop="matlab", lfil=None` for original row and column
@@ -502,16 +512,18 @@ its value, an entry is dropped when its magnitude is below:
 
 | Method | Entry of L | Entry of U |
 |---|---|---|
-| `ilut` | `t * row_mean` | `t * row_mean` |
-| `ilut`, `row_scale="l2"` | `t * row_norm` | `t * row_norm` |
+| `ilut` | `t * row_mean / abs(pivot)` | `t * row_mean` |
+| `ilut`, `row_scale="l2"` | `t * row_norm / abs(pivot)` | `t * row_norm` |
+| `ilut`, `drop_lower="multiplier"` | `t` | `t * row_mean` |
 | `iluc`, `drop=0` | `0.9 * t` | `0.9 * t * abs(pivot)` |
 | `iluc`, `drop=1` | `0.9 * t * column_mean / abs(pivot)` | `0.9 * t * row_mean` |
 | `iluc`, `drop="matlab"` | `t * column_norm / abs(pivot)` | `t * row_norm` |
 | `ilutp` | `t` | `t * row_mean` |
 
-L holds multipliers, that is, entries after division by the pivot. The means
-and 2-norms are those of the original row or column. Only `iluc` with
-`drop=1` takes them from the working row and column, with the pivot included.
+L holds multipliers, that is, entries after division by the pivot of their
+column. The means and 2-norms are those of the original row or column. Only
+`iluc` with `drop=1` takes them from the working row and column, with the
+pivot included.
 Rules `2`, `3` and `4` tighten rule `0` where the inverse factors are large.
 
 ### Pivot handling
@@ -520,9 +532,13 @@ Rules `2`, `3` and `4` tighten rule `0` where the inverse factors are large.
 `max(tiny, eps * row_max)` in magnitude. The replacement magnitude is
 `(1e-4 + t) * row_mean`, bounded below by that floor. Here `t` is zero
 for ILU(0) and ILU(k), or the leading block's drop tolerance for ILUT.
-A nonpositive or nonfinite replacement size defaults to one before applying
-the floor. An all-zero row uses `row_max=1`. Nonzero pivots retain their
-sign or complex phase. Exact zeros receive a positive real value.
+In an all-zero row the pivot becomes `0.03 * mean`, where `mean` is the mean
+magnitude of all stored entries of `A`, or 1 if they are all zero, and `mean`
+replaces `row_max`. `GeMSLR` and `arms(variant="armsc")` factor blocks and
+take the mean over the block, or over the whole matrix if the block is zero. A
+nonpositive or nonfinite replacement size defaults to one before applying the
+floor. Nonzero pivots retain their sign or complex phase. Exact zeros receive a
+positive real value.
 
 Modified ILU(0) raises tiny pivots only to the floor to preserve near-zero
 row sums. These routines warn once per factorization with replacements.
@@ -531,8 +547,9 @@ none).
 
 Crout ILU, ILUTP and ARMS replace a pivot only if it is zero or so small that
 its reciprocal overflows. The new magnitude is `1e-4 + t` times the mean
-magnitude of the entries of the row (Crout ILU: of the row and the column
-without the pivot). In the leading blocks of ARMS it is `1e-4 + t` itself when
+magnitude of the entries of the row (Crout ILU: of the entries right of and
+below the pivot, or `0.03` times the mean of the other entries of the row and
+column if these are all zero). In the leading blocks of ARMS it is `1e-4 + t` itself when
 `scale=True`, since scaled rows have size about one. These methods count and
 warn in the same way. For ARMS the counts cover all levels.
 
@@ -832,6 +849,43 @@ step counts and the callback, see
 right-hand sides, a complex system or an `A` that is not a sparse matrix they call
 `si.mixed(M)` in every step as above, and each call also copies a vector to the GPU
 and back.
+
+### Tensors
+
+`fgmres`, `fgmrez`, `pcg` and `solve` also run on PyTorch tensors, on the device
+where they are. `A` is then a dense or sparse CSR tensor, or an object that maps
+tensors to tensors and has `shape`, `dtype`, `device` and `tensors = True`. `b`
+and `x0` are tensors on the same device, and so is `x`. `M` is a function or an
+object with `solve` that takes and returns such tensors. `pcg` works in the widest
+dtype of `A`, `M`, `b` and `x0`, and `fgmres` in that of `b` and `x0`, or in
+`complex128` if `A`, `M` or `x0` is complex. `fgmrez` always works in `complex128`.
+Functions get their vectors in this dtype. An object with a method `matmat` or with
+`accepts_blocks = True` gets several columns at once, others one after another.
+
+```python
+import torch
+import schurilu as si
+from schurilu.utils import fd3d
+
+device = "cuda" if torch.cuda.is_available() else "cpu"
+A = fd3d(16, 16, 16)
+T = torch.sparse_csr_tensor(torch.from_numpy(A.indptr), torch.from_numpy(A.indices),
+                            torch.from_numpy(A.data), size=A.shape, device=device)
+b = torch.ones(A.shape[0], dtype=torch.float64, device=device)
+x, info = si.fgmres(T, b, M=lambda r: r / 6, tol=1e-8)
+```
+
+The iteration is that of [FGMRES over distributed rows](distributed-fgmres.md) on
+one process, and the iteration counts are those of the serial solvers up to
+rounding. Vectors stay on the device, and only inner products and norms reach the
+host. For several right-hand sides these solvers have `method="pseudo"` only,
+which is also what `"auto"` selects. `fgmres` solves 8 columns at a time, and with
+a callback all at once. A column needs up to `2 * restart + 1` vectors of memory. For a tensor `A` in single precision the
+solvers keep a copy of its values in double precision, for the residuals. Tensors
+and the matrices of schurilu are scaled when their entries are near the limits of
+the dtype, other objects are used as they are. A SciPy matrix, a NumPy array or a CPU plan of
+`schurilu.parallel` keeps the solvers for host memory, which return NumPy arrays
+for a CPU tensor `b` as well.
 
 ### Several right-hand sides
 

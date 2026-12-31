@@ -6,6 +6,7 @@ from typing import Any, Optional
 import numpy as np
 from scipy.sparse import csr_matrix
 
+from schurilu._operators import describe_python, has_own_solve
 from schurilu.preconditioners._base import ILUResult
 from schurilu.preconditioners._storage import factor_nnz
 from schurilu.preconditioners.arms import ARMSResult
@@ -23,7 +24,7 @@ _SINGLE = ("Factor A.astype(np.float32) instead, and pass si.mixed(M) to a solve
 
 def _entries(A, device):
     """Rows, columns and values of a host matrix on the device."""
-    A = distinct(A)
+    A = distinct(A, device)
     ptr = tensor(A.indptr, device, torch.int64)
     return rows_of(ptr, A.nnz), tensor(A.indices, device, torch.int64), tensor(A.data, device)
 
@@ -55,14 +56,17 @@ def lu_from_host(L, U, D, device, E=None, F=None, S=None, p=None, cls=LU) -> LU:
         E = Csr.from_entries(i, place_l[j], v, E.shape)
         i, j, v = _entries(F, device)
         F = Csr.from_entries(place_u[i], j, v, F.shape)
-    S = None if S is None else Csr.from_scipy(S, device)
+    if S is not None:
+        dtype = S.dtype
+        S = Csr.from_scipy(S, device)
+        S.val = S.val.to(TORCH_DTYPES.get(dtype, S.val.dtype))
     first, last = row_l, row_u
     if p is not None:
         q = tensor(p, device)
         first, last = q[row_l], q[row_u]
     scale = D.abs().rsqrt()
-    return cls(n, nB, Triangle(lower, level_l, scale[row_l]),
-              Triangle(upper, level_u, scale[row_u], D[row_u]), D[row_u], first, last,
+    return cls(n, nB, Triangle(lower, level_l, scale[row_l], dtype=D.dtype),
+              Triangle(upper, level_u, scale[row_u], D[row_u], D.dtype), D[row_u], first, last,
               place_l[row_u], E, F, S)
 
 
@@ -277,6 +281,15 @@ def from_factor(F: ILUResult, device, p=None, cls=LU) -> Any:
     return M
 
 
+def _description(factor, dtype):
+    """The descriptor for the C++ solves, also of factors that solve in Python."""
+    token = describe_python.set(True)
+    try:
+        return factor._native(dtype)
+    finally:
+        describe_python.reset(token)
+
+
 def prepare(factor, device="cuda") -> GpuFactor:
     """Copy factors from the CPU to the device and build the schedule of their solves."""
     device = torch_device(device)
@@ -289,16 +302,20 @@ def prepare(factor, device="cuda") -> GpuFactor:
         return from_factor(host, device, p)
     if not hasattr(host, "_native"):
         raise TypeError("expected SchurILU factors with a native solve")
+    if not has_own_solve(host):
+        raise TypeError(f"the solve of {type(host).__name__} is a Python function and cannot move to a GPU")
     dtype = np.dtype(host.dtype)
     if isinstance(host, ARMSResult):
         dtype = np.result_type(dtype, np.float64)
         if device.type == "mps":
             raise TypeError("ARMS solves in double precision, which an Apple GPU does not have")
+    if dtype not in TORCH_DTYPES:
+        raise TypeError(f"unsupported dtype {dtype} on a GPU")
     hint = _SINGLE
     if isinstance(host, GeMSLR) and host.rank_k:
         hint = "Low-rank corrections of GeMSLR take double precision, rank_k=0 has none."
     check_dtype(dtype, device, "the factors", hint)
-    M = HostFactor(host._native(dtype) if op is None else op, host.n, dtype, device, host)
+    M = HostFactor(_description(host, dtype) if op is None else op, host.n, dtype, device, host)
     for name in ("n_pivot_replaced", "first_pivot_replaced"):
         if hasattr(host, name):
             setattr(M, name, getattr(host, name))

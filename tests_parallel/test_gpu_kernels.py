@@ -3,8 +3,12 @@
 Every test runs on CPU tensors, and once more on the first NVIDIA GPU or on the Apple GPU where
 there is one. An Apple GPU has only single precision, so `real` is float32 there.
 """
+import gc
 import re
+import threading
 import warnings
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from types import SimpleNamespace
 from typing import Any
 
@@ -266,6 +270,34 @@ def test_default_device_does_not_matter(device, real):
         torch.set_default_device(None)
 
 
+@pytest.mark.parametrize("dtype", [torch.float16, torch.float64])
+def test_default_dtype_does_not_matter(device, dtype):
+    A = fd3d(9, 9)
+    b = torch.from_numpy(rhs(81)).to(device)
+    methods: list[Any] = [si.fsai0, si.ilu0]
+    expected = [f(GpuMatrix(A, device=device))(b) for f in methods]
+    before = torch.get_default_dtype()
+    torch.set_default_dtype(dtype)
+    try:
+        for f, x in zip(methods, expected):
+            for size in (1., 1e307):
+                y = f(GpuMatrix(A, device=device))(b * size) / size
+                torch.testing.assert_close(y, x)
+        assert not _fsai._is_definite(GpuMatrix(star(150, 1 / 3), device=device))
+    finally:
+        torch.set_default_dtype(before)
+
+
+def test_inference_mode(device, real):
+    A = fd3d(9, 9, dtype=real)
+    b = torch.from_numpy(rhs(81, dtype=real)).to(device)
+    methods: list[Any] = [si.fsai0, si.ilu0]
+    for f in methods:
+        with torch.inference_mode():
+            M = f(GpuMatrix(A, device=device))
+        torch.testing.assert_close(M(b), f(GpuMatrix(A, device=device))(b))
+
+
 # FSAI(0)
 
 @pytest.mark.parametrize("dtype", DTYPES)
@@ -333,6 +365,53 @@ def test_fsai0_sums_small_terms(device):
     for matrix in (A, GpuMatrix(A, device=device)):
         with pytest.raises(LinAlgError, match="positive definite"):
             si.fsai0(matrix)
+
+
+def star(leaves, weight, total=None):
+    """The Laplacian of a star, whose centre has the diagonal entry `total`."""
+    n = leaves + 1
+    total = np.cumsum(np.full(leaves, weight))[-1] if total is None else total
+    row = sparse.coo_matrix((np.full(leaves, -weight), (np.zeros(leaves, int), np.arange(1, n))), shape=(n, n))
+    return sparse.csr_matrix(row + row.T + sparse.diags(np.r_[total, np.full(leaves, weight)]))
+
+
+@pytest.mark.parametrize("leaves, weight", [(64, .13), (90, .7), (150, 1 / 3)])
+def test_fsai0_rejects_laplacians(device, double, leaves, weight):
+    """A rounded sum of a row must not make a singular matrix diagonally dominant."""
+    for total in (leaves * weight, None):
+        assert not _fsai._is_definite(GpuMatrix(star(leaves, weight, total), device=device))
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64, np.complex128])
+def test_fsai0_random(device, dtype):
+    """Definite, singular, indefinite and unsymmetric matrices end as on the CPU."""
+    n, eye = 150, sparse.eye(150)
+    for seed in range(3):
+        X = random_matrix(n, dtype=dtype, seed=seed)
+        B = X @ X.conj().T
+        d = sparse.diags(10. ** np.random.default_rng(seed).uniform(-3, 3, n))
+        for A in (B + .01 * eye, d @ (B + .1 * eye) @ d, B, B - .3 * eye, X + 9 * eye):
+            A = sparse.csr_matrix(A, dtype=dtype)
+            results: list[Any] = []
+            for matrix in (A, GpuMatrix(A, device=device)):
+                try:
+                    results.append(si.fsai0(matrix))
+                except LinAlgError as error:
+                    results.append(str(error))
+            reference, M = results
+            if isinstance(reference, str) or isinstance(M, str):
+                assert reference == M
+            else:
+                np.testing.assert_allclose(M._L.to_scipy().data, reference.L.data, rtol=0,
+                                           atol=1e6 * eps(dtype) * np.abs(reference.L.data).max())
+
+
+def test_dominance_is_exact(device, double):
+    values = np.array([.13] * 64 + [1., 2.**-60, 2.**-60])
+    rows = np.repeat([0, 1], [64, 3])
+    arrays = (rows, values, np.array([8.32, 1.]), np.array([64, 3]))
+    gap = _fsai._dominance(*(torch.from_numpy(v).to(device) for v in arrays))
+    np.testing.assert_array_equal(gap.cpu().numpy(), [0, -2.**-59])
 
 
 def test_fsai0_marked_rows_far_away(device, double, monkeypatch):
@@ -622,6 +701,27 @@ def test_modified_sum_overflows(device, monkeypatch, dtype, long_row, nB):
         np.testing.assert_allclose(M.S.to_dense().cpu().numpy() / h, F.factor.S.toarray() / h, rtol=10 * eps(dtype))
 
 
+@pytest.mark.filterwarnings("ignore:ilu0. replaced")
+@pytest.mark.parametrize("modified", [False, True])
+def test_ilu0_badly_scaled(device, real, both_setups, dense_rows, modified):
+    A = dominant(300, real)
+    d = sparse.diags(2. ** np.random.default_rng(0).integers(-25, 26, 300))
+    Z = dominant(300, real).tolil()
+    Z[5, 5] = Z[200, 200] = 0
+    Z[77] = 0
+    tol = 1e-10 if real == np.float64 else 1e-3
+    for B in (d @ A, A @ d, d @ A @ d, Z):
+        B = sparse.csr_matrix(B, dtype=real)
+        b = (B @ rhs(300)).astype(real)
+        F = si.ilu0(B, modified=modified, check_stability=False)
+        M = build(si.ilu0, B, device, modified=modified, check_stability=False)
+        assert (M.n_pivot_replaced, M.first_pivot_replaced) == (F.n_pivot_replaced, F.first_pivot_replaced)
+        expected = F.solve(b)
+        x = M(torch.from_numpy(b).to(device)).cpu().numpy()
+        np.testing.assert_allclose(x, expected, rtol=0, atol=tol * np.abs(expected).max())
+
+
+@pytest.mark.filterwarnings("ignore:ilu0. replaced")
 def test_first_replaced_pivot(device, real, both_setups):
     """The smallest row, not the first one by level."""
     n = 130
@@ -647,6 +747,22 @@ def test_smallest_number_is_not_a_zero_row(device, dtype, modified):
         M = build(sip.ilu0, A, device, modified=modified)
         D = si.ilu0(A, modified=modified).D
     np.testing.assert_array_equal(M._D.cpu().numpy(), D[M._last.cpu().numpy()])
+
+
+@pytest.mark.filterwarnings("ignore:ilu0")
+@pytest.mark.parametrize("modified", [False, True])
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize("scale", [2.**-30, 1., 2.**30])
+def test_ilu0_zero_rows_follow_the_units(device, dtype, modified, scale, monkeypatch):
+    monkeypatch.setattr(_ilu0, "_NARROW", 0)
+    A = dominant(200, dtype=dtype).tolil()
+    A[[3, 90, 150]] = 0
+    A = scale * A.tocsr().astype(dtype)
+    A = sparse.csr_matrix(A, dtype=dtype)
+    M = build(sip.ilu0, A, device, modified=modified)
+    D = si.ilu0(A, modified=modified).D[M._last.cpu().numpy()]
+    np.testing.assert_allclose(M._D.cpu().numpy(), D, rtol=1e-4 if dtype in (np.float32, np.complex64) else 1e-11)
+    assert M.n_pivot_replaced == 3
 
 
 @pytest.mark.filterwarnings("ignore:ilu0")
@@ -709,10 +825,10 @@ def test_solves_near_the_ends_of_the_range(device, dense_rows, dtype):
 
 
 def test_columns_of_different_sizes(device, dense_rows):
-    """A huge column takes no digits from a tiny one."""
+    """A huge column takes no digits from a tiny one. CUDA products drop subnormal numbers."""
     A = fd3d(50).astype(np.float32)
     r = rhs(50)
-    small = 1e-30 if device == "mps" else 1e-36    # smaller terms are zero on an Apple GPU
+    small = 1e-30 if device == "mps" else 1e-35    # smaller terms are zero on an Apple GPU
     b = np.stack((r * 1e37, r * small), 1).astype(np.float32)
     x = build(sip.ilu0, A, device).solve(torch.from_numpy(b).to(device)).cpu().numpy()
     np.testing.assert_allclose(x, si.ilu0(A).solve(b), rtol=1e-4)
@@ -725,6 +841,71 @@ def test_duplicate_entries_in_factors(device, real, dense_rows):
     x = M.solve(torch.ones(2, device=M.device))
     np.testing.assert_array_equal(x.cpu().numpy(), [1, .5])
     assert L.nnz == 2
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.complex64])
+def test_duplicates_in_single_factors(device, double, dense_rows, dtype):
+    """The sum of the duplicates is not rounded before a solve in double precision."""
+    L = sparse.csr_matrix((np.array([1e8, 1, -1e8, 1e8, 1], dtype), [0, 0, 0, 1, 1], [0, 0, 3, 5]), shape=(3, 3))
+    F = si.ILUResult(L, np.ones(3, dtype), sparse.csr_matrix((3, 3), dtype=dtype))
+    M = _prepare.prepare(F, device)
+    assert M.dtype == dtype
+    b = np.array([1., 3., 0.])
+    np.testing.assert_array_equal(M.solve(torch.from_numpy(b).to(device)).cpu().numpy(), F.solve(b))
+    single = torch.ones(3, dtype=torch.float32, device=device)
+    assert M.solve(single).dtype == _csr.TORCH_DTYPES[np.dtype(dtype)]
+
+
+def test_inverse_with_exact_zeros(device):
+    """The entries of an inverse can cancel. Its products are then more accurate than substitution."""
+    n = 21
+    s = 8. ** np.arange(n)
+    s[-1] = 3 * s[-2] / 1024
+    L = sparse.csr_matrix(np.tril(s[:, None] / s, -1), dtype=np.float32)
+    F = si.ILUResult(L, np.ones(n, np.float32), sparse.csr_matrix((n, n), dtype=np.float32))
+    b = rhs(n, 3, np.float32)
+    expected = b.copy()
+    expected[1:] -= L.diagonal(-1)[:, None] * b[:-1]
+    x = _prepare.prepare(F, device).solve(torch.from_numpy(b).to(device)).cpu().numpy()
+    np.testing.assert_allclose(x, expected, rtol=0, atol=1e-5)
+
+
+class Halved(si.ILUResult):
+    def solve(self, b):
+        return np.asarray(b) / 2
+
+
+@pytest.mark.parametrize("backend", ["cpp", "python"])
+def test_factors_of_both_backends_move(device, double, backend):
+    A = fd3d(8, 8)
+    schur = si.ilut(A, nB=40, backend=backend)
+    factors: list[Any] = [
+        si.GeMSLR(A, backend=backend), si.GeMSLR(A, backend=backend, rank_k=0),
+        si.arms(A, 2, variant="armsc", backend=backend, last="ilut"),
+        si.arms(A, 2, variant="armsc", backend=backend),
+        schur.with_schur_solver(si.ilut(schur.S, backend=backend)),
+        schur.with_schur_solver(si.GeMSLR(schur.S, backend=backend).solve),
+    ]
+    b = rhs(64, 2)
+    for F in factors:
+        x = _prepare.prepare(F, device).solve(torch.from_numpy(b).to(device)).cpu().numpy()
+        np.testing.assert_allclose(x, F.solve(b), rtol=0, atol=1e-13 * np.abs(x).max())
+    own = Halved(schur.S, np.ones(24), sparse.csr_matrix((24, 24)), backend="python")
+    for solver in (lambda x: x, own, own.solve):
+        with pytest.raises(TypeError, match="Python function"):
+            _prepare.prepare(schur.with_schur_solver(solver), device)
+    with pytest.raises(TypeError, match="Halved is a Python function"):
+        _prepare.prepare(own, device)
+
+
+def test_factors_in_long_double(device):
+    if np.dtype(np.longdouble) == np.float64:
+        pytest.skip("long double is double here")
+    A = sparse.csr_matrix(fd3d(6, 6), dtype=np.longdouble)
+    schur = si.ilut(A, nB=20, backend="python")
+    for F in (si.ilut(A, backend="python"), schur.with_schur_solver(si.ilut(schur.S, backend="python"))):
+        with pytest.raises(TypeError, match="unsupported dtype"):
+            _prepare.prepare(F, device)
 
 
 @pytest.mark.parametrize("dtype", [np.float32, np.complex64])
@@ -749,7 +930,18 @@ def test_ilu0_narrow_levels(device, real, monkeypatch):
     x = M.solve(b).cpu().numpy()
     np.testing.assert_allclose(A @ x, 1, rtol=max(1e-10, 100 * eps(real)))
     with pytest.raises(TypeError, match="not callable"):
-        si.ilu0(GpuMatrix(fd3d(50, 50, 4, dtype=real), device=device))
+        sip.ilu0(GpuMatrix(fd3d(50, 50, 4, dtype=real), device=device), ordering="multicolor")
+
+
+@pytest.mark.parametrize("ordering", ["wavefront", "nd", "multicolor"])
+@pytest.mark.parametrize("nB", [None, 7])
+def test_first_replaced_row_of_any_order(device, real, both_setups, ordering, nB):
+    d = np.ones(8)
+    d[[1, 4]] = 0
+    A = sparse.csr_matrix(sparse.diags([d, np.full(7, .5)], [0, 1]), dtype=real)
+    with pytest.warns(RuntimeWarning, match="replaced 2 .* first in row 1"):
+        M = sip.ilu0(GpuMatrix(A, device=device), nB, ordering=ordering)
+    assert (M.n_pivot_replaced, M.first_pivot_replaced) == (2, 1)
 
 
 @pytest.mark.parametrize("ordering", ["wavefront", "nd"])
@@ -885,7 +1077,7 @@ def test_factor_on_the_cpu(device, dtype):
     np.testing.assert_allclose(M.back_substitute(w, y).cpu().numpy(), expected, atol=1e4 * eps(dtype))
     with pytest.raises(TypeError, match="parallel.prepare"):
         si.iluc(G)
-    with pytest.raises(TypeError, match="CPU only"):
+    with pytest.raises(TypeError, match="superlu: expected a matrix on the CPU, got one on"):
         si.superlu(G)
     with pytest.raises(TypeError, match="backend="):
         si.ilut(G, backend="cpp")
@@ -1053,25 +1245,142 @@ def conjugate_gradients(A, M, b, tol):
     return x, step
 
 
+# Memory layouts, threads and streams
+
+def assert_near(x, y):
+    tol = 1e-3 if x.dtype in (torch.float32, torch.complex64) else 1e-9
+    torch.testing.assert_close(x, y, rtol=0, atol=tol * float(y.abs().max()))
+
+
+def operators(device) -> dict[str, Any]:
+    """One operator of each kind in single precision, each built by a call."""
+    A = fd3d(16, 16, 16, dtype=np.float32)
+    G: Any = GpuMatrix(A, device=device)
+    chain: Any = GpuMatrix(fd3d(3000, shift=-.1, dtype=np.float32), device=device)
+    return {"product": lambda: GpuMatrix(A, device=device), "fsai0": lambda: si.fsai0(G),
+            "ilu0": lambda: si.ilu0(G), "dense blocks": lambda: si.ilu0(chain),
+            "partial": lambda: si.ilu0(G, nB=2048), "ilut": lambda: si.ilut(G, 1e-2, 5),
+            "arms": lambda: si.arms(G, 2)}
+
+
+OPERATORS = ["product", "fsai0", "ilu0", "dense blocks", "partial", "ilut", "arms"]
+
+
+@pytest.mark.parametrize("name", OPERATORS)
+def test_layouts_of_vectors(device, name):
+    if device == "mps" and name == "arms":
+        pytest.skip("ARMS solves in double precision")
+    M = operators(device)[name]()
+    n = M.shape[0]
+    B = torch.from_numpy(rhs(n, 3, np.complex64 if device == "mps" else np.complex128)).to(device)
+    R = B.real.clone()
+    for x in (R.t().contiguous().t(), R[:, :1].expand(n, 3), R[:, 1], B.real, B.conj(), B.conj().imag):
+        plain = x.resolve_conj().resolve_neg().contiguous().clone()
+        assert_near(M(x), M(plain))
+        assert torch.equal(x.resolve_conj().resolve_neg(), plain)
+
+
+@pytest.mark.parametrize("name", OPERATORS)
+def test_threads_share_an_operator(device, double, name):
+    """The first solves in double precision build the same arrays, on a card each on its own stream."""
+    make = operators(device)[name]
+    b = torch.from_numpy(rhs(make().shape[0])).to(device)
+    expected = make()(b)
+
+    def work(M, start):
+        with torch.cuda.stream(torch.cuda.Stream()) if device == "cuda" else nullcontext():
+            start.wait(60)
+            x = M(b)
+            if device == "cuda":
+                torch.cuda.current_stream().synchronize()
+        return x
+
+    with ThreadPoolExecutor(4) as pool:
+        for _ in range(5):
+            M, start = make(), threading.Barrier(4)
+            for x in [pool.submit(work, M, start) for _ in range(4)]:
+                assert_near(x.result(), expected)
+
+
+def keep_busy():
+    """Delay the later work of the current stream by some tens of milliseconds."""
+    x = torch.ones(3000, 3000, device="cuda")
+    for _ in range(20):
+        x = x @ x / 3000
+
+
 @no_gpu
-def test_nothing_returns_to_the_host():
-    """Setup and solves on a GPU stay there, also under another stream."""
-    A = fd3d(20, 20, 20)
-    G = sip.SpMV(A, device="cuda")
-    b = torch.ones(A.shape[0], dtype=torch.float64, device="cuda")
-    for M in (si.fsai0(G), si.ilu0(G)):
+@pytest.mark.parametrize("name", OPERATORS)
+def test_streams(name):
+    """An operator built, or first used in double precision, on one stream serves any other."""
+    make = operators("cuda")[name]
+    b = torch.from_numpy(rhs(make().shape[0])).to("cuda")
+    expected = make()(b)
+    for first_use in (False, True) * 3:
+        M = make() if first_use else None
+        torch.cuda.synchronize()
+        with torch.cuda.stream(torch.cuda.Stream()):
+            keep_busy()
+            if M is None:
+                M = make()
+            else:
+                M(b)
+        assert_near(M(b), expected)
+        torch.cuda.synchronize()
+
+
+@no_gpu
+def test_streams_at_once():
+    """Solves on three streams do not share work arrays, though memory is reused all the time."""
+    solvers = [make() for make in operators("cuda").values()]
+    streams = [torch.cuda.Stream() for _ in range(3)]
+    inputs = [[torch.from_numpy(rhs(M.shape[0], 2, seed=i)).to("cuda") for i in range(3)] for M in solvers]
+    expected = [[M(b) for b in row] for M, row in zip(solvers, inputs)]
+    torch.cuda.synchronize()
+    for _ in range(20):
+        seen = []
+        for M, row in zip(solvers, inputs):
+            for stream, b in zip(streams, row):
+                with torch.cuda.stream(stream):
+                    seen.append(M(b))
+                    torch.full_like(b, 1e9)
+        torch.cuda.synchronize()
+        for x, y in zip(seen, [y for row in expected for y in row]):
+            assert_near(x, y)
+
+
+@no_gpu
+def test_memory_is_released():
+    def use():
+        for make in operators("cuda").values():
+            M = make()
+            M(torch.ones(M.shape[0], dtype=torch.complex128, device="cuda"))
+        del M
+        gc.collect()
+        torch.cuda.synchronize()
+        return torch.cuda.memory_allocated()
+
+    use()
+    before = use()
+    for _ in range(4):
+        after = use()
+    assert after <= before
+
+
+@no_gpu
+@pytest.mark.parametrize("name", OPERATORS)
+def test_nothing_returns_to_the_host(name):
+    M = operators("cuda")[name]()
+    n = M.shape[0]
+    for b in (rhs(n, dtype=np.float32), rhs(n), rhs(n, 3), rhs(n, 3, np.complex64)):
+        b = torch.from_numpy(b).to("cuda")
         x = M(b)
         torch.cuda.set_sync_debug_mode("error")
         try:
-            M(b)
+            y = M(b)
         finally:
             torch.cuda.set_sync_debug_mode("default")
-        stream = torch.cuda.Stream()
-        stream.wait_stream(torch.cuda.current_stream())
-        with torch.cuda.stream(stream):
-            y = M(b)
-        stream.synchronize()
-        torch.testing.assert_close(x, y)
+        assert_near(x, y)
     assert _csr.torch_device("cuda").index is not None
 
 

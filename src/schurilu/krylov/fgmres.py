@@ -21,6 +21,7 @@ from ._common import (
     true_residual,
     use_block,
 )
+from ._vectors import layout_of, torch_module
 
 
 if TYPE_CHECKING:
@@ -127,6 +128,11 @@ def fgmres(
     vectors at once if they are a LinearOperator with matmat or have a true attribute
     ``accepts_blocks``.
 
+    A can also be a RowOperator of schurilu.distributed, with the local rows of b, or a matrix
+    on a PyTorch device, with b as a tensor there. x is a tensor if A takes tensors. These run
+    "pseudo" only. A column that does not converge returns its best iterate, and stops early if
+    its residual has grown by 1/eps.
+
     Parameters that matter only for k >= 2:
 
     method : {"auto", "pseudo", "block"}
@@ -158,15 +164,25 @@ def fgmres(
 
 def _fgmres(A, b, x0, M, tol, maxiter, restart, atol, callback, *, complex_work, method,
             block_size, deflation, backend):
-    restart = iteration_limit(restart, "restart", 1)
-    if on_apple_gpu(A):
+    solvers: Any = None
+    if layout_of(A) is not None:
+        from schurilu.distributed import _fgmres as solvers
+    elif on_apple_gpu(A):    # before the tensors of other devices, whose sums take double precision
         from schurilu.gpu._krylov import single
 
+        restart = iteration_limit(restart, "restart", 1)
         if complex_work:
             raise TypeError("fgmrez works in complex double precision, which an Apple GPU does not "
                             "have; use fgmres")
         return single(A, b, x0, M, tol, atol, maxiter, restart, callback, backend, method=method,
                       block_size=block_size, deflation=deflation)
+    elif torch_module(A, b) is not None:
+        from . import _tensors as solvers
+    if solvers is not None:
+        return solvers.fgmres(A, b, x0, M, tol, maxiter, restart, atol, callback,
+                              complex_work=complex_work, method=method, block_size=block_size,
+                              deflation=deflation, backend=backend)
+    restart = iteration_limit(restart, "restart", 1)
     maxiter = iteration_limit(maxiter, "maxiter", 0)
     b = block_rhs(b)
     complex_basis = complex_work or any(np.iscomplexobj(v) for v in (A, M, x0))

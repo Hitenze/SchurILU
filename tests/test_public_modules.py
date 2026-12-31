@@ -13,7 +13,7 @@ def test_lazy_modules():
 import sys
 sys.path[:] = %r
 import schurilu as si
-for name in ('distributed', 'eigen'):
+for name in ('distributed', 'eigen', 'kernels'):
     assert name in si.__all__ and name in dir(si)
     assert 'schurilu.' + name not in sys.modules
     module = getattr(si, name)
