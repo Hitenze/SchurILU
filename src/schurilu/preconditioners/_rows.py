@@ -5,7 +5,7 @@ import numpy as np
 
 from schurilu._operators import scale_power2
 
-from ._base import _inverse_pivot, _result_from_arrays
+from ._base import _TypicalSize, _inverse_pivot, _result_from_arrays
 
 
 def _arrays(rows, dtype, offset=0):
@@ -21,6 +21,7 @@ class RowFactors:
 
     def __init__(self, A, nB):
         self.nB = nB
+        self.typical = _TypicalSize(A.data)
         self.L = []
         self.U = []
         self.S = []
@@ -38,7 +39,8 @@ class RowFactors:
                 for j in upper:
                     total += row[j]
             self.row_sum[i] = total
-            self.D[i], replaced = _inverse_pivot(row[i], original, tol, floor_only)
+            self.D[i], replaced = _inverse_pivot(row[i], original, self.typical, tol,
+                                                 floor_only)
             if replaced:
                 if not self.replaced:
                     self.first = i

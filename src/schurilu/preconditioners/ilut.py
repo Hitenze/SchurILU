@@ -33,7 +33,7 @@ def ilut(
     *,
     drop_row: bool = True,
     row_scale: str = "mean",
-    drop_lower: str = "multiplier",
+    drop_lower: str = "coefficient",
     backend: Optional[str] = None,
     check_finite: bool = True,
     check_stability: bool = True,
@@ -99,10 +99,12 @@ def _factor(A, nB, tolerances, limits, modified, drop_fill, drop_row, norm, coef
         scale = norm(values)
         split = min(i, nB)
         left, right = (tol_b, tol_ef) if i < nB else (tol_ef, tol_s)
+        tol_l = left
         half = A.dtype.kind == "c" and scale >= max_abs / max(1, values.size)
         magnitude = half_abs if half else abs
         if half:
             scale *= real(.5)
+            tol_l *= real(.5)
         if np.isinf(scale):
             tiny = np.finfo(A.dtype).tiny
             scale = norm(values * tiny)
@@ -133,10 +135,12 @@ def _factor(A, nB, tolerances, limits, modified, drop_fill, drop_row, norm, coef
                         heapq.heappush(pending, col)
 
         if not drop_row:
-            left = right = 0
+            left = right = tol_l = 0
         lower = [j for j in row if j < split]
         upper = [j for j in row if j >= split and j != i]
-        keep_l = _keep_entries(lower, row, left, fill_b if i < nB else fill_ef, coefficients, magnitude)
+        # A multiplier has no unit, so it is compared with the tolerance itself.
+        keep_l = _keep_entries(lower, row, left if coefficient else tol_l,
+                               fill_b if i < nB else fill_ef, coefficients, magnitude)
         if i < nB:
             keep_u = _keep_entries((j for j in upper if j < nB), row, left, fill_b, magnitude=magnitude)
             keep_u += _keep_entries((j for j in upper if j >= nB), row, right, fill_ef, magnitude=magnitude)

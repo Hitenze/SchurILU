@@ -20,6 +20,7 @@ from schurilu._params import (
     check_real,
 )
 from schurilu.krylov import arnoldi
+from schurilu.preconditioners._base import _factor_block
 from schurilu.preconditioners.iluk import iluk
 from schurilu.preconditioners.ilut import ilut
 from schurilu.reordering import multilevel_partition
@@ -182,10 +183,12 @@ class GeMSLR:
 
     def _factor_block(self, block):
         if self.ilu_type == "iluk":
-            return iluk(block, lfil=self.level_k, backend=self.backend,
-                        check_finite=self.check_finite, check_stability=self.check_stability)
-        return ilut(block, droptol=self.droptol, lfil=self.lfil, backend=self.backend,
-                    check_finite=self.check_finite, check_stability=self.check_stability)
+            return _factor_block(iluk, block, self.A_orig.data, lfil=self.level_k,
+                                 backend=self.backend, check_finite=self.check_finite,
+                                 check_stability=self.check_stability)
+        return _factor_block(ilut, block, self.A_orig.data, droptol=self.droptol, lfil=self.lfil,
+                             backend=self.backend, check_finite=self.check_finite,
+                             check_stability=self.check_stability)
 
     def _setup(self, blocks) -> None:
         n = self.n
