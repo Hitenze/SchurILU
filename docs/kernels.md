@@ -160,3 +160,40 @@ length scales of their center the error of `r²` is then up to about
 coordinates of a point are equal. `K.direct` tells which way is in use.
 
 `kind="matern"` runs only with the default engine.
+
+## MPI
+
+With a [row layout](distributed.md) each process passes its own points. Products
+take and return local rows.
+
+```python
+import schurilu as si
+from schurilu import distributed
+from schurilu.distributed import RowLayout
+
+rows = RowLayout.from_global_size(1025)
+X = rows.random(seed=17, columns=2)
+B = rows.random(seed=18, columns=3)
+K = si.kernels.matrix(X, layout=rows, length_scale=.23, noise=.2)
+U, info = distributed.pcg(K, B, tol=1e-9)
+```
+
+`K.shape` and all indices are global. Every method is collective, also `diag`,
+`block` and `derivative`. The ranks may ask for different blocks, and `diag`
+returns the entries of the local rows. For a cross-covariance,
+`matrix(X, Y, layout=rows, column_layout=cols)` takes layouts on the same
+communicator.
+
+Each process keeps its own points and passes a copy of them around a ring
+together with the matching rows of `B`, so its memory does not grow with the
+number of processes. Two processes compute the block between them once each, so
+symmetry saves work only within a process. `exchange="allgather"` copies
+everything to every process instead. `max_bytes` in `cached` limits the local
+rows of the matrix. With Torch each pair of processes chooses by its own points
+how distances are computed, so there is no `K.direct`.
+
+`K.redistribute(layout)` builds the same matrix on a smaller communicator, for
+example one per group of processes, without its cache. All processes take part.
+
+A `CustomKernel` must be the same function on every rank. Only its name and
+options are compared, so give different functions different names.
