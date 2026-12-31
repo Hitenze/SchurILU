@@ -12,12 +12,13 @@ from scipy.sparse.csgraph import connected_components, reverse_cuthill_mckee
 from scipy.sparse.linalg import LinearOperator, splu
 
 from schurilu import backend as _backend
-from schurilu._operators import apply_native, csr, solve_columns, vectors
+from schurilu._operators import apply_native, csr, native_solve, solve_columns, vectors
 from schurilu.preconditioners._base import _factor_csr, _magnitudes, _on_gpu
 from schurilu.reordering.ordering import nested_dissection
 from schurilu.utils._helpers import ensure_csr, get_dtype
 
 
+@native_solve
 class FSAI0Result:
     def __init__(self, L: csr_matrix, *, backend: Optional[str] = None) -> None:
         self.L = L.tocsr()

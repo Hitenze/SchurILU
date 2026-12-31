@@ -257,7 +257,8 @@ three to four times its size.
 
 `A` also keeps the matrix in host memory for the steps on the CPU.
 `sip.prepare(M, device="cuda")` copies the factors of this package to the GPU,
-also those of `iluc`, `ilutp` and `GeMSLR`, but not those of `superlu`.
+also those of `iluc`, `ilutp` and `GeMSLR`, but not those of `superlu`. Factors with
+a `solve` of your own work in the solvers on the CPU, and `prepare` raises `TypeError`.
 
 ILU(0) keeps the order of the matrix, so the factors and the iterations are those
 of the CPU. The rows of one level are eliminated together. With fewer than 10,000

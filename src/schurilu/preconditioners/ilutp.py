@@ -12,7 +12,7 @@ import numpy.typing as npt
 from scipy.sparse import csr_matrix, spmatrix
 
 from schurilu import backend as _backend
-from schurilu._operators import csr
+from schurilu._operators import csr, native_solve
 from schurilu.preconditioners._base import (
     ILUResult, _factor_input, _magnitudes, _reciprocal, _subtract_scaled,
     _replacement_pivot, _vanishing, _warn_replaced_pivots, _warn_unstable_solve,
@@ -21,6 +21,7 @@ from schurilu.preconditioners._base import (
 __all__ = ["ilutp", "ILUTPResult"]
 
 
+@native_solve
 class ILUTPResult(ILUResult):
 
     _nonfinite_message = "ilutp: factors contain NaN or Inf"

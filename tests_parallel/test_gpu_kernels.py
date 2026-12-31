@@ -3,6 +3,7 @@
 Every test runs on CPU tensors, and once more on the first NVIDIA GPU where there is one.
 """
 import copy
+import functools
 import gc
 import re
 import threading
@@ -875,9 +876,17 @@ def test_factors_of_both_backends_move(device, backend):
         _prepare.prepare(own, device)
 
 
-def doubled(cls):
-    """A class derived from cls whose solve is twice as large."""
-    return type("Doubled", (cls,), {"solve": lambda self, b: 2 * cls.solve(self, b)})
+def doubled(solve):
+    """A decorated solve, which has the name and the module of the original."""
+    @functools.wraps(solve)
+    def wrapper(*args):
+        return 2 * solve(*args)
+
+    return wrapper
+
+
+def derived(cls):
+    return type("Doubled", (cls,), {"solve": doubled(cls.solve)})
 
 
 @pytest.mark.parametrize("backend", ["cpp", "python"])
@@ -887,16 +896,68 @@ def test_solves_replaced_by_the_user_do_not_move(device, backend):
     F = si.ilut(A, backend=backend)
     schur = si.ilut(A, nB=40, backend=backend)
     inner = si.ilut(schur.S, backend="cpp")
-    inner.__class__ = doubled(si.ILUResult)
-    replaced = [doubled(sip.GeMSLR)(A), doubled(sip.Prepared)(F), schur.with_schur_solver(inner)]
-    for M in (si.ilu0(A, backend=backend), si.arms(A, 2, backend=backend), si.GeMSLR(A, backend=backend),
-              sip.ilu0(A), sip.prepare(F, readonly=False)):
-        assert _prepare.prepare(M, device).n == 64
-        setattr(M, "solve", lambda b, solve=M.solve: 2 * solve(b))
-        replaced.append(M)
+    inner.__class__ = derived(si.ILUResult)
+    G: Any = si.GeMSLR(A, backend=backend)
+    C: Any = si.arms(A, 2, backend=backend)
+    D: Any = si.arms(dominant(64), 2, variant="armsc", backend=backend)
+    replaced: list[Any] = [derived(sip.GeMSLR)(A), derived(sip.Prepared)(F), schur.with_schur_solver(inner)]
+    cases: list[tuple[Any, Any, str]] = [(M, M, "solve") for M in (
+        si.ilu0(A, backend=backend), si.ilutp(A, backend=backend), si.fsai0(A, backend=backend),
+        si.GeMSLR(A, backend=backend), si.arms(A, 2, backend=backend), sip.ilu0(A),
+        sip.prepare(F, readonly=False), schur.with_schur_solver(si.ilut(schur.S)))]
+    cases += [(G, G.levels[0]["ilu_B"], "solve"), (G, G.levels[-1]["ilu_C"], "solve"),
+              (C, C.levels[0]._fac, "usolve"), (C, C.last._fac, "lsolve"), (D, D.last, "solve"),
+              (D, D.levels[0].upper, "solve"), (schur.with_schur_solver(np.eye(24)), schur, "_forward")]
+    other = si.ilut(3 * A)
+    for M, part, name in cases:
+        solve = getattr(part, name)
+        for new in (doubled(solve), functools.partial(solve), lambda b: 2 * solve(b),
+                    getattr(copy.copy(part), name), other.solve):
+            assert _prepare.prepare(M, device).n == 64
+            setattr(part, name, new)
+            with pytest.raises(TypeError, match="Python function|was replaced"):
+                _prepare.prepare(M, device)
+            delattr(part, name)
     for M in replaced:
         with pytest.raises(TypeError, match="Python function"):
             _prepare.prepare(M, device)
+
+
+def test_plans_refuse_a_replaced_solve():
+    F: Any = si.ilu0(fd3d(8, 8))
+    plan = sip.prepare(F)
+    x = plan.solve(np.ones(64))
+    F.solve = doubled(F.solve)
+    with pytest.raises(TypeError, match="was replaced"):
+        sip.prepare(F)
+    # The plan was made before and does not use F.solve.
+    y = _prepare.prepare(plan, "cpu").solve(torch.ones(64, dtype=torch.float64)).numpy()
+    np.testing.assert_allclose(y, x, rtol=1e-13)
+
+
+class Twice(sip.SpMV):
+    def __matmul__(self, x):
+        return 2 * super().__matmul__(x)
+
+
+class TwiceCalled(sip.SpMV):
+    @functools.wraps(sip.SpMV.__call__)
+    def __call__(self, x):
+        return 2 * super().__call__(x)
+
+
+@pytest.mark.parametrize("cls", [Twice, TwiceCalled])
+def test_solvers_call_the_product_of_a_derived_class(cls):
+    A = fd3d(8, 8)
+    b = rhs(64, 2)
+    for solver in (si.pcg, si.fgmres):
+        for B in (b, b[:, 0]):
+            x, info = solver(cls(A), B, tol=1e-10)
+            assert not np.any(info)
+            np.testing.assert_allclose(2 * (A @ x), B, atol=1e-7)
+    np.testing.assert_allclose(si.planczos(cls(A), b[:, 0], m=5), 2 * si.planczos(A, b[:, 0], m=5), rtol=1e-10)
+    np.testing.assert_allclose(si.planczos(A, b[:, 0], M=cls(A), m=5),
+                               2 * si.planczos(A, b[:, 0], M=A, m=5), rtol=1e-10)
 
 
 def test_factors_in_long_double(device):

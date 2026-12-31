@@ -12,7 +12,7 @@ from scipy.sparse import csr_matrix, spmatrix
 from scipy.sparse.linalg import LinearOperator
 
 from schurilu import backend as _backend
-from schurilu._operators import apply_native, csr
+from schurilu._operators import apply_native, csr, described, native_solve
 from schurilu._params import check_int, check_real
 from schurilu.preconditioners._base import (
     _on_gpu,
@@ -404,6 +404,7 @@ def _ilut_last(S, drop5, drop6, fil5, fil6, pivot, permtol, dtype):
     return L, piv, dinv, U, colperm, npiv, (len(replaced), replaced[0] if replaced else -1)
 
 
+@native_solve
 class _TriFactors:
 
     def __init__(self, L, piv, dinv, U):
@@ -507,6 +508,7 @@ def _coupling(A, x):
     return result
 
 
+@native_solve
 class ARMSResult:
 
     def __init__(self, n, levels, last, dtype, params, last_solver):
@@ -575,12 +577,12 @@ class ARMSResult:
                 return op
             return ("scaled_order", level.p, level.q, level.D1, level.D2, op)
 
-        op = self.last._fac._native(dtype)
+        op = described(self.last._fac, dtype)
         if self.last.colperm is not None:
             op = ("permute", None, self.last.colperm, op)
         op = scaled(self.last, op)
         for level in reversed(self.levels):
-            op = scaled(level, ("arms", level.nB, level._fac._native(dtype),
+            op = scaled(level, ("arms", level.nB, described(level._fac, dtype),
                                 csr(level.E, dtype), csr(level.F, dtype), op))
         return op
 
