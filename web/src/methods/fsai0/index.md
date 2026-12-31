@@ -95,9 +95,8 @@ before it starts:
    where $\varepsilon$ is the machine epsilon of the matrix type.
 2. **Positive definite.** All diagonal entries must be positive. Diagonal
    dominance is tested first, with exact row sums where rounding could
-   matter. A row with $k$
-   off-diagonal entries counts as strictly dominant if its diagonal entry
-   exceeds the sum of their magnitudes by more than
+   matter. A row with $k$ off-diagonal entries counts as strictly dominant if
+   its diagonal entry exceeds the sum of their magnitudes by more than
    $(k - 1)\,\varepsilon\,a_{ii}$, since the diagonal is often a rounded row
    sum. $A$ is accepted if every row is strictly dominant. It is also
    accepted if no row misses dominance by more than that rounding, each
@@ -107,10 +106,10 @@ before it starts:
    unit diagonal and its smallest eigenvalue must exceed
    $64\,\varepsilon$ (double precision). For $n \le 64$ it is computed
    densely; larger matrices with bandwidth at most 16 or $n \le 256$ are
-   tested with a banded or dense Cholesky factorization. In single precision, a larger matrix is
-   also accepted if it is weakly dominant with rounded row sums and has a
-   strictly dominant row in each connected component, because the tests
-   that follow are slow there. The rest are tested with CG from a random
+   tested with a banded or dense Cholesky factorization. In single precision,
+   a matrix with more than 64 rows and a wider band is accepted earlier, if it
+   is weakly dominant with rounded row sums and has a strictly dominant row in
+   each connected component, because the tests that follow are slow there. The rest are tested with CG from a random
    vector, where a direction of nonpositive curvature proves that the matrix
    is not positive definite and convergence accepts it (the chance that the
    start hides a negative eigenvalue is about $10^{-6}$). If CG does not

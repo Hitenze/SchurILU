@@ -574,6 +574,12 @@ def test_fsai_edge_in_one_direction():
     assert np.array([0, 1, 1, 1]) @ A @ np.array([0, 1, 1, 1]) < 0
     with pytest.raises(np.linalg.LinAlgError, match="positive definite"):
         fsai0(A)
+    # Every row is strictly dominant here.
+    A = np.array([[1 + 5 * eps, -1, 0, 0], [-1, 1 + 5 * eps, 0, 0],
+                  [-60 * eps, 0, 1 + 68 * eps, -1], [0, 0, -1, 1 + 5 * eps]])
+    assert np.linalg.eigvalsh((A + A.T) / 2)[0] < 1e-15
+    with pytest.raises(np.linalg.LinAlgError, match="positive definite"):
+        fsai0(A)
 
 
 def test_fsai_small_matrices_need_no_iteration(monkeypatch):
