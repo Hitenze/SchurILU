@@ -90,6 +90,24 @@ def test_bad_options():
         kernels.AFN(K, landmarks=P.landmarks[::-1], pattern=P.pattern)
 
 
+def test_copy_of_a_landmark_without_noise():
+    # The Schur complement of the copy is a rounding error of either sign.
+    for seed in range(100):
+        X = np.random.default_rng(seed).random((40, 2))
+        X[-1] = X[28]
+        K = kernels.matrix(X, kind="matern32", length_scale=.3)
+        ids = [0, 7, 14, 21, 28]
+        with pytest.raises(np.linalg.LinAlgError, match="noise or jitter"):
+            kernels.AFN(K, landmarks=ids, neighbors=8)
+    P = kernels.AFN(K, landmarks=ids, neighbors=8, jitter=1e-10)
+    b = np.random.default_rng(1).normal(size=40)
+    np.testing.assert_allclose(P @ P.solve(b), b, atol=1e-4)
+    # Unused places of the first points stay an identity, whatever the scale.
+    Q = kernels.AFN(kernels.matrix(X[:-1], length_scale=.3, amplitude=1e9), landmarks=ids, neighbors=8)
+    R = kernels.AFN(kernels.matrix(X[:-1], length_scale=.3), landmarks=ids, neighbors=8)
+    np.testing.assert_allclose(1e18 * Q.solve(b[:-1]), R.solve(b[:-1]), rtol=1e-5)
+
+
 def test_nystrom_when_the_landmarks_suffice():
     rng = np.random.default_rng(5)
     X, b = rng.random((500, 2)), rng.normal(size=500)

@@ -10,7 +10,9 @@ New after version 0.3.0. These preconditioners approximate a
 | `kernels.afn(K, rank, neighbors=)` | Low rank, then a sparse inverse factor for the rest if it is needed | Any length scale |
 
 At long length scales `fsai` can take several times as many steps as no
-preconditioner at all, while `nystrom` often needs fewer than five.
+preconditioner at all, while `nystrom` often needs fewer than five. For smooth
+kernels in five or more dimensions compare `nystrom` with `afn`. It can take two
+to four times fewer steps there although `afn` builds the sparse factor.
 
 ```python
 import numpy as np
@@ -48,8 +50,9 @@ For `rank` landmark points with columns `C` and landmark matrix `W`,
 `seed` selects the landmarks at random, or `landmarks` lists them. Eigenvalues
 of `W` below `rtol` times the largest are dropped, and `P.effective_rank` is the
 number that remains. By default the cutoff is the size of the rounding errors in
-`W`, or up to 1000 times that where it stays below `1e-9 s`. A `float32` matrix
-then takes about as many steps as a `float64` one.
+`W`, or up to 1000 times that where it stays below `1e-9 s`. Smooth kernels with
+little noise take more steps in `float32`, for a Gaussian kernel with noise `1e-5`
+30 instead of 5.
 
 A noise far below the signal costs no accuracy beyond the condition number
 of `P`, because the inverse treats the low-rank part and its complement
@@ -101,6 +104,16 @@ and returns the `Nystrom` preconditioner of the same landmarks if the mean is
 below a tenth of the noise. Zhao et al. choose between the two by an estimate of
 the rank. `kernels.AFN` takes the same arguments and always builds the sparse
 factor. Landmarks are drawn uniformly in any dimension.
+
+A `Nystrom` result has no `pattern`. To reuse the neighbors in a loop over
+parameters, search them once for fixed landmarks:
+
+```python
+ids = np.sort(rng.choice(len(X), 24, replace=False))
+pattern = si.kernels.neighbor_pattern(K, 12, landmarks=ids)
+for noise in (.01, .1, 1.):
+    P = si.kernels.afn(K.with_params(noise=noise), landmarks=ids, pattern=pattern)
+```
 
 ## Derivatives
 

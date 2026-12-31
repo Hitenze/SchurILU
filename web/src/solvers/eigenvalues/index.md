@@ -185,14 +185,14 @@ print(np.linalg.norm(KV - V @ H) < 1e-10)
 
 <!-- output -->
 ```text
-(8000, 5) (5, 5) 5 75
-[0.8553+0.j 0.7434+0.j 0.7353+0.j 0.7337+0.j 0.646 +0.j]
+(8000, 5) (5, 5) 5 70
+[0.8353+0.j 0.7133+0.j 0.7029+0.j 0.7005+0.j 0.6079+0.j]
 True
 ```
 
-Arnoldi converged after 75 products. All five eigenvalues of
-$I - AM^{-1}$ are real and positive. The largest is 0.86, so $AM^{-1}$
-has an eigenvalue near 0.14, far from 1: a direction that this ILU
+Arnoldi converged after 70 products. All five eigenvalues of
+$I - AM^{-1}$ are real and positive. The largest is 0.84, so $AM^{-1}$
+has an eigenvalue near 0.16, far from 1: a direction that this ILU
 handles poorly.
 
 The second example asks for the largest eigenvalues of the Laplacian

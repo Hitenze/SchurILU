@@ -118,7 +118,7 @@ level 1: order   910  eliminated (B)   430  passed on (S)  480
 level 2: order   480  eliminated (B)   321  passed on (S)  159
 level 3: order   159  eliminated (B)   148  passed on (S)   11
 last level: order 11, solved by ilutp
-ILUT: fill=2.36  iterations=21
+ILUT: fill=2.90  iterations=19
 ARMS: fill=5.89  iterations=13
 ```
 
@@ -244,18 +244,18 @@ for name, M in preconditioners.items():
 
 <!-- output -->
 ```text
-ILUT(1e-2)      fill=2.86  converged=True   iterations=240
-ILUT(1e-3)      fill=7.44  converged=False  iterations=600
+ILUT(1e-2)      fill=3.24  converged=True   iterations=190
+ILUT(1e-3)      fill=7.55  converged=False  iterations=600
 ARMS            fill=5.45  converged=True   iterations=21
-GeMSLR rank 0   fill=2.59  converged=False  iterations=600
-GeMSLR rank 10  fill=2.81  converged=True   iterations=182
-GeMSLR rank 30  fill=3.23  converged=True   iterations=97
+GeMSLR rank 0   fill=2.93  converged=True   iterations=539
+GeMSLR rank 10  fill=3.15  converged=True   iterations=141
+GeMSLR rank 30  fill=3.58  converged=True   iterations=82
 ```
 
 More fill makes ILUT worse here, not better. ARMS converges in 21
-iterations with about twice the fill of the cheaper ILUT. For GeMSLR the
-low-rank term is what makes it work: without it (rank 0) the method fails,
-and each increase of the rank cuts the iteration count for a small
+iterations with less than twice the fill of the cheaper ILUT. For GeMSLR the
+low-rank term is what makes it work: without it (rank 0) the method needs
+539 iterations, and each increase of the rank cuts the iteration count for a small
 increase in storage (`M.nnz_lowrank`). `partition="spectral"` selects
 the same partitioner on every installation (the default `"auto"` uses
 k-way partitioning when the compiled extension is present); see the

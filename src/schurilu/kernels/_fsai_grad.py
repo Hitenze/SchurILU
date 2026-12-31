@@ -9,11 +9,11 @@ from ._nystrom import _checked, _rhs, _same, _sum
 from ._triangular import _Lower
 
 
-def _row_derivatives(R, dR, mask):
+def _row_derivatives(R, dR, mask, size=None):
     """If g = R^-1 e / sqrt(e.T R^-1 e), differentiate at fixed indices."""
     R = _complete(R, mask)
     dR = _complete(dR, mask, derivative=True)
-    g = _normalize(R)
+    g = _normalize(R, size)
     h = np.linalg.solve(R, dR @ g[:, :, None])[:, :, 0]
     dg = .5*(h[:, -1:]/g[:, -1:])*g - h
     if not np.isfinite(dg).all():
@@ -49,7 +49,7 @@ class SparseFactorDerivative:
             self._D, self._Z, self._U, self._trace = _checked(rows, "AFN derivative", coupling)
         drows = _checked(rows, "factor derivative storage", np.zeros, P.pattern.indices.shape)
         for active, ids, valid in _batches(P.pattern, P.batch_size, P.rank if low_rank else 0):
-            R = P._neighborhoods(ids, valid, active)
+            R, size = P._neighborhoods(ids, valid, active)
             dR = _blocks(dK, ids, 0.)
             U = _gather_blocks(rows, self._U, ids) if low_rank else None
             Z = _gather_blocks(rows, self._Z, ids) if low_rank else None
@@ -59,7 +59,7 @@ class SparseFactorDerivative:
                     part = U @ Z.swapaxes(1, 2)
                     dR[...] -= part + part.swapaxes(1, 2)
                 if len(active):
-                    drows[active] = _row_derivatives(R, dR, valid)
+                    drows[active] = _row_derivatives(R, dR, valid, size)
             _checked(rows, "factor derivative rows", compute)
         self._dG = _Lower(P.pattern, drows, halo=P._G.halo, derivative=True)
         partial = _checked(rows, "log determinant derivative",

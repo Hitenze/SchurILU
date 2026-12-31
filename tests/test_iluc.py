@@ -16,6 +16,7 @@ def _crout(A, tol, drop="matlab"):
     cn = np.linalg.norm(A, axis=0)
     L = np.eye(n, dtype=A.dtype)
     U = np.zeros_like(A)
+    x, y = np.ones(n, dtype=A.dtype), np.ones(n, dtype=A.dtype)
     for k in range(n):
         z = A[k, k:] - L[k, :k] @ U[:k, k:]
         w = A[k + 1:, k] - L[k + 1:, :k] @ U[:k, k]
@@ -25,6 +26,13 @@ def _crout(A, tol, drop="matlab"):
             t = 0.9 * (abs(z[0]) * tol)
             z[1:][upper <= t] = 0
             w[lower <= t] = 0
+        elif drop == 2:
+            # Components k of L^{-1} e and of W^{-T} e, where U = diag(U) W.
+            x[k] -= L[k, :k] @ x[:k]
+            y[k] -= (U[:k, k] / np.diag(U)[:k]) @ y[:k]
+            t = tol * abs(z[0]) * (0.1 + 0.9 / np.maximum(1, np.abs([x[k], y[k]])))
+            z[1:][upper <= t[1]] = 0
+            w[lower <= t[0]] = 0
         else:
             z[1:][upper < tol * rn[k]] = 0
             w[lower < tol * cn[k]] = 0
@@ -56,7 +64,7 @@ def be(request):
 @pytest.mark.parametrize("seed", range(4))
 @pytest.mark.parametrize("tol", [1e-3, 1e-2, 1e-1])
 @pytest.mark.parametrize("complex_", [False, True])
-@pytest.mark.parametrize("drop", ["matlab", "itsol"])
+@pytest.mark.parametrize("drop", ["matlab", "itsol", 2])
 def test_matches_dense_reference(be, seed, tol, complex_, drop):
     A = _rand(30, seed, complex_)
     L, U = _full(iluc(sparse.csr_matrix(A), droptol=tol, lfil=None, drop=drop))
@@ -268,7 +276,7 @@ class TestILUCEdgeCases:
     def test_zero_pivot_isolated(self):
         A = csr_matrix(np.diag([0.0, 2.0]))
         r = iluc(A, droptol=1e-2, lfil=10)
-        np.testing.assert_allclose(r.D, [1.0, 0.5])
+        np.testing.assert_allclose(r.D, [1 / (.03 * 2.0), 0.5])
 
     def test_missing_diagonal_entry(self):
         rng = np.random.default_rng(1)
@@ -432,3 +440,12 @@ def test_crout_accumulation_order(be, transpose):
         M = iluc(A, droptol=0, drop=drop, backend=be)
         value = M.L[3, 2] if transpose else M.U[2, 3]
         assert value == expected
+
+
+@pytest.mark.parametrize("drop", [0, 1, 2, 3, 4, "matlab"])
+@pytest.mark.parametrize("scale", [1e-3, 1., 1e3])
+def test_symmetric_matrix_gives_symmetric_factors(be, drop, scale):
+    A = scale * (fd3d(8, 8) - 0.7 * eye(64))
+    M = iluc(A, droptol=0.1, lfil=None, drop=drop)
+    assert 0 < M.L.nnz < 64 * 63 / 2
+    np.testing.assert_allclose((diags(1 / M.D) @ M.L.T).toarray(), M.U.toarray(), rtol=1e-12)

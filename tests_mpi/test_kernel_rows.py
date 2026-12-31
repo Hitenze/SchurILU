@@ -1,6 +1,8 @@
 """Row-distributed covariance, cross-covariance and derivative actions."""
 import gc
+import pickle
 import weakref
+from copy import deepcopy
 
 import numpy as np
 import pytest
@@ -241,3 +243,89 @@ def test_column_layout():
         alone = RowLayout.from_global_size(5, comm=MPI.COMM_SELF)
         with pytest.raises(ValueError, match="communicator"):
             kernels.matrix(x, y, layout=rows, column_layout=alone)
+
+
+def test_redistribute_needs_a_partition_of_the_ranks():
+    comm = COMM
+    L = RowLayout.from_global_size(12)
+    K = kernels.matrix(L.random(1, 2), layout=L)
+    group = comm.Split(comm.rank // 2)
+    new = RowLayout.from_global_size(12, comm=group)
+    if comm.rank == 0:    # the group of its neighbor still contains rank 0
+        new = RowLayout.from_global_size(12, comm=MPI.COMM_SELF)
+    if comm.size == 1:
+        assert K.redistribute(new).shape == K.shape
+    else:
+        with pytest.raises(ValueError, match="split the processes"):
+            K.redistribute(new)
+    group.Free()
+
+
+@pytest.mark.parametrize("clone", [deepcopy, lambda a: pickle.loads(pickle.dumps(a))])
+def test_copies_stay_read_only(clone):
+    L = RowLayout.from_global_size(9)
+    K = clone(kernels.matrix(L.random(1, 2), layout=L, length_scale=[.4, .7]))
+    assert K.X is K.Y and K.X is K._local.X
+    for a in (K.X, K.length_scale):
+        with pytest.raises(ValueError):
+            a[:1] = 1.
+    b = np.ones(L.nloc)
+    np.testing.assert_allclose(K @ b, K.cached(max_bytes=10**6) @ b)
+    assert not clone(K.cached(max_bytes=10**6))._cache.flags.writeable
+
+
+@pytest.mark.parametrize("name, symmetric", [("x", False), ("length_scale", True)])
+def test_adjoint_keeps_the_symmetry(name, symmetric):
+    L = RowLayout.from_global_size(9)
+    D = kernels.matrix(L.random(1, 2), layout=L).derivative(name, axis=0 if name == "x" else None)
+    assert D.is_symmetric == D.T.is_symmetric == D.H.is_symmetric == D.T.T.is_symmetric == symmetric
+
+
+@pytest.mark.skipif(COMM.size == 1, reason="needs two processes")
+@pytest.mark.parametrize("change", [lambda K: K.cached(max_bytes=10**6), lambda K: K.derivative("noise"),
+                                    lambda K: K.with_params(length_scale=.1),
+                                    lambda K: K.with_params(length_scale=[.5, .4]),
+                                    lambda K: K.with_params(exchange="allgather")])
+def test_one_operator_on_all_processes(change):
+    # These have other messages or other numbers, and used to wait forever.
+    L = RowLayout.from_global_size(9)
+    K = kernels.matrix(L.random(1, 2), layout=L, noise=.1)
+    other = change(K)
+    b = np.ones((L.nloc, 2))
+    for a, c in [(K, other), (K.H, other.H)]:
+        with pytest.raises(ValueError, match="same on all ranks"):
+            (a if L.rank else c) @ b
+    assert np.isfinite(K @ b + other @ b).all()
+
+
+def test_cache_serves_blocks_and_diagonal(monkeypatch):
+    L = RowLayout.from_global_size(9)
+    K = kernels.matrix(L.random(1, 2), layout=L, noise=.1)
+    C = K.cached(max_bytes=10**6)
+    assert C.cached(max_bytes=10**6) is C
+    if L.rank == 0 and L.nloc:
+        with pytest.raises(MemoryError):
+            C.cached(max_bytes=1)
+    else:
+        with pytest.raises((MemoryError, RuntimeError)):
+            C.cached(max_bytes=10**6)
+    rows, cols = np.arange(L.start, L.stop).repeat(2), [3, 0, 3]
+    expected = [K.block(rows, cols), K.block(rows, cols, include_noise=False), K.block([8, 0], cols),
+                K.diag()]
+    got = [C.block(rows, cols), C.block(rows, cols, include_noise=False), C.block([8, 0], cols),
+           C.diag()]
+    for a, b in zip(got, expected):
+        np.testing.assert_allclose(a, b)
+    monkeypatch.setattr(C, "_pair", None)
+    np.testing.assert_allclose(C.block(rows, cols), expected[0])
+
+
+def test_repeated_points_are_fetched_once(monkeypatch):
+    from schurilu.kernels import _distributed
+    L = RowLayout.from_global_size(9)
+    K = kernels.matrix(L.random(1, 2), layout=L)
+    seen, fetch = [], _distributed._fetch
+    monkeypatch.setattr(_distributed, "_fetch",
+                        lambda rows, x, idx: seen.append(len(idx)) or fetch(rows, x, idx))
+    np.testing.assert_allclose(K.block([8]*7, [0, 0]), np.full((7, 2), K.block([8], [0])))
+    assert seen[:2] == [1, 1]

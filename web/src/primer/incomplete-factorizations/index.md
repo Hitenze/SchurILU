@@ -181,8 +181,8 @@ MILU(0)         fill=1.00  |R|/|A|=0.268  max|Re|=0.00  iterations=24
 ILU(1)          fill=1.81  |R|/|A|=0.023  max|Re|=0.50  iterations=19
 ILU(2)          fill=3.09  |R|/|A|=0.010  max|Re|=0.32  iterations=15
 ILU(3)          fill=5.56  |R|/|A|=0.005  max|Re|=0.19  iterations=12
-ILUT(1e-2, 10)  fill=2.34  |R|/|A|=0.018  max|Re|=0.42  iterations=18
-ILUT(1e-3, 20)  fill=5.59  |R|/|A|=0.005  max|Re|=0.19  iterations=12
+ILUT(1e-2, 10)  fill=2.88  |R|/|A|=0.012  max|Re|=0.37  iterations=16
+ILUT(1e-3, 20)  fill=5.87  |R|/|A|=0.005  max|Re|=0.19  iterations=12
 ```
 
 Three things to notice:
@@ -307,10 +307,10 @@ for name, M in factors.items():
 <!-- output -->
 ```text
 ILU(0)          fill= 1.00  |(LU)^-1 e|~1e+0  converged=False  iterations=300
-ILUT(1e-2, 10)  fill= 3.99  |(LU)^-1 e|~1e+11 converged=False  iterations=300
-ILUT(1e-3, 20)  fill= 7.93  |(LU)^-1 e|~1e+7  converged=False  iterations=300
-ILUT(1e-4, 40)  fill=15.42  |(LU)^-1 e|~1e+0  converged=True   iterations=4
-shifted ILUT    fill= 3.56  |(LU)^-1 e|~1e+0  converged=False  iterations=300
+ILUT(1e-2, 10)  fill= 4.06  |(LU)^-1 e|~1e+11 converged=False  iterations=300
+ILUT(1e-3, 20)  fill= 7.96  |(LU)^-1 e|~1e+7  converged=False  iterations=300
+ILUT(1e-4, 40)  fill=15.45  |(LU)^-1 e|~1e+0  converged=True   iterations=4
+shifted ILUT    fill= 3.92  |(LU)^-1 e|~1e+0  converged=False  iterations=300
 ```
 
 ILU(0) is stable but too crude for an indefinite matrix. The two middle

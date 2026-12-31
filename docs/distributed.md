@@ -89,6 +89,14 @@ Processes times threads should not exceed the number of cores.
 `dist.device(comm)` gives each process one of the visible CUDA devices of its
 machine in turn, for example `"cuda:1"`. Start one process per GPU.
 
+```python
+A = dist.matrix(sip.SpMV(A_local, device=dist.device(comm)), comm)
+```
+
+The products then take and return torch tensors on this device. Rows for other
+processes pass through host memory. If your MPI library is built with CUDA
+support, `dist.matrix(..., comm, gpu_aware=True)` hands them to MPI directly.
+
 ## Ownership
 
 Use `RowLayout.from_local_size(len(local_points), comm)` when each rank
