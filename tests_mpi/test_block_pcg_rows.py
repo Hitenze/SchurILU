@@ -334,3 +334,40 @@ def test_residuals_that_are_only_rounding(dtype):
         R = B - matrix.astype(complex) @ rows.allgather(X)
         limits = 1e3*np.finfo(dtype).eps*np.linalg.norm(B, axis=0)
         assert np.all(np.linalg.norm(R, axis=0) <= limits)
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64, np.complex128])
+@pytest.mark.parametrize("n, k", [(12, 2), (15, 6), (60, 5)])
+def test_inconsistent_columns_of_a_singular_system(n, k, dtype):
+    # Constant vectors span the null space. The first columns have no solution.
+    rows = RowLayout.from_global_size(n)
+    A = 2*np.eye(n) - np.eye(n, k=1) - np.eye(n, k=-1)
+    A[0, 0] = A[-1, -1] = 1.
+    op = RowOperator.from_local_matrix(rows, rows.local(A.astype(dtype)))
+    tol = 1e-3 if dtype == np.float32 else 1e-6
+    for seed in range(8):
+        B = np.random.default_rng(seed).normal(size=(n, k))
+        B -= B.mean(axis=0)
+        bad = 1 + seed % (k-1)
+        B[:, :bad] += 1.
+        B = B.astype(dtype)
+        X, info = pcg(op, rows.local(B), tol=tol, maxiter=5*n + 50)
+        assert info[:bad].all() and not info[bad:].any()
+        R = B - A @ rows.allgather(X)
+        limits = 1.02*tol*np.linalg.norm(B, axis=0)
+        assert np.all(np.linalg.norm(R, axis=0)[bad:] <= limits[bad:])
+
+
+def test_definite_system_with_a_wide_range_stays_in_one_block():
+    n = 100
+    rows = RowLayout.from_global_size(n)
+    rng = np.random.default_rng(0)
+    d = 10.**rng.uniform(-6., 6., n)
+    A, B = spd(n, 1e3, float, 3)
+    op = RowOperator.from_local_matrix(rows, rows.local(A*d*d[:, None]))
+    diagonal = (np.diag(A)*d*d)[rows.rows]
+    history = []
+    X, info = pcg(op, rows.local(B), M=lambda v: (v.T/diagonal).T, tol=1e-3, maxiter=n,
+                  callback=history.append)
+    np.testing.assert_array_equal(info, 0)
+    assert len(history) <= 60    # separate recurrences take more than n

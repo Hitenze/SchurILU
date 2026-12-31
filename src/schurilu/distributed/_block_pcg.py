@@ -84,6 +84,10 @@ class BlockCG:
         return _basis(T, scale, self.psolve, norms=s.norms, product=s.product, once=s.once,
                       attempt=self.v.attempt)
 
+    def lengths(self):
+        """Norms of the residuals in the inner product of M^-1."""
+        return np.linalg.norm(self.sigma, axis=0)
+
     def step(self, product):
         """Return the updates of the solutions, the exponent of A in them and the residuals."""
         S, Q = self.S, self.Q
