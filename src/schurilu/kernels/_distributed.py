@@ -1,6 +1,7 @@
 """Distributed kernel products using local point sets and bounded ring buffers."""
 from __future__ import annotations
 
+import hashlib
 from typing import Any, Optional, Tuple
 
 import numpy as np
@@ -88,6 +89,13 @@ def _ring(source, packet, visit):
         del error    # its traceback refers to this frame
 
 
+def _digest(spec, facts):
+    """Equal on all ranks for the same kernel parameters."""
+    values = [(k, np.asarray(v).tolist() if isinstance(v, np.ndarray) else v)
+              for k, v in sorted(spec.items())]
+    return hashlib.blake2b(repr((values, facts)).encode(), digest_size=16).digest()
+
+
 class DistributedKernel(_ParameterSnapshot, RowOperator):
     """A CPU kernel with global shape and local right-hand sides.
 
@@ -146,14 +154,14 @@ class DistributedKernel(_ParameterSnapshot, RowOperator):
         # The usual causes are a rank without points or without Y.
         rows.require_same((self.X.shape[1], local.dtype.str, self.is_self),
                           "coordinates per point, dtype and presence of Y")
-        rows.require_same((spec, cols.counts, self.storage,
-                           exchange, self.derivative_name, self.derivative_axis),
-                          "distributed kernel parameters")
+        facts = (cols.counts, self.storage, exchange, self.derivative_name, self.derivative_axis)
+        rows.require_same((spec,) + facts, "distributed kernel parameters")
         super().__init__(rows, self._forward, matmat=self._forward, rmatvec=self._reverse,
                          rmatmat=self._reverse, column_layout=cols, dtype=local.dtype)
         # Bound methods stored in the object would keep it, and its cache,
         # alive after its last reference.
         del self._mv, self._mm, self._rmv, self._rmm
+        self._key = _digest(spec, facts)
         if self.storage == "cached":
             self._cache = self._build_cache()
 
@@ -165,13 +173,6 @@ class DistributedKernel(_ParameterSnapshot, RowOperator):
                              _opts=local._options())
         if self._cache is not None:
             self._cache.setflags(write=False)
-
-    @property
-    def H(self):
-        """Adjoint, collectively constructed with swapped layouts."""
-        other: Any = super().H
-        other.is_symmetric = self.is_symmetric
-        return other
 
     @property
     def cache_bytes(self) -> int:

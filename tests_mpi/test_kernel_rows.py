@@ -278,7 +278,24 @@ def test_copies_stay_read_only(clone):
 def test_adjoint_keeps_the_symmetry(name, symmetric):
     L = RowLayout.from_global_size(9)
     D = kernels.matrix(L.random(1, 2), layout=L).derivative(name, axis=0 if name == "x" else None)
-    assert D.is_symmetric == D.T.is_symmetric == D.H.is_symmetric == symmetric
+    assert D.is_symmetric == D.T.is_symmetric == D.H.is_symmetric == D.T.T.is_symmetric == symmetric
+
+
+@pytest.mark.skipif(COMM.size == 1, reason="needs two processes")
+@pytest.mark.parametrize("change", [lambda K: K.cached(max_bytes=10**6), lambda K: K.derivative("noise"),
+                                    lambda K: K.with_params(length_scale=.1),
+                                    lambda K: K.with_params(length_scale=[.5, .4]),
+                                    lambda K: K.with_params(exchange="allgather")])
+def test_one_operator_on_all_processes(change):
+    # These have other messages or other numbers, and used to wait forever.
+    L = RowLayout.from_global_size(9)
+    K = kernels.matrix(L.random(1, 2), layout=L, noise=.1)
+    other = change(K)
+    b = np.ones((L.nloc, 2))
+    for a, c in [(K, other), (K.H, other.H)]:
+        with pytest.raises(ValueError, match="same on all ranks"):
+            (a if L.rank else c) @ b
+    assert np.isfinite(K @ b + other @ b).all()
 
 
 def test_cache_serves_blocks_and_diagonal(monkeypatch):
