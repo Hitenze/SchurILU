@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextvars import ContextVar
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -13,6 +14,10 @@ from schurilu.utils._helpers import _canonical_csr
 
 if TYPE_CHECKING:
     from schurilu._core import _Executor
+
+
+# Whether native() describes factors with backend="python" too, instead of calling them.
+describe_python: ContextVar[bool] = ContextVar("describe_python", default=False)
 
 
 class _ParallelPlan:
@@ -191,14 +196,21 @@ def check_shape(op, n):
         raise ValueError(f"operator must have shape ({n}, {n})")
 
 
+def has_own_solve(op) -> bool:
+    """Whether the solve of a factor is the one of this package, not that of a derived class."""
+    return str(getattr(op.solve, "__module__", None)).startswith("schurilu.")
+
+
 def native(op, n, dtype, inverse=True, *, compact=False):
     if op is None and inverse:
         return ("identity",)
     check_shape(op, n)
     if np.iscomplexobj(op) and np.dtype(dtype).kind != "c":
         raise TypeError("complex operator in a real solve; use fgmrez")
-    if inverse and getattr(op, "backend", None) in ("cpp", "parallel") and hasattr(op, "_native"):
-        return op._native(dtype)
+    if inverse and hasattr(op, "_native"):
+        kind = getattr(op, "backend", None)
+        if kind in ("cpp", "parallel") or (kind == "python" and describe_python.get() and has_own_solve(op)):
+            return op._native(dtype)
     if issparse(op):
         return ("csr", csr(op, dtype, compact=compact))
     if isinstance(op, np.ndarray) and op.ndim == 2:

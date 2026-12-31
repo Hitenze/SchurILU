@@ -52,7 +52,10 @@ cluster, load the installed one before you install mpi4py.
 
 The [parallel interface](https://github.com/Hitenze/SchurILU/blob/main/docs/usage.md#parallel-cpu-preconditioners),
 `import schurilu.parallel as sip`, uses PyTorch's CPU threads for sparse
-products, Krylov solvers, ILU, FSAI, ARMS and GeMSLR. The
+products, Krylov solvers, ILU, FSAI, ARMS and GeMSLR. With a CUDA build of
+PyTorch, `sip.SpMV(A, device="cuda")` puts a matrix on an
+[NVIDIA GPU](https://github.com/Hitenze/SchurILU/blob/main/docs/usage.md#matrices-on-an-nvidia-gpu)
+for products, FSAI(0), ILU(0) and triangular solves. The
 [distributed interface](https://github.com/Hitenze/SchurILU/blob/main/docs/distributed.md),
 `from schurilu import distributed as dist`, spreads the rows of a matrix over
 MPI processes. The base install keeps its NumPy and SciPy dependencies.
@@ -125,7 +128,7 @@ With sparse LU it converges in **29 iterations**, before the first restart.
 | [Selected eigenpairs](https://github.com/Hitenze/SchurILU/blob/main/docs/eigs.md) of a general matrix or operator | `eigen.eigs` |
 | [Spectral bounds, density and eigenvalue counts](https://github.com/Hitenze/SchurILU/blob/main/docs/spectrum.md) | `eigen.spectrum_bounds`, `eigen.spectral_density`, `eigen.eigenvalue_count` |
 | [Lanczos quadrature](https://github.com/Hitenze/SchurILU/blob/main/docs/lanczos.md) and [selected PCG iterates](https://github.com/Hitenze/SchurILU/blob/main/docs/pcg-snapshots.md) | `lanczos_tridiagonal`, `pcg_snapshots` |
-| [Matrices and vectors spread over MPI processes](https://github.com/Hitenze/SchurILU/blob/main/docs/distributed.md) | `distributed.matrix`, `distributed.RowLayout`, `distributed.RowOperator`, `distributed.pcg` |
+| [Matrices and vectors spread over MPI processes](https://github.com/Hitenze/SchurILU/blob/main/docs/distributed.md), with [FGMRES](https://github.com/Hitenze/SchurILU/blob/main/docs/distributed-fgmres.md) and [PCG](https://github.com/Hitenze/SchurILU/blob/main/docs/distributed-pcg.md) | `distributed.matrix`, `distributed.RowLayout`, `distributed.RowOperator`, `fgmres`, `pcg` |
 | [Reordering](https://github.com/Hitenze/SchurILU/blob/main/docs/usage.md#reordering-utilities) | `ddpq`, `rcm`, `amd`, `nested_dissection`, `permute` |
 
 ## Examples and tests

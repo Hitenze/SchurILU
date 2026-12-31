@@ -116,6 +116,8 @@ class RowOperator:
         self._rmv, self._rmm = rmatvec, rmatmat
         # Sparse or dense local rows, when they are the whole product.
         self._local_rows: Any = None
+        # Whether the products use stored numbers on all ranks, in the precision of the vector.
+        self._stored = False
 
     def _input(self, x, src, ndim, reverse=False, convert=True):
         """Validate local rows of x and convert them to the dtype of the product."""
@@ -180,9 +182,11 @@ class RowOperator:
         """Adjoint, collectively constructed with swapped layouts."""
         if self._rmv is None:
             raise NotImplementedError("this operator has no adjoint callback")
-        return RowOperator(self.column_layout, self._rmv, matmat=self._rmm, rmatvec=self._mv,
-                           rmatmat=self._mm, column_layout=self.layout, dtype=self.dtype,
-                           device=self.device)
+        H = RowOperator(self.column_layout, self._rmv, matmat=self._rmm, rmatvec=self._mv,
+                        rmatmat=self._mm, column_layout=self.layout, dtype=self.dtype,
+                        device=self.device)
+        H._stored = self._stored_everywhere()
+        return H
 
     @property
     def T(self) -> RowOperator:
@@ -201,9 +205,15 @@ class RowOperator:
                 return fn(self.layout.checked("conjugate", lambda: x.conj().resolve_conj())).conj()
             return product
 
-        return RowOperator(self.column_layout, conjugate(self._rmv), matmat=conjugate(self._rmm),
-                           rmatvec=conjugate(self._mv), rmatmat=conjugate(self._mm),
-                           column_layout=self.layout, dtype=self.dtype, device=self.device)
+        T = RowOperator(self.column_layout, conjugate(self._rmv), matmat=conjugate(self._rmm),
+                        rmatvec=conjugate(self._mv), rmatmat=conjugate(self._mm),
+                        column_layout=self.layout, dtype=self.dtype, device=self.device)
+        T._stored = self._stored_everywhere()
+        return T
+
+    def _stored_everywhere(self):
+        own = self._stored or self._local_rows is not None
+        return bool(self.layout.sum(int(own)) == self.layout.size)
 
     def _with_rows(self, matrix: Any) -> RowOperator:
         """An operator of the same kind for other explicit local rows."""
