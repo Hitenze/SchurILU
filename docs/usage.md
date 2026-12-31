@@ -1,7 +1,7 @@
 # Using SchurILU
 
-For matrices spread over MPI processes see [distributed matrices](distributed.md) and
-[PCG over distributed rows](distributed-pcg.md). For the smallest or largest
+For matrices spread over MPI processes see [distributed matrices](distributed.md), with
+[FGMRES](distributed-fgmres.md) and [PCG](distributed-pcg.md). For the smallest or largest
 eigenpairs of a symmetric or Hermitian operator see [extreme eigenpairs](extreme.md), and for
 a general matrix see [Krylov–Schur](eigs.md). Bounds and eigenvalue counts are in
 [spectral density](spectrum.md).
@@ -210,6 +210,97 @@ The output preserves the shape and array family. The working dtype follows
 NumPy promotion for float32, float64, complex64 and complex128. ARMS solves
 use at least double precision. Tensor inputs must be on the CPU with
 `requires_grad=False`. The plans have no autograd rule.
+
+## Matrices on an NVIDIA GPU
+
+Install PyTorch with CUDA support as described on pytorch.org, then
+`schurilu[parallel]`. Pass `device="cuda"`, or `"cuda:1"` for the second card,
+to put a matrix on a GPU. Everything else stays on the CPU.
+
+```python
+import torch
+import schurilu as si
+import schurilu.parallel as sip
+from schurilu.utils import fd3d
+
+A = sip.SpMV(fd3d(64, 64, 64), device="cuda")
+b = torch.ones(A.shape[0], dtype=torch.float64, device="cuda")
+M = si.ilu0(A)
+r = b - A @ M.solve(b)
+```
+
+The Krylov solvers run on the CPU and refuse a matrix on a GPU. Write an iteration
+on the GPU with `A @ x` and `M.solve(r)`.
+
+Vectors are tensors of shape `(n,)` or `(n, k)` on the device of the matrix,
+and the results have the same shape and device. A NumPy array or a tensor on
+another device raises an error instead of being copied. The dtype follows the
+promotion rules of the CPU version, so a `float32` factor applied to a
+`float64` vector computes in double precision. Products and solves don't look
+for NaN or Inf, because that would wait for the GPU. Subnormal numbers can become
+zero in both, so `float32` vectors below about `1e-35` lose digits. The first use
+of a wider dtype keeps a copy of the values in it on the GPU, also for factors.
+`torch.autocast` changes no result. If you solve on several CUDA streams, keep
+the matrix and the factors until all of them have finished.
+
+| Method | Setup | Solve |
+|---|---|---|
+| `fsai0` | GPU | two sparse products |
+| `ilu0` | GPU, or CPU if the levels are narrow | GPU, by levels |
+| `ilut`, `iluk`, `arms` | CPU threads | GPU, by levels |
+
+`fsai0` also checks that the matrix is Hermitian positive definite. Matrices with
+at most 64 rows, and those that CG on the GPU does not settle in 500 steps, are
+checked on the CPU, some with a sparse LU factorization. A row with `m` entries
+left of the diagonal needs a dense block of order `m`, and temporary memory of
+three to four times its size.
+
+`A` also keeps the matrix in host memory for the steps on the CPU.
+`sip.prepare(M, device="cuda")` copies any factors from the CPU to the GPU,
+also those of `iluc`, `ilutp` and `GeMSLR`.
+
+ILU(0) keeps the order of the matrix, so the factors and the iterations are those
+of the CPU. The rows of one level are eliminated together. With fewer than 10,000
+entries of the matrix per level on average, the factors are computed on the CPU
+and moved, which is faster there: a 64³ grid is factored on the CPU, a 96³ grid
+on the GPU. The solves still run on the GPU level by level, which is slow for
+band matrices and 1D problems: a tridiagonal matrix of order 100,000 needs 6250
+steps for each of L and U (`M.levels`). Take `"nd"` or `"multicolor"` there, or
+solve on the CPU.
+`sip.ilu0(A, ordering="multicolor")` gives a few wide levels, and with them the
+fastest setup and solves, but often needs many more iterations. Take it for
+matrices from regular grids and compare the total time. `"nd"` often lies in
+between.
+
+Steps to a relative residual of `1e-8` with a random right-hand side, FGMRES with
+restart 50. The convection adds -0.8 and 0.8 to the off-diagonal entries in one
+direction.
+
+| Matrix | Solver | Colors | Original order | Multicolor | Nested dissection |
+|---|---|---|---|---|---|
+| 7-point Laplacian, 64³ | PCG | 2 | 75 | 117 | 107 |
+| Laplacian with convection, 40³ | FGMRES | 2 | 29 | 48 | 41 |
+| nos3 | PCG | 10 | 49 | 91 | 75 |
+| sherman3 | FGMRES | 4 | 200 | 1195 | 863 |
+| saylr4 | FGMRES | 4 | 83 | over 2000 | over 2000 |
+
+A triangular solve takes one sparse product per level. Consecutive small levels
+are merged into dense blocks of up to 256 rows, whose inverses are computed at
+setup. They take memory, most where the levels are narrow. Compared with the
+arrays of the ILU(0) factors on the CPU, those on the GPU take 1.7 times as much
+for a 64³ grid in double precision and 8 times for a chain. Factors in single
+precision applied to vectors in double precision need a second set of inverses
+and take 5 and 18 to 23 times as much.
+
+A block whose inverse has large entries gets a refinement step, or goes back to
+levels, so the solves are nearly as accurate as on the CPU. For very
+ill-conditioned factors they can lose a few digits more. `M.levels` holds the
+remaining steps for L and U. ILUT and ILU(k) factors of 3D problems have hundreds
+of levels, and `sip.ilut(A, ordering="nd")` usually has the fewest. Parallel sums
+on a GPU have no fixed order, so the last bits can differ from run to run.
+
+`python benchmarks/gpu_kernels.py` compares setup and solve times on the GPU and
+on the CPU threads.
 
 ## ILU factorizations
 
@@ -576,6 +667,43 @@ returns NaN or Inf raises `ValueError`.
 It helps when the name comes from a configuration file. It never chooses the
 solver itself, and an option that the solver does not have raises `TypeError`.
 
+### Tensors
+
+`fgmres`, `fgmrez`, `pcg` and `solve` also run on PyTorch tensors, on the device
+where they are. `A` is then a dense or sparse CSR tensor, or an object that maps
+tensors to tensors and has `shape`, `dtype`, `device` and `tensors = True`. `b`
+and `x0` are tensors on the same device, and so is `x`. `M` is a function or an
+object with `solve` that takes and returns such tensors. `pcg` works in the widest
+dtype of `A`, `M`, `b` and `x0`, and `fgmres` in that of `b` and `x0`, or in
+`complex128` if `A`, `M` or `x0` is complex. `fgmrez` always works in `complex128`.
+Functions get their vectors in this dtype. An object with a method `matmat` or with
+`accepts_blocks = True` gets several columns at once, others one after another.
+
+```python
+import torch
+import schurilu as si
+from schurilu.utils import fd3d
+
+device = "cuda" if torch.cuda.is_available() else "cpu"
+A = fd3d(16, 16, 16)
+T = torch.sparse_csr_tensor(torch.from_numpy(A.indptr), torch.from_numpy(A.indices),
+                            torch.from_numpy(A.data), size=A.shape, device=device)
+b = torch.ones(A.shape[0], dtype=torch.float64, device=device)
+x, info = si.fgmres(T, b, M=lambda r: r / 6, tol=1e-8)
+```
+
+The iteration is that of [FGMRES over distributed rows](distributed-fgmres.md) on
+one process, and the iteration counts are those of the serial solvers up to
+rounding. Vectors stay on the device, and only inner products and norms reach the
+host. For several right-hand sides these solvers have `method="pseudo"` only,
+which is also what `"auto"` selects. `fgmres` solves 8 columns at a time, and with
+a callback all at once. A column needs up to `2 * restart + 1` vectors of memory. For a tensor `A` in single precision the
+solvers keep a copy of its values in double precision, for the residuals. Tensors
+and the matrices of schurilu are scaled when their entries are near the limits of
+the dtype, other objects are used as they are. A SciPy matrix, a NumPy array or a CPU plan of
+`schurilu.parallel` keeps the solvers for host memory, which return NumPy arrays
+for a CPU tensor `b` as well.
+
 ### Several right-hand sides
 
 `pcg`, `fgmres` and `fgmrez` accept `b` of shape `(n, k)`. They return `X` of the
@@ -667,7 +795,7 @@ solves bit for bit.
 
 The `solve` method of every preconditioner accepts `(n,)`, `(n, 1)` and
 `(n, k)` arrays. ILU, ILUTP, FSAI(0), GeMSLR and two-level solves return a
-vector for `(n, 1)`. ARMS and SuperLU preserve the shape. SuperLU returns the factor precision
-and supports complex right-hand sides with real factors. GeMSLR computes
+vector for `(n, 1)`. ARMS, SuperLU and all solves on a GPU preserve the shape.
+SuperLU returns the factor precision and supports complex right-hand sides with real factors. GeMSLR computes
 nonempty low-rank corrections in at least double precision. Its
 `LinearOperator` reports that precision.

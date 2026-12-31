@@ -211,8 +211,10 @@ template <bool WithLevels, class T> struct FixedWork {
 
 template <bool WithLevels, class T, class I>
 Factor<T> fixed_pattern(idx_t n, idx_t nB, const I *ptr, const I *col, const T *val,
-                        idx_t fillB, idx_t fillEF, idx_t fillS, bool modified) {
+                        idx_t fillB, idx_t fillEF, idx_t fillS, bool modified,
+                        const idx_t *order = nullptr) {
     Factor<T> f(n, nB, nB + ptr[n] / 2);
+    f.order = order;
     SerialRows<T> out(f);
     out.size_for(nB, modified, WithLevels);
     if constexpr (WithLevels) out.levels.reserve(f.U.idx.capacity());
@@ -223,8 +225,9 @@ Factor<T> fixed_pattern(idx_t n, idx_t nB, const I *ptr, const I *col, const T *
 }
 
 template <class T, class I>
-Factor<T> ilu0(idx_t n, idx_t nB, const I *ptr, const I *col, const T *val, bool modified) {
-    return fixed_pattern<false>(n, nB, ptr, col, val, 0, 0, 0, modified);
+Factor<T> ilu0(idx_t n, idx_t nB, const I *ptr, const I *col, const T *val, bool modified,
+               const idx_t *order = nullptr) {
+    return fixed_pattern<false>(n, nB, ptr, col, val, 0, 0, 0, modified, order);
 }
 
 template <class T, class I>
