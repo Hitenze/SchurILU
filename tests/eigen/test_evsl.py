@@ -251,7 +251,7 @@ def test_matrix_free_products(method):
 def test_mass_solves_without_a_factorization(method, how):
     K, M = fem(16, 14)
     w = la.eigh(K.toarray(), M.toarray(), eigvals_only=True)
-    L = la.cholesky(M.toarray(), lower=True)
+    L = np.linalg.cholesky(M.toarray())
     options = dict(bsolve="poly") if how == "poly" else dict(
         bsolve=factorized(M.tocsc()),
         bsqrt=lambda x: la.solve_triangular(L, x, lower=True, trans="T"))
