@@ -225,12 +225,11 @@ from schurilu.utils import fd3d
 
 A = sip.SpMV(fd3d(64, 64, 64), device="cuda")
 b = torch.ones(A.shape[0], dtype=torch.float64, device="cuda")
-M = si.ilu0(A)
-r = b - A @ M.solve(b)
+x, info = si.pcg(A, b, M=si.fsai0(A), tol=1e-8)
 ```
 
-The Krylov solvers run on the CPU and refuse a matrix on a GPU. Write an iteration
-on the GPU with `A @ x` and `M.solve(r)`.
+`fgmres`, `fgmrez`, `pcg` and `solve` run on the GPU with such a matrix, see
+[Tensors](#tensors). `A @ x` and `M.solve(b)` also work on their own.
 
 Vectors are tensors of shape `(n,)` or `(n, k)` on the device of the matrix,
 and the results have the same shape and device. A NumPy array or a tensor on
