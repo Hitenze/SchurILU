@@ -13,7 +13,7 @@ from scipy.sparse.linalg import LinearOperator
 from schurilu import backend as _backend
 from schurilu._arith import _axpy, _dot, _mul
 from schurilu._operators import (
-    apply_native, checked, csr, native, permutation, solve_columns, vectors,
+    apply_native, checked, csr, native, native_solve, permutation, solve_columns, vectors,
 )
 from schurilu._params import (
     check_droptols,
@@ -65,6 +65,7 @@ def _drop_unit_eigenvalues(V, H, tol):
     return V @ Q[:, :keep], T[:keep, :keep], m - keep
 
 
+@native_solve
 class _SchurError:
 
     def __init__(self, parent, index):
@@ -85,6 +86,7 @@ class _SchurError:
         return op if runtime is None else ("parallel", runtime, op)
 
 
+@native_solve
 class GeMSLR:
     """Multilevel ILU with low-rank Schur complement corrections.
 

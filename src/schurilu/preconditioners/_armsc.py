@@ -9,7 +9,7 @@ from typing import NamedTuple
 import numpy as np
 from scipy.sparse import csr_matrix
 
-from schurilu._operators import csr, native
+from schurilu._operators import csr, described, native, native_solve
 from schurilu._params import check_int, check_real
 from schurilu.preconditioners._arms_superlu import ExportedLU
 from schurilu.preconditioners._base import ILUResult, _factor_block
@@ -17,6 +17,8 @@ from schurilu.preconditioners.arms import ARMSResult, _coupling
 from schurilu.preconditioners.ilut import ilut
 from schurilu.reordering.ddpq import ddpq
 from schurilu.reordering.ordering import permute
+
+native_solve(ExportedLU)  # its module also runs as a script, which cannot import schurilu at the top
 
 
 def _triple(value, name, check):
@@ -44,12 +46,13 @@ class _Level(NamedTuple):
         return self.lower.L.nnz + self.upper.U.nnz + self.nB + self.E.nnz + self.F.nnz
 
 
+@native_solve
 class _ArmsCResult(ARMSResult):
     def _native(self, dtype):
         op = native(self.last, self.n - sum(lv.nB for lv in self.levels), dtype)
         for lv in reversed(self.levels):
-            lu = ("ilu", lv.nB, csr(lv.lower.L, dtype), csr(lv.upper.U, dtype),
-                  np.ascontiguousarray(lv.upper.D, dtype=dtype))
+            L, U = (described(f, dtype) for f in (lv.lower, lv.upper))
+            lu = ("ilu", lv.nB, L[2], U[3], U[4])
             block = ("armsc", lv.nB, lu, csr(lv.E, dtype), csr(lv.F, dtype), op)
             op = ("permute", lv.p, lv.q, block)
         return op

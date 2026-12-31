@@ -8,7 +8,8 @@ from scipy.sparse.linalg import LinearOperator
 
 from schurilu import backend as _backend
 from schurilu._operators import (
-    _ParallelPlan, checked, native, python_action, scale_power2, takes_blocks, vector, vectors,
+    _ParallelPlan, checked, native, python_action, scale_power2, takes_blocks, unwrap_product, vector,
+    vectors,
 )
 from schurilu._params import check_int
 
@@ -270,10 +271,7 @@ def parallel_inputs(A, M):
     """
     if A is None:  # only M=None stands for the identity
         raise TypeError("expected a matrix, callable, or object with solve or matvec")
-    runtime = None
-    if isinstance(A, _ParallelPlan) and A._matrix is not None:
-        runtime = A._executor
-        A = A._matrix
+    A, runtime = unwrap_product(A)
     if isinstance(M, _ParallelPlan):
         runtime = M._executor
     return A, runtime

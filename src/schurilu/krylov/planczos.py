@@ -10,7 +10,7 @@ from scipy.linalg import eigh_tridiagonal, norm
 from scipy.sparse import csr_matrix, issparse
 
 from schurilu import backend as _backend
-from schurilu._operators import _ParallelPlan, native
+from schurilu._operators import native, unwrap_product
 from schurilu._params import check_int
 
 from ._common import (
@@ -179,17 +179,16 @@ def lanczos_tridiagonal(
 def _project(A, start, M, m, dtype, compiled, window):
     _check_hermitian(A, M, dtype)
     start, start_exp = scaled_vector(start.astype(dtype, copy=False))
-    runtime = None
-    if isinstance(A, _ParallelPlan) and A._matrix is not None:
-        # Multiply by the plan's matrix in native code on its thread pool.
-        runtime, A = A._executor, A._matrix
+    # Multiply by the matrix of a plan in native code on its thread pool.
+    A, runtime = unwrap_product(A)
     A, a_exp = lift_matrix(A, dtype)
     _check_entries(A, "A")
     m_runtime = None
-    if isinstance(M, _ParallelPlan) and M._matrix is not None:
-        lifted, m_exp = lift_matrix(M._matrix, dtype)
+    matrix, executor = unwrap_product(M)
+    if executor is not None:
+        lifted, m_exp = lift_matrix(matrix, dtype)
         if m_exp:
-            m_runtime, M = M._executor, lifted
+            m_runtime, M = executor, lifted
     else:
         M, m_exp = lift_matrix(M, dtype)
         _check_entries(M, "M")

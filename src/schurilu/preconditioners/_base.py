@@ -10,7 +10,7 @@ from scipy.sparse import csr_matrix, diags, identity
 from scipy.sparse.linalg import LinearOperator
 
 from schurilu import backend as _backend
-from schurilu._operators import csr, solve_columns, vector, vectors
+from schurilu._operators import csr, native_solve, solve_columns, vector, vectors
 from schurilu.utils._helpers import _canonical_csr, _check_finite, get_dtype
 
 from ._schur import TwoLevel
@@ -302,6 +302,7 @@ def _result_from_arrays(arrays, n: int, nB: int, dtype, *, backend="cpp") -> "IL
     return result
 
 
+@native_solve
 class ILUResult:
     """Unit lower L, reciprocal pivots D, strict upper U and optional Schur blocks."""
 
