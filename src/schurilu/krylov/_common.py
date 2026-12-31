@@ -1,5 +1,5 @@
 from math import frexp, isfinite
-from typing import Callable, NamedTuple, Protocol, Union
+from typing import Callable, NamedTuple, Protocol, Tuple, Union
 
 import numpy as np
 from scipy.linalg import norm
@@ -12,6 +12,7 @@ from schurilu._operators import (
     vectors,
 )
 from schurilu._params import check_int
+from schurilu.mixed import is_mixed
 
 
 class _Solver(Protocol):
@@ -235,14 +236,18 @@ def _number(value) -> float:
     return float(value)
 
 
-def initial_state(A, b, x0, dtype, tol, atol) -> State:
+def check_tolerances(tol, atol) -> Tuple[float, float]:
     tol = _number(tol)
     absolute = 0. if atol is None else _number(atol)
     if not isfinite(tol) or tol < 0:
         raise ValueError("tol must be finite and nonnegative")
     if not isfinite(absolute) or absolute < 0:
         raise ValueError("atol must be finite and nonnegative")
+    return tol, absolute
 
+
+def initial_state(A, b, x0, dtype, tol, atol) -> State:
+    tol, absolute = check_tolerances(tol, atol)
     if x0 is None:
         x = np.zeros_like(b, dtype=dtype)
     else:
@@ -292,10 +297,26 @@ def native_matrix(A, n, dtype, compact=False):
     return matvec, verify, shift
 
 
+def on_apple_gpu(op) -> bool:
+    """Whether op is a matrix or preconditioner there, whose vectors are tensors."""
+    return (getattr(op, "tensors", False) is True
+            and str(getattr(op, "device", "")).startswith("mps"))
+
+
 # A Python solver is a generator called with (A, M, State, maxiter, restart, reports). It
 # yields (iterations, scaled residual norm, exponent, done) first at the start and then after
 # each iteration, and returns (x, info). Without reports a breakdown yields no valid norm.
 def run_solver(steps, A, M, b, x0, dtype, tol, atol, maxiter, restart, callback, backend):
+    if backend is None and b.ndim == 1 and is_mixed(M) and on_apple_gpu(M.M):
+        from schurilu.gpu._krylov import corrected
+
+        x0, info, used = corrected(A, M, b, x0, dtype, tol, atol, maxiter, restart, callback)
+        if info is not None:
+            return x0, info
+        if used:    # the solver on the CPU goes on
+            x, info = run_solver(steps, A, M, b, x0, dtype, tol, atol, maxiter - used, restart,
+                                 callback, _backend._resolve(None))
+            return x, info and info + (used if info > 0 else -used)
     A, runtime = parallel_inputs(A, M)
     if b.ndim == 2:
         return _solve_block(steps, A, M, b, x0, dtype, tol, atol, maxiter, restart, callback,

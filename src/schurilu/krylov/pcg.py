@@ -14,6 +14,7 @@ from ._common import (
     block_rhs,
     iteration_limit,
     iteration_matrix,
+    on_apple_gpu,
     operators,
     scale_power2,
     run_solver,
@@ -66,10 +67,21 @@ def pcg(
     count without convergence and -i for breakdown at iteration i: A or M is not positive
     definite. "block" detects an M that is not Hermitian, such as ILUT, and orthogonalizes
     explicitly. This often converges, but there is no guarantee.
+
+    On an Apple GPU, A is a matrix from ``sip.SpMV(A, device="mps")``. Then b, x0 and x are
+    float32 tensors of shape (n,) there, M is a preconditioner there or None, and all vectors
+    stay on the GPU. With b in double precision on the CPU and ``M=si.mixed(M)`` for such an M,
+    the iterations run on the GPU and x has the accuracy of double precision. This is for one
+    right-hand side at a time and can take more iterations than a solve on the CPU.
     """
     solvers: Any = None
     if layout_of(A) is not None:
         from schurilu.distributed import _pcg as solvers
+    elif on_apple_gpu(A):    # before the tensors of other devices, whose sums take double precision
+        from schurilu.gpu._krylov import single
+
+        return single(A, b, x0, M, tol, atol, maxiter, 0, callback, backend, method=method,
+                      block_size=block_size)
     elif torch_module(A, b) is not None:
         from . import _tensors as solvers
     if solvers is not None:

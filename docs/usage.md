@@ -306,6 +306,59 @@ on a GPU have no fixed order, so the last bits can differ from run to run.
 `python benchmarks/gpu_kernels.py` compares setup and solve times on the GPU and
 on the CPU threads.
 
+## Matrices on an Apple GPU
+
+Pass `device="mps"` on a Mac with Apple silicon. An Apple GPU has only single
+precision, so the matrix must be `float32`. For a solution in double precision,
+keep `A` and `b` on the CPU and pass the factors through
+[`si.mixed`](#preconditioners-in-single-precision):
+
+```python
+import numpy as np
+import schurilu as si
+import schurilu.parallel as sip
+from schurilu.utils import fd3d
+
+A = fd3d(64, 64, 64)
+b = np.ones(A.shape[0])
+G = sip.SpMV(A.astype(np.float32), device="mps")
+x, info = si.pcg(A, b, M=si.mixed(si.fsai0(G)), tol=1e-10)
+```
+
+`pcg` and `fgmres` then iterate on the GPU and correct `x` with residuals in double
+precision, so `info=0` means what it does on the CPU. If single precision is enough,
+keep the vectors on the GPU as well, as `float32` tensors:
+
+```python
+import torch
+
+g = torch.ones(A.shape[0], device="mps")
+y, info = si.pcg(G, g, M=si.fsai0(G), tol=1e-4)
+```
+
+This solves the system with the rounded matrix, to relative residuals of `1e-7` to
+`1e-3` depending on its condition. A solve ends early, with `info != 0`, where single
+precision gets no further. Otherwise a matrix works as on the
+[NVIDIA GPU](#matrices-on-an-nvidia-gpu), within these limits:
+
+- The solvers take one real right-hand side. With `si.mixed`, several right-hand sides
+  or a complex system also work, but iterate on the CPU, which is several times slower.
+- `float64` and complex matrices, ARMS, and GeMSLR with low-rank corrections raise
+  `TypeError`.
+- Numbers below `1.2e-38` in magnitude count as zero. Scale a matrix with such entries,
+  or one whose entries differ by many orders of magnitude.
+
+It pays off for large matrices and factors with few levels, such as FSAI(0) or multicolor
+ILU(0). Milliseconds (steps) to `1e-8` on an Apple M4 Pro, against 10 CPU threads:
+
+| Matrix | Rows | Solver | CPU | `si.mixed` |
+|---|---|---|---|---|
+| G3_circuit | 1,585,478 | PCG, FSAI(0) | 4535 (1718) | 2256 (1728) |
+| 7-point Laplacian, 100³ | 1,000,000 | PCG, FSAI(0) | 364 (182) | 232 (182) |
+| | | FGMRES, multicolor ILU(0) | 1540 (234) | 751 (234) |
+| | | FGMRES, ILUT | 503 (61) | 990 (71) |
+| bcsstk14 | 1,806 | PCG, FSAI(0) | 6.7 (116) | 16 (132) |
+
 ## ILU factorizations
 
 Every factorization (`ilu0`, `iluk`, `ilut`, `iluc`, `ilutp`, `fsai0`,
@@ -768,6 +821,32 @@ returns NaN or Inf raises `ValueError`.
 It helps when the name comes from a configuration file. It never chooses the
 solver itself, and an option that the solver does not have raises `TypeError`.
 
+### Preconditioners in single precision
+
+A preconditioner only has to be approximate, so its factors can be in `float32`
+while the solver works in double precision. `si.mixed(M)` applies `M` in its own
+dtype:
+
+```python
+import numpy as np
+import schurilu as si
+from schurilu.utils import fd3d
+
+A = fd3d(32, 32, 32)
+b = np.ones(A.shape[0])
+M = si.mixed(si.ilu0(A.astype(np.float32)))
+x, info = si.fgmres(A, b, M=M, tol=1e-10)
+```
+
+The values of the factors take half the memory, and the solver usually needs the same
+number of steps. Use it for an [Apple GPU](#matrices-on-an-apple-gpu) or to save memory:
+on the CPU, factors in double precision were faster in our tests.
+
+`M` is any preconditioner with a `dtype`, on the CPU or on a GPU. The size of `b` does
+not matter, since each vector is scaled before it is rounded. With
+`schurilu.distributed`, make the local solvers mixed:
+`dist.block_jacobi(A, lambda B: si.mixed(si.ilu0(B.astype(np.float32))))`.
+
 ### Tensors
 
 `fgmres`, `fgmrez`, `pcg` and `solve` also run on PyTorch tensors, on the device
@@ -804,6 +883,9 @@ and the matrices of schurilu are scaled when their entries are near the limits o
 the dtype, other objects are used as they are. A SciPy matrix, a NumPy array or a CPU plan of
 `schurilu.parallel` keeps the solvers for host memory, which return NumPy arrays
 for a CPU tensor `b` as well.
+
+On an Apple GPU only `pcg` and `fgmres` work, with a matrix from
+[`sip.SpMV(A, device="mps")`](#matrices-on-an-apple-gpu).
 
 ### Several right-hand sides
 

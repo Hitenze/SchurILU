@@ -11,7 +11,9 @@ from schurilu.backend import _core, _csr_args
 from schurilu.preconditioners._base import _ZERO_ROW_PIVOT, _factor_input, _result_from_arrays
 from schurilu.preconditioners.ilu0 import _factor as _host_factor
 
-from ._csr import TORCH_DTYPES, Csr, as_gpu_matrix, pointers, rows_of, settle, tensor, torch
+from ._csr import (
+    TORCH_DTYPES, Csr, as_gpu_matrix, check_dtype, pointers, rows_of, settle, tensor, torch,
+)
 from ._prepare import from_factor
 from ._trisolve import LU, Triangle, by_level, levels
 
@@ -308,6 +310,7 @@ def ilu0(A, nB: Optional[int] = None, modified: bool = False, dtype=None, *,
     order, level_ptr = order_rows(host, nB, ordering, leaf_size)
     if dtype not in TORCH_DTYPES:
         raise TypeError(f"unsupported dtype {dtype} on a GPU")
+    check_dtype(dtype, G.device, "dtype", "Pass si.mixed(M) to a solver in double precision.")
     if _NARROW * (len(level_ptr) - 1) > host.nnz:
         M = _factor_on_host(host, nB, order, ordering != "wavefront", bool(modified), dtype, G.device)
         M._warn_nonfinite(stacklevel=3)

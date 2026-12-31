@@ -896,8 +896,10 @@ def test_host_matrices_go_to_the_requested_device(monkeypatch):
 
 def test_device_errors(monkeypatch):
     A = matrix(5)
-    with pytest.raises(ValueError, match="'cpu' or 'cuda'"):
-        _dense.dense_lu(A, device="meta")
+    for device in ("meta", "mps"):    # an Apple GPU has matrices and preconditioners, no direct solver
+        for call in (_dense.dense_lu, _cudss.cudss, si.GeMSLR):
+            with pytest.raises(ValueError, match="'cpu' or 'cuda'"):
+                call(A, device=device)
     with pytest.raises(ValueError, match="superlu"):
         _cudss.cudss(A, device="cpu")
     if not torch.cuda.is_available():

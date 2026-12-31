@@ -1,4 +1,7 @@
-"""Matrices, preconditioners and direct solvers on an NVIDIA GPU. Needs PyTorch with CUDA support."""
+"""Matrices and preconditioners on an NVIDIA or Apple GPU, direct solvers on an NVIDIA GPU.
+
+Needs PyTorch with support for the device.
+"""
 from ._csr import GpuMatrix
 from ._cudss import cudss
 from ._dense import dense_lu

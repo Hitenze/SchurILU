@@ -8,9 +8,18 @@ from scipy.sparse import csr_matrix
 
 from schurilu.utils._helpers import _NONFINITE, _check_finite, ensure_csr
 
-from ._csr import DTYPES, full_precision, ldexp, torch, torch_device
+from ._csr import DTYPES, full_precision, ldexp, torch
+from ._csr import torch_device as _any_device
 
 _CHUNK = 2**20  # entries that are checked at once
+
+
+def torch_device(device) -> torch.device:
+    """The device with its index, after a check that it can be used. An Apple GPU has no direct solver."""
+    d = torch.device(device)
+    if d.type not in ("cpu", "cuda"):
+        raise ValueError(f"device must be 'cpu' or 'cuda', got {str(d)!r}")
+    return _any_device(d)
 
 
 def unwrap(A, device) -> Tuple[Any, Any]:

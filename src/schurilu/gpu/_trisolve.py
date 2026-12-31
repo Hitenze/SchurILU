@@ -12,7 +12,8 @@ from typing import NamedTuple, Optional
 import numpy as np
 
 from ._csr import (
-    TORCH_DTYPES, Csr, GpuFactor, apply, full_precision, ldexp, pointers, rows_of, settle, torch,
+    TORCH_DTYPES, Csr, GpuFactor, apply, exponents, full_precision, ldexp, pointers, rows_of, settle,
+    subtract_product, torch, widest,
 )
 
 # Consecutive small levels with at most this many rows together become one dense block.
@@ -104,7 +105,7 @@ class _Plan:
             limits = torch.finfo(size.dtype)
             tiny = limits.tiny
             # The magnitude of a complex number is up to sqrt(2) times its larger part.
-            exponent = torch.frexp(C.clamp(min=tiny))[1] + int(D.is_complex())
+            exponent = exponents(C.clamp(min=tiny)) + int(D.is_complex())
             fits = torch.isfinite(size) & (C < limits.max / 4)
             C = ldexp(torch.ones_like(C), torch.where(fits, exponent, 0))
             before = D / C
@@ -127,11 +128,7 @@ class _Plan:
         self.steps = []
         ends = A.ptr[torch.tensor([0] + [b.last for b in blocks], device=A.ptr.device)].tolist()
         for (a, b, dense), e0, e1 in zip(blocks, ends, ends[1:]):
-            M = None
-            if e1 > e0:    # the columns are those of earlier blocks
-                M = torch.sparse_csr_tensor(A.ptr[a:b + 1] - e0, A.col[e0:e1], A.val[e0:e1],
-                                            size=(b - a, a), device=A.val.device,
-                                            check_invariants=False)
+            M = A.part(a, b, e0, e1) if e1 > e0 else None    # the columns are those of earlier blocks
             if M is not None or dense or self.pivots is not None:
                 self.steps.append((a, b, M, inverses.get(a)))
         self.dense = bool(inverses)
@@ -151,10 +148,10 @@ class _Plan:
                 T[i, j] = val[e0:e1]
                 V = torch.linalg.solve_triangular(T, one, upper=False, unitriangular=True)
                 inverses[a] = (T, V)
-                size, s = V.abs().double(), scale[a:b]
+                size, s = V.abs().to(scale.dtype), scale[a:b]
                 largest = size.max()
                 if C is not None:    # the inverse for the unknowns x
-                    c = C[a:b].double()
+                    c = C[a:b].to(scale.dtype)
                     largest = torch.maximum(largest, (size * c[:, None] / c).max())
                 # Badly scaled unknowns alone do no harm.
                 sizes.append(torch.stack((largest, (size / s[:, None] * s).max())))
@@ -195,7 +192,7 @@ class Triangle:
         self._plans: dict[torch.dtype, _Plan] = {}
         dtype = dtype or A.val.dtype
         self.blocks = self._plan(dtype).blocks
-        if dtype in (torch.float64, torch.complex128):
+        if dtype == widest(dtype, A.val.device):
             self._factors = None    # there is no wider dtype
 
     def _plan(self, dtype) -> _Plan:
@@ -204,7 +201,8 @@ class Triangle:
             A, D, scale = self._factors
             scale = A.val.new_ones(self.n).real if scale is None else scale
             A = Csr(A.ptr, A.col, A.val.to(dtype), A.shape)
-            plan = _Plan(A, None if D is None else D.to(dtype), scale.double(), self._level_ptr)
+            scale = scale.to(widest(scale.dtype, scale.device))
+            plan = _Plan(A, None if D is None else D.to(dtype), scale, self._level_ptr)
             settle(A.val.device)    # before other threads can see the plan
             self._plans[dtype] = plan
         return self._plans[dtype]
@@ -225,10 +223,7 @@ class Triangle:
         for a, b, M, inverse in plan.steps:
             part = x[a:b]
             if M is not None:
-                if x.ndim == 1:
-                    part.addmv_(M, x[:a], alpha=-1)
-                else:
-                    part.addmm_(M, x[:a], alpha=-1)
+                subtract_product(part, M, x[:a])
             if inverse is not None:
                 T, V = inverse
                 y = V @ part
@@ -265,7 +260,7 @@ class LU(GpuFactor):
 
     @property
     def S(self) -> Optional[torch.Tensor]:
-        """The Schur complement of a partial factorization as a CSR tensor."""
+        """The Schur complement of a partial factorization as a CSR tensor, or COO on an Apple GPU."""
         return None if self._S is None else self._S.handle(self._S.val.dtype)
 
     @property
@@ -340,7 +335,7 @@ class LU(GpuFactor):
         limits = torch.finfo(D.dtype)
         maxexp = 128 if limits.max < 1e39 else 1024
         pivots = (1 / D.abs()).clamp(max=limits.max)
-        shift = max(0, int(torch.frexp(pivots.max())[1]) - maxexp // 2)
+        shift = max(0, int(exponents(pivots.max())) - maxexp // 2)
 
         def overflows(rhs, shift):
             z = ldexp(rhs, torch.tensor(-shift, device=self.device)).to(D.dtype)

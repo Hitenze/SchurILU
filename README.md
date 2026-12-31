@@ -55,7 +55,9 @@ The [parallel interface](https://github.com/Hitenze/SchurILU/blob/main/docs/usag
 products, Krylov solvers, ILU, FSAI, ARMS and GeMSLR. With a CUDA build of
 PyTorch, `sip.SpMV(A, device="cuda")` puts a matrix on an
 [NVIDIA GPU](https://github.com/Hitenze/SchurILU/blob/main/docs/usage.md#matrices-on-an-nvidia-gpu)
-for products, FSAI(0), ILU(0) and triangular solves. The
+for products, FSAI(0), ILU(0) and triangular solves. On a Mac, `device="mps"`
+does so on the [Apple GPU](https://github.com/Hitenze/SchurILU/blob/main/docs/usage.md#matrices-on-an-apple-gpu)
+in single precision, where PCG and FGMRES can iterate as well. The
 [distributed interface](https://github.com/Hitenze/SchurILU/blob/main/docs/distributed.md),
 `from schurilu import distributed as dist`, spreads the rows of a matrix over
 MPI processes. The base install keeps its NumPy and SciPy dependencies.
@@ -125,6 +127,7 @@ With sparse LU it converges in **29 iterations**, before the first restart.
 | [Sparse approximate inverse and SuperLU](https://github.com/Hitenze/SchurILU/blob/main/docs/usage.md#fsai0-and-superlu) | `fsai0`, `superlu` |
 | [Preconditioners over MPI rows](https://github.com/Hitenze/SchurILU/blob/main/docs/distributed-preconditioners.md) | `distributed.block_jacobi`, `distributed.ras`, `distributed.schur` |
 | [Krylov methods](https://github.com/Hitenze/SchurILU/blob/main/docs/usage.md#solvers-and-right-hand-sides), one or [several right-hand sides](https://github.com/Hitenze/SchurILU/blob/main/docs/usage.md#several-right-hand-sides) | `fgmres`, `fgmrez`, `pcg`, `solve`, `planczos`, `arnoldi` |
+| [Single precision preconditioners](https://github.com/Hitenze/SchurILU/blob/main/docs/usage.md#preconditioners-in-single-precision) in double precision solvers | `mixed` |
 | [Smallest or largest eigenpairs](https://github.com/Hitenze/SchurILU/blob/main/docs/extreme.md) of a symmetric or Hermitian operator or pencil | `eigen.extreme`, `eigen.trlan` |
 | [Eigenpairs closest to a shift](https://github.com/Hitenze/SchurILU/blob/main/docs/near.md) of a symmetric or Hermitian matrix or pencil | `eigen.near` |
 | [Selected eigenpairs](https://github.com/Hitenze/SchurILU/blob/main/docs/eigs.md) of a general matrix or operator | `eigen.eigs` |

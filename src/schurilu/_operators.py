@@ -125,11 +125,11 @@ def _uses_matvec(op, inverse):
     return isinstance(op, LinearOperator) and not (inverse and hasattr(op, "solve"))
 
 
-def checked(op, n, dtype, inverse=True, *, owned=False):
+def checked(op, n, dtype, inverse=True, *, owned=False, finite=True):
     """The action of op on a vector or, if takes_blocks(op, inverse), also on an (n, k) array.
 
     A user operator may overwrite its input. It gets a copy unless the caller passes arrays
-    that it does not use again (owned).
+    that it does not use again (owned). With finite, a result with NaN or Inf raises ValueError.
     """
     apply = action(op, inverse)
     apply_block = apply
@@ -154,7 +154,7 @@ def checked(op, n, dtype, inverse=True, *, owned=False):
             # A callback can change the shape of its scratch argument.
             shape = x.shape
             y = product_array(apply_block(x), shape, f"{what} output")
-        if not np.isfinite(y).all():
+        if finite and not np.isfinite(y).all():
             raise ValueError(f"{what} returned NaN or Inf")
         if np.iscomplexobj(y) and np.dtype(dtype).kind != "c":
             raise TypeError(f"{what} returned complex values in a real solve; use fgmrez")
@@ -166,9 +166,9 @@ def checked(op, n, dtype, inverse=True, *, owned=False):
     return call
 
 
-def on_columns(op, n, dtype, inverse=True):
+def on_columns(op, n, dtype, inverse=True, finite=True):
     """The action of a user operator on the columns of an array, in one call if it can."""
-    apply = checked(op, n, dtype, inverse)
+    apply = checked(op, n, dtype, inverse, finite=finite)
     blocks = takes_blocks(op, inverse)
 
     def call(X):

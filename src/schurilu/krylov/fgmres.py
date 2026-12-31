@@ -15,6 +15,7 @@ from ._common import (
     block_rhs,
     iteration_limit,
     iteration_matrix,
+    on_apple_gpu,
     operators,
     run_solver,
     true_residual,
@@ -111,6 +112,12 @@ def fgmres(
     A block cycle stores up to 2 * restart * block_size vectors. Blocks narrowed by deflation
     run longer cycles in them. M may change between steps. info is 0 for a column whose
     recomputed residual meets its tolerance, otherwise the number of iterations used.
+
+    On an Apple GPU, A is a matrix from ``sip.SpMV(A, device="mps")``. Then b, x0 and x are
+    float32 tensors of shape (n,) there, M is a preconditioner there or None, and all vectors
+    stay on the GPU. With b in double precision on the CPU and ``M=si.mixed(M)`` for such an M,
+    the iterations run on the GPU and x has the accuracy of double precision. This is for one
+    right-hand side at a time and can take more iterations than a solve on the CPU.
     """
     return _fgmres(A, b, x0, M, tol, maxiter, restart, atol, callback,
                    complex_work=False, method=method, block_size=block_size, deflation=deflation,
@@ -126,6 +133,15 @@ def _fgmres(A, b, x0, M, tol, maxiter, restart, atol, callback, *, complex_work,
     block = method == "block" or block_size is not None or deflation is not None
     if rows is not None and not (alone and block):
         from schurilu.distributed import _fgmres as solvers
+    elif on_apple_gpu(A):    # before the tensors of other devices, whose sums take double precision
+        from schurilu.gpu._krylov import single
+
+        restart = iteration_limit(restart, "restart", 1)
+        if complex_work:
+            raise TypeError("fgmrez works in complex double precision, which an Apple GPU does not "
+                            "have; use fgmres")
+        return single(A, b, x0, M, tol, atol, maxiter, restart, callback, backend, method=method,
+                      block_size=block_size, deflation=deflation)
     elif torch_module(A, b) is not None:
         from . import _tensors as solvers
     if solvers is not None:

@@ -368,3 +368,51 @@ def test_autocast_changes_nothing(solver, layout):
         assert torch.equal(x, y)
         np.testing.assert_array_equal(history, same)
     assert seen[-1] and not seen[0]    # a function of the user keeps the setting of the user
+
+
+@pytest.mark.parametrize("on_device", [False, True])
+@pytest.mark.parametrize("factor", [np.float32, np.float64, np.complex64])
+@pytest.mark.parametrize("dtype", ["bool", "int8", "int16", "int32", "int64", "float16", "bfloat16", "float32",
+                                   "float64", "complex32", "complex64", "complex128"])
+@pytest.mark.filterwarnings("ignore:ComplexHalf")
+def test_mixed_dtypes(dtype, factor, on_device):
+    """si.mixed takes every numeric tensor, and both ways through it give the same dtypes."""
+    class Half:
+        tensors, device = on_device, "cpu"
+        shape, dtype = (3, 3), np.dtype(factor)
+
+        def solve(self, b):
+            assert str(b.dtype).endswith(self.dtype.name)
+            return b * .5
+
+    b = torch.tensor([1, 0, 1]).to(getattr(torch, dtype))
+    x = si.mixed(Half()).solve(b)
+    if b.is_floating_point() or b.is_complex():
+        expected = b.dtype
+        if factor == np.complex64 and not b.is_complex():
+            expected = torch.complex128 if dtype == "float64" else torch.complex64
+    else:
+        name = np.result_type(np.dtype(dtype), np.dtype(factor)).name
+        expected = getattr(torch, name)
+    assert x.dtype == expected
+    assert x.to(torch.complex128).tolist() == [.5, 0, .5]
+
+
+@pytest.mark.parametrize("factor", [1e-25, 1e-9, 1., 1e9, 1e25])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64, torch.complex128])
+def test_mixed_range(factor, dtype):
+    """A preconditioner on the device of b solves once more if the first result is out of range."""
+    calls: list = []
+
+    class Scaled:
+        tensors, device, accepts_blocks = True, "cpu", True
+        shape, dtype = (3, 3), np.dtype(np.float32)
+
+        def solve(self, b):
+            calls.append(b.shape)
+            return factor * (factor * b)
+
+    b = torch.tensor([[1., 0.], [2., 0.], [3., 0.]], dtype=dtype) / factor
+    x = si.mixed(Scaled()).solve(b)
+    assert len(calls) == (2 if factor in (1e-25, 1e25) else 1) and x.dtype == dtype
+    torch.testing.assert_close(x, factor * (factor * b), rtol=1e-5, atol=0)
