@@ -25,29 +25,39 @@ def _scaled_delta(x, y, length, axis, extreme):
     return (a - b) / scale
 
 
-def _squares(x, y, length, start, end, extreme):
-    total = _scaled_delta(x, y, length, start, extreme).square_()
-    for j in range(start+1, end):
-        total.add_(_scaled_delta(x, y, length, j, extreme).square_())
-    return total
+def _pairwise(terms):
+    # Adding one after the other loses many small terms next to a large one.
+    while len(terms) > 1:
+        rest = terms[len(terms) & ~1:]
+        terms = [a.add_(b) for a, b in zip(terms[::2], terms[1::2])] + rest
+    return terms[0]
+
+
+def _direct2(x, y):
+    return torch.cdist(x.mT, y.mT, compute_mode="donot_use_mm_for_euclid_dist").square_()
 
 
 def _distance2(x, y, length, direct, extreme):
     """Normalized squared distances. Coordinates are contiguous along points."""
     d = x.shape[-2]
-    if extreme or (direct and length.ndim):
-        # Pre-normalize for anisotropic or extreme length scales.
-        # Many small terms next to a large one are lost in a float32 sum.
-        first = d if d <= 64 else 32
-        total = _squares(x, y, length, 0, first, extreme)
-        if d > first:
-            total = total.double()
-            for start in range(first, d, 32):
-                total.add_(_squares(x, y, length, start, min(d, start+32), extreme))
-        return total.to(length.dtype)
     # Only specialize ordinary, fully compiled tiles. Batches can contain
     # many neighborhoods and eager execution should keep bounded workspace.
     compiled_tile = d > 3 and x.ndim == 2 and torch.compiler.is_compiling()
+    unrolled = compiled_tile and d <= 16
+    if extreme or (direct and length.ndim):
+        # Pre-normalize for anisotropic or extreme length scales.
+        # float32 differences are summed in float64.
+        if x.dtype == torch.float32 and d > 3 and not unrolled:
+            scales = length.double()[..., None]
+            a, b = x.double() / scales, y.double() / scales
+            return _direct2(a, b).to(length.dtype)
+        if unrolled:
+            return _pairwise([_scaled_delta(x, y, length, j, extreme).square_()
+                              for j in range(d)])
+        total = _scaled_delta(x, y, length, 0, extreme).square_()
+        for j in range(1, d):
+            total.add_(_scaled_delta(x, y, length, j, extreme).square_())
+        return total
     if not direct:
         same = x is y
         if length.ndim:
@@ -72,11 +82,12 @@ def _distance2(x, y, length, direct, extreme):
             else:
                 d2.baddbmm_(x.mT, y, alpha=-2.)
         d2 = d2.clamp_min_(0).to(length.dtype)
-    elif d > 3 and not (compiled_tile and d <= 16):
+    elif unrolled:
+        d2 = _pairwise([(x[..., j, :, None] - y[..., j, None, :]).square_()
+                        for j in range(d)])
+    elif d > 3:
         # Limit unrolling to avoid large graphs for long coordinate vectors.
-        a, b = (x.double(), y.double()) if d > 64 else (x, y)
-        d2 = torch.cdist(a.mT, b.mT, compute_mode="donot_use_mm_for_euclid_dist").square_()
-        d2 = d2.to(length.dtype)
+        d2 = _direct2(x.double(), y.double()).to(length.dtype)
     else:
         d2 = (x[..., 0, :, None] - y[..., 0, None, :]).square_()
         for j in range(1, d):
@@ -105,6 +116,8 @@ def _partial(x, y, length, r2, kind, extreme, derivative, axis):
         return h * di.square()
     if derivative == "xy":
         j = axis[1]
+        if i == j and kind == "gaussian":
+            return h * ((1. - di) * (1. + di))    # symmetric, exact zeros
         dj = di if i == j else _scaled_delta(x, y, length, j, extreme).clamp_(-1.e4, 1.e4)
         divisor = torch.where(r == 0., 1., r)
         return (h if i == j else 0.) - q * (di / divisor) * (dj / divisor)

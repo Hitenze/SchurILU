@@ -520,6 +520,34 @@ def test_small_terms_next_to_a_large_one_in_float32(ard):
         np.testing.assert_allclose(k.block([0], [1]), exact, rtol=2e-6 if ard else 3e-7)
 
 
+@pytest.mark.parametrize("d", [16, 65])
+@pytest.mark.parametrize("ard", [False, True])
+@pytest.mark.parametrize("compiled", [False, True])
+def test_float32_matrix_stays_definite(d, ard, compiled, monkeypatch):
+    # Each small square alone is half a rounding error of the large one.
+    x = np.zeros((4, d), dtype=np.float32)
+    x[2:, 0] = 1.
+    x[:, 1:32] = np.array([0., 2.**-20, 2.**-12, 2.**-12 + 2.**-20])[:, None]
+    x = np.repeat(x, 32, axis=0)
+    k = kernels.matrix(x, length_scale=np.ones(d) if ard else 1., noise=1e-5, engine="torch",
+                       direct=True, block_size=64)
+    # Run the graph of a compiled tile without the compiler.
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: compiled)
+    a = k @ np.eye(len(x), dtype=np.float32)
+    assert np.linalg.eigvalsh(a.astype(float))[0] > 5e-6
+
+
+@pytest.mark.parametrize("engine", ["scipy", "torch"])
+def test_curvature_of_the_gaussian_vanishes_at_one_length_scale(engine):
+    x = np.array([[0.], [2.**-50]], dtype=np.float32)
+    k = kernels.matrix(x, length_scale=2.**-50, amplitude=1e13, engine=engine)
+    assert k.derivative("xy", axis=(0, 0)).block([0], [1]) == 0.
+    points = np.random.default_rng(0).random((40, 2))
+    K = kernels.matrix(points, length_scale=.4, engine=engine)
+    curvature = K.derivative("xy", axis=(0, 0)).block(range(40), range(40))
+    np.testing.assert_array_equal(curvature, curvature.T)
+
+
 def test_partials_do_not_depend_on_the_rest_of_the_block():
     # The coefficient (amplitude / length)² exceeds float32, the partial does not.
     x, y = np.zeros((1, 1), "f"), np.array([[1.5e-14], [1e-34]], "f")
