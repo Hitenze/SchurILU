@@ -361,12 +361,14 @@ step then copies a vector to the GPU and back, which is several times slower.
 The results differ from those of the CPU in these ways:
 
 - The step count. Each look at the residual norms waits for the GPU, so the solver
-  runs up to 10 steps between two looks and can take a few steps more than it needs.
-  PCG starts a new cycle when the residual has fallen by a factor of 10 and keeps its
-  search direction. FGMRES starts one at `restart`, or earlier when the residual has
-  fallen by a factor of `1e4`. Well-conditioned problems take the steps of the CPU.
-  Others take more: up to 74% in the first table below, and twice as many in our
-  worst case, FGMRES with ILU(0) for bcsstk14 (700 against 341 steps to `1e-4`).
+  runs up to 10 steps between two looks and can take a few steps more than it needs,
+  about 10 where the CPU takes 4. PCG starts a new cycle when the residual has fallen
+  by a factor of 10 and keeps its search direction. FGMRES starts one at `restart`,
+  or earlier when the residual has fallen by a factor of `1e4`. Well-conditioned
+  problems take the steps of the CPU. Others take more: up to 74% in the first table
+  below, twice as many for FGMRES with ILU(0) on bcsstk14 (700 against 341 steps to
+  `1e-4`), and four times as many in one random test with a singular matrix (148
+  against 35).
 - The callback gets the norms of a look together, after its steps. The last norm of a
   cycle is that of `b - A x`. If single precision made a cycle useless, its steps
   count, but `x` stays as it was before them.
