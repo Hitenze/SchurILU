@@ -21,7 +21,9 @@ from schurilu.krylov._vectors import columns_only
 from schurilu.mixed import Mixed, _exponents, _times_power2
 from schurilu.preconditioners._base import _on_gpu
 
-from ._csr import Csr, common_dtype, exponents, full_precision, is_gpu_matrix, tensor, torch
+from ._csr import (
+    Csr, common_dtype, exponents, full_precision, is_gpu_matrix, power2, tensor, torch,
+)
 from ._metal import CGNumbers, add_rows, dots
 
 # Most steps between two looks at the residual norms.
@@ -383,8 +385,7 @@ def _scaled(x, other=None):
     peak = x.abs().amax()
     exponent = exponents(peak)
     half = exponent >> 1
-    one = torch.ones_like(peak)
-    x = x * torch.ldexp(one, -half) * torch.ldexp(one, half - exponent)
+    x = x * power2(-half, x.dtype) * power2(half - exponent, x.dtype)
     square = torch.zeros_like(peak) if other is None else dots(other[None], other)[0]
     shift, norm, peak, rest = torch.stack((exponent.to(torch.float32), dots(x[None], x)[0], peak,
                                            square)).tolist()

@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import sys
-from typing import TYPE_CHECKING, Any, Optional, Tuple, overload
+from typing import TYPE_CHECKING, Any, Optional, Sequence, Tuple, overload
 
 import numpy as np
 import numpy.typing as npt
@@ -38,10 +38,10 @@ class Mixed:
                 setattr(self, flag, getattr(M, flag))
 
     @overload
-    def solve(self, b: torch.Tensor) -> torch.Tensor: ...
+    def solve(self, b: npt.NDArray[Any] | Sequence[Any]) -> npt.NDArray[Any]: ...
 
     @overload
-    def solve(self, b: npt.ArrayLike) -> npt.NDArray[Any]: ...
+    def solve(self, b: torch.Tensor) -> torch.Tensor: ...
 
     def solve(self, b):
         """Apply M to b of shape (n,) or (n, k). The result has the dtype and the device of b."""
@@ -103,7 +103,7 @@ class Mixed:
         """The same with tensors on the device of M, without waiting for it."""
         import torch
 
-        from schurilu.gpu._csr import TORCH_DTYPES, common_dtype, exponents
+        from schurilu.gpu._csr import TORCH_DTYPES, common_dtype, exponents, power2
 
         self._check(b)
         lower = TORCH_DTYPES[self.dtype]
@@ -122,11 +122,10 @@ class Mixed:
         peak = size.amax(0)
         fits = torch.isfinite(peak) & (peak > 0)
         exponent = torch.where(fits, exponents(torch.where(fits, peak, 1)), 0)
-        one = torch.ones_like(peak)
 
         def times_power2(x, exponent):
             half = exponent >> 1    # 2**exponent can be out of range where the result is not
-            return x * torch.ldexp(one, half) * torch.ldexp(one, exponent - half)
+            return x * power2(half, peak.dtype) * power2(exponent - half, peak.dtype)
 
         x = self._apply_tensor(times_power2(b, -exponent).to(lower))
         return times_power2(x.to(torch.promote_types(x.dtype, wide)), exponent).to(dtype)

@@ -13,6 +13,7 @@ from scipy.sparse.linalg import splu
 import schurilu as si
 import schurilu.parallel as sip
 from schurilu.gpu import _krylov
+from schurilu.gpu._csr import power2
 from schurilu.utils import fd3d
 
 from test_gpu_kernels import no_mps
@@ -224,6 +225,19 @@ def test_limit_of_single_precision(solver, ratio):
     assert 0 < info == len(norms) < 150
     assert error(A, array(x), b) < 1.5 * error(A, best.astype(np.float64), b)
     np.testing.assert_allclose(norms[-1], np.linalg.norm(b - A @ array(x)), rtol=1e-2)
+
+
+@both
+def test_inexact_powers(solver, monkeypatch):
+    """The powers that torch.ldexp multiplies by on an Apple GPU can be a little off 2**k."""
+    k = np.arange(-126, 128)
+    powers = power2(torch.from_numpy(k).to("mps"), torch.float32)
+    assert (powers.cpu().numpy() == np.ldexp(np.float32(1), k)).all()
+    P, b = si.mixed(METHODS[solver](matrix(grid(8)))), tensor(1e-3 * rhs(512))
+    expected, exact = P(b), torch.ldexp
+    monkeypatch.setattr(torch, "ldexp", lambda x, k: exact(x, k) * (1 - 2. ** -23))
+    assert (P(b) == expected).all()
+    test_limit_of_single_precision(solver, 1)
 
 
 def test_float32_arrays():

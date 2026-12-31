@@ -80,6 +80,16 @@ def exponents(x: torch.Tensor) -> torch.Tensor:
     return (x.view(torch.int32) >> 23) - 126    # PyTorch 2.10 has no frexp there
 
 
+def power2(exponent: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+    """2**exponent in a real dtype, for integer exponents of its normal numbers.
+
+    On an Apple GPU torch.ldexp multiplies by a power in float32, which need not be exact.
+    """
+    if exponent.device.type != "mps":
+        return torch.ldexp(torch.ones((), dtype=dtype, device=exponent.device), exponent)
+    return ((exponent.to(torch.int32) + 127) << 23).view(torch.float32).to(dtype)
+
+
 def is_gpu_matrix(A) -> bool:
     """Whether A is a matrix on a torch device, with its host copy in `_matrix`."""
     return getattr(A, "tensors", False) is True and getattr(A, "_matrix", None) is not None
