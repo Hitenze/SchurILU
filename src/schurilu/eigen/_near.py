@@ -542,7 +542,7 @@ def _near(solver, options, v0):
         def blurred(x):
             a, b = (solver.products(name, x[:, None])[:, 0] for name in ("A", "M"))
             rows = a < 1e-10 * abs(sigma) * b
-            return rows if la.norm(b[rows]) > .5 * la.norm(b) else rows & False
+            return rows if la.norm(rows * b) > .5 * la.norm(b) else rows & False
 
         if not any(blurred(u).any() for u in U.T):
             return False
