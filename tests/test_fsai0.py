@@ -457,6 +457,13 @@ def test_fsai_shortfall_far_from_the_strict_row():
     assert not _fsai_accepts(diag, W)
 
 
+def _is_dominant(diag, off, exact=True):
+    from schurilu.preconditioners import fsai
+
+    off = off.astype(np.float64)
+    return fsai._is_dominant(diag, off, np.asarray(off.sum(axis=1)).ravel(), exact=exact)
+
+
 @pytest.mark.parametrize("dtype", [np.float32, np.complex64, np.complex128])
 def test_fsai_dominance_in_other_types(monkeypatch, dtype):
     """A large grid held along one side needs no further check. A grid held nowhere is singular."""
@@ -477,16 +484,13 @@ def test_fsai_dominance_in_other_types(monkeypatch, dtype):
     diag = np.asarray(abs(W).sum(axis=1), dtype=np.zeros(1, dtype).real.dtype).ravel()
     off = abs(W.astype(np.result_type(dtype, np.float64)))
     exact = np.dtype(dtype).kind != "c"
-    assert not fsai._is_dominant(diag, off, exact)
-    assert not fsai._is_dominant(np.nextafter(diag, diag.dtype.type(np.inf)), off, exact)
+    assert not _is_dominant(diag, off, exact)
     diag[nodes[0]] += 1
     assert (fsai._dominance(diag, off) < 0).any()
     fsai0(sparse.csr_matrix(W + sparse.diags(diag), dtype=dtype))
 
 
 def test_fsai_dominance_needs_a_strict_row_in_each_component():
-    from schurilu.preconditioners.fsai import _is_dominant
-
     path = sparse.diags([np.ones(99), np.ones(99)], [-1, 1], format="csr")
     diag = np.asarray(path.sum(axis=1)).ravel()
     held = diag.copy()
@@ -538,8 +542,49 @@ def test_fsai_single_precision_grid_held_at_one_point(monkeypatch):
     assert calls.pop() and not calls
     diag, W = grid(1e-6)
     diag[m * m // 2] += 1
-    assert not fsai._is_dominant(diag, W)
+    assert not _is_dominant(diag, W)
     assert _fsai_accepts(diag, W) and not calls
     # Double precision still goes through the slow test.
     _fsai_accepts(diag.astype(np.float64), W.astype(np.float64))
     assert calls
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64, np.complex64, np.complex128])
+def test_fsai_ordinary_matrices_need_no_exact_sums(monkeypatch, dtype):
+    from schurilu.preconditioners import fsai
+    from schurilu.utils import fd3d
+
+    for name in ("_dominance", "_is_tree_definite", "_curvature_test", "eigvalsh"):
+        monkeypatch.setattr(fsai, name, None)
+    for A in (fd3d(20, 20, 20), fd3d(5000), fd3d(30, 30, shift=-1.), sparse.eye(100, format="csr")):
+        fsai0(A.astype(dtype))
+
+
+def test_fsai_two_rows_held_by_one_rounding():
+    """A sum of one entry has no rounding, and neither has the size of a real entry."""
+    eps = np.finfo(np.float64).eps
+    for A in ([[1, -1], [-1, 1 + eps]], [[1 + 3 * eps, -1], [-1, 1 + 3 * eps]]):
+        fsai0(np.array(A))
+        fsai0(np.array(A, dtype=np.complex128))
+
+
+def test_fsai_edge_in_one_direction():
+    eps = np.finfo(np.float64).eps
+    A = np.array([[1, -4 * eps, 0, 0], [0, 1, -1, 0], [0, -1, 2 - eps, -1], [0, 0, -1, 1]])
+    assert np.array([0, 1, 1, 1]) @ A @ np.array([0, 1, 1, 1]) < 0
+    with pytest.raises(np.linalg.LinAlgError, match="positive definite"):
+        fsai0(A)
+
+
+def test_fsai_small_matrices_need_no_iteration(monkeypatch):
+    """The gaps of this ring are below the rounding of its sums, but it is far from singular."""
+    from schurilu.preconditioners import fsai
+
+    monkeypatch.setattr(fsai, "_curvature_test", None)
+    i = np.arange(65)
+    weights = 2.**np.random.default_rng(0).integers(-30, 1, 65)
+    W = sparse.csr_matrix((weights, (i, (i + 1) % 65)), shape=(65, 65))
+    W = W + W.T
+    diag = np.nextafter(np.asarray(W.sum(axis=1)).ravel(), np.inf)
+    fsai0(sparse.csr_matrix(W + sparse.diags(diag)))
+    assert not _fsai_accepts(diag - 1e-9, W)

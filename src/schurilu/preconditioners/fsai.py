@@ -166,40 +166,49 @@ def _dominance(diag, off):
     return gap
 
 
-def _is_dominant(diag, off, exact=True):
+def _every_component(off, strict):
+    """Whether each connected component has a strict row."""
+    if strict.all():
+        return True
+    count, labels = connected_components(off, directed=False)
+    return np.unique(labels[strict]).size == count
+
+
+def _is_dominant(diag, off, radii, asymmetry=0., exact=True):
     """Whether diagonal dominance alone shows that the matrix is positive definite.
 
     The diagonal is often a rounded row sum, also that of a singular matrix. So a row counts as
     strictly dominant only beyond that rounding, and may fall short of dominance within it if
-    the strict rows make up for that. `exact` is False if the entries of `off` are rounded.
+    the strict rows make up for that. `radii` are the row sums of `off` in double precision, and
+    `asymmetry` those of |A - A^H|. `exact` is False if the entries of `off` are rounded.
     """
-    n = len(diag)
-    if not n:
+    eps = np.finfo(np.float64).eps
+    count = np.diff(off.indptr)
+    rounding = np.maximum(count - 1, 0) * np.finfo(diag.dtype).eps * diag
+    error = (count + 3) * eps * radii + .5 * asymmetry
+    gap = diag - radii
+    if np.all(gap > rounding + error):
         return True
-    gap = _dominance(diag, off)
-    rounding = (np.diff(off.indptr) + 1) * np.finfo(diag.dtype).eps * diag
-    if not np.all(gap >= -rounding):
+    if np.any(gap < -rounding - error):
         return False
-    if not exact:
-        gap -= 2 * np.finfo(np.float64).eps * diag
-    excess = gap - rounding
-    if np.all(excess > 0):
-        return True
     ncomp, labels = connected_components(off, directed=False)
-    largest = np.zeros(ncomp)
-    np.maximum.at(largest, labels, excess)
-    if not largest.min() > 0:
-        return False
     # On a path of entries w from a row with excess e, |x_i|^2 <= (1 / e + sum 1 / w) x^H A x if no
     # row falls short. The rows that do must not use up x^H A x, and half is left for rounding.
-    # A path has fewer than n entries. If that is too crude, take the shortest paths.
-    missing = -gap[gap < 0].sum()
-    if not missing:
-        return True
-    with np.errstate(over="ignore"):
-        if missing * (1 / largest.min() + n / off.data.min()) < .5:
-            return True
-    return _is_tree_definite(gap, excess, off)
+    # A path has fewer than n entries, and bounds of the gaps settle most matrices.
+    for bounds in (True, False):
+        if bounds:
+            gap -= error
+        else:
+            gap = _dominance(diag, off) - (0. if exact else 2 * eps * diag) - .5 * asymmetry
+        excess = gap - rounding
+        largest = np.zeros(ncomp)
+        np.maximum.at(largest, labels, excess)
+        if largest.min() > 0:
+            missing = -np.minimum(gap, 0).sum()
+            with np.errstate(over="ignore", invalid="ignore"):
+                if not missing or missing * (1 / largest.min() + len(diag) / off.data.min()) < .5:
+                    return True
+    return bool(largest.min() > 0) and _is_tree_definite(gap, excess, off)
 
 
 def _is_tree_definite(gap, excess, off):
@@ -222,7 +231,8 @@ def _is_tree_definite(gap, excess, off):
     if -np.minimum(gap, 0) @ distance < .5:    # the bound of _is_dominant
         return True
     rows = np.arange(n)
-    weight = np.asarray(off[rows, np.minimum(parent, n - 1)], dtype=np.float64).ravel()
+    up = np.minimum(parent, n - 1)
+    weight = np.minimum(np.asarray(off[rows, up]), np.asarray(off[up, rows])).ravel()
     weight = np.where(parent == n, excess, weight).tolist()
     tree = csr_matrix((np.ones(n), (parent, rows)), shape=(n + 1, n + 1))
     order = breadth_first_order(tree, n, return_predecessors=False)[:0:-1]
@@ -245,14 +255,26 @@ def _off_diagonal(A):
     return off
 
 
-def _is_positive_definite(A, diag, off, radii, curvature_test=None):
+def _is_positive_definite(A, diag, off, radii, curvature_test=None, asymmetry=0.):
     curvature_test = curvature_test or _curvature_test
     if np.any(diag <= 0):
         return False
-    wide = _off_diagonal(A.astype(np.complex128)) if A.dtype == np.complex64 else off
-    if _is_dominant(diag, wide, not np.iscomplexobj(A)):
+    if not off.nnz:
         return True
     n = A.shape[0]
+    single = diag.dtype == np.float32
+    if single and n > 64 and np.all(diag >= radii):
+        # Dominant up to the rounding of the sums. To tell more can take minutes for a wide band.
+        wide = np.max(np.arange(n) - A.indices[A.indptr[:-1]]) > 16
+        if wide and _every_component(off, diag > radii):
+            return True
+    if single:
+        off = (_off_diagonal(A.astype(np.complex128)) if np.iscomplexobj(A) else
+               csr_matrix((off.data.astype(np.float64), off.indices, off.indptr), shape=off.shape))
+        radii = off @ np.ones(n)
+    exact = not np.iscomplexobj(A) or not np.any((A.data.real != 0) & (A.data.imag != 0))
+    if _is_dominant(diag, off, radii, asymmetry, exact):
+        return True
     scale = 1.0 / np.sqrt(diag.astype(np.float64))
     with np.errstate(over="ignore", invalid="ignore"):
         B = A.multiply(scale[:, None]).multiply(scale).tocsr()
@@ -273,11 +295,12 @@ def _is_positive_definite(A, diag, off, radii, curvature_test=None):
         except LinAlgError:
             return False
         return True
-    if diag.dtype == np.float32 and np.all(diag >= radii):
-        # Dominant up to the rounding of the sums. The checks below can take minutes to tell more.
-        ncomp, labels = connected_components(off, directed=False)
-        if np.unique(labels[diag > radii]).size == ncomp:
-            return True
+    if n <= 256:
+        try:
+            cholesky(B.toarray(), lower=True, overwrite_a=True, check_finite=False)
+        except LinAlgError:
+            return False
+        return True
     small = _envelope(rows, cols, n) <= _MAX_ENVELOPE
     definite = curvature_test(B, 500 if small else 20000)
     if definite is None and small:
@@ -359,20 +382,23 @@ def _checked_factor(A, repair, factor, curvature_test=None, stacklevel=3):
     eps = np.finfo(A.dtype).eps
     adjoint = A.conjugate().T
     delta = (A - adjoint).tocoo()
+    size = _magnitudes(delta.data)
+    asymmetry = np.bincount(delta.row, size, A.shape[0]) if size.any() else 0.
     scale = np.sqrt(_magnitudes(A.diagonal()))
-    if np.any(_magnitudes(delta.data) > 64 * eps * scale[delta.row] * scale[delta.col]):
+    if np.any(size > 64 * eps * scale[delta.row] * scale[delta.col]):
         if not repair:
             raise LinAlgError("fsai0 requires a Hermitian matrix")
         warnings.warn("fsai0 is using the Hermitian part of A", RuntimeWarning,
                       stacklevel=stacklevel)
         A = (0.5 * A + 0.5 * adjoint).tocsr()
         A.sort_indices()
+        asymmetry = 0.
 
     diag = A.diagonal().real
     off = _off_diagonal(A)
     radii = np.asarray(off.sum(axis=1)).ravel()
     try:
-        if not _is_positive_definite(A, diag, off, radii, curvature_test):
+        if not _is_positive_definite(A, diag, off, radii, curvature_test, asymmetry):
             kind = "Hermitian" if np.iscomplexobj(A) else "symmetric"
             raise LinAlgError(f"fsai0 needs a {kind} positive definite matrix")
         return factor(A)
