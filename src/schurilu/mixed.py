@@ -21,6 +21,11 @@ class Mixed:
     tensors = False
 
     def __init__(self, M: Any) -> None:
+        from .krylov._vectors import layout_of
+
+        if layout_of(M) is not None:    # all processes come here, so all of them raise
+            raise TypeError("mixed takes no distributed preconditioner. Let the local solvers be mixed: "
+                            "dist.block_jacobi(A, lambda B: si.mixed(si.ilu0(B.astype(np.float32))))")
         dtype = getattr(M, "dtype", None)
         if dtype is None or np.dtype(dtype).kind not in "fc":
             raise TypeError("mixed needs a preconditioner with a floating point dtype")
@@ -47,7 +52,11 @@ class Mixed:
         def solve(self, b: torch.Tensor) -> torch.Tensor: ...
 
     def solve(self, b):
-        """Apply M to b of shape (n,) or (n, k). The result has the dtype and the device of b."""
+        """Apply M to b of shape (n,) or (n, k). The result has the dtype and the device of b.
+
+        It is complex for a real b if M is complex. For integers it has the dtype that NumPy gives
+        a product of b and M.
+        """
         if not _is_tensor(b):
             return self._solve_array(np.asarray(b))
         import torch
@@ -63,7 +72,9 @@ class Mixed:
         if b.device == device:
             return self._solve_tensor(b)
         if b.device.type == "cpu":
-            return torch.from_numpy(self._solve_array(b.numpy()))
+            half = {torch.bfloat16: torch.float32, torch.complex32: torch.complex64}.get(b.dtype)
+            x = torch.from_numpy(self._solve_array((b if half is None else b.to(half)).numpy()))
+            return x if half is None or x.is_complex() != b.is_complex() else x.to(b.dtype)
         raise ValueError(f"b must be on the CPU{'' if device is None else f' or on {device}'}, "
                          f"got a tensor on {b.device}")
 
@@ -88,9 +99,21 @@ class Mixed:
             dtype = np.result_type(dtype, np.complex64)
         if not b.size:
             return np.zeros(b.shape, dtype)
-        exponent = _exponents(b)
-        x = self._apply_array(_times_power2(b, -exponent, self.dtype))
-        return _times_power2(x.reshape(b.shape), exponent, dtype)
+        peak = _peaks(b)
+        fits = np.isfinite(peak) & (peak > 0)
+        exponent = np.where(fits, np.frexp(peak)[1], 0)
+        x = self._apply_array(_times_power2(b, -exponent, self.dtype)).reshape(b.shape)
+        size, half = _peaks(x), self._half
+        high, low = fits & ~np.isfinite(size), fits & (size < 2. ** -half)
+        if np.any(high | low):    # the result is out of range or loses digits, unlike that of b itself
+            exponent = exponent + half * high - half * low
+            x = self._apply_array(_times_power2(b, -exponent, self.dtype)).reshape(b.shape)
+        return _times_power2(x, exponent, dtype)
+
+    @property
+    def _half(self) -> int:
+        """The power of 2 halfway to the largest number of M.dtype."""
+        return int(np.finfo(self.dtype).maxexp) // 2
 
     def _apply_array(self, x):
         M = self.M
@@ -100,10 +123,10 @@ class Mixed:
             return self._apply_tensor(torch.from_numpy(x).to(M.device)).cpu().numpy()
         if hasattr(M, "_native"):
             return M.solve(x)
-        return on_columns(M, self.n, self.dtype)(x.reshape(self.n, -1))
+        return on_columns(M, self.n, self.dtype, finite=False)(x.reshape(self.n, -1))
 
     def _solve_tensor(self, b):
-        """The same with tensors on the device of M, without waiting for it."""
+        """The same with tensors on the device of M."""
         import torch
 
         from schurilu.gpu._csr import TORCH_DTYPES, common_dtype, exponents, power2
@@ -111,18 +134,24 @@ class Mixed:
         self._check(b)
         lower = TORCH_DTYPES[self.dtype]
         wide = common_dtype(b, torch.float32, b.device)    # the scaling takes no half precision
-        dtype = b.dtype if b.is_floating_point() or b.is_complex() else wide
+        dtype = b.dtype
+        if not (b.is_floating_point() or b.is_complex()):
+            dtype = common_dtype(b, lower.to_real(), b.device)
         if wide.is_complex and not lower.is_complex:
             parts = torch.view_as_real(b.to(wide)).reshape(self.n, 2 * b[:1].numel())
             x = self._solve_tensor(parts)
             return torch.view_as_complex(x.reshape(*b.shape, 2).contiguous()).to(dtype)
         if lower.is_complex:
-            dtype = wide = torch.promote_types(wide, torch.complex64)
+            wide = torch.promote_types(wide, torch.complex64)
+            dtype = dtype if dtype.is_complex else wide
         if not b.numel():
             return b.new_zeros(b.shape, dtype=dtype)
         b = b.to(wide)
-        size = torch.view_as_real(b).abs().amax(-1) if wide.is_complex else b.abs()
-        peak = size.amax(0)
+
+        def peaks(x):
+            return (torch.view_as_real(x).abs().amax(-1) if x.is_complex() else x.abs()).amax(0)
+
+        peak = peaks(b)
         fits = torch.isfinite(peak) & (peak > 0)
         exponent = torch.where(fits, exponents(torch.where(fits, peak, 1)), 0)
 
@@ -131,6 +160,11 @@ class Mixed:
             return x * power2(half, peak.dtype) * power2(exponent - half, peak.dtype)
 
         x = self._apply_tensor(times_power2(b, -exponent).to(lower))
+        size, half = peaks(x), self._half
+        high, low = fits & ~torch.isfinite(size), fits & (size < 2. ** -half)
+        if (high | low).any():
+            exponent = exponent + half * high.to(exponent.dtype) - half * low.to(exponent.dtype)
+            x = self._apply_tensor(times_power2(b, -exponent).to(lower))
         return times_power2(x.to(torch.promote_types(x.dtype, wide)), exponent).to(dtype)
 
     def _apply_tensor(self, x):
@@ -156,12 +190,17 @@ def _is_tensor(b) -> bool:
     return torch is not None and isinstance(b, torch.Tensor)
 
 
-def _exponents(x) -> npt.NDArray[Any]:
-    """The exponent of the largest number in each column, or 0 for columns of zeros, NaN or Inf."""
+def _peaks(x) -> npt.NDArray[Any]:
+    """The largest number in each column, NaN or Inf if the column has one."""
     parts = (x.real, x.imag) if x.dtype.kind == "c" else (x,)
     with np.errstate(invalid="ignore"):
-        peak = np.max([np.maximum(v.max(axis=0), -v.min(axis=0)) for v in parts], axis=0)
-        return np.where(np.isfinite(peak), np.frexp(peak)[1], 0)
+        return np.max([np.maximum(v.max(axis=0), -v.min(axis=0)) for v in parts], axis=0)
+
+
+def _exponents(x) -> npt.NDArray[Any]:
+    """The exponent of the largest number in each column, or 0 for columns of zeros, NaN or Inf."""
+    peak = _peaks(x)
+    return np.where(np.isfinite(peak), np.frexp(peak)[1], 0)
 
 
 def _times_power2(x, exponent, dtype) -> npt.NDArray[Any]:

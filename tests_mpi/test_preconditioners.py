@@ -1223,3 +1223,28 @@ def test_complex_result_in_a_real_solve(kind, tensors):
         M.solve(torch.from_numpy(b) if tensors else b)
     z = M.solve(torch.from_numpy(b + 0j) if tensors else b + 0j)
     assert np.asarray(z).dtype == np.complex128
+
+
+@pytest.mark.parametrize("counts", ["even", "first", "last"])
+@pytest.mark.parametrize("solver", ["pcg", "fgmres"])
+def test_mixed_precision(solver, counts):
+    """si.mixed goes into the local solvers. All processes refuse it around the whole one."""
+    A = fd3d(6, 6, 6).tocsr()
+    n, method = A.shape[0], {"pcg": si.fsai0, "fgmres": si.ilu0}[solver]
+    rows = dist.RowLayout.from_global_size(n, COMM)
+    if counts != "even":
+        rows = dist.RowLayout([n * (r == (0 if counts == "first" else SIZE - 1)) for r in range(SIZE)], COMM)
+    D = dist.matrix(A[rows.rows], layout=rows)
+    full = np.random.default_rng(0).standard_normal(n)
+    b, steps = rows.local(full), []
+    for local in (method, lambda B: si.mixed(method(B.astype(np.float32)))):
+        norms: list = []
+        P = dist.block_jacobi(D, local)
+        x, info = getattr(si, solver)(D, b, M=P, tol=1e-9, callback=norms.append)
+        assert info == 0
+        assert np.linalg.norm(full - A @ rows.allgather(x)) <= 1.001e-9 * np.linalg.norm(full)
+        steps.append(len(norms))
+    assert abs(steps[0] - steps[1]) <= 1
+    for whole in (P, dist.ras(D, method)):
+        with pytest.raises(TypeError, match="local solvers"):
+            si.mixed(whole)

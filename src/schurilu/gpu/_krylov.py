@@ -277,6 +277,8 @@ def _iterate(cycles, system, x, tolerance, limit, callback):
         if reached and used < limit:    # the rounding of x for the caller matters
             share *= .5
             r, after, power, _ = system.residual(y)
+            if not after:    # nothing is left to correct
+                return y, None, used
         # Usually the residual of the iteration is within 2% of the true one, also in hard
         # problems. Otherwise the last direction does not fit it, and CG would hardly move.
         true = np.ldexp(after, power - exponent) if finite else np.inf
@@ -424,8 +426,20 @@ class _Action:
             raise TypeError(f"preconditioner must be on {device}; make it from the matrix on the GPU")
         self.apply, self.device = action(M), device
         self.exponent: Optional[int] = None
+        self.lift = 0    # exponent for r, since M can take a number near 1 out of range
 
     def __call__(self, r):
+        if self.exponent is None:
+            peak = float(self._apply(r).abs().amax())
+            self.lift = -64 if not peak < np.inf else 64 if peak < 2. ** -64 else 0
+        z = self._apply(_ldexp(r, self.lift))
+        if self.exponent is None:
+            peak = float(z.abs().amax() / r.abs().amax())
+            exponent = int(np.frexp(peak)[1]) if 0 < peak < np.inf else 0
+            self.exponent = exponent if abs(exponent) > 20 else 0
+        return _ldexp(z, -self.exponent)
+
+    def _apply(self, r):
         z = self.apply(r if self.own else r.clone())
         if not isinstance(z, torch.Tensor) or z.device != self.device:
             got = z.device if isinstance(z, torch.Tensor) else type(z).__name__
@@ -435,12 +449,7 @@ class _Action:
                              f"got {tuple(z.shape)}")
         if z.is_complex():
             raise TypeError("preconditioner returned complex values in a real solve")
-        z = z.detach().to(torch.float32)
-        if self.exponent is None:
-            peak = float(z.abs().amax() / r.abs().amax())
-            exponent = int(np.frexp(peak)[1]) if 0 < peak < np.inf else 0
-            self.exponent = exponent if abs(exponent) > 20 else 0
-        return _ldexp(z, -self.exponent)
+        return z.detach().to(torch.float32)
 
 
 def _identity(r):
@@ -451,6 +460,16 @@ def _scale(A) -> int:
     """An exponent to divide A by if its entries are far from 1, so that no product overflows."""
     exponent = int(_exponents(A.data)) if A.nnz else 0
     return min(max(exponent, -126), 126) if abs(exponent) > 30 else 0
+
+
+def _matrix_range(A):
+    """_scale(A._matrix), and whether the GPU then takes a nonzero entry for 0. Kept, as both take time."""
+    if "_range" not in vars(A):
+        values = A._matrix.data
+        scale = _scale(A._matrix)
+        size = np.abs(values)
+        A._range = scale, bool(((size > 0) & (size < 2. ** (scale - 126))).any())
+    return A._range
 
 
 def _run(A, solve, system, x, tolerance, restart, maxiter, callback, product):
@@ -537,13 +556,14 @@ def single(A, b, x0, M, tol, atol, maxiter, restart, callback, backend, **option
     if M is not None:
         check_shape(M, n)
     tol, atol = check_tolerances(tol, 0. if atol is None else atol)
+    given = b
     with full_precision(device):
         b, norm, unit = _vector(b, n, device, "b")
         if not n:
             return b, 0
         fraction, exponent = np.frexp(tol)
         tolerance = Tolerance(atol, fraction * norm, int(exponent) + unit)
-        scale, work = _scale(host), A._csr
+        (scale, incomplete), work = _matrix_range(A), A._csr
         if scale:
             work = Csr(work.ptr, work.col, tensor(_times_power2(host.data, -scale, np.float32), device),
                        work.shape)
@@ -567,4 +587,8 @@ def single(A, b, x0, M, tol, atol, maxiter, restart, callback, backend, **option
         x = system.rounded(x)
         if not torch.isfinite(x).all():
             raise ValueError("the solution is too large for float32")
+        if info == 0 and incomplete:    # the residual on the GPU leaves out entries of A
+            v, y = (w.cpu().numpy().reshape(n).astype(np.float64) for w in (given.resolve_neg(), x))
+            if not np.linalg.norm(v - product(y)) <= (1 + 1e-6) * max(atol, tol * np.linalg.norm(v)):
+                info = None
         return x, max(used, 1) if info is None else info

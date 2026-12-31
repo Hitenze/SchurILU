@@ -577,3 +577,36 @@ def test_small_solution(solver):
     G, b = matrix(A), (1e-39 * rhs(512)).astype(np.float32)
     x, info = getattr(si, solver)(G, tensor(b), M=METHODS[solver](G), tol=1e-4, maxiter=100)
     assert info != 0 or error(A, array(x), b.astype(np.float64)) <= 1.001e-4
+
+
+@both
+def test_entries_that_the_gpu_loses(solver):
+    """An entry of A below 2**-126 of the largest one is 0 on the GPU, so its residual is no proof."""
+    A = sparse.csr_matrix(np.diag([2.**100, 2.**-60]).astype(np.float32))
+    G, solve = matrix(A), getattr(si, solver)
+    x, info = solve(G, tensor([0, 0]), x0=tensor([0, 2.**60]), tol=1e-4)
+    assert info != 0 or not (A @ array(x)).any()
+    x, info = solve(G, tensor([1, 0]), tol=1e-4)
+    assert info == 0 and error(A.astype(np.float64), array(x), np.array([1., 0.])) <= 1.001e-4
+
+
+@both
+@pytest.mark.parametrize("size", [1e-41, 1e-38, 1e37])
+def test_range_of_the_preconditioner(solver, size):
+    """M applied to a vector near 1 is out of range, but the solution is not."""
+    A = sparse.csr_matrix(size * grid(8)).astype(np.float32)
+    G, wide = matrix(A), A.astype(np.float64)
+    b = wide @ rhs(512)
+    M = METHODS[solver](G)
+    x, info = getattr(si, solver)(A.astype(np.float64), b, M=si.mixed(M), tol=1e-9)
+    assert info == 0 and error(wide, x, b) <= 1.001e-9
+    if size > 1:
+        y, info = getattr(si, solver)(G, tensor(b), M=M, tol=1e-4)
+        assert info == 0 and error(wide, array(y), b) <= 1.001e-4
+
+
+@both
+def test_solution_of_one_unknown_beyond_float32(solver):
+    G = matrix(sparse.csr_matrix([[1.3e-29]]))
+    with pytest.raises(ValueError, match="too large for float32"):
+        getattr(si, solver)(G, tensor([3e15]), tol=1e-4)

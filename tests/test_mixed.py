@@ -238,3 +238,40 @@ def test_solver_with_blocks_and_complex_vectors():
     b = B[:, 0] + 1j * B[:, 1]
     x, info = si.fgmrez(A, b, M=M, tol=1e-11)
     assert info == 0 and np.linalg.norm(A @ x - b) <= 1.01e-11 * np.linalg.norm(b)
+
+
+@pytest.mark.parametrize("size", [1e-41, 1e-40, 1e-38, 1e-20, 1e20, 1e37])
+@pytest.mark.parametrize("shape", [40, (40, 3)])
+def test_results_out_of_range(size, shape):
+    """M b is in range, but M applied to b / max(b) is not."""
+    A = sparse.diags([-np.ones(39), 4 * np.ones(40), -np.ones(39)], [-1, 0, 1])
+    A = sparse.csr_matrix(size * A).astype(np.float32)
+    M, x = si.fsai0(A), rhs(shape)
+    b = A.astype(np.float64) @ x
+    y = si.mixed(M).solve(b)
+    expected = M.solve(b)
+    np.testing.assert_allclose(y, expected, atol=1e-4 * np.abs(expected).max())
+
+
+def test_one_more_solve_only_out_of_range():
+    calls: list = []
+
+    class Scaled:
+        dtype, shape, accepts_blocks = np.dtype(np.float32), (3, 3), True
+
+        def __init__(self, factor):
+            self.factor = np.float32(factor)
+
+        def solve(self, b):
+            calls.append(b.shape)
+            with np.errstate(over="ignore", invalid="ignore"):
+                return self.factor * (self.factor * b)
+
+    for factor, count in ((1., 1), (1e9, 1), (1e-9, 1), (1e25, 2), (1e-25, 2)):
+        calls.clear()
+        b = np.array([[1., 0., np.inf], [2., 0., 1.], [3., 0., 1.]])
+        with np.errstate(invalid="ignore"):
+            x = si.mixed(Scaled(factor)).solve(b)
+        assert len(calls) == count
+        np.testing.assert_allclose(x[:, 0], float(np.float32(factor))**2 * b[:, 0], rtol=1e-6)
+        assert not x[:, 1].any() and not np.isfinite(x[:, 2]).all()

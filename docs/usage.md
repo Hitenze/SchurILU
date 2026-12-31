@@ -923,12 +923,18 @@ x, info = si.fgmres(A, b, M=M, tol=1e-10)
 
 It scales each column of the vector by a power of 2 to a largest entry between 0.5
 and 1, rounds it to `M.dtype`, solves, and undoes the scaling in the dtype of the
-vector. So the sizes of `b` and of the residuals do not matter. The real and
+vector. So the sizes of `b` and of the residuals do not matter. If the result is out of
+range or tiny then, it solves once more with a smaller or larger scale. The real and
 imaginary parts of a complex vector are separate columns for a real `M`.
 
 `M` is any preconditioner with a `dtype`, on the CPU or on a GPU. The vector is a
 NumPy array or a tensor on the CPU, or a tensor on the device of `M`. The result has
-its dtype and device.
+its dtype and device. It is complex for a complex `M`, and an integer vector gives the
+floating point dtype of its product with `M`.
+
+A preconditioner from `schurilu.distributed` raises `TypeError`. Let its local solvers be
+mixed instead:
+`dist.block_jacobi(A, lambda B: si.mixed(si.ilu0(B.astype(np.float32))))`.
 
 Steps to a relative residual of `1e-10`, `1e-12` for PCG, with a random right-hand
 side and FGMRES with restart 50:
