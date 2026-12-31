@@ -182,11 +182,49 @@ def test_inaccurate_factors_warn(monkeypatch):
         return S.flip(0, 1).to_sparse_csr()
 
     monkeypatch.setattr(_cudss._Handle, "schur_complement", reversed_order)
-    with pytest.warns(RuntimeWarning, match="trial solve has relative backward error"):
-        fake(A, 20)
+    for unit in (1, 2.0**-40, 2.0**40):
+        rows, cols = np.ones((2, 30))
+        rows[3], cols[25] = unit, 1 / unit
+        with pytest.warns(RuntimeWarning, match="trial solve has relative backward error"):
+            fake(sparse.csr_matrix(sparse.diags(rows) @ A @ sparse.diags(cols)), 20)
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         fake(A, 20, check_stability=False)
+
+
+@pytest.mark.parametrize("dtype, unit", [(np.float32, 2.0**24), (np.float64, 2.0**50)])
+def test_partial_factorization_with_two_units(dtype, unit):
+    """The second field has its own unit and enters the equations of half of the first one."""
+    K = fd3d(4, 4, 4) + sparse.identity(64)
+    G = sparse.diags((np.arange(64) < 32).astype(float))
+    A = sparse.csr_matrix(sparse.bmat([[K, G], [-G, K]]))
+    size = np.repeat([1, unit], 64)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        M = fake(sparse.csr_matrix(A @ sparse.diags(size), dtype=dtype), 118)
+    S = M.S.to_dense().numpy() / size[118:]
+    D = A.toarray()
+    expected = D[118:, 118:] - D[118:, :118] @ np.linalg.solve(D[:118, :118], D[:118, 118:])
+    np.testing.assert_allclose(S, expected, atol=1e3 * np.finfo(dtype).eps)
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_dense_factors_with_uneven_rows(cpu_as_gpu, dtype):
+    """Partial pivoting alone would take a row in small units for a small pivot."""
+    big = 0.1 / np.finfo(dtype).eps**1.1
+    A = np.array([[1, big], [1, 1]], dtype=dtype)
+    for M in (_dense.dense_lu(A), si.GeMSLR(sparse.csr_matrix(A), nlev=1, device="cuda")):
+        np.testing.assert_allclose(M.solve(np.array([1 + big, 2], dtype=dtype)), 1, rtol=1e-6)
+    tiny = np.finfo(dtype).tiny
+    A = np.array([[1, 1], [tiny / 8, tiny / 4]], dtype=dtype)
+    np.testing.assert_allclose(_dense.dense_lu(A).solve(A @ np.ones(2)), 1, rtol=1e-5)
+    A = np.array([[1, 1], [1000, 2000]], dtype=dtype)
+    for given in (torch.from_numpy(A), torch.from_numpy(A).to_sparse_csr()):
+        M = _dense.dense_lu(given)
+        assert M._scales is not None and M.nnz == 4
+        np.testing.assert_allclose(M.solve(A @ np.ones(2)), 1, rtol=1e-4)
+        np.testing.assert_array_equal(given.to_dense(), A)
+    assert _dense.dense_lu(matrix(20, dtype).toarray())._scales is None
 
 
 def test_integer_types_of_the_schur_complement(monkeypatch):
@@ -329,7 +367,8 @@ def test_users_solvers_run_on_the_stream_of_the_setup(cpu_as_gpu, monkeypatch):
         recorded.clear()
 
 
-def test_eliminate_and_back_substitute_on_different_streams(monkeypatch):
+@pytest.mark.parametrize("dtype, size", [(np.float64, 1), (np.float32, 1e200)])
+def test_eliminate_and_back_substitute_on_different_streams(monkeypatch, dtype, size):
     """The user cannot keep the vectors in w until the second stream has read them."""
     log: list = []
     first, second, third = (Stream(i, log) for i in (1, 2, 3))
@@ -338,18 +377,87 @@ def test_eliminate_and_back_substitute_on_different_streams(monkeypatch):
     for module in (_direct, _cudss):
         monkeypatch.setattr(module, "current_stream", lambda device: current)
         monkeypatch.setattr(module, "record", lambda stream, *v: recorded.append((stream.cuda_stream, v)))
-    A = matrix(20)
+    A = matrix(20, dtype)
     M = fake(A, 12)
     S = _dense.dense_lu(M.S)
     current = second
-    w, g = M.eliminate(torch.ones(20, dtype=torch.float64))
+    w, g = M.eliminate(torch.full((20,), size, dtype=torch.float64))
     y = S.solve(g)
+    enter = M._enter
+
+    def noted(*args):
+        log.append("enter")
+        return enter(*args)
+
+    monkeypatch.setattr(M, "_enter", noted)
+    held = [w.rows] if w.like.scale is None else [w.rows, w.like.scale]
+    assert len(held) == (1 if size == 1 else 2)
     for current in (second, third):
         log.clear()
         recorded.clear()
-        np.testing.assert_allclose(A @ M.back_substitute(w, y).numpy(), 1)
-        kept = any(stream == 3 and v is w.rows for stream, group in recorded for v in group)
-        assert kept == ((3, "waits for", 2) in log) == (current is third)
+        np.testing.assert_allclose(A @ M.back_substitute(w, y).numpy() / size, 1, rtol=1e-5)
+        for item in held:
+            kept = any(stream == 3 and v is item for stream, group in recorded for v in group)
+            assert kept == (current is third)
+        assert (log[0] == (3, "waits for", 2)) == (current is third)
+
+
+def test_schur_complement_of_nothing_is_finished(monkeypatch):
+    """S is A, which PyTorch may still copy to the device. The user can read S on any stream."""
+    log = []
+    stream = Stream(1, [])
+    monkeypatch.setattr(stream, "synchronize", lambda: log.append("done"), raising=False)
+    monkeypatch.setattr(_direct, "current_stream", lambda device: stream)
+    fake(matrix(20), 0, check_stability=False)
+    assert log
+
+
+def test_schur_solvers_can_return_the_same_storage_again(monkeypatch):
+    A = matrix(20)
+    M = fake(A, 12)
+    inverse = torch.linalg.inv(M.S.to_dense())
+    out = torch.empty(8, dtype=torch.float64)
+    seen = []
+
+    def solve(g):
+        torch.mv(inverse, g, out=out)
+        seen.append(out)
+        return out
+
+    enter = M._enter
+
+    def noted(b, *args):
+        if args:
+            seen.append(b)
+        return enter(b, *args)
+
+    monkeypatch.setattr(M, "_enter", noted)
+    np.testing.assert_allclose(A @ M.with_schur_solver(solve).solve(torch.ones(20, dtype=torch.float64)), 1)
+    assert seen[1] is not seen[0] and seen[1].data_ptr() != seen[0].data_ptr()
+
+
+def test_solvers_with_parameters_of_a_network(cpu_as_gpu):
+    A = matrix(20)
+    b = torch.ones(20, dtype=torch.float64)
+
+    def method(block):
+        dense = getattr(block, "tensor", block).to_dense()
+        weight = torch.nn.Parameter(torch.linalg.inv(dense))
+
+        class Solver:
+            device = CPU
+
+            def solve(self, b):
+                return weight @ b
+
+        return Solver()
+
+    M = fake(A, 12)
+    for solver in (M.with_schur_solver(method(M.S)),
+                   si.GeMSLR(A, nlev=1, device="cuda", last_method=method)):
+        x = solver.solve(b)
+        assert not x.requires_grad
+        np.testing.assert_allclose(A @ x.numpy(), 1)
 
 
 def test_memory_goes_back_to_the_card_before_the_second_try(monkeypatch):
@@ -482,6 +590,22 @@ def test_cudss_objects_are_destroyed():
     assert set(fake_cudss.objects) == before
 
 
+def test_an_error_while_destroying_hides_nothing(monkeypatch):
+    """After an error cuDSS can refuse the first call, but the other objects must go."""
+    gc.collect()
+    before = len(fake_cudss.objects)
+
+    def refuse(handle, data):
+        raise fake_cudss.cuDSSError("INVALID_VALUE (3)")
+
+    monkeypatch.setattr(fake_cudss, "data_destroy", refuse)
+    fake_cudss.fail_next[:] = ["EXECUTION_FAILED (5)"]
+    with pytest.raises(RuntimeError, match="EXECUTION_FAILED"):
+        fake(matrix(20))
+    gc.collect()
+    assert len(fake_cudss.objects) == before + 1
+
+
 @pytest.mark.parametrize("dtype", [np.float32, np.complex64])
 def test_wide_right_hand_sides_stay_in_range(dtype):
     """Single precision factors solve for double precision vectors of any size."""
@@ -502,6 +626,26 @@ def test_wide_right_hand_sides_stay_in_range(dtype):
     close(M.solve(z) / 1e200, x)
     x = M.solve((b * (1 + 1j)).conj())
     close(M.solve(torch.from_numpy(z).conj()).numpy() / 1e200, x)
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.complex64])
+def test_interface_values_of_another_size(dtype):
+    """back_substitute takes any y, also one far larger or smaller than b."""
+    A = matrix(20, dtype)
+    M = fake(A, 12)
+    D = A.toarray().astype(np.result_type(dtype, np.float64))
+    b, y = rhs(20, 3, D.dtype), rhs(8, 3, D.dtype)
+    sizes = np.array([[1, 1e60, 0], [1, 1e-60, 0], [1e60, 1, 0], [1e-60, 1, 1], [0, 1e60, 1],
+                      [1e60, 1e-60, 1e200]]).reshape(-1, 1, 3)
+    for p in sizes:
+        for q in sizes:
+            w, _ = M.eliminate(b * p)
+            x = M.back_substitute(w, y * q)
+            expected = np.linalg.solve(D[:12, :12], (b * p)[:12] - D[:12, 12:] @ (y * q))
+            size = np.maximum(p, q)[0]
+            size[size == 0] = 1
+            np.testing.assert_allclose(x[:12] / size, expected / size, atol=1e-5)
+            np.testing.assert_array_equal(x[12:], y * q)
 
 
 @pytest.mark.parametrize("dtype", [np.float32, np.complex64])
@@ -948,6 +1092,39 @@ def test_gemslr_with_a_users_solver_on_the_device(cpu_as_gpu, dtype):
             class Bad(Solver):
                 solve = staticmethod(bad)
             si.GeMSLR(A, last_method=Bad, **options)
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.complex64])
+def test_gemslr_with_direct_solvers_of_another_precision(cpu_as_gpu, dtype):
+    A = sparse.csr_matrix(fd3d(6, 6), dtype=dtype)
+    b = rhs(36, 2, dtype)
+
+    def double(block):
+        return _dense.dense_lu(block.tensor.to(torch.promote_types(block.tensor.dtype, torch.float64)))
+
+    M = si.GeMSLR(A, device="cuda", rank_k=36, block_method=double, last_method=double, **options(2))
+    x = M.solve(b)
+    assert x.dtype == dtype
+    np.testing.assert_allclose(A @ x, b, atol=1e-4)
+    with pytest.raises(TypeError, match="returned complex values"):
+        si.GeMSLR(fd3d(6, 6), device="cuda", last_method=lambda C: _dense.dense_lu(C.tensor * 1j))
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.complex64])
+def test_single_precision_gemslr_keeps_large_corrections(cpu_as_gpu, dtype):
+    """C is nearly singular but A is not. The largest eigenvalue sets the limit for dropping others."""
+    rng = np.random.default_rng(0)
+    B = sparse.diags([4.0, -1, -1], [0, 1, -1], shape=(60, 60))
+    w = rng.uniform(0.2, 0.5, 39)
+    C = sparse.diags([np.r_[w, 0] + np.r_[0, w] + 1e-3, -w, -w], [0, 1, -1])
+    E = sparse.random(40, 60, 0.1, random_state=rng)
+    A = sparse.csr_matrix(sparse.bmat([[B, -E.T], [E, C]]), dtype=dtype)
+    x = np.ones(100)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        M = si.GeMSLR(A, device="cuda", p=np.arange(100), lev_ptr=np.array([0, 60, 100]),
+                      rank_k=40, arnoldi_maxiter=100)
+    np.testing.assert_allclose(M.solve(A @ x), x, atol=0.02)
 
 
 def test_gemslr_checks_the_methods(cpu_as_gpu):

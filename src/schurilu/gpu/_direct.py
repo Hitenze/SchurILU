@@ -147,11 +147,14 @@ class Columns(NamedTuple):
     tail: tuple
     dtype: torch.dtype
     split: bool  # real and imaginary parts are separate rows
-    scale: Any  # powers of two taken out of each row
+    scale: Any  # exponents of the powers of two taken out of each row
+
+
+EMPTY = -2**20  # the exponent of a row of zeros, which any scale fits
 
 
 def _row_scale(rows, dtype):
-    """Exponents in two halves that bring the largest entry in each row to about 1.
+    """Exponents that bring the largest entry in each row to about 1.
 
     They are zero where this entry is a normal number in dtype, as in superlu.
     """
@@ -162,16 +165,47 @@ def _row_scale(rows, dtype):
     limits = torch.finfo(dtype)
     fits = (largest <= limits.max) & (largest >= limits.tiny)
     exponent = torch.where(fits, 0, torch.frexp(largest)[1])
-    # One factor 2**exponent could overflow for subnormal entries.
+    return torch.where(largest == 0, EMPTY, exponent)
+
+
+def limited(exponent, dtype):
+    """The nearest exponent for which 2**exponent and 2**-exponent are normal numbers."""
+    top = int(np.frexp(torch.finfo(dtype).max)[1]) - 2
+    return exponent.clamp(-top, top)
+
+
+def powers(exponent, dtype):
+    """2**exponent in a real type."""
+    return torch.ldexp(torch.ones_like(exponent, dtype=dtype), exponent)
+
+
+def shifted(x, exponent, dtype):
+    """x * 2**exponent, where 2**exponent alone could overflow."""
     half = torch.div(exponent, 2, rounding_mode="floor")
-    return half, exponent - half
+    return x * powers(half, dtype) * powers(exponent - half, dtype)
 
 
-def _scaled(rows, scale, sign):
+def scaled(rows, scale, sign):
     """Scale in double precision, where the powers of two are exact."""
-    for exponent in scale:
-        rows = rows * torch.ldexp(torch.ones_like(exponent, dtype=torch.float64), sign * exponent)
-    return rows
+    return shifted(rows, torch.where(scale == EMPTY, 0, sign * scale), torch.float64)
+
+
+def equilibrate(rows, cols, val, shape, steps=10):
+    """Exponents r and c for which the rows and columns of 2**(r_i + c_j) a_ij have maxima near 1.
+
+    This is Ruiz's iteration on the exponents of the entries, which cannot overflow.
+    """
+    size = torch.view_as_real(val).abs().amax(-1) if val.is_complex() else val.abs()
+    keep = size > 0
+    rows, cols = rows[keep], cols[keep]
+    exponent = torch.frexp(size[keep])[1].to(torch.float32)
+    r, c = (torch.zeros(n, dtype=torch.float32, device=val.device) for n in shape)
+    for _ in range(steps):
+        now = exponent + r[rows] + c[cols]
+        for x, index in ((r, rows), (c, cols)):
+            largest = torch.full_like(x, -torch.inf).scatter_reduce(0, index, now, "amax")
+            x -= torch.where(largest > -torch.inf, largest / 2, 0)
+    return tuple(limited(x.round().to(torch.int32), size.dtype) for x in (r, c))
 
 
 class DirectSolver:
@@ -206,7 +240,8 @@ class DirectSolver:
         """Apply a user's solver on the stream of the setup.
 
         The memory that it holds is unknown. PyTorch can reuse that memory as soon as the solver
-        is deleted, which is safe only for work on this stream.
+        is deleted, and the solver can return the same storage again, which is safe only for work
+        on this stream. So solve must return a copy of what the solver returns.
         """
         stream = current_stream(self.device)
         if stream == self._home:
@@ -232,7 +267,7 @@ class DirectSolver:
         """The columns of b as the rows of a tensor, and what _leave needs to undo it.
 
         A b in a wider type can be out of range for the factors, so its columns are scaled.
-        With like, b must have the columns of an earlier one and is scaled as that was.
+        With like, b must have the columns of an earlier one, and one scale must fit both.
         """
         n = self.n if n is None else n
         array = not isinstance(b, torch.Tensor)
@@ -257,21 +292,24 @@ class DirectSolver:
         if split:
             rows = torch.cat((rows.real, rows.imag))
         scale = None
+        if torch.finfo(b.dtype).max > torch.finfo(self._torch_dtype).max:
+            scale = _row_scale(rows, self._torch_dtype)
         if like is not None:
             if tuple(b.shape[1:]) != like.tail or split != like.split:
                 raise ValueError("y must have the columns and the kind (real or complex) of b")
-            scale = like.scale
-        elif torch.finfo(b.dtype).max > torch.finfo(self._torch_dtype).max:
-            scale = _row_scale(rows, self._torch_dtype)
+            if like.scale is not None:
+                scale = like.scale if scale is None else torch.maximum(scale, like.scale)
+            elif scale is not None:
+                scale = scale.clamp(min=0)
         if scale is not None:
-            rows = _scaled(rows, scale, -1)
+            rows = scaled(rows, scale, -1)
         # cuDSS reads the memory, which a lazy conjugate or negative view does not describe.
         rows = rows.to(self._torch_dtype).resolve_conj().resolve_neg().contiguous()
         return rows, Columns(array, tuple(b.shape[1:]), dtype, split, scale)
 
     def _leave(self, X: torch.Tensor, like: Columns) -> Any:
         if like.scale is not None:
-            X = _scaled(X, like.scale, 1)
+            X = scaled(X, like.scale, 1)
         if like.split:
             re, im = X.chunk(2)
             X = torch.complex(re, im)

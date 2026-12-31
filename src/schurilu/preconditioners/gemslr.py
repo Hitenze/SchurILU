@@ -321,8 +321,10 @@ class GeMSLR:
         schur_error: Any = (_SchurError(self, levi) if self._hierarchy is None
                             else self._hierarchy.schur_error(levi))
         work_dtype = np.result_type(self.dtype, np.float64)
-        solve_dtype = work_dtype if self.device is None else self.dtype
-        self._unit_tol = float(np.sqrt(np.finfo(solve_dtype).eps))
+        if self.device is None or self.dtype == work_dtype:
+            self._unit_tol = float(np.sqrt(np.finfo(np.float64).eps))
+        else:  # the device solves in single precision, where sqrt(eps) would drop useful directions
+            self._unit_tol = 10 * float(np.finfo(self.dtype).eps)
         if rank_k == nC and self.arnoldi_maxiter >= nC:
             m = nC
             V = np.eye(nC, dtype=work_dtype)
@@ -363,7 +365,7 @@ class GeMSLR:
         if dropped:
             warnings.warn(
                 f"GeMSLR: dropped {dropped} low-rank direction(s) with eigenvalue "
-                "within sqrt(eps) of 1 (near-singular Schur complement)",
+                f"within {self._unit_tol:.0e} of 1 (near-singular Schur complement)",
                 RuntimeWarning,
                 stacklevel=2,
             )

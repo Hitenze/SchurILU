@@ -85,7 +85,7 @@ class Hierarchy(DirectSolver):
         if not X.numel():
             return X
         solver = level["solver"]
-        if isinstance(solver, DirectSolver):
+        if isinstance(solver, DirectSolver) and solver.dtype == self.dtype:
             return solver.solve(X.T).T
 
         def solve(B):
@@ -95,7 +95,7 @@ class Hierarchy(DirectSolver):
                                 f"{tuple(X.T.shape)} on {self.device}")
             if Y.is_complex() and not X.is_complex():
                 raise TypeError("a solver of a GeMSLR block returned complex values for real ones")
-            return Y.to(self._torch_dtype, copy=True).T
+            return Y.detach().to(self._torch_dtype, copy=True).T
 
         # A user's solver can overwrite its input and return the same storage again.
         return self._at_home(solve, X.T.clone())

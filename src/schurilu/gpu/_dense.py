@@ -3,16 +3,47 @@ from __future__ import annotations
 
 from schurilu.utils._helpers import _NONFINITE
 
-from ._direct import DirectSolver, csr_tensor, dense_tensor, torch, torch_device, unwrap
+from ._direct import (
+    DirectSolver, csr_tensor, dense_tensor, limited, powers, torch, torch_device, unwrap,
+)
 
 # Entries copied at once, with 16 bytes each for their positions.
 _CHUNK = 2**20
 
 
+def _largest(A, dim):
+    """The largest magnitude in each row (dim=1) or column (dim=0)."""
+    return torch.linalg.vector_norm(A, ord=torch.inf, dim=dim)
+
+
+def _balance(A, own):
+    """Scale rows and columns to largest entries of about 1, unless all are within a factor of 10.
+
+    Without this, partial pivoting fails for equations in very different units. A is overwritten
+    if it is our own.
+    """
+    if not A.numel():
+        return A, None
+    largest = _largest(A, 1), _largest(A, 0)
+    if not bool(torch.stack([x.min() < x.max() / 10 for x in largest]).any()):
+        return A, None
+    dtype = largest[0].dtype
+    exponents = [torch.zeros_like(x, dtype=torch.int32) for x in largest]
+    A = A if own else A.clone()
+    for _ in range(10):
+        for dim, x in ((1, exponents[0]), (0, exponents[1])):
+            half = torch.div(torch.frexp(_largest(A, dim))[1] + 1, 2, rounding_mode="floor")
+            step = powers(limited(x - half, dtype) - x, dtype)
+            A *= step[:, None] if dim else step
+            x.copy_(limited(x - half, dtype))
+    return A, [powers(x, dtype) for x in exponents]
+
+
 class DenseLU(DirectSolver):
 
-    def __init__(self, A: torch.Tensor) -> None:
+    def __init__(self, A: torch.Tensor, own: bool = False) -> None:
         super().__init__(A.shape[0], A.dtype, A.device)
+        A, self._scales = _balance(A, own)
         self._lu, self._pivots, info = torch.linalg.lu_factor_ex(A)
         if self.n and int(info) != 0:
             raise RuntimeError(f"Factor is exactly singular (zero pivot in column {int(info) - 1})")
@@ -22,10 +53,13 @@ class DenseLU(DirectSolver):
         return self.n * self.n
 
     def _tensors(self):
-        return self._lu, self._pivots
+        return self._lu, self._pivots, *(self._scales or ())
 
     def _solve(self, B):
-        return torch.linalg.lu_solve(self._lu, self._pivots, B.T).T.contiguous()
+        if self._scales is None:
+            return torch.linalg.lu_solve(self._lu, self._pivots, B.T).T.contiguous()
+        r, c = self._scales
+        return torch.linalg.lu_solve(self._lu, self._pivots, (B * r).T).T * c
 
     def __repr__(self) -> str:
         return f"DenseLU(n={self.n}, dtype={self.dtype}, device={self.device})"
@@ -66,4 +100,4 @@ def dense_lu(A, *, device=None, check_finite: bool = True) -> DenseLU:
         A = csr_tensor(A, device, False, copy=False)
     if A.shape[0] != A.shape[1]:
         raise ValueError(f"matrix must be square, got shape {tuple(A.shape)}")
-    return DenseLU(A if dense else _to_dense(A, check_finite))
+    return DenseLU(A) if dense else DenseLU(_to_dense(A, check_finite), own=True)

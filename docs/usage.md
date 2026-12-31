@@ -643,10 +643,14 @@ The solvers also work alone:
   block with zeros on its diagonal can need replaced pivots. The trial solve
   checks the factors and `S`. When the leading block is close to singular, `S` has
   large entries and the full solution loses digits without a warning.
-- `dense_lu(A)` is a dense LU with partial pivoting, on the CPU or the GPU.
+- `dense_lu(A)` is a dense LU with partial pivoting, on the CPU or the GPU. It scales
+  the rows and columns first when their largest entries differ by more than a factor
+  of 10.
 
 A solve can run on any `torch.cuda.Stream`. Call the solvers from one host thread at
-a time, because cuDSS is not thread-safe.
+a time, because cuDSS is not thread-safe. If the GPU runs out of memory in a solve
+with cuDSS, free some and factor the matrix again. Factors from cuDSS cannot be
+copied or pickled.
 
 Install PyTorch with CUDA support first, then `schurilu[gpu]` for CUDA 13 or
 `schurilu[gpu-cu12]` for CUDA 12. `python -c "import torch; print(torch.version.cuda)"`
