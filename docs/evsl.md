@@ -78,7 +78,8 @@ without `M` and up to 2e-13 times it with `M`. With an ill-conditioned `M` the e
 themselves are accurate only to about the machine precision times its condition number, after
 scaling its diagonal to 1, so values that far outside are returned, too. Do not put `a` or `b`
 on an eigenvalue: choose them in gaps of the spectrum. The records in `info["slice_results"]`
-hold the pairs of a slightly wider interval.
+hold the pairs of a slightly wider interval. If these errors are not small against `b - a`,
+`evsl` warns and reports the slices as not converged.
 
 A slice has converged if all its pairs pass this test and no other eigenvalue is
 left. For the second part let `φ_j` be the Lanczos polynomials of the last search. An

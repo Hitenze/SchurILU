@@ -65,8 +65,8 @@ Reference software distributed separately
   https://www-users.cse.umn.edu/~saad/software/
 
 Native wheels
-The _core extension includes ARMS, ILUTP and the threaded k-way
-partitioner. Its C++ sources and CMake build file are in
+The _core extension includes ARMS, ILUTP, the threaded k-way
+partitioner and the kernels of eigen.evsl. Its C++ sources and CMake build file are in
 schurilu/_native_src. The source distribution includes the Python
 modules, C++ sources and build configuration for the same release.
 The extension also includes nanobind (BSD-3-Clause, LICENSE.nanobind)

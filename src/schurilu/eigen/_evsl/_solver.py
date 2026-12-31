@@ -416,7 +416,8 @@ def evsl(A: Any, M: Any = None, a: float = 0.0, b: float = 1.0, method: str = "P
     ``||M x||`` times ``max(|a|, |b|)`` or the width of the spectrum, whichever is
     smaller, with a factor from 1e-6 (``PLanN``) to 1e-10 (``PSI``).
     A slice that stops early raises a ``RuntimeWarning`` and has ``converged=False``
-    in ``info["slice_results"]``.
+    in ``info["slice_results"]``.  So does an interval that is too narrow for the rounding
+    errors, which grow with the spectral radius.
     """
     a, b = check_interval((a, b), "[a, b]")
     nslices = check_int(nslices, "nslices", 1)
@@ -532,6 +533,13 @@ def evsl(A: Any, M: Any = None, a: float = 0.0, b: float = 1.0, method: str = "P
                 warnings.warn("eigen.evsl: slice [{!r}, {!r}] stopped before convergence, "
                               "eigenvalues can be missing".format(*rec.interval),
                               RuntimeWarning, stacklevel=2)
+        outside = float(np.maximum(a - lam, lam - b).max(initial=0.))
+        if b > a and outside > 1e-3 * (b - a):
+            for rec in records:
+                rec.converged = False
+            warnings.warn(f"eigen.evsl: with a spectral radius of {size:.1e} rounding errors do not "
+                          f"show which eigenvalues are in [{a!r}, {b!r}], some are up to "
+                          f"{outside:.1e} outside", RuntimeWarning, stacklevel=2)
     elif bounds is not None:
         # Nothing else shows that the bounds are too narrow.
         ends = bounds_or_point(pencil, rng=rng)

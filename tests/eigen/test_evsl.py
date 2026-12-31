@@ -875,3 +875,27 @@ def test_projection_when_divide_and_conquer_fails(monkeypatch):
     lam, Z, R = _solvers.project(A, np.eye(4), np.eye(4), np.eye(4))
     np.testing.assert_allclose(lam, [1., 2., 2., 3.])
     assert np.max(np.abs(R)) < 1e-14
+
+
+@pytest.mark.parametrize("interval,nslices,count", [((5., 6.), 1, 120), ((4., 6.), 3, 165)])
+def test_psi_goes_on_while_the_slice_is_empty(interval, nslices, count):
+    """Before the filter has worked no Ritz value may be inside, although 6 has 120 copies."""
+    A = sp.csr_matrix(sum(sp.kron(sp.kron(sp.eye(2**i), [[1., -1.], [-1., 1.]]), sp.eye(2**(9 - i)))
+                          for i in range(10)))
+    r = eigen.evsl(A, None, *interval, nslices=nslices, method="PSI")
+    assert len(r.eigenvalues) == count
+    np.testing.assert_allclose(r.eigenvalues, np.round(r.eigenvalues), atol=1e-9)
+
+
+@pytest.mark.parametrize("huge", [1e6, 1e10, 1e12, 1e14])
+def test_interval_narrower_than_the_rounding_errors(huge):
+    d = np.random.default_rng(3).uniform(-1, 1, 150)
+    inside = np.sort(d[1:][np.abs(d[1:]) <= .5])
+    d[0] = huge
+    if huge <= 1e10:
+        r = eigen.evsl(sp.diags(d), None, -.5, .5, max_deg=1000)
+        np.testing.assert_allclose(r.eigenvalues, inside, atol=1e-6)
+    else:
+        with pytest.warns(RuntimeWarning, match="rounding errors do not show"):
+            r = eigen.evsl(sp.diags(d), None, -.5, .5, max_deg=1000)
+        assert not any(rec.converged for rec in r.info["slice_results"])

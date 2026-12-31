@@ -457,7 +457,7 @@ def subspace_iteration(pencil: Pencil, f: Any, a: float, b: float, *, nev: int, 
         slack = 10 * EPS * max(abs(a), abs(b))
         inside = (lam >= a - slack) & (lam <= b + slack)
         good = (res < tol) & sides.settled(pencil, lam, R)
-        if np.all(good[inside]):
+        if np.all(good[inside]) and (inside.any() or it >= min(max_its, 10)):
             if (full_band or inside.sum() >= X.shape[1]) and grown < X.shape[1] < n:
                 # Every vector of the block is inside, so there may be more eigenvalues.
                 # The filter removes the new vectors if there are none.
