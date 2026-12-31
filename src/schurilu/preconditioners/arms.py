@@ -15,6 +15,7 @@ from schurilu import backend as _backend
 from schurilu._operators import apply_native, csr
 from schurilu._params import check_int, check_real
 from schurilu.preconditioners._base import (
+    _on_gpu,
     _magnitudes, _reciprocal, _replacement_pivot, _row_mean_abs, _subtract_scaled, _vanishing,
     _warn_replaced_pivots,
 )
@@ -671,6 +672,13 @@ def arms(
     """Build a multilevel ARMS preconditioner using ITSOL or armsC ordering."""
     if not isinstance(variant, str) or variant not in ("itsol", "armsc"):
         raise ValueError(f"variant must be 'itsol' or 'armsc', got {variant!r}")
+    if _on_gpu(A, backend):
+        from schurilu import parallel
+
+        if variant == "armsc":
+            options["check_stability"] = check_stability
+        return parallel.arms(A, nlev, droptol=droptol, lfil=lfil, variant=variant,
+                             check_finite=check_finite, **options)  # type: ignore[return-value]
     if variant == "itsol":
         A = _canonical_csr(A, options.get("dtype"), check_finite)
         dtype = get_dtype(A, options.get("dtype"))

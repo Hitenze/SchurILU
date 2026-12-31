@@ -52,7 +52,10 @@ cluster, load the installed one before you install mpi4py.
 
 The [parallel interface](https://github.com/Hitenze/SchurILU/blob/main/docs/usage.md#parallel-cpu-preconditioners),
 `import schurilu.parallel as sip`, uses PyTorch's CPU threads for sparse
-products, Krylov solvers, ILU, FSAI, ARMS and GeMSLR. The
+products, Krylov solvers, ILU, FSAI, ARMS and GeMSLR. With a CUDA build of
+PyTorch, `sip.SpMV(A, device="cuda")` puts a matrix on an
+[NVIDIA GPU](https://github.com/Hitenze/SchurILU/blob/main/docs/usage.md#matrices-on-an-nvidia-gpu)
+for products, FSAI(0), ILU(0) and triangular solves. The
 [distributed interface](https://github.com/Hitenze/SchurILU/blob/main/docs/distributed.md),
 `from schurilu import distributed as dist`, spreads the rows of a matrix over
 MPI processes. The base install keeps its NumPy and SciPy dependencies.

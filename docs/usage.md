@@ -211,6 +211,97 @@ NumPy promotion for float32, float64, complex64 and complex128. ARMS solves
 use at least double precision. Tensor inputs must be on the CPU with
 `requires_grad=False`. The plans have no autograd rule.
 
+## Matrices on an NVIDIA GPU
+
+Install PyTorch with CUDA support as described on pytorch.org, then
+`schurilu[parallel]`. Pass `device="cuda"`, or `"cuda:1"` for the second card,
+to put a matrix on a GPU. Everything else stays on the CPU.
+
+```python
+import torch
+import schurilu as si
+import schurilu.parallel as sip
+from schurilu.utils import fd3d
+
+A = sip.SpMV(fd3d(64, 64, 64), device="cuda")
+b = torch.ones(A.shape[0], dtype=torch.float64, device="cuda")
+M = si.ilu0(A)
+r = b - A @ M.solve(b)
+```
+
+The Krylov solvers run on the CPU and refuse a matrix on a GPU. Write an iteration
+on the GPU with `A @ x` and `M.solve(r)`.
+
+Vectors are tensors of shape `(n,)` or `(n, k)` on the device of the matrix,
+and the results have the same shape and device. A NumPy array or a tensor on
+another device raises an error instead of being copied. The dtype follows the
+promotion rules of the CPU version, so a `float32` factor applied to a
+`float64` vector computes in double precision. Products and solves don't look
+for NaN or Inf, because that would wait for the GPU. Subnormal numbers can become
+zero in both, so `float32` vectors below about `1e-35` lose digits. The first use
+of a wider dtype keeps a copy of the values in it on the GPU, also for factors.
+`torch.autocast` changes no result. If you solve on several CUDA streams, keep
+the matrix and the factors until all of them have finished.
+
+| Method | Setup | Solve |
+|---|---|---|
+| `fsai0` | GPU | two sparse products |
+| `ilu0` | GPU, or CPU if the levels are narrow | GPU, by levels |
+| `ilut`, `iluk`, `arms` | CPU threads | GPU, by levels |
+
+`fsai0` also checks that the matrix is Hermitian positive definite. Matrices with
+at most 64 rows, and those that CG on the GPU does not settle in 500 steps, are
+checked on the CPU, some with a sparse LU factorization. A row with `m` entries
+left of the diagonal needs a dense block of order `m`, and temporary memory of
+three to four times its size.
+
+`A` also keeps the matrix in host memory for the steps on the CPU.
+`sip.prepare(M, device="cuda")` copies any factors from the CPU to the GPU,
+also those of `iluc`, `ilutp` and `GeMSLR`.
+
+ILU(0) keeps the order of the matrix, so the factors and the iterations are those
+of the CPU. The rows of one level are eliminated together. With fewer than 10,000
+entries of the matrix per level on average, the factors are computed on the CPU
+and moved, which is faster there: a 64³ grid is factored on the CPU, a 96³ grid
+on the GPU. The solves still run on the GPU level by level, which is slow for
+band matrices and 1D problems: a tridiagonal matrix of order 100,000 needs 6250
+steps for each of L and U (`M.levels`). Take `"nd"` or `"multicolor"` there, or
+solve on the CPU.
+`sip.ilu0(A, ordering="multicolor")` gives a few wide levels, and with them the
+fastest setup and solves, but often needs many more iterations. Take it for
+matrices from regular grids and compare the total time. `"nd"` often lies in
+between.
+
+Steps to a relative residual of `1e-8` with a random right-hand side, FGMRES with
+restart 50. The convection adds -0.8 and 0.8 to the off-diagonal entries in one
+direction.
+
+| Matrix | Solver | Colors | Original order | Multicolor | Nested dissection |
+|---|---|---|---|---|---|
+| 7-point Laplacian, 64³ | PCG | 2 | 75 | 117 | 107 |
+| Laplacian with convection, 40³ | FGMRES | 2 | 29 | 48 | 41 |
+| nos3 | PCG | 10 | 49 | 91 | 75 |
+| sherman3 | FGMRES | 4 | 200 | 1195 | 863 |
+| saylr4 | FGMRES | 4 | 83 | over 2000 | over 2000 |
+
+A triangular solve takes one sparse product per level. Consecutive small levels
+are merged into dense blocks of up to 256 rows, whose inverses are computed at
+setup. They take memory, most where the levels are narrow. Compared with the
+arrays of the ILU(0) factors on the CPU, those on the GPU take 1.7 times as much
+for a 64³ grid in double precision and 8 times for a chain. Factors in single
+precision applied to vectors in double precision need a second set of inverses
+and take 5 and 18 to 23 times as much.
+
+A block whose inverse has large entries gets a refinement step, or goes back to
+levels, so the solves are nearly as accurate as on the CPU. For very
+ill-conditioned factors they can lose a few digits more. `M.levels` holds the
+remaining steps for L and U. ILUT and ILU(k) factors of 3D problems have hundreds
+of levels, and `sip.ilut(A, ordering="nd")` usually has the fewest. Parallel sums
+on a GPU have no fixed order, so the last bits can differ from run to run.
+
+`python benchmarks/gpu_kernels.py` compares setup and solve times on the GPU and
+on the CPU threads.
+
 ## ILU factorizations
 
 Every factorization (`ilu0`, `iluk`, `ilut`, `iluc`, `ilutp`, `fsai0`,
@@ -667,7 +758,7 @@ solves bit for bit.
 
 The `solve` method of every preconditioner accepts `(n,)`, `(n, 1)` and
 `(n, k)` arrays. ILU, ILUTP, FSAI(0), GeMSLR and two-level solves return a
-vector for `(n, 1)`. ARMS and SuperLU preserve the shape. SuperLU returns the factor precision
-and supports complex right-hand sides with real factors. GeMSLR computes
+vector for `(n, 1)`. ARMS, SuperLU and all solves on a GPU preserve the shape.
+SuperLU returns the factor precision and supports complex right-hand sides with real factors. GeMSLR computes
 nonempty low-rank corrections in at least double precision. Its
 `LinearOperator` reports that precision.
