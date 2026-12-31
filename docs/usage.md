@@ -228,12 +228,11 @@ from schurilu.utils import fd3d
 
 A = sip.SpMV(fd3d(64, 64, 64), device="cuda")
 b = torch.ones(A.shape[0], dtype=torch.float64, device="cuda")
-M = si.ilu0(A)
-r = b - A @ M.solve(b)
+x, info = si.pcg(A, b, M=si.fsai0(A), tol=1e-8)
 ```
 
-The Krylov solvers run on the CPU and refuse a matrix on a GPU. Write an iteration
-on the GPU with `A @ x` and `M.solve(r)`.
+`fgmres`, `fgmrez`, `pcg` and `solve` run on the GPU with such a matrix, see
+[Tensors](#tensors). `A @ x` and `M.solve(b)` also work on their own.
 
 Vectors are tensors of shape `(n,)` or `(n, k)` on the device of the matrix,
 and the results have the same shape and device. A NumPy array or a tensor on
@@ -693,9 +692,13 @@ leaves the cycle count unrestricted within the `maxiter=600` budget.
 `fsai0(A)` builds a factorized sparse approximate inverse on the lower
 triangular pattern. It stores the factor as `M.L` and applies
 `M.L.conj().T @ M.L`. The default `repair=False` raises `LinAlgError`
-when the Hermitian positive definiteness check fails. With
-`repair=True`, the routine can take the Hermitian part and shift the
-diagonal to strict dominance. Each correction emits a warning. These corrections affect only the preconditioner.
+when the Hermitian positive definiteness check fails. In single precision, a
+matrix with more than 256 rows can pass although it is singular: with rounded row
+sums, the check cannot tell a barely definite matrix from a singular one. In double precision, a
+graph Laplacian usually fails it too, also where the rounded row sums on its
+diagonal make it barely definite. With `repair=True`, the routine can take the
+Hermitian part and shift the diagonal to strict dominance. Each correction emits
+a warning. These corrections affect only the preconditioner.
 
 ```python
 import numpy as np
