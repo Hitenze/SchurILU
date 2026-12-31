@@ -345,7 +345,7 @@ def test_zero_eigenvalues_of_a_graph_laplacian():
 @pytest.mark.parametrize("method", ["lanczos", "kpm"])
 def test_wrong_square_root_of_the_inverse_mass(method, complex_):
     A, M, w = pencil(100, 100., complex_)
-    L = la.cholesky(M, lower=True)
+    L = np.linalg.cholesky(M)
 
     def density(W):
         return eigen.spectral_density(A, M, method=method, bsqrt=W, hermitian=complex_)
@@ -388,7 +388,7 @@ def test_ill_conditioned_mass(complex_, operator):
     A, M, w = pencil(cond=1e8, complex_=complex_)
     options = dict(hermitian=complex_, msteps=60, nvec=100, sigma=1.)
     if operator:
-        C = la.cholesky(M, lower=True)
+        C = np.linalg.cholesky(M)
         options.update(bsolve=lambda x: la.cho_solve((C, True), x),
                        bsqrt=lambda x: la.solve_triangular(C, x, lower=True, trans="C"))
         A, M = aslinearoperator(A), aslinearoperator(M)
@@ -403,7 +403,7 @@ def test_ill_conditioned_mass(complex_, operator):
 @pytest.mark.parametrize("complex_", [False, True])
 def test_kpm_error_does_not_grow_with_the_mass_condition(complex_):
     X, M, _ = pencil(n=200, cond=1e8, complex_=complex_)
-    C, Q = la.cholesky(M, lower=True), la.eigh(X)[1]
+    C, Q = np.linalg.cholesky(M), la.eigh(X)[1]
     A = ((C @ Q)*np.linspace(0., 1., 200)) @ (C @ Q).conj().T
     d = eigen.spectral_density((A + A.conj().T)/2, M, method="kpm", hermitian=complex_)
     assert d.count_stderr(.2, .6) < 2

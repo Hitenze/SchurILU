@@ -120,7 +120,7 @@ def test_products_with_large_rounding_errors(method, matrix):
     if matrix == "biharmonic":
         K = sp.kronsum(K, K).tocsr()
         K = K @ K
-    L = la.cholesky(K.toarray(), lower=True)
+    L = np.linalg.cholesky(K.toarray())
     A = LinearOperator(K.shape, dtype=float, matvec=lambda x: la.solve_triangular(
         L, K @ la.solve_triangular(L, x, lower=True, trans="T"), lower=True))
     for k, which, seed in ((1, "SA", 0), (3, "SA", 1), (1, "LA", 2), (3, "LA", 3)):
@@ -147,7 +147,7 @@ def test_ill_conditioned_dense_mass(cond, offset):
     for seed in range(3):
         rng = np.random.default_rng([28, seed])
         M, u = random_spd(n, cond, rng), np.linalg.qr(rng.standard_normal((n, n)))[0]
-        L = la.cholesky(M, lower=True)
+        L = np.linalg.cholesky(M)
         # Without an offset the smallest eigenvalue is 0.
         K = L @ (u * np.r_[0., .1, .5 + .5*rng.random(n-2)]) @ u.T @ L.T
         solve = la.cho_factor(M)
