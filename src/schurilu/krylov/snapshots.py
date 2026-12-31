@@ -9,6 +9,7 @@ import numpy as np
 from schurilu._params import check_int
 
 from ._common import _solve_block, block_rhs, parallel_inputs, working_dtype
+from ._vectors import require_serial
 from .pcg import _pcg
 
 
@@ -118,6 +119,7 @@ def pcg_snapshots(A, b, M=None, *, base: int, maxiter: int, depths=None,
     residual of tol, by default 32 eps of the working precision. With tol=0
     it can break down on rounding errors after convergence.
     """
+    require_serial("use schurilu.distributed.pcg_snapshots", A=A, M=M)
     data = _sample(base, maxiter, depths, probabilities, nsamples, seed)
     B = block_rhs(b)
     if not B.size:

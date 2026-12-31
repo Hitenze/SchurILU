@@ -20,7 +20,7 @@ from ._common import (
     true_residual,
     use_block,
 )
-from ._vectors import layout_of, torch_module
+from ._vectors import layout_of, require_serial, torch_module
 
 
 def _rotation(a, b):
@@ -127,6 +127,7 @@ def _fgmres(A, b, x0, M, tol, maxiter, restart, atol, callback, *, complex_work,
         return solvers.fgmres(A, b, x0, M, tol, maxiter, restart, atol, callback,
                               complex_work=complex_work, method=method, block_size=block_size,
                               deflation=deflation, backend=backend)
+    require_serial("but A is not a RowOperator", A=A, M=M)
     restart = iteration_limit(restart, "restart", 1)
     maxiter = iteration_limit(maxiter, "maxiter", 0)
     b = block_rhs(b)
