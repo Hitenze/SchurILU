@@ -96,6 +96,28 @@ class _ParameterSnapshot:
         super().__delattr__(name)
 
 
+def on_vectors(product, n, x):
+    """Apply a product with columns to vectors (..., n), as SciPy 1.18 passes them.
+
+    Older versions of SciPy pass one vector or one column.
+    """
+    x = np.asarray(x)
+    if x.ndim < 2 or x.shape == (n, 1):
+        return product(x)
+    out = product(x.reshape(math.prod(x.shape[:-1]), n).T)
+    return out.T.reshape(x.shape[:-1] + (len(out),))
+
+
+def on_matrices(product, x):
+    """Apply a product with columns to matrices (..., n, k)."""
+    x = np.asarray(x)
+    if x.ndim < 3:
+        return product(x)
+    x = np.moveaxis(x, -2, 0)
+    out = product(x.reshape(len(x), math.prod(x.shape[1:])))
+    return np.moveaxis(out.reshape((len(out),) + x.shape[1:]), 0, -2)
+
+
 class KernelOperator(_ParameterSnapshot, LinearOperator):
     """A real CPU covariance or cross-covariance matrix, evaluated by tiles.
 
@@ -496,35 +518,17 @@ class KernelOperator(_ParameterSnapshot, LinearOperator):
                     out[j] += tile.T @ b[i]
         return out[:, 0] if x.ndim == 1 else out
 
-    def _batch(self, x, transpose):
-        # Vectors (..., n), or one column for older versions of SciPy.
-        x = np.asarray(x)
-        n = self.shape[1 - transpose]
-        if x.ndim < 2 or x.shape == (n, 1):
-            return self._product(x, transpose)
-        out = self._product(x.reshape(math.prod(x.shape[:-1]), n).T, transpose)
-        return out.T.reshape(x.shape[:-1] + (len(out),))
-
-    def _stack(self, x, transpose):
-        # Matrices (..., n, k).
-        x = np.asarray(x)
-        if x.ndim < 3:
-            return self._product(x, transpose)
-        x = np.moveaxis(x, -2, 0)
-        out = self._product(x.reshape(len(x), math.prod(x.shape[1:])), transpose)
-        return np.moveaxis(out.reshape((len(out),) + x.shape[1:]), 0, -2)
-
     def _matvec(self, x):
-        return self._batch(x, False)
+        return on_vectors(lambda b: self._product(b, False), self.shape[1], x)
 
     def _matmat(self, X):
-        return self._stack(X, False)
+        return on_matrices(lambda b: self._product(b, False), X)
 
     def _rmatvec(self, x):
-        return self._batch(x, True)
+        return on_vectors(lambda b: self._product(b, True), self.shape[0], x)
 
     def _rmatmat(self, X):
-        return self._stack(X, True)
+        return on_matrices(lambda b: self._product(b, True), X)
 
 
 @overload

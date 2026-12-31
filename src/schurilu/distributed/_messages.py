@@ -103,44 +103,63 @@ def alltoall(comm: Any, objects) -> List[Any]:
 
 
 def gather(comm: Any, obj: Any, root: int = 0):
-    packed = _Packed(obj)
-    header = packed.header(PIECE // comm.size)
+    def pack():
+        packed = _Packed(obj)
+        return packed, packed.header(PIECE // comm.size)
+
+    packed, header = _checked(comm, "message packing", pack)
     headers = comm.gather(header, root=root)
     out = _complete(comm, headers or [], {} if header[0] else {root: packed})
     return out if comm.rank == root else None
 
 
 def scatter(comm: Any, objects, root: int = 0):
-    headers, outgoing = None, {}
-    if comm.rank == root:
+    def pack():
+        if comm.rank != root:
+            return None, {}
         packed = [_Packed(x) for x in objects]
         headers = [x.header(PIECE // comm.size) for x in packed]
-        outgoing = {r: x for r, x in enumerate(packed) if not headers[r][0]}
+        return headers, {r: x for r, x in enumerate(packed) if not headers[r][0]}
+
+    headers, outgoing = _checked(comm, "message packing", pack)
     header = comm.scatter(headers, root=root)
     return _complete(comm, [header if r == root else None for r in range(comm.size)],
                      outgoing)[root]
 
 
 def allgather(comm: Any, obj: Any) -> List[Any]:
-    packed = _Packed(obj)
-    out = []
-    for r, (small, frames) in enumerate(comm.allgather(packed.header(PIECE // comm.size))):
+    def pack():
+        packed = _Packed(obj)
+        return packed, packed.header(PIECE // comm.size)
+
+    packed, header = _checked(comm, "message packing", pack)
+    headers = comm.allgather(header)
+
+    # Every rank keeps its own copy, so that no result shares memory with obj.
+    def buffers():
+        return [frames if small else [bytearray(f) for f in packed.frames] if r == comm.rank
+                else [bytearray(n) for n in frames] for r, (small, frames) in enumerate(headers)]
+
+    received = _checked(comm, "message buffers", buffers)
+    for r, (small, _) in enumerate(headers):
         if not small:
-            frames = packed.frames if r == comm.rank else [bytearray(n) for n in frames]
-            for frame in frames:
+            for frame in received[r]:
                 bcast_buffer(comm, np.frombuffer(frame, np.uint8), root=r)
-        out.append(_unpack([bytearray(f) for f in frames] if r == comm.rank else frames))
-    return out
+    return _checked(comm, "message contents", lambda: [_unpack(frames) for frames in received])
 
 
 def bcast(comm: Any, obj: Any, root: int = 0) -> Any:
-    packed = _Packed(obj) if comm.rank == root else None
-    small, frames = comm.bcast(packed.header(PIECE) if packed else None, root=root)
-    if packed:
-        frames = packed.frames
-    elif not small:
-        frames = [bytearray(n) for n in frames]
-    if not small:
+    def pack():
+        packed = _Packed(obj) if comm.rank == root else None
+        return packed, packed.header(PIECE) if packed else None
+
+    packed, header = _checked(comm, "message packing", pack)
+    small, sizes = comm.bcast(header, root=root)
+    if small:
+        frames = sizes
+    else:
+        frames = _checked(comm, "message buffers", lambda: (
+            packed.frames if packed else [bytearray(n) for n in sizes]))
         for frame in frames:
             bcast_buffer(comm, np.frombuffer(frame, np.uint8), root=root)
-    return obj if packed else _unpack(frames)
+    return _checked(comm, "message contents", lambda: obj if packed else _unpack(frames))
