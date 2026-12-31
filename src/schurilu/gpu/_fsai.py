@@ -10,7 +10,7 @@ from scipy.sparse.csgraph import connected_components
 from schurilu.preconditioners import fsai as _host
 
 from ._csr import (
-    TORCH_DTYPES, Csr, GpuFactor, GpuMatrix, as_gpu_matrix, full_precision, pointers, rows_of,
+    TORCH_DTYPES, Csr, GpuFactor, GpuMatrix, as_gpu_matrix, full_precision, ldexp, pointers, rows_of,
     settle, torch,
 )
 
@@ -169,7 +169,7 @@ def _dominance(rows, size, diag, count):
     zeros = torch.zeros_like(diag)
     exponent = torch.frexp(zeros.scatter_reduce(0, rows, size, "amax"))[1]
     exponent += torch.frexp((count + 2).to(diag.dtype))[1]
-    unit = torch.ldexp(torch.ones_like(diag), exponent)[rows]
+    unit = ldexp(torch.ones_like(diag), exponent)[rows]
     high = (size + unit) - unit
     return diag - zeros.index_add(0, rows, high) - zeros.index_add(0, rows, size - high)
 

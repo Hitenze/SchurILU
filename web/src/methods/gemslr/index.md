@@ -295,7 +295,8 @@ shows how to use the serial one instead.
 
 `M.solve(b)` (or `M(b)`) applies the preconditioner to a vector of shape
 `(n,)` or `(n, 1)` and returns a vector, or to every column of an `(n, k)`
-array. `M.to_linear_operator()` wraps it for SciPy. Other attributes:
+array. With `device="cuda"` it takes and returns tensors on the GPU.
+`M.to_linear_operator()` wraps a CPU preconditioner for SciPy. Other attributes:
 
 | Attribute | Meaning |
 | --- | --- |
@@ -325,6 +326,8 @@ array. `M.to_linear_operator()` wraps it for SciPy. Other attributes:
 | `arnoldi_rand_init` | `True` | Random start vector; `False` starts from all ones. |
 | `arnoldi_seed` | `0` | Seed of the private random generator. |
 | `partition` | `"auto"` | `"auto"`, `"kway"` or `"spectral"`. |
+| `block_method`, `last_method` | `None` | Functions that factor the interior blocks and the last level in place of the ILU, such as `partial(superlu, droptol=0)`. |
+| `device` | `None` | `"cuda"` factors and solves on an NVIDIA GPU, with cuDSS and dense LU as the default methods. |
 | `backend` | current default | `"auto"`, `"python"` or `"cpp"`; see [kernels](/guide/backends/). |
 | `check_finite`, `check_stability` | `True` | Check `A` for NaN and Inf, and the factors by a trial solve; see [skipping the checks](/guide/backends/#skipping-the-checks). |
 

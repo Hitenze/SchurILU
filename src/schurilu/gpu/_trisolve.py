@@ -11,7 +11,9 @@ from typing import NamedTuple, Optional
 
 import numpy as np
 
-from ._csr import TORCH_DTYPES, Csr, GpuFactor, apply, full_precision, pointers, rows_of, settle, torch
+from ._csr import (
+    TORCH_DTYPES, Csr, GpuFactor, apply, full_precision, ldexp, pointers, rows_of, settle, torch,
+)
 
 # Consecutive small levels with at most this many rows together become one dense block.
 _DENSE_ROWS = 256
@@ -104,7 +106,7 @@ class _Plan:
             # The magnitude of a complex number is up to sqrt(2) times its larger part.
             exponent = torch.frexp(C.clamp(min=tiny))[1] + int(D.is_complex())
             fits = torch.isfinite(size) & (C < limits.max / 4)
-            C = torch.ldexp(torch.ones_like(C), torch.where(fits, exponent, 0))
+            C = ldexp(torch.ones_like(C), torch.where(fits, exponent, 0))
             before = D / C
             val = A.val * C[cols] * before[rows]
             size = _magnitude(val)
@@ -341,7 +343,7 @@ class LU(GpuFactor):
         shift = max(0, int(torch.frexp(pivots.max())[1]) - maxexp // 2)
 
         def overflows(rhs, shift):
-            z = torch.ldexp(rhs, torch.tensor(-shift, device=self.device)).to(D.dtype)
+            z = ldexp(rhs, torch.tensor(-shift, device=self.device)).to(D.dtype)
             z = z[torch.argsort(self._last)[self._first]]    # from the order of U to that of L
             with full_precision(self.device):
                 self._L.solve_(z)

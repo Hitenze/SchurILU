@@ -582,6 +582,91 @@ print(info, M.partition, M.nlev, M.fill_factor())
   matrix-vector products and `arnoldi_maxits=3` cycles. Complex systems use
   conjugate inner products and the projector formed with `Z.conj().T`.
 
+#### Direct solvers for the blocks
+
+`block_method` and `last_method` replace the ILU of the interior blocks and of
+the last level. Each is a function that takes its own copy of a sparse block and
+returns an object with `solve`. The ILU options then apply only to the levels that
+still use ILU. `solve` can get double precision vectors for a single precision `A`,
+and complex ones for a real `A`. With exact factors everywhere, and `rank_k` and
+`arnoldi_maxiter` at least as large as the interface, the preconditioner is an
+exact inverse.
+
+```python
+from functools import partial
+from schurilu import superlu
+
+exact = partial(superlu, droptol=0)
+M = GeMSLR(A, rank_k=5, block_method=exact, last_method=exact)
+```
+
+`sip.GeMSLR` accepts only solvers that run in C++, such as
+`lambda B: sip.ilut(B, 0, B.shape[0], ordering="nd")` for exact factors.
+
+Exact factors of 3D blocks fill in. For the 7-point Laplacian on a 64³ grid with
+two levels and `k=8`, the preconditioner stores 43 times the entries of `A`,
+against 3.3 times with the default ILUT, and FGMRES takes 25 steps instead of 43
+(`rank_k=20`, relative residual `1e-8`, `restart=50`). A larger `k` makes the blocks smaller:
+with `k=32` the factor is 24 and FGMRES takes 34 steps.
+
+### GeMSLR on an NVIDIA GPU
+
+`GeMSLR(A, device="cuda")` partitions `A` on the CPU, factors each level on the
+GPU and solves there. Right-hand sides are tensors on that device, of shape `(n,)`
+or `(n, k)`. Interior blocks use cuDSS. The last level uses dense LU up to order
+4096 and cuDSS above it. `ilu_type`, `droptol`, `lfil` and `level_k` have no effect
+on a GPU. The solve runs in the precision of `A`. `A` can also be a dense, CSR or
+COO tensor or a matrix made by `sip.SpMV`. If it is on a GPU, it needs no `device`.
+
+`M.solve(b)` applies the preconditioner once. FGMRES takes it as `M` for a matrix and
+right-hand sides on the same device:
+
+```python
+import torch
+import schurilu.parallel as sip
+from schurilu import fgmres
+from schurilu.gpu import dense_lu
+
+A_gpu = sip.SpMV(A, device="cuda")
+M = GeMSLR(A_gpu, rank_k=20, last_method=dense_lu)
+x, info = fgmres(A_gpu, torch.from_numpy(b).cuda(), M=M, tol=1e-8)
+```
+
+A `block_method` or `last_method` of your own gets a block with `shape`, `dtype`,
+`device` and `tensor`, the block as a CSR tensor on the GPU. It returns an object
+whose `device` is that of the block and whose `solve` takes and returns tensors of
+shape `(m, k)` there, in the type of `A`. `solve` always runs on the CUDA stream on
+which `M` was built. `ilu0`, `iluk`, `ilut` and `fsai0` also work as such methods.
+
+The solvers also work alone:
+
+- `cudss(A)` is a sparse LU with cuDSS. `M.n_pivot_replaced` counts the pivots
+  that cuDSS had to replace, with a warning when there are any. A trial solve
+  after the factorization warns when the backward error exceeds the square root of
+  the machine precision. Pass `check_stability=False` to skip it.
+- `cudss(A, nB=nB)` factors only the leading block of `[B F; E C]`. `M.S` is
+  `C - E inv(B) F` as a CSR tensor. `w, g = M.eliminate(b)` gives the right-hand
+  side for `S`, and `M.back_substitute(w, y)` the full solution from its solution
+  `y`. Pass `w` on as it is, to the same `M`. `M.with_schur_solver(dense_lu(M.S))`
+  combines the steps. Here cuDSS pivots only within diagonal blocks, so a leading
+  block with zeros on its diagonal can need replaced pivots. The trial solve
+  checks the factors and `S`. When the leading block is close to singular, `S` has
+  large entries and the full solution loses digits without a warning.
+- `dense_lu(A)` is a dense LU with partial pivoting, on the CPU or the GPU. It scales
+  the rows and columns first when their largest entries differ by more than a factor
+  of 10.
+
+A solve can run on any `torch.cuda.Stream`. Call the solvers from one host thread at
+a time, because cuDSS is not thread-safe. If the GPU runs out of memory in a solve
+with cuDSS, free some and factor the matrix again. Factors from cuDSS cannot be
+copied or pickled.
+
+Install PyTorch with CUDA support first, then `schurilu[gpu]` for CUDA 13 or
+`schurilu[gpu-cu12]` for CUDA 12. `python -c "import torch; print(torch.version.cuda)"`
+prints the version. cuDSS needs Python 3.11 or later. On Linux, pip cannot install
+cuDSS 1.0 next to PyTorch 2.16.0, because the two packages pin different versions
+of cuBLAS. Use PyTorch 2.15.
+
 For standalone Arnoldi, `V, H, m, iters = arnoldi(matvec, n, neig=5)`
 returns the retained Schur vectors, the small Schur form, the retained
 dimension and the number of matrix-vector products. Use
