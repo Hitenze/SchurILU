@@ -14,8 +14,8 @@ from scipy.sparse import csr_matrix, spmatrix
 from schurilu import backend as _backend
 from schurilu._operators import csr
 from schurilu.preconditioners._base import (
-    ILUResult, _factor_input, _magnitudes, _reciprocal, _subtract_scaled,
-    _replacement_pivot, _vanishing, _warn_replaced_pivots, _warn_unstable_solve,
+    ILUResult, _TypicalSize, _ZERO_ROW_PIVOT, _factor_input, _magnitudes, _reciprocal,
+    _subtract_scaled, _replacement_pivot, _vanishing, _warn_replaced_pivots, _warn_unstable_solve,
 )
 
 __all__ = ["ilutp", "ILUTPResult"]
@@ -177,6 +177,7 @@ def _factor(n, indptr, indices, data, tnorm, w, mark, col, pos, dinv,
             permtol, band, pivoting, dtype):
     zero = dtype.type(0)
     limits = np.finfo(dtype)
+    typical = _TypicalSize(data)
     npiv = 0
     nzero = 0
     first = -1
@@ -265,7 +266,9 @@ def _factor(n, indptr, indices, data, tnorm, w, mark, col, pos, dinv,
                     npiv += 1
 
         if _vanishing(diag, limits):
-            diag = _replacement_pivot(diag, (1e-4 + tol_U) * mean / divisor, limits)
+            size = ((1e-4 + tol_U) * mean / divisor if mean > 0
+                    else typical.times(_ZERO_ROW_PIVOT))
+            diag = _replacement_pivot(diag, size, limits)
             if nzero == 0:
                 first = i
             nzero += 1

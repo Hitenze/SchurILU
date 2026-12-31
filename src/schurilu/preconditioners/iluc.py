@@ -18,6 +18,7 @@ from schurilu.preconditioners._base import (
     _ZERO_ROW_PIVOT,
     _TypicalSize,
     _factor_input,
+    _magnitudes,
     _reciprocal,
     _replacement_pivot,
     _result_from_arrays,
@@ -28,6 +29,8 @@ from schurilu.preconditioners._base import (
 )
 
 _BLEND = 0.1
+# Rounding error of a pivot in units of eps times the sum of the magnitudes of its terms.
+_ROUNDING = 16
 
 _DROP_MATLAB = -1
 _DROP_STANDARD = 0
@@ -171,12 +174,31 @@ def _symmetrize_pattern(A: csr_matrix) -> csr_matrix:
     return S
 
 
+def _largest(entries, ptr):
+    """The largest magnitude in each row (or column)."""
+    out = np.zeros(len(ptr) - 1, dtype=np.finfo(entries.dtype).dtype)
+    full = np.flatnonzero(np.diff(ptr))
+    if full.size:
+        out[full] = np.maximum.reduceat(_magnitudes(entries), ptr[full])
+    return out
+
+
+def _buries(work, pivot, others, size):
+    """Whether elimination with this pivot buries the entries of a later row (or column) of A."""
+    largest = max(others.values(), default=0.)
+    return any(w / pivot * largest > size[j] for j, w in work.items())
+
+
 def _factor(A: csr_matrix, tol: float, lfil: int, drop: int, dtype) -> ILUResult:
     n = A.shape[0]
     C = A.tocsc()
     C.sort_indices()
     piv = A.diagonal().copy()
-    limits = np.finfo(dtype)
+    limits, eps = np.finfo(dtype), np.finfo(A.dtype).eps
+    # All in units of eps: the largest entries of the rows and columns of A, and the sums of the
+    # magnitudes of the terms of each pivot, which bound its rounding error.
+    row_max, col_max = (_largest(X.data * eps, X.indptr) for X in (A, C))
+    terms = _magnitudes(piv * eps)
     typical = _TypicalSize(A.data)
     npiv, first = 0, -1
     strict = drop != _DROP_MATLAB
@@ -230,7 +252,14 @@ def _factor(A: csr_matrix, tol: float, lfil: int, drop: int, dtype) -> ILUResult
                     wl[r] = -(val[p] * ujk)
 
         pivot = piv[k]
-        if _vanishing(pivot, limits):
+        # Below this a pivot has no correct digits and can stand for an exact zero.
+        size_k, rounding = abs(pivot), _ROUNDING * terms[k]
+        replace = _vanishing(pivot, limits) or size_k < rounding
+        if not replace and size_k < min(row_max[k], col_max[k]):
+            wu_eps, wl_eps = ({j: abs(v * eps) for j, v in w.items()} for w in (wu, wl))
+            replace = (_buries(wl_eps, size_k, wu_eps, row_max)
+                       and _buries(wu_eps, size_k, wl_eps, col_max))
+        if replace:
             factor, count = 1.0e-4 + tol, len(wl) + len(wu)
             rest = [vals[cols > k], entries[rows > k]]
             if not any(v.any() for v in rest):
@@ -247,7 +276,7 @@ def _factor(A: csr_matrix, tol: float, lfil: int, drop: int, dtype) -> ILUResult
                 size = factor * (total / count) / scale
             elif pivot == 0:
                 size = typical.times(_ZERO_ROW_PIVOT)
-            pivot = _replacement_pivot(pivot, size, limits)
+            pivot = _replacement_pivot(pivot, max(size, rounding), limits)
             if npiv == 0:
                 first = k
             npiv += 1
@@ -286,7 +315,9 @@ def _factor(A: csr_matrix, tol: float, lfil: int, drop: int, dtype) -> ILUResult
         upper = set(u_keep)
         for m, multiplier in zip(l_keep, l_vals):
             if m in upper:
-                piv[m] -= multiplier * wu[m]
+                term = multiplier * wu[m]
+                piv[m] -= term
+                terms[m] += abs(term * eps)
 
     result = _to_result(n, L_idx, L_val, U_idx, U_val, inv_piv, dtype)
     result.n_pivot_replaced = npiv

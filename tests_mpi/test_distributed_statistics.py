@@ -8,8 +8,11 @@ from scipy.sparse import csc_matrix, csr_matrix
 from scipy.sparse.linalg import splu
 
 pytest.importorskip("mpi4py")
+from mpi4py import MPI
+
 import schurilu as si
 from schurilu import distributed as dist
+from schurilu.distributed import _messages
 
 
 def problem(n=17, dtype=np.float64):
@@ -273,3 +276,17 @@ def test_arithmetic_traps_on_one_rank():
         dist.lanczos_tridiagonal(A, b + 0j, M=lambda v: v, m=5)
         assert rows.norm(b) >= 0
     assert set(seen) == {"raise"}
+
+
+def test_hermitian_check_stays_apart_from_the_caller(monkeypatch):
+    # Large blocks travel in messages of their own.
+    rows, _, op, b = problem(dtype=np.complex128)
+    monkeypatch.setattr(_messages, "PIECE", 64 * rows.size)
+    comm, received = MPI.COMM_WORLD, np.zeros(1 << 12)
+    pending = comm.Irecv(received, MPI.ANY_SOURCE, MPI.ANY_TAG)
+    T = dist.lanczos_tridiagonal(op, b[rows.rows], None, 3)
+    sent = comm.Isend(np.array([rows.rank + 1.]), (rows.rank + 1) % rows.size, 5)
+    pending.Wait()
+    sent.Wait()
+    assert T.steps == 3
+    assert received[0] == (rows.rank - 1) % rows.size + 1

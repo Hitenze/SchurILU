@@ -1,9 +1,11 @@
 # Using SchurILU
 
 For matrices spread over MPI processes see [distributed matrices](distributed.md), with
-[FGMRES](distributed-fgmres.md) and [PCG](distributed-pcg.md). For the smallest or largest
-eigenpairs of a symmetric or Hermitian operator see [extreme eigenpairs](extreme.md), and for
-a general matrix see [Krylov–Schur](eigs.md). Bounds and eigenvalue counts are in
+[preconditioners](distributed-preconditioners.md), [FGMRES](distributed-fgmres.md) and
+[PCG](distributed-pcg.md). For the smallest or largest eigenpairs of a symmetric or
+Hermitian operator see [extreme eigenpairs](extreme.md), and for a general matrix see
+[Krylov–Schur](eigs.md). For all eigenpairs in an interval see
+[spectrum slicing](evsl.md). Bounds and eigenvalue counts are in
 [spectral density](spectrum.md). Covariance matrices of point sets are in
 [kernel matrices](kernels.md).
 
@@ -550,11 +552,17 @@ row sums. These routines warn once per factorization with replacements.
 Check `M.n_pivot_replaced` and `M.first_pivot_replaced` (zero-based, `-1` if
 none).
 
-Crout ILU, ILUTP and ARMS replace a pivot only if it is zero or so small that
-its reciprocal overflows. The new magnitude is `1e-4 + t` times the mean
+Crout ILU, ILUTP and ARMS replace a pivot if it is zero or so small that its
+reciprocal overflows. Crout ILU also replaces two kinds of small pivots. One is
+below `16 * eps` times the sum of the magnitudes of the terms it was computed
+from, so that it can be the rounding error of a zero. The other is so small that
+elimination with it would bury the entries of a later row and of a later column
+of `A` under rounding errors. Other small pivots stay, also in badly scaled
+matrices. The new magnitude is `1e-4 + t` times the mean
 magnitude of the entries of the row (Crout ILU: of the entries right of and
 below the pivot, or `0.03` times the mean of the other entries of the row and
-column if these are all zero). In the leading blocks of ARMS it is `1e-4 + t` itself when
+column if these are all zero). An all-zero row of ILUTP gets the same pivot as
+in ILUT. In the leading blocks of ARMS it is `1e-4 + t` itself when
 `scale=True`, since scaled rows have size about one. These methods count and
 warn in the same way. For ARMS the counts cover all levels.
 

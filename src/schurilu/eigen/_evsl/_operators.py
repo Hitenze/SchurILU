@@ -223,5 +223,5 @@ class OperatorPencil(Pencil):
                     self._inv_sqrt = factor_probe(self.B, self._lu)
                 if self._inv_sqrt is None:
                     check_probe(p.err)
-                    self._inv_sqrt = p
+                    self._inv_sqrt, self.rough_sqrt = p, p.err > PROBE_TOL
         return self._inv_sqrt

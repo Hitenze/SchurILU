@@ -62,6 +62,7 @@ PivotedLU<T> ilutp(idx_t n, const I *p, const I *a, const T *v,
     std::vector<idx_t> stamp(n, -1), upper;
     std::priority_queue<idx_t, std::vector<idx_t>, std::greater<idx_t>> lower;
     std::vector<Entry> row;
+    TypicalSize<T> typical(v, idx_t(p[n]));
     for (idx_t i = 0; i < n; ++i) {
         auto touch = [&](idx_t j) {
             if (stamp[j] == i) return;
@@ -141,7 +142,9 @@ PivotedLU<T> ilutp(idx_t n, const I *p, const I *a, const T *v,
             }
         }
         if (vanishing(d)) {
-            d = replacement_pivot(d, R((1e-4 + tol_u) * mean / divisor));
+            const R size = mean > 0 ? R((1e-4 + tol_u) * mean / divisor)
+                                    : typical.times(zero_row_pivot);
+            d = replacement_pivot(d, size);
             f.note_zero(i);
         }
         if (arms_means) f.pivots[i] = d;

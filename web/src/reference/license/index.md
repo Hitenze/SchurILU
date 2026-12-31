@@ -27,7 +27,9 @@ src/schurilu/preconditioners/ilutp.py
 src/cpp/arms.hpp
 src/cpp/arms_solve.hpp
 src/cpp/bind_arms.cpp
+src/cpp/bind_eigen.cpp
 src/cpp/bind_ilutp.hpp
+src/cpp/eigen_kernels.hpp
 src/cpp/ilutp.hpp
 ```
 
