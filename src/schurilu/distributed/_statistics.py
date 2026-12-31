@@ -1,7 +1,10 @@
 """Collective Krylov data with local vectors and replicated scalar statistics."""
 from __future__ import annotations
 
+from array import array
+from cmath import isfinite
 from collections import deque
+from math import frexp, ldexp, sqrt
 from typing import Any, Optional
 
 import numpy as np
@@ -16,8 +19,9 @@ from schurilu.krylov.planczos import _check_entries
 from schurilu.krylov.snapshots import _Recorder, _sample, snapshot_tolerance
 from . import _messages
 from ._halo import private_comm
+from ._layout import _mpi
 from ._operator import as_row_operator
-from ._pcg import _normalized, _pcg, _powers, _preconditioner_signature, _require_hermitian
+from ._pcg import _normalized, _pcg, _preconditioner_signature, _require_hermitian
 
 
 def _needs_arrays(op, name):
@@ -57,6 +61,39 @@ def pcg_snapshots(A, b, M=None, *, base: int, maxiter: int, depths=None,
     return rows.checked("finish snapshots", rec.finish, x, status)
 
 
+def _local(rows, func):
+    """Allocate and compute vectors without floating point warnings.
+
+    A failure is raised on all ranks. Outside such a call a rank that runs out of memory
+    would leave the others waiting. The reductions of `rows` and `_scaled` check a function
+    that computes their argument in the same way.
+    """
+    def quiet():
+        with np.errstate(all="ignore"):
+            return func()
+    return rows.checked("Lanczos vectors", quiet)
+
+
+def _scaled(rows, compute):
+    """Return x = compute() and the exponent of its largest component on all ranks."""
+    x = error = None
+    peak = array("d", (0., 0.))    # the second number tells the other ranks of a failure
+    try:
+        with np.errstate(all="ignore"):
+            x = compute()
+            parts = (x.real, x.imag) if np.iscomplexobj(x) else (x,)
+            largest = np.max([np.max(np.abs(p), initial=0.) for p in parts])
+        peak[0] = np.inf if np.isnan(largest) else largest    # MPI.MAX can drop NaN
+    except Exception as exc:
+        error, peak[1] = exc, 1.
+    if rows.size > 1:
+        mpi = _mpi()
+        rows.comm.Allreduce(mpi.IN_PLACE, peak, op=mpi.MAX)
+    if peak[1]:
+        rows.agree(error, "Lanczos vectors")
+    return x, frexp(peak[0])[1]
+
+
 def _check_row_entries(A, name):
     """Reject explicit complex rows with ||A - A*|| above 0.05 ||A||, as in serial Lanczos."""
     X: Any = getattr(A, "_local_rows", None)
@@ -66,7 +103,7 @@ def _check_row_entries(A, name):
     cuts = list(zip(rows.offsets[:-1], rows.offsets[1:]))
     values = X.data if issparse(X) else X
     # Entries of size one at most keep the squares in range on every rank.
-    shift = int(_powers(rows, values.reshape(-1, 1))[0])
+    _, shift = _scaled(rows, lambda: values)
 
     def split():
         S = _scaled_matrix(X, np.complex128, shift)
@@ -82,21 +119,33 @@ def _check_row_entries(A, name):
     with np.errstate(all="ignore"):
         blocks, adjoints = rows.checked("Hermitian check", split)
         received = _messages.alltoall(private_comm(rows.comm), adjoints)
-        skew, size = np.sqrt(rows.sum(rows.checked("Hermitian check", squares, received)))
+        skew, size = map(sqrt, rows.sum(rows.checked("Hermitian check", squares, received)))
     if skew > .05 * size:
         raise ValueError(f"{name} must be Hermitian")
 
 
 def _rounding_error(rows, apply, x):
     """Norm of apply(x) - apply(u) - apply(x - u) for a random u of the size of x."""
-    bits = np.random.PCG64(0).advance(rows.start)
+    def random():
+        bits = np.random.PCG64(0).advance(rows.start)
+        return (np.random.Generator(bits).random(rows.nloc) - .5).astype(x.dtype)
+
+    u = _local(rows, random)
     with np.errstate(all="ignore"):
-        u = (np.random.Generator(bits).random(rows.nloc) - .5).astype(x.dtype)
-        u *= rows.norm(x) / rows.norm(u)
-        v = x - u
+        factor = rows.norm(x) / rows.norm(u)
+    u = _local(rows, lambda: u * factor)
+    v = _local(rows, lambda: x - u)
     y, yu, yv = apply(x), apply(u), apply(v)
     with np.errstate(all="ignore"):
-        return float(rows.norm(y - yu - yv))
+        return rows.norm(lambda: y - yu - yv)
+
+
+def _ldexp(x, exponent):
+    """x * 2**exponent without an array. A rank that ran out of memory for one would be alone."""
+    try:
+        return ldexp(x, exponent)
+    except OverflowError:
+        return x * np.inf
 
 
 def _is_real(rows, value, x, y, apply, exponent=0, definite=False):
@@ -104,36 +153,52 @@ def _is_real(rows, value, x, y, apply, exponent=0, definite=False):
     imag, size = abs(value.imag), rows.norm(x)
     # The rounding of a solve has a complex part of about a tenth of eps * cond.
     limit = .5 * (abs(value.real) if definite else size * rows.norm(y))
-    if not np.isfinite(value) or imag <= limit:
-        return bool(np.isfinite(value))
+    if not isfinite(value) or imag <= limit:
+        return isfinite(value)
     # For x close to the null space y is only rounding error.
-    return bool(imag <= 10. * size * np.ldexp(_rounding_error(rows, apply, x), -exponent))
+    return bool(imag <= 10. * size * _ldexp(_rounding_error(rows, apply, x), -exponent))
 
 
-def _direction(rows, x, solve):
+def _direction(rows, compute, solve):
+    """Normalize x = compute() in the inner product of the inverse. None for x = 0."""
     # Scale each vector independently before taking an inner product. The
     # original exponents can exceed the range of a squared vector norm.
-    e = int(_powers(rows, x[:, None])[0])
-    q = _normalized(x, e)
-    if rows.norm(q) == 0.:
-        return None
+    x, e = _scaled(rows, compute)
+    q: Any = None
+    z: Any = None
+
+    def left():
+        nonlocal q
+        q = _normalized(x, e)
+        return q
+
+    def right():
+        nonlocal z
+        z = _normalized(z, f)
+        return z
 
     def inverse(v):
-        return v.copy() if solve is None else rows.checked("Lanczos inverse", solve, v.copy()).copy()
-    z = inverse(q)
-    f = int(_powers(rows, z[:, None])[0])
-    z = _normalized(z, f)
+        if solve is None:
+            return v
+        # M can overwrite its input and communicate, so agree on the copy before the call.
+        v = _local(rows, v.copy)
+        return rows.checked("Lanczos inverse", lambda: solve(v).copy())
     with np.errstate(all="ignore"):
-        energy = rows.dot(q, z)
+        if rows.norm(left) == 0.:
+            return None
+    z = inverse(q)
+    z, f = _scaled(rows, lambda: z)
+    with np.errstate(all="ignore"):
+        energy = rows.dot(q, right)
     if not _is_real(rows, energy, q, z, inverse, f, True) or energy.real <= 0:
         raise ValueError("M must apply a positive definite Hermitian inverse")
     half, odd = divmod(f, 2)
     # Reductions accumulate in float64. Do not silently promote q and z,
     # which would apply a double-precision check to a single-precision M.
-    length = float(np.sqrt(np.ldexp(energy.real, odd)))
-    with np.errstate(all="ignore"):
-        return (scale_power2(q / length, -half), scale_power2(z / length, f-half),
-                float(np.ldexp(length, e+half)))
+    length = sqrt(_ldexp(energy.real, odd))
+    q, z = _local(rows, lambda: (scale_power2(q / length, -half),
+                                 scale_power2(z / length, f-half)))
+    return q, z, _ldexp(length, e+half)
 
 
 def lanczos_tridiagonal(A, v0, M=None, m: int = 50, *, reorth: Optional[int] = None,
@@ -157,13 +222,13 @@ def lanczos_tridiagonal(A, v0, M=None, m: int = 50, *, reorth: Optional[int] = N
         dtype = working_dtype(op, v, M)
         if dtype.char not in "fdFD":
             raise TypeError("expected a real or complex floating point vector")
-        solve = None if M is None else checked(M, rows.nloc, dtype)
+        solve = None if M is None else checked(M, rows.nloc, dtype, owned=True)
         return v.astype(dtype, copy=False), limit, window, solve, preconditioner
     v, limit, window, solve, preconditioner = rows.checked("Lanczos options", prepare)
     rows.require_same((limit, window, v.dtype.str, preconditioner), "Lanczos controls")
     _check_row_entries(op, "A")
     _check_row_entries(M, "M")
-    initial = _direction(rows, v, solve)
+    initial = _direction(rows, lambda: v, solve)
     if initial is None:
         raise ValueError("v0 must be nonzero")
     q, z, beta = initial
@@ -171,30 +236,39 @@ def lanczos_tridiagonal(A, v0, M=None, m: int = 50, *, reorth: Optional[int] = N
     if not 0 < weight < np.inf:
         raise FloatingPointError("initial quadratic form is outside float64 range")
     history: Any = deque(maxlen=window)
-    previous = None
+    previous: Any = None
+    w: Any = None
     d: list[float] = []
     e: list[float] = []
     eps = np.finfo(v.dtype).eps
 
     def product(x):
-        return op.matvec(x.copy()).copy()
+        y = op.matvec(_local(rows, x.copy))
+        return _local(rows, y.copy)
+
+    def first():
+        nonlocal w
+        w = w.copy()
+        return w if previous is None else subtract(e[-1], previous)
+
+    def subtract(factor, x):
+        w[:] -= factor * x
+        return w
     for j in range(limit):
         history.append((q, z))
-        w = product(z)
+        w = op.matvec(_local(rows, z.copy))
         with np.errstate(all="ignore"):
-            if previous is not None:
-                w -= e[-1] * previous
-            alpha = rows.dot(z, w)
+            alpha = rows.dot(z, first)
         if not _is_real(rows, alpha, z, w, product):
             raise ValueError("operator must be Hermitian with finite products")
         d.append(alpha.real)
         if j+1 == limit:
             break
-        with np.errstate(all="ignore"):
-            w -= alpha.real * q
-            for qi, zi in history:
-                w -= rows.dot(zi, w) * qi
-        direction = _direction(rows, w, solve)
+        factor, x = alpha.real, q
+        for qi, zi in history:
+            with np.errstate(all="ignore"):
+                factor, x = rows.dot(zi, lambda: subtract(factor, x)), qi
+        direction = _direction(rows, lambda: subtract(factor, x), solve)
         if direction is None:
             break
         previous = q
@@ -205,7 +279,12 @@ def lanczos_tridiagonal(A, v0, M=None, m: int = 50, *, reorth: Optional[int] = N
     reason = "invariant_subspace" if len(d) < limit else (
         "dimension" if limit == rows.n else "steps")
     dt = np.finfo(v.dtype).dtype
-    diag, offdiag = np.asarray(d, dtype=dt), np.asarray(e, dtype=dt)
-    if not (np.isfinite(diag).all() and np.isfinite(offdiag).all()):
-        raise FloatingPointError("Lanczos coefficients are not finite")
+
+    def coefficients():
+        diag, offdiag = np.asarray(d, dtype=dt), np.asarray(e, dtype=dt)
+        if not (np.isfinite(diag).all() and np.isfinite(offdiag).all()):
+            raise FloatingPointError("Lanczos coefficients are not finite")
+        return diag, offdiag
+
+    diag, offdiag = rows.checked("Lanczos coefficients", coefficients)
     return LanczosResult(diag, offdiag, weight, reason, window, "mpi")

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from bisect import bisect_left
 from typing import Any, Callable, List, Tuple
 
 import numpy as np
@@ -92,7 +93,8 @@ def _overlapping_block(layout: RowLayout, A: sp.csr_matrix, overlap: int):
 
     Also return the global numbers of the added rows.
     """
-    new, ghosts, blocks = A, np.empty(0, np.int64), [A]
+    new, blocks = A, [A]
+    ghosts = layout.checked("overlap", np.empty, 0, np.int64)
     for _ in range(overlap):
         def neighbours():
             cols = np.unique(new.indices).astype(np.int64)
@@ -189,7 +191,7 @@ class RAS(_Preconditioner):
             self.is_symmetric = self.is_hermitian = False    # rejected by PCG
         else:
             self._declare_symmetry()
-        self._low = int(np.searchsorted(ghosts, layout.start))
+        self._low = bisect_left(ghosts, layout.start)
         self._exchange = _Exchange(layout, ghosts, arrays)
 
     def _apply(self, b):

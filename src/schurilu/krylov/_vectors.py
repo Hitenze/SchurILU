@@ -597,13 +597,13 @@ class TensorOperator:
         """This operator divided by 2**shift, and shift, if entries are near the limits of dtype."""
         A, v, torch = self.matrix, self.v, self.v.torch
         if isinstance(A, torch.Tensor):
-            if A.layout not in (torch.strided, torch.sparse_csr):
+            kind = v.dtype_of(A)
+            if A.layout not in (torch.strided, torch.sparse_csr) or kind.kind not in "fc":
                 return self, 0
             dense = A.layout == torch.strided
             values = (A if dense else A.values()).detach().reshape(-1, 1)
-            kind = v.dtype_of(A)
             shift = limit_shift(int(v.powers(values)[0]), self.shape[0], dtype)
-            if not shift or kind.kind not in "fc":
+            if not shift:
                 return self, 0
             values = v.scale(v.cast(values, np.result_type(kind, np.float64)), -shift)
             values = v.cast(values, np.result_type(kind, dtype))

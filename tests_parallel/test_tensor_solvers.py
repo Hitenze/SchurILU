@@ -249,6 +249,29 @@ def test_precision_is_that_of_the_serial_solver(solver):
             assert set(seen) == {x.dtype}
 
 
+@pytest.mark.parametrize("dtype", [torch.bool, torch.int32])
+@pytest.mark.parametrize("layout", ["to_dense", "to_sparse_csr", "to_sparse_coo"])
+@pytest.mark.parametrize("solver", ["fgmres", "pcg"])
+def test_matrices_without_a_floating_point_dtype(solver, layout, dtype):
+    A = getattr(torch.eye(5, dtype=dtype), layout)()
+    b = torch.arange(10.).reshape(5, 2)
+    x, info = getattr(si, solver)(A, b)
+    assert not np.any(info)
+    np.testing.assert_allclose(x.numpy(), b.numpy(), rtol=1e-6)
+
+
+def test_progress_from_a_huge_initial_guess():
+    # The rounding errors of the first component exceed the residual of the others.
+    t = 2.**-52
+    d, b = np.array([5, 1, t, 3*t]), np.array([5/t, 1, 1, 1])
+    x0 = np.array([1/t, 0, 0, 0])
+    x, info = si.fgmres(torch.diag(torch.from_numpy(d)), torch.from_numpy(b),
+                        x0=torch.from_numpy(x0), tol=0, maxiter=2)
+    residual = [float(b[i]) - float(d[i]) * float(x[i]) for i in range(4)]
+    assert info == 2
+    assert np.linalg.norm(residual) < .8 < np.linalg.norm(b - d*x0)
+
+
 @pytest.mark.parametrize("solver", ["fgmres", "pcg"])
 def test_operators_without_block_products(solver):
     A, B = system(np.float64, True)

@@ -1,4 +1,5 @@
 """Collective quadrature and sampled increments, including empty partitions."""
+import faulthandler
 from types import SimpleNamespace
 
 import numpy as np
@@ -11,8 +12,9 @@ pytest.importorskip("mpi4py")
 from mpi4py import MPI
 
 import schurilu as si
+from schurilu import _operators
 from schurilu import distributed as dist
-from schurilu.distributed import _messages
+from schurilu.distributed import _layout, _messages, _statistics
 
 
 def problem(n=17, dtype=np.float64):
@@ -276,6 +278,175 @@ def test_arithmetic_traps_on_one_rank():
         dist.lanczos_tridiagonal(A, b + 0j, M=lambda v: v, m=5)
         assert rows.norm(b) >= 0
     assert set(seen) == {"raise"}
+
+
+class Counted(np.ndarray):
+    """An array whose operations run out of memory at a given count. So do its results."""
+    calls = limit = 0
+
+    @classmethod
+    def count(cls):
+        cls.calls += 1
+        if cls.calls == cls.limit:
+            raise MemoryError("no room")
+
+    def __array_ufunc__(self, ufunc, method, *inputs, out=None, **kwargs):
+        self.count()
+        if out is not None:
+            kwargs["out"] = tuple(np.asarray(x) for x in out)
+        y = getattr(ufunc, method)(*[np.asarray(x) if isinstance(x, Counted) else x
+                                     for x in inputs], **kwargs)
+        return out[0] if out is not None else np.asarray(y).view(Counted)
+
+    def copy(self, order="C"):
+        self.count()
+        return super().copy(order)
+
+    def astype(self, *args, **kwargs):
+        self.count()
+        return super().astype(*args, **kwargs)
+
+
+def counted(func):
+    return lambda *args, **kwargs: func(*args, **kwargs).view(Counted)
+
+
+class CountedNumpy:
+    """NumPy with functions that are counted, unless they write into a given array."""
+    random = SimpleNamespace(PCG64=np.random.PCG64, Generator=lambda bits: SimpleNamespace(
+        random=counted(np.random.Generator(bits).random)))
+
+    def __getattr__(self, name):
+        value = getattr(np, name)
+        if isinstance(value, type) or not callable(value) or name == "copyto":
+            return value
+
+        def call(*args, **kwargs):
+            if kwargs.get("out") is None:
+                Counted.count()
+            return value(*args, **kwargs)
+        return call
+
+
+class CountedOperator(dist.RowOperator):
+    def matvec(self, x):
+        return super().matvec(np.asarray(x)).view(Counted)
+
+
+@pytest.fixture
+def no_hang():
+    """End the process if the ranks wait for each other."""
+    faulthandler.dump_traceback_later(120, exit=True)
+    yield
+    faulthandler.cancel_dump_traceback_later()
+
+
+@pytest.mark.parametrize("kind", ["matrix", "inverse", "rounding", "dense rows", "sparse rows"])
+def test_failure_of_any_vector_operation(kind, monkeypatch, no_hang):
+    """Every rank raises the error, also if A and M communicate."""
+    n = 12
+    rows = dist.RowLayout.from_global_size(n)
+    Q = np.linalg.qr(np.random.default_rng(3).normal(size=(n, 2*n)).view(complex))[0]
+    A = (Q*np.linspace(1., 2., n)) @ Q.conj().T
+    if kind == "rounding":    # an imaginary form, compared with the errors of three more products
+        A = 1j*np.eye(n)
+    b = Q @ np.ones(n)
+
+    def product(x):
+        return A[rows.rows] @ np.concatenate(rows.comm.allgather(np.asarray(x)))
+    op = CountedOperator(rows, product, dtype=complex)
+    if kind == "dense rows":
+        op._local_rows = A[rows.rows].view(Counted)
+    elif kind == "sparse rows":
+        op._local_rows = csr_matrix(A[rows.rows])
+        op._local_rows.data = op._local_rows.data.view(Counted)
+
+    def inverse(x):
+        return x + product(x)
+    monkeypatch.setattr(_statistics, "rhs", counted(_statistics.rhs))
+    monkeypatch.setattr(_statistics, "checked", lambda *args, **kwargs: counted(
+        _operators.checked(*args, **kwargs)))
+    for module in (_operators, _statistics):
+        monkeypatch.setattr(module, "np", CountedNumpy())
+    for name, func in (("_Packed", _messages._Packed), ("_unpack", _messages._unpack),
+                       ("bytearray", bytearray)):
+        def run_out(*args, func=func):
+            Counted.count()
+            return func(*args)
+        monkeypatch.setattr(_messages, name, run_out, raising=False)
+
+    def run(limit):
+        Counted.calls, Counted.limit = 0, limit if rows.rank == rows.size-1 else 0
+        dist.lanczos_tridiagonal(op, b[rows.rows], M=inverse if kind == "inverse" else None, m=3)
+    if kind == "rounding":
+        with pytest.raises(ValueError, match="Hermitian"):
+            run(0)
+    else:
+        run(0)
+    total = rows.comm.allgather(Counted.calls)[-1]
+    assert total > 5
+    for limit in range(1, total+1):
+        with pytest.raises(MemoryError, match="no room"):
+            run(limit)
+        rows.comm.Barrier()
+
+
+@pytest.mark.parametrize("name", ["max", "norm", "column_norms", "sum", "dot"])
+@pytest.mark.parametrize("dtype", [np.float64, np.complex64, bool])
+def test_failure_after_a_reduction(name, dtype, monkeypatch, no_hang):
+    """A rank that runs out of memory between or after reductions would leave the others there."""
+    rows = dist.RowLayout.from_global_size(12)
+    X = (rows.random(1, 4) - .5).astype(dtype)
+    if name == "max":
+        X = X.real[0:0].max(axis=0, initial=rows.rank) if dtype is not bool else np.ones(4, bool)
+    args = (X, X) if name == "dot" else (X,)
+    call = getattr(rows, name)
+    expected = call(*args)
+    monkeypatch.setattr(_layout, "np", CountedNumpy())
+
+    def run(limit):
+        Counted.calls, Counted.limit = 0, limit if rows.rank == rows.size-1 else 0
+        return call(*args)
+    np.testing.assert_array_equal(run(0), expected)
+    for limit in range(1, rows.comm.allgather(Counted.calls)[-1] + 1):
+        with pytest.raises(MemoryError, match="no room"):
+            run(limit)
+        rows.comm.Barrier()
+
+
+def test_hermitian_check_with_a_pending_receive(no_hang):
+    # Large blocks travel in messages of their own. The caller waits for any message.
+    n = 40
+    rows = dist.RowLayout.from_global_size(n)
+    X = np.random.default_rng(2).normal(size=(n, 2*n)).view(complex)
+    A = X + X.conj().T
+    op = dist.RowOperator.from_local_matrix(rows, A[rows.rows])
+    b = rows.random(1)
+    expected = si.lanczos_tridiagonal(A, rows.allgather(b), m=3)
+    comm, received = rows.comm, np.zeros(1 << 14)
+    pending = comm.Irecv(received, MPI.ANY_SOURCE, MPI.ANY_TAG)
+    T = dist.lanczos_tridiagonal(op, b, m=3)
+    sent = comm.Isend(np.array([rows.rank + 1.]), (rows.rank + 1) % rows.size, 5)
+    pending.Wait()
+    sent.Wait()
+    np.testing.assert_allclose(T.d, expected.d, rtol=1e-12)
+    assert received[0] == (rows.rank - 1) % rows.size + 1
+
+
+@pytest.mark.parametrize("name", ["abs", "square"])
+def test_failure_inside_a_norm(name, monkeypatch, no_hang):
+    rows = dist.RowLayout.from_global_size(9)
+    x = rows.random(1, 2)
+
+    def fail(*args, **kwargs):
+        raise MemoryError("no room")
+    if rows.rank == rows.size-1:
+        monkeypatch.setattr(np, name, fail)
+    for norm in (rows.norm, rows.column_norms):
+        with pytest.raises(MemoryError, match="no room"):
+            norm(x)
+    monkeypatch.undo()
+    assert rows.sum(1) == rows.size
 
 
 def test_hermitian_check_stays_apart_from_the_caller(monkeypatch):
