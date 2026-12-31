@@ -29,9 +29,11 @@ from typing import Any, Optional, Tuple
 import numpy as np
 import scipy.linalg as sla
 
+from schurilu._operators import scale_power2
 from schurilu.eigen._evsl._dos import BoundsError
 from schurilu.eigen._evsl._ops import (EPS, NotPositiveDefiniteError, Pencil, borth, column_norms,
                                       random_direction, random_start)
+from schurilu.eigen._params import component_maximum
 
 
 class _Emptiness:
@@ -89,9 +91,10 @@ def _error_bounds(pencil: Pencil, R: np.ndarray) -> np.ndarray:
     """Norms of the residuals in ``B^{-1}``. An eigenvalue lies within them of each Ritz value."""
     if pencil.B is None:
         return column_norms(R)
-    peaks = np.max(np.abs(R), axis=0, initial=0.)
-    R = R / np.where(peaks > 0., peaks, 1.)
-    return peaks * np.sqrt(np.abs(np.einsum("ij,ij->j", R.conj(), pencil.solve(R))))
+    e = np.frexp(component_maximum(R, axis=0))[1]
+    R = scale_power2(R, -e)
+    pencil.solves += R.shape[1] - 1
+    return np.ldexp(np.sqrt(np.abs(np.einsum("ij,ij->j", R.conj(), pencil.solve(R)))), e)
 
 
 @dataclass
@@ -178,7 +181,12 @@ def project(AY: np.ndarray, Y: np.ndarray, BY: np.ndarray, H: np.ndarray
     c = float(np.vdot(Y[:, 0], AY[:, 0]).real / H[0, 0].real)
     AY = AY - c * BY
     G = Y.conj().T @ AY
-    mu, Z = sla.eigh(0.5 * (G + G.conj().T), H)
+    G = 0.5 * (G + G.conj().T)
+    try:
+        mu, Z = sla.eigh(G, H)
+    except np.linalg.LinAlgError:
+        # Divide and conquer in some LAPACK versions fails for many equal eigenvalues.
+        mu, Z = sla.eigh(G, H, driver="gv")
     return mu + c, Z, AY @ Z - (BY @ Z) * mu
 
 

@@ -118,6 +118,8 @@ class Pencil:
     # Whether it comes from a factorization. The errors of the eigenvalues are then relative to the
     # spectral radius and not to each eigenvalue.
     rounding = False
+    # Whether ``inv_sqrt`` is a polynomial that misses parts of the spectrum of B.
+    rough_sqrt = False
     # The caller's residual is D^{-1} times the residual of (D A D, D B D).
     residual_scale: Optional[np.ndarray] = None
 
@@ -222,12 +224,14 @@ def random_start(pencil: Pencil, rng: np.random.Generator) -> Tuple[np.ndarray, 
     """A random ``x`` with ``x^H B x = 1`` and similar components along all eigenvectors.
 
     These are Gaussian for ``W g`` with ``W W^H = B^{-1}``. The small second part keeps the
-    components of the largest and smallest masses if ``W`` is a polynomial that misses them.
+    components of the largest and smallest masses if ``W`` is a polynomial with small errors
+    there. With large errors only that part is used.
     """
     x, Bx = random_bunit(pencil, rng, light=True)
-    if pencil.B is None:
+    W = pencil.inv_sqrt
+    if W is None or pencil.rough_sqrt:
         return x, Bx
-    return _unit(pencil, random_bunit(pencil, rng, pencil.inv_sqrt)[0] + .1 * x)
+    return _unit(pencil, random_bunit(pencil, rng, W)[0] + .1 * x)
 
 
 def random_direction(pencil: Pencil, rng: np.random.Generator, Q: np.ndarray,

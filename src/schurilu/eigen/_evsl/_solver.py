@@ -21,14 +21,15 @@ import scipy.sparse as sp
 from scipy.sparse.linalg import LinearOperator, aslinearoperator
 
 from schurilu import backend as _backend
-from schurilu.eigen._evsl._dos import (BoundsError, bounds_or_point, lanczos_bounds, slice_interval,
-                                         solve_error)
+from schurilu._operators import scale_power2
+from schurilu.eigen._evsl._dos import (BoundsError, bounds_or_point, lanczos_bounds, slice_interval)
 from schurilu.eigen._evsl._filter import ChebFilter, find_pol
 from schurilu.eigen._evsl._operators import as_operator
 from schurilu.eigen._evsl._ops import EPS, Pencil, column_norms, norm_estimate, random_bunit
 from schurilu.eigen._evsl._solvers import (Sides, SliceSolve, block_size, complete_slice,
                                           lanczos_nr, lanczos_tr, project, subspace_iteration)
-from schurilu.eigen._params import check_int, check_interval, check_positive
+from schurilu.eigen._params import (check_int, check_interval, check_positive,
+                                    component_maximum)
 from schurilu.eigen._result import EigResult, SliceResult
 from schurilu.eigen.spectrum import SpectralDensity, _check_bounds, _density, _pencil
 
@@ -81,13 +82,15 @@ def _mass_size(pencil: Pencil, seed: int) -> float:
     return float(pencil.residual_norms(Mx[:, None])[0])
 
 
-def _mass_condition(pencil: Pencil, seed: int) -> float:
-    """Condition number of ``M`` scaled to a unit diagonal, estimated from below."""
+def _scaled_norm(pencil: Pencil, seed: int, inverse: bool = False) -> float:
+    """Norm of ``M`` scaled to a unit diagonal, or of its inverse, estimated from below."""
     d = 1. / np.sqrt(pencil.B.diagonal().real)
-    x = pencil.random(np.random.default_rng([seed, 7]))
-    size, inverse = (norm_estimate(LinearOperator(pencil.B.shape, matvec=f, dtype=pencil.dtype), x)
-                     for f in (lambda v: d * pencil.bmul(d * v), lambda v: pencil.solve(v / d) / d))
-    return size * inverse
+
+    def product(v: np.ndarray) -> np.ndarray:
+        return pencil.solve(v / d) / d if inverse else d * pencil.bmul(d * v)
+
+    return norm_estimate(LinearOperator(pencil.B.shape, matvec=product, dtype=pencil.dtype),
+                         pencil.random(np.random.default_rng([seed, 7])))
 
 
 def residual_limit(pencil: Pencil, default: float, a: float, b: float, lmin: float,
@@ -232,6 +235,18 @@ def merge_slices(A: Any, bmul: Callable[[np.ndarray], np.ndarray], lams: List[np
     return np.concatenate(out_l), np.hstack(out_x)
 
 
+def _quotient_errors(pencil: Pencil, X: np.ndarray, size: float, seed: int) -> np.ndarray:
+    """Rounding errors of the Rayleigh quotients of ``X``, for vectors with ``x^H B x = 1``.
+
+    They are relative to ``|x|^H |B| |x|``, which reaches the condition number of ``B``.
+    """
+    if not sp.issparse(pencil.B):
+        return np.zeros(X.shape[1])
+    squares = column_norms(X * np.sqrt(np.abs(pencil.B.diagonal()))[:, None]) ** 2
+    # From a condition number of about 1e13 on there is a warning.
+    return size * np.minimum(2. * EPS * _scaled_norm(pencil, seed) * squares, 1e-3)
+
+
 def _residual_errors(M: Any, R: np.ndarray, res: np.ndarray,
                      dscale: Optional[np.ndarray]) -> np.ndarray:
     """Estimates of the norms of R in M⁻¹, which bound the eigenvalue errors."""
@@ -239,19 +254,18 @@ def _residual_errors(M: Any, R: np.ndarray, res: np.ndarray,
         return res
     # A lower bound, sharp up to the condition of the diagonally scaled M.
     Z = R if dscale is None else R * dscale[:, None] ** 2
-    peaks = np.max(np.abs(Z), axis=0, initial=0.)
-    Z = Z / np.where(peaks > 0., peaks, 1.)
+    Z = scale_power2(Z, -np.frexp(component_maximum(Z, axis=0))[1])
     down, up = (np.einsum("ij,ij->j", Z.conj(), Y).real for Y in (M @ Z, R))
     return np.abs(up) / np.sqrt(np.where(down > 0., down, 1.))
 
 
 def original_pairs(A: Any, M: Any, lam: np.ndarray, X: np.ndarray, dscale: Optional[np.ndarray],
-                   tol: float, records: List[SliceResult], size: float, a: float, b: float
-                   ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+                   tol: float, records: List[SliceResult], size: float, a: float, b: float,
+                   fuzz: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Normalize the merged vectors and check their residuals with the caller's matrices.
 
-    Eigenvalues farther outside ``[a, b]`` than rounding errors explain are dropped. ``size`` is
-    the spectral radius.
+    Eigenvalues farther outside ``[a, b]`` than rounding errors explain are dropped. ``fuzz``
+    holds those of the quotients, and ``size`` is the spectral radius.
     """
     slack = 1e3 * EPS * size
     if not lam.size:
@@ -260,18 +274,20 @@ def original_pairs(A: Any, M: Any, lam: np.ndarray, X: np.ndarray, dscale: Optio
         X = X * dscale[:, None]
     MX = X if M is None else M @ X
     norms = np.sqrt(np.einsum("ij,ij->j", X.conj(), MX).real)
-    X, MX = X / norms, MX / norms
+    X = X / norms
+    # Not MX / norms: with an ill-conditioned M its rounding errors would show in the quotients.
+    MX = X if M is None else M @ X
     AX = A @ X
     # The Rayleigh quotients of the normalized vectors.
     lam = lam + np.einsum("ij,ij->j", X.conj(), AX - MX * lam).real
     order = np.argsort(lam, kind="stable")
-    lam, X = lam[order], X[:, order]
+    lam, X, fuzz = lam[order], X[:, order], fuzz[order]
     R = AX[:, order] - MX[:, order] * lam
     res = column_norms(R)
     away = np.maximum(a - lam, lam - b)
     if np.any(away > 0.):
         error = _residual_errors(M, R, res, dscale)
-        near = away <= 10. * (error + EPS * np.abs(lam))
+        near = away <= 10. * (error + EPS * np.abs(lam)) + fuzz
         if M is None:
             # With M the errors grow with its condition number.
             near &= away <= .03 * slack
@@ -280,11 +296,11 @@ def original_pairs(A: Any, M: Any, lam: np.ndarray, X: np.ndarray, dscale: Optio
             for rec in records:
                 if rec.interval[0] <= x <= rec.interval[1]:
                     rec.converged = False
-        lam, X, res = lam[near], X[:, near], res[near]
+        lam, X, res, fuzz = lam[near], X[:, near], res[near], fuzz[near]
     ok = res < tol
     for rec in records:
         lo, hi = rec.interval
-        if np.any((lam[~ok] >= lo - slack) & (lam[~ok] <= hi + slack)):
+        if np.any((lam[~ok] >= lo - slack - fuzz[~ok]) & (lam[~ok] <= hi + slack + fuzz[~ok])):
             rec.converged = False
     return lam[ok], X[:, ok], res[ok]
 
@@ -307,13 +323,14 @@ def orthonormalize(A: Any, M: Any, lam: np.ndarray, X: np.ndarray, res: np.ndarr
     keep = w > 0.25
     Y = (X @ U[:, keep]) / np.sqrt(w[keep])
     MY = Y if M is None else M @ Y
-    AY = A @ Y
-    mu, Z, _ = project(AY, Y, MY, np.eye(Y.shape[1]))
-    new = column_norms(AY @ Z - (MY @ Z) * mu)
+    mu, Z, _ = project(A @ Y, Y, MY, np.eye(Y.shape[1]))
+    Y = Y @ Z
+    # Of the returned vectors, not A Y times Z.
+    new = column_norms(A @ Y - (Y if M is None else M @ Y) * mu)
     if np.all(keep) and not np.all(new < tol):
         return lam, X, res
     ok = new < tol
-    return mu[ok], Y @ Z[:, ok], new[ok]
+    return mu[ok], Y[:, ok], new[ok]
 
 
 def _scaled(A: Any, M: Any) -> Tuple[Any, Any, np.ndarray]:
@@ -429,14 +446,14 @@ def evsl(A: Any, M: Any = None, a: float = 0.0, b: float = 1.0, method: str = "P
     # A polynomial for the inverse reports a large condition number by itself.
     if (sp.issparse(pencil.B) and not (isinstance(bsolve, str) and bsolve == "poly")
             and np.all(pencil.B.diagonal().real > 0.)):
-        condition = _mass_condition(pencil, seed)
+        condition = _scaled_norm(pencil, seed) * _scaled_norm(pencil, seed, inverse=True)
         if not condition * EPS < .002:
             warnings.warn(f"eigen.evsl: M has a condition number of about {condition:.0e} after "
                           "scaling its diagonal to 1, eigenvalues can be missing",
                           RuntimeWarning, stacklevel=2)
         if not pencil.solve_error and not condition * EPS < 1e-9:
             # It moves the eigenvalues that the filter sees, like that of a given bsolve.
-            pencil.solve_error = min(solve_error(pencil, np.random.default_rng([seed, 8])), .5)
+            pencil.solve_error = min(condition * EPS, .5)
             pencil.rounding = True
 
     times: Dict[str, float] = {}
@@ -503,10 +520,11 @@ def evsl(A: Any, M: Any = None, a: float = 0.0, b: float = 1.0, method: str = "P
         size = max(abs(lmin), abs(lmax))
         lam, X = merge_slices(_Counted(pencil.A, pencil), pencil.bmul,
                               [r.eigenvalues for r in records], vecs, size)
-        inside = (lam >= a - slack) & (lam <= b + slack)
+        fuzz = _quotient_errors(pencil, X, size, seed)
+        inside = (lam >= a - slack - fuzz) & (lam <= b + slack + fuzz)
         A = _Counted(A, pencil)
         lam, X, res = original_pairs(A, M, lam[inside], X[:, inside], dscale, limit, records,
-                                     size, a, b)
+                                     size, a, b, fuzz[inside])
         if nslices > 1:
             lam, X, res = orthonormalize(A, M, lam, X, res, limit)
         for rec in records:

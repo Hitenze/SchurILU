@@ -14,7 +14,7 @@ from schurilu import backend, eigen
 from schurilu.eigen._evsl import _operators, _solvers
 from schurilu.eigen._evsl._filter import find_pol
 from schurilu.eigen._evsl._hermitian import HermitianPencil
-from schurilu.eigen._evsl._ops import NotPositiveDefiniteError
+from schurilu.eigen._evsl._ops import NotPositiveDefiniteError, random_start
 from schurilu.eigen._evsl._solver import cut_slices, merge_slices, orthonormalize, spectral_range
 from schurilu.eigen._kernels import cheb_apply
 
@@ -798,3 +798,80 @@ def test_an_end_far_outside_the_spectrum(method):
     # The error of bsolve is relative to the eigenvalues and not to the end.
     r = solve(sp.diags(w), sp.identity(500), -1000., .01, method, bsolve=lambda x: 1.001*x)
     assert len(r) == 5
+
+
+@pytest.mark.parametrize("method", METHODS)
+def test_ends_on_eigenvalues_with_a_mass_near_singular(method):
+    # The Rayleigh quotients have errors of about EPS times the condition number of M.
+    for gap in (1e-4, 1e-6, 1e-8, 1e-10):
+        block = np.array([[1., 1. - gap], [1. - gap, 1.]])
+        for seed in range(3):
+            for ends in ((1., 2.), (0., 1.)):
+                assert len(solve(block, block, *ends, method, seed=seed)) == 2
+    w, gaps = np.repeat(np.arange(6.), 4), 10. ** -np.linspace(1., 10., 24)
+    blocks = [np.array([[1., 1. - gap], [1. - gap, 1.]]) for gap in gaps]
+    M, A = la.block_diag(*blocks), la.block_diag(*(x*block for x, block in zip(w, blocks)))
+    for seed in range(6):
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            r = eigen.evsl(A, M, 2., 5., method, nslices=1 + seed % 3, seed=seed)
+        # The default tol of PSI is close to the rounding errors of these residuals.
+        if not (method == "PSI" and caught):
+            np.testing.assert_allclose(r.eigenvalues, np.repeat(np.arange(2., 6.), 8), atol=1e-4)
+
+
+def test_residuals_after_the_slices_are_joined():
+    rng = np.random.default_rng(0)
+    Q = np.linalg.qr(rng.standard_normal((40, 40)))[0]
+    A = (Q * (1e12 + 1e10*np.sort(rng.random(40)))) @ Q.T
+    A = sp.csr_matrix((A + A.T)/2)
+    r = solve(A, None, 1e12, 1.011e12, "PSI", nslices=3)
+    direct = np.linalg.norm(A @ r.eigenvectors - r.eigenvectors*r.eigenvalues, axis=0)
+    assert len(r) == 40
+    np.testing.assert_allclose(r.residuals, direct, rtol=1e-6)
+
+
+def test_solves_with_blocks_are_counted():
+    w, m = np.linspace(0., 1., 100), np.linspace(1., 2., 100)
+    unseen = set()
+    for method in METHODS:
+        calls = []
+        r = solve(sp.diags(w*m), sp.diags(m), .45, .55, method,
+                  bsolve=lambda x: calls.append(1) or x/m)
+        unseen.add(len(calls) - r.info["solves"])
+    # Only the check of bsolve is left out.
+    assert len(unseen) == 1 and unseen.pop() < 50
+
+
+@pytest.mark.parametrize("method", METHODS)
+@pytest.mark.parametrize("hermitian", [False, True])
+def test_tiny_matrix_with_a_mass(method, hermitian):
+    w, m = np.linspace(.1, 1., 10), np.linspace(1., 2., 10)
+    r = solve(sp.diags(w*m*1e-300), sp.diags(m), .35e-300, .65e-300, method, hermitian=hermitian)
+    np.testing.assert_allclose(r.eigenvalues * 1e300, [.4, .5, .6])
+
+
+def test_start_vectors_without_an_accurate_square_root():
+    # The polynomial for M^(-1/2) misses the middle mass, and M^-1 g has little of it.
+    m = np.array([1e-31, 1e-20, 1.])
+    P = _operators.OperatorPencil(sp.identity(3), sp.diags(m), bsolve=lambda x: x/m)
+    rng = np.random.default_rng(0)
+    with pytest.warns(RuntimeWarning, match="the density of states is approximate"):
+        P.inv_sqrt
+    parts = [abs(random_start(P, rng)[0][1]) * 1e-10 for _ in range(50)]
+    assert np.median(parts) > 1e-6
+
+
+def test_projection_when_divide_and_conquer_fails(monkeypatch):
+    eigh = la.eigh
+
+    def fail(*args, driver=None, **options):
+        if driver is None:
+            raise np.linalg.LinAlgError
+        return eigh(*args, driver=driver, **options)
+
+    monkeypatch.setattr(_solvers.sla, "eigh", fail)
+    A = np.diag([1., 2., 2., 3.])
+    lam, Z, R = _solvers.project(A, np.eye(4), np.eye(4), np.eye(4))
+    np.testing.assert_allclose(lam, [1., 2., 2., 3.])
+    assert np.max(np.abs(R)) < 1e-14

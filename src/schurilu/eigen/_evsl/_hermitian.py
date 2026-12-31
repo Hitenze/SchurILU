@@ -9,8 +9,8 @@ import numpy as np
 import scipy.sparse as sp
 
 from schurilu.eigen._evsl._dos import Ends, bounds_or_point
-from schurilu.eigen._evsl._mass import (_mass_options, apply_series, check_probe, factor_probe,
-                                        mass_series, positive_bounds)
+from schurilu.eigen._evsl._mass import (PROBE_TOL, _mass_options, apply_series, check_probe,
+                                        factor_probe, mass_series, positive_bounds)
 from schurilu.eigen._evsl._operators import _columnwise
 from schurilu.eigen._evsl._ops import (EPS, NEG_TOL, NotPositiveDefiniteError, Pencil, _factor_spd,
                                       norm_estimate)
@@ -87,7 +87,9 @@ class HermitianPencil(Pencil):
                 self._sqrt = factor_probe(self.B, self._lu)
             if self._sqrt is None:
                 self._sqrt = self._polynomial("bsqrt", -0.5)
-            check_probe(self.stats.get("bsqrt_err", 0.))
+            err = self.stats.get("bsqrt_err", 0.)
+            check_probe(err)
+            self.rough_sqrt = err > PROBE_TOL
         return self._sqrt
 
     def op(self, x):

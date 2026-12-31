@@ -74,8 +74,11 @@ grow with its degree. Keep `tol` below `‖M v‖` times the spacing of the eige
 otherwise be a mixture of neighbours, and the number of pairs can be wrong.
 
 The ends belong to the interval up to rounding errors, about 1e-14 times the spectral radius
-without `M` and up to 2e-13 times it with `M`. The records in `info["slice_results"]` hold
-the pairs of a slightly wider interval.
+without `M` and up to 2e-13 times it with `M`. With an ill-conditioned `M` the eigenvalues
+themselves are accurate only to about the machine precision times its condition number, after
+scaling its diagonal to 1, so values that far outside are returned, too. Do not put `a` or `b`
+on an eigenvalue: choose them in gaps of the spectrum. The records in `info["slice_results"]`
+hold the pairs of a slightly wider interval.
 
 A slice has converged if all its pairs pass this test and no other eigenvalue is
 left. For the second part let `φ_j` be the Lanczos polynomials of the last search. An
@@ -91,7 +94,8 @@ Otherwise there is a `RuntimeWarning`, and the record of the slice in
 If `filter_degree` has reached `max_deg`, the filter cannot separate the slice from its
 neighbours: raise `max_deg`, or take a wider interval. Otherwise raise `mlan` or `max_its`,
 or change `nslices`. A given `max_its` also limits the last search, which needs about as many steps
-as finding the pairs.
+as finding the pairs. It does not limit the density estimate before the first slice, which takes
+up to `dos_deg * dos_nvec` products (18000 with the defaults of `PLanR` and `PSI`).
 
 `info["ecount"]` is the estimate used to divide the interval. Its standard error
 `info["ecount_stderr"]` leaves out the smoothing of the density, which can be much
