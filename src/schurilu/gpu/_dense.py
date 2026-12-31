@@ -7,12 +7,19 @@ from ._direct import (
     DirectSolver, csr_tensor, dense_tensor, limited, powers, torch, torch_device, unwrap,
 )
 
-# Entries copied at once, with 16 bytes each for their positions.
+# Entries copied at once, with 16 extra bytes per entry for positions in CSR input.
 _CHUNK = 2**20
 
 
 def _largest(A, dim):
     """The largest magnitude in each row (dim=1) or column (dim=0)."""
+    if A.is_cuda and A.stride(dim) != 1:
+        # A strided CUDA reduction can need more workspace than the entire matrix.
+        # Reduce contiguous batches of complete rows or columns instead.
+        vectors = A.T if dim == 0 else A
+        step = max(1, _CHUNK // vectors.shape[1])
+        return torch.cat([torch.linalg.vector_norm(batch.contiguous(), ord=torch.inf, dim=1)
+                          for batch in vectors.split(step)])
     return torch.linalg.vector_norm(A, ord=torch.inf, dim=dim)
 
 

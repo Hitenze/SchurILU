@@ -239,6 +239,15 @@ def test_tensors_on_the_device():
 
 
 @pytest.mark.parametrize("dtype", DTYPES)
+def test_largest_in_strided_batches(monkeypatch, dtype):
+    # Both axes are strided, with a shorter last batch in each direction.
+    A = rhs(34, 39, dtype)[::2, ::3]
+    monkeypatch.setattr(_dense, "_CHUNK", 52)
+    for dim in (0, 1):
+        torch.testing.assert_close(_dense._largest(A, dim), A.abs().amax(dim=dim))
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
 def test_memory_for_a_dense_schur_complement(monkeypatch, dtype):
     """Checking S takes one byte per entry, and dense LU little more than the matrix and its factors."""
     m = 2000
