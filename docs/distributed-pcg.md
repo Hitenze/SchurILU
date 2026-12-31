@@ -108,7 +108,10 @@ and use the same layout as the operator. A preconditioner declaring a
 `shape` must be square, with the global dimension for a distributed
 `layout` or the local dimension for a rank-local preconditioner.
 
-The collective iteration uses NumPy and mpi4py. The optional `backend`
+If the operator takes tensors on a PyTorch device, so do `pcg` and `M`, and
+`"auto"` and `"pseudo"` both run independent recurrences there. `"block"`,
+`pcg_snapshots` and `lanczos_tridiagonal` need an operator on NumPy arrays and
+raise `NotImplementedError` for one on a device. The optional `backend`
 argument selects the usual SchurILU backend context for local operations.
 All ranks must agree on options, including callback presence and whether
 a preconditioner supports blocks. Exceptions in local callbacks propagate

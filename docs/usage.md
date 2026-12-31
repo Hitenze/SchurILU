@@ -1,7 +1,7 @@
 # Using SchurILU
 
-For matrices spread over MPI processes see [distributed matrices](distributed.md) and
-[PCG over distributed rows](distributed-pcg.md). For the smallest or largest
+For matrices spread over MPI processes see [distributed matrices](distributed.md), with
+[FGMRES](distributed-fgmres.md) and [PCG](distributed-pcg.md). For the smallest or largest
 eigenpairs of a symmetric or Hermitian operator see [extreme eigenpairs](extreme.md), and for
 a general matrix see [Krylov–Schur](eigs.md). Bounds and eigenvalue counts are in
 [spectral density](spectrum.md).
@@ -664,6 +664,43 @@ returns NaN or Inf raises `ValueError`.
 `"fgmres"` or `"fgmrez"`, with the same options and results as the direct call.
 It helps when the name comes from a configuration file. It never chooses the
 solver itself, and an option that the solver does not have raises `TypeError`.
+
+### Tensors
+
+`fgmres`, `fgmrez`, `pcg` and `solve` also run on PyTorch tensors, on the device
+where they are. `A` is then a dense or sparse CSR tensor, or an object that maps
+tensors to tensors and has `shape`, `dtype`, `device` and `tensors = True`. `b`
+and `x0` are tensors on the same device, and so is `x`. `M` is a function or an
+object with `solve` that takes and returns such tensors. `pcg` works in the widest
+dtype of `A`, `M`, `b` and `x0`, and `fgmres` in that of `b` and `x0`, or in
+`complex128` if `A`, `M` or `x0` is complex. `fgmrez` always works in `complex128`.
+Functions get their vectors in this dtype. An object with a method `matmat` or with
+`accepts_blocks = True` gets several columns at once, others one after another.
+
+```python
+import torch
+import schurilu as si
+from schurilu.utils import fd3d
+
+device = "cuda" if torch.cuda.is_available() else "cpu"
+A = fd3d(16, 16, 16)
+T = torch.sparse_csr_tensor(torch.from_numpy(A.indptr), torch.from_numpy(A.indices),
+                            torch.from_numpy(A.data), size=A.shape, device=device)
+b = torch.ones(A.shape[0], dtype=torch.float64, device=device)
+x, info = si.fgmres(T, b, M=lambda r: r / 6, tol=1e-8)
+```
+
+The iteration is that of [FGMRES over distributed rows](distributed-fgmres.md) on
+one process, and the iteration counts are those of the serial solvers up to
+rounding. Vectors stay on the device, and only inner products and norms reach the
+host. For several right-hand sides these solvers have `method="pseudo"` only,
+which is also what `"auto"` selects. `fgmres` solves 8 columns at a time, and with
+a callback all at once. A column needs up to `2 * restart + 1` vectors of memory. For a tensor `A` in single precision the
+solvers keep a copy of its values in double precision, for the residuals. Tensors
+and the matrices of schurilu are scaled when their entries are near the limits of
+the dtype, other objects are used as they are. A SciPy matrix, a NumPy array or a CPU plan of
+`schurilu.parallel` keeps the solvers for host memory, which return NumPy arrays
+for a CPU tensor `b` as well.
 
 ### Several right-hand sides
 
