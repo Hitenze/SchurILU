@@ -535,11 +535,15 @@ def _fgmres(v, op, B, X, tol, atol, scalar, limit, restart, solve, blocks, callb
         are different for x / 3.
         """
         wide = np.result_type(dtype, np.float64) if stored(op) else dtype
-        right, third = v.checked("FGMRES update", lambda: [
-            v.cast(v.take(V, columns), wide) / 3 for V in (B, X)])
-        R, power = user(true_residual, v, op, right, third)
-        sizes = 3 * np.sqrt(v.square_norms(R))
-        back = [j for j, *now in zip(columns, sizes, power) if not below(now, first[j])]
+        right = v.checked("FGMRES update", lambda: v.cast(v.take(B, columns), wide) / 3)
+
+        def sizes(V):
+            third = v.checked("FGMRES update", lambda: v.cast(v.take(V, columns), wide) / 3)
+            R, power = user(true_residual, v, op, right, third)
+            return list(zip(3 * np.sqrt(v.square_norms(R)), power))
+
+        start = [first[j] for j in columns] if guess is None else sizes(guess)
+        back = [j for j, new, old in zip(columns, sizes(X), start) if not below(new, old)]
         v.checked("FGMRES update", lambda: [
             v.assign(X, j, 0. if guess is None else guess[:, j]) for j in back])
 
