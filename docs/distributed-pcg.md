@@ -95,7 +95,10 @@ columns are done. The block then restarts from the true residuals. For
 independent PCG only the affected recurrence restarts. If the matrix or the
 preconditioner is not positive definite on the block, the remaining columns
 switch to independent recurrences with the remaining budget. This isolates
-failing columns.
+failing columns. If the matrix is singular and a column is outside its range, the
+residual of this column grows until rounding errors would spoil the others. The
+column then leaves the block and iterates alone after the others are done, with
+further calls of the callback.
 
 ## Preconditioners and execution
 
