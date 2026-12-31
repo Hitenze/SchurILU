@@ -275,7 +275,7 @@ class SpMV(_Plan):
         if cls is SpMV and _matrix_device(A, *args, device=device, **options).type != "cpu":
             from schurilu.gpu import GpuMatrix
 
-            return GpuMatrix(A, device=device or A.device)
+            return GpuMatrix(A, device=A.device if device is None else device)
         return super().__new__(cls)
 
     @_no_backend

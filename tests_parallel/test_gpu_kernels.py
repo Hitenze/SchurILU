@@ -253,6 +253,18 @@ def test_classes_derived_from_spmv():
             wrong(A, name=3, device=device)
 
 
+@pytest.mark.parametrize("device", [None, 0, 1, "cuda:0", torch.device("cuda", 0)])
+def test_spmv_passes_the_device_on(monkeypatch, device):
+    G: Any = SimpleNamespace(device="cuda:3")
+    monkeypatch.setattr(sip, "_matrix_device", lambda *args, **options: torch.device("cuda", 0))
+    monkeypatch.setattr("schurilu.gpu.GpuMatrix", lambda A, device: (A, device))
+    if device is None:
+        assert sip.SpMV(G) == (G, "cuda:3")
+    else:
+        A = fd3d(4, 4)
+        assert sip.SpMV(A, device=device) == (A, device)
+
+
 def test_default_device_does_not_matter(device):
     A = fd3d(9, 9)
     G = GpuMatrix(A, device=device)
