@@ -30,7 +30,7 @@ the fill of complete LU from 50 to 5.4 times `A.nnz`).
 For low-fill ILU, AMD does not reliably help and can slow convergence;
 [Saad (2003)](/reference/bibliography/#saad-2003), §10.6.1, reports the
 same for minimum degree orderings. In the comparison above, ILUT with
-`droptol=1e-2` needed 21 iterations after AMD and 15 after
+`droptol=1e-2` needed 21 iterations after AMD and 13 after
 [RCM](/orderings/rcm/). Try both.
 
 AMD also handles a few dense rows well, such as a global constraint or
@@ -206,12 +206,12 @@ for name, C, c in [("natural", A, b), ("amd", B, b[p])]:
 
 <!-- output -->
 ```text
-natural  fill=7.11  iterations=7
-amd      fill=4.84  iterations=7
+natural  fill=8.79  iterations=7
+amd      fill=5.03  iterations=6
 ```
 
-Here AMD saves about a third of the storage of the accurate ILUT at the
-same number of iterations.
+Here AMD saves about 40% of the storage of the accurate ILUT and one
+iteration.
 
 ### Parameters
 
