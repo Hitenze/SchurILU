@@ -18,6 +18,7 @@ from ._common import (
     Preconditioner, iteration_limit, lift_matrix, operators, rhs, scale_power2, scaled_vector,
     working_dtype,
 )
+from ._vectors import require_serial
 
 
 def _check_hermitian(A, M, dtype):
@@ -88,6 +89,7 @@ def planczos(
     backend: Optional[str] = None,
 ) -> npt.NDArray[Any]:
     """Estimate Ritz values for Hermitian A with a fixed positive definite inverse M."""
+    require_serial("use schurilu.distributed.lanczos_tridiagonal", A=A, M=M)
     start = rhs(v0)
     m = min(iteration_limit(m, "m", 0), len(start))
     dtype = working_dtype(A, start, M)
@@ -153,6 +155,7 @@ def lanczos_tridiagonal(
     (conjugate transposes for complex data). The default fully reorthogonalizes.
     Set reorth to a window length, or zero to use only the three-term recurrence.
     """
+    require_serial("use schurilu.distributed.lanczos_tridiagonal", A=A, M=M)
     start = rhs(v0)
     if not start.size:
         raise ValueError("v0 must be nonempty")

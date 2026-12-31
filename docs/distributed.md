@@ -174,3 +174,8 @@ Inside communicating callbacks, perform checks **before** the next exchange
 and complete outstanding sends and receives. A Python error check cannot
 recover from a crashed process, a rank skipping a collective, or a callback
 that has already left peers blocked in MPI.
+
+The solvers agree on every failure in work on vectors and matrices, such as
+running out of memory. To end the whole program also when one process fails
+elsewhere, start it with `mpiexec -n 4 python -m mpi4py script.py`. Otherwise
+the other processes wait for the failed one.

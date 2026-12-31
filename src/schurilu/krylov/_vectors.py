@@ -54,6 +54,18 @@ def layout_of(A) -> Any:
     return rows if module is not None and isinstance(rows, module.RowLayout) else None
 
 
+def require_serial(advice, **operators):
+    """Reject operators with rows on several processes, on all of them before any communicates.
+
+    A process with all rows would pass every other check of a serial method and then wait in a
+    product for the others.
+    """
+    for name, op in operators.items():
+        rows = layout_of(getattr(op, "__self__", op))
+        if rows is not None and rows.size > 1:
+            raise TypeError(f"{name} is distributed over {rows.size} processes, {advice}")
+
+
 class OneProcess:
     """The part of RowLayout that the iterations use, for vectors that are not distributed."""
 
@@ -597,13 +609,13 @@ class TensorOperator:
         """This operator divided by 2**shift, and shift, if entries are near the limits of dtype."""
         A, v, torch = self.matrix, self.v, self.v.torch
         if isinstance(A, torch.Tensor):
-            if A.layout not in (torch.strided, torch.sparse_csr):
+            kind = v.dtype_of(A)
+            if A.layout not in (torch.strided, torch.sparse_csr) or kind.kind not in "fc":
                 return self, 0
             dense = A.layout == torch.strided
             values = (A if dense else A.values()).detach().reshape(-1, 1)
-            kind = v.dtype_of(A)
             shift = limit_shift(int(v.powers(values)[0]), self.shape[0], dtype)
-            if not shift or kind.kind not in "fc":
+            if not shift:
                 return self, 0
             values = v.scale(v.cast(values, np.result_type(kind, np.float64)), -shift)
             values = v.cast(values, np.result_type(kind, dtype))

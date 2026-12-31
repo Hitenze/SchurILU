@@ -23,7 +23,7 @@ from ._common import (
     vector_exponent,
     working_dtype,
 )
-from ._vectors import layout_of, torch_module
+from ._vectors import layout_of, require_serial, torch_module
 
 
 def pcg(
@@ -87,6 +87,7 @@ def pcg(
     if solvers is not None:
         return solvers.pcg(A, b, x0, M, tol, maxiter, atol, callback, method=method,
                            block_size=block_size, backend=backend)
+    require_serial("but A is not a RowOperator", A=A, M=M)
     maxiter = iteration_limit(maxiter, "maxiter", 0)
     right = block_rhs(b)
     dtype = working_dtype(A, right, M)

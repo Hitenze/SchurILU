@@ -15,6 +15,7 @@ from typing import Any, List
 import numpy as np
 
 PIECE = 1 << 30    # bytes in one message, and in the objects of one collective
+SMALL = 1 << 12    # bytes of an object that alltoall copies into a collective
 TAG = 7301
 
 
@@ -95,7 +96,7 @@ def alltoall(comm: Any, objects) -> List[Any]:
     """Exchange objects. Large ones are point-to-point messages, so comm should be private."""
     def pack():
         packed = [_Packed(x) for x in objects]
-        return packed, [x.header(PIECE // comm.size) for x in packed]
+        return packed, [x.header(min(SMALL, PIECE // comm.size)) for x in packed]
 
     packed, headers = _checked(comm, "message packing", pack)
     outgoing = {r: x for r, x in enumerate(packed) if not headers[r][0]}

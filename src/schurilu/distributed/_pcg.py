@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from math import isfinite
 from types import SimpleNamespace
 from typing import Any, Callable, Optional, Tuple
 
@@ -190,12 +191,20 @@ def _iteration_operator(op, dtype):
 
 
 def _group(v, product, X, ids, R, powers, limit, precondition, finish, fresh):
-    """Run one true block, locking independently verified solution columns."""
+    """Run one true block, locking independently verified solution columns.
+
+    If A is singular and a column is outside its range, its steps become huge and bury the
+    other columns in rounding errors. Such a column leaves the block and goes on alone
+    afterwards. The others return to an iterate from before.
+    """
     if len(ids) == 1:
         return _shared.pseudo_pcg(v, product, X, ids, R, powers, 1, limit, precondition, finish)
     wide = np.result_type(R.dtype, np.float64)
+    # In the norm of M^-1, CG lets a residual grow by sqrt(cond(M^-1 A)) at most.
+    growth = np.finfo(R.dtype).eps**-.5
     scale = None
     state = None
+    apart = []
 
     def psolve(V):
         # M keeps one power of two until the end, so that the recurrence stays valid.
@@ -213,6 +222,15 @@ def _group(v, product, X, ids, R, powers, limit, precondition, finish, fresh):
             candidate[:, j] = add_scaled(start[:, j], D[:, j], base[j])
         return D, candidate
 
+    def back(old, sizes):
+        """Take the iterates old, but the start of the block where no progress was made."""
+        def put():
+            v.put(X, ids, old)
+            lost = sizes > first
+            v.put(X, ids[lost], v.take(start, lost))
+
+        v.attempt(put)
+
     def direction_product(S):
         # A common exponent preserves Hermitian symmetry of Sᴴ A S.
         W, shift = product(S, wide, common=True)
@@ -224,43 +242,76 @@ def _group(v, product, X, ids, R, powers, limit, precondition, finish, fresh):
             with np.errstate(all="ignore"):
                 if state is None:
                     shift = v.powers(R)
-                    R, powers = v.attempt(v.scale, R, -shift, default=R), powers + shift
-                    state = BlockCG(v, psolve, R)
+                    R = v.attempt(lambda: v.scale(R, -shift), default=R)
+                    # A column that fails the check of its true residual stays in the
+                    # block until the others are done. A restart would slow them down.
+                    powers, pending = v.checked("block PCG", lambda: (
+                        powers + shift, np.zeros(len(ids), dtype=bool)))
                     base = powers
+                    state = BlockCG(v, psolve, R)
+                    largest = state.sums.once(lambda: growth * state.lengths())
+                    first = last = state.sums.norms(R)
                     # Add up the updates first. After a restart they are small, and
                     # so are their rounding errors.
                     start, D, unit = v.pick(X, ids), v.attempt(np.zeros_like, R, default=R), None
-                    # A column that fails the check of its true residual stays in the
-                    # block until the others are done. A restart would slow them down.
-                    pending = np.zeros(len(ids), dtype=bool)
+                    current = start
                 delta, a_shift, residual = state.step(direction_product)
                 unit = a_shift if unit is None else unit
-                D, candidate = v.attempt(advance, start, D, delta, unit - a_shift, base - unit,
-                                         default=(D, start))
-                norms = np.sqrt(v.square_norms(residual, candidate))
-            if not np.isfinite(norms).all():
+                D, candidate = v.attempt(
+                    lambda: advance(start, D, delta, unit - a_shift, base - unit),
+                    default=(D, start))
+                # The next reduction reports a failure here. After it nothing is allocated.
+                scales, sizes, positive = v.attempt(lambda: (
+                    base.copy(), np.empty(len(ids)), np.ones(len(ids), dtype=bool)),
+                    default=(None, None, None))
+                norms = v.square_norms(residual, candidate)
+                np.sqrt(norms, out=norms)
+            if not all(map(isfinite, norms)):
                 raise _Breakdown
+            np.copyto(sizes, norms)
+            before, current, previous, last = current, candidate, last, sizes
             v.attempt(v.put, X, ids, candidate)
-            R, powers = residual, base.copy()
-            positive = np.ones(len(ids), dtype=bool)
+            R, powers = residual, scales
             keep, check = finish(step, ids, R, powers, positive, norms, pending)
-            if step == limit or not keep.any():
-                return
+            count = np.count_nonzero(keep)
+            if step == limit or not count:
+                break
             step += 1
-            ids, R, powers = ids[keep], v.pick(R, keep), powers[keep]
-            base, pending = base[keep], (pending | check)[keep]
-            start, D = v.pick(start, keep), v.pick(D, keep)
-            if check[keep].all():
+            np.logical_or(pending, check, out=pending)
+            restart = all(done for done, kept in zip(check, keep) if kept)
+            if count < len(ids):
+                ids, powers, base, pending, largest, first, previous, last = v.checked(
+                    "block PCG", lambda: [x[keep] for x in (
+                        ids, powers, base, pending, largest, first, previous, last)])
+                R, start, D, before, current = (
+                    v.pick(B, keep) for B in (R, start, D, before, current))
+            if restart:
                 state = None    # R holds the true residuals
                 continue
             with np.errstate(all="ignore"):
                 left = state.follow(keep)
-            if not left:
+            grown: Any = state.sums.once(lambda: state.lengths() > largest) if left else ()
+            if any(grown):
+                back(before, previous)
+                lost, ids = v.checked("block PCG", lambda: (ids[grown], ids[~grown]))
+                apart.append((lost, step))
+                if not len(ids):
+                    break
+            if not left or any(grown):
                 state = None
                 ids, R, powers = fresh(ids)
                 if not len(ids):
-                    return
+                    break
     except _Breakdown:
         # Isolate negative curvature or an unusable block without redoing a
         # successful step or a callback.
-        _shared.pseudo_pcg(v, product, X, ids, R, powers, step, limit, precondition, finish)
+        if state is not None and any(x > y for x, y in zip(last, first)):
+            back(current, last)
+            ids, R, powers = fresh(ids)
+        if len(ids):
+            _shared.pseudo_pcg(v, product, X, ids, R, powers, step, limit, precondition, finish)
+    for columns, step in apart:
+        columns, R, powers = fresh(columns)
+        if len(columns):
+            _shared.pseudo_pcg(v, product, X, columns, R, powers, step, limit, precondition,
+                               finish)
