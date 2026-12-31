@@ -208,12 +208,17 @@ def _factor_block(method, block, values, **options):
     """ILU of a block of a matrix with the given values.
 
     An all-zero block has no size of its own, so its pivots follow the size of these values.
+    That is their median, because a few huge entries, such as penalties for boundary
+    conditions, would dominate the mean.
     """
     n = block.shape[0]
     if n == 0 or block.data.any():
         return method(block, **options)
+    sizes = _magnitudes(values[values != 0]).astype(np.float64)
+    middle = sizes.size // 2
+    typical = np.partition(sizes, middle)[middle] if sizes.size else 1.
     # Not below the smallest pivot that the method keeps.
-    size = max(_TypicalSize(values).times(_ZERO_ROW_PIVOT), np.finfo(block.dtype).tiny)
+    size = max(_ZERO_ROW_PIVOT * typical, np.finfo(block.dtype).tiny)
     M = method(identity(n, dtype=block.dtype, format="csr") * block.dtype.type(size), **options)
     M.n_pivot_replaced, M.first_pivot_replaced = n, 0
     _warn_replaced_pivots(n, 0, method.__name__)

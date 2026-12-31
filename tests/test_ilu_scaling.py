@@ -302,7 +302,7 @@ def test_gemslr_zero_block_does_not_depend_on_units(name, ilu_type, dtype):
             M = GeMSLR(A, **options)
         zero = M.levels[-1]["ilu_C"]
         assert (zero.n_pivot_replaced, zero.first_pivot_replaced) == (30, 0)
-        np.testing.assert_allclose(1 / zero.D, .03 * abs(A.data).mean(), rtol=1e-5)
+        np.testing.assert_allclose(1 / zero.D, .03, rtol=1e-6)    # the median is 1
         assert zero.D.dtype == dtype
         x = M.solve(b)
         for exponent in (-20, 20):
@@ -310,6 +310,28 @@ def test_gemslr_zero_block_does_not_depend_on_units(name, ilu_type, dtype):
             with pytest.warns(RuntimeWarning, match="zero or tiny pivot"):
                 N = GeMSLR(c * A, **options)
             np.testing.assert_array_equal(c * N.solve(b), x)
+
+
+@pytest.mark.filterwarnings("ignore:.*zero or tiny pivot")
+@pytest.mark.parametrize("name", BACKENDS)
+@pytest.mark.parametrize("build", [
+    lambda A: GeMSLR(A, p=np.arange(174), lev_ptr=[0, 144, 174], rank_k=0),
+    lambda A: arms(A, variant="armsc", last="ilut", tol_ind=.6, droptol=.1, droptol_last=.1),
+], ids=["gemslr", "armsc"])
+def test_penalties_do_not_set_the_pivots_of_a_zero_block(name, build):
+    """Three huge entries dominate the mean of A, but not its median."""
+    A = _saddle_point(12, 30, .1).tolil()
+    b = np.random.default_rng(0).standard_normal(174)
+    steps = []
+    with backend.use_backend(name):
+        for penalty in (1e4, 1e8, 1e12, 1e30):
+            A[0, 0] = A[11, 11] = A[22, 22] = penalty
+            K, residuals = A.tocsr(), []
+            x, info = fgmres(K, b, M=build(K), tol=1e-8, restart=60, maxiter=60,
+                             callback=residuals.append)
+            assert info == 0 and np.linalg.norm(K @ x - b) <= 1.01e-8 * np.linalg.norm(b)
+            steps.append(len(residuals))
+    assert max(steps) <= min(steps) + 1
 
 
 @pytest.mark.filterwarnings("ignore:.*zero or tiny pivot")
@@ -331,7 +353,7 @@ def test_armsc_zero_schur_complement_of_any_dtype(name, dtype):
     A = sparse.csr_matrix(np.array([[10, 0, 1], [0, 10, 1], [1, 1, 0]], dtype=dtype))
     with pytest.warns(RuntimeWarning, match="ilut: replaced 1 zero or tiny pivot"):
         M = arms(A, variant="armsc", last="ilut", droptol=.5, tol_ind=.6, backend=name)
-    np.testing.assert_allclose(1 / M.last.D, .03 * 24 / 6)
+    np.testing.assert_allclose(1 / M.last.D, .03, rtol=1e-7)    # the median of A is 1
 
 
 @pytest.mark.parametrize("name", BACKENDS)
