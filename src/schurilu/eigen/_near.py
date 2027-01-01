@@ -812,14 +812,9 @@ def _near(solver, options, v0):
     def far(pairs):
         """Whether the distance from sigma leaves the solves few digits for the eigenvalues."""
         w, distance = pairs[:2]
-        # Stiff rows hide how close the soft eigenvalues are.
-        if solver.explicit and np.max(distance) > 1e10 * solver.least:
-            return True
         wide = max(width, float(np.max(np.abs(w - inside))))
         if np.max(distance) <= FAR * wide:
             return False
-        if products >= maxiter * m:
-            return True
         # A solve shows the eigenvalues that an ill-conditioned M hides from a product.
         y = inverse(space.rng.random(n) - .5)[:, None]
         value = np.vdot(y, solver.A @ y).real / max(np.vdot(y, solver.mass(y)).real, tiny)
@@ -957,7 +952,7 @@ def _near(solver, options, v0):
     # rest in their complement.
     refinements = searches = 0
     peak = 0.
-    wanted, extra, complete, undecided, hasty = k, 1, None, False, False
+    wanted, extra, complete, undecided = k, 1, None, False
     while True:
         found = space.locked.shape[1]
         steps = min(m, n - found - 1)
@@ -1015,12 +1010,9 @@ def _near(solver, options, v0):
         if exact and k == 1 and fine.all() and not res.any() and distance[0] <= 10 * width:
             complete = pairs, limit
             break
-        if space.tol > strict and not uniform(w) and far(pairs):
-            space.tol = strict
-            if maxiter * m - products >= steps:
-                space.locked = locked
-                continue
-            hasty = True
+        if space.tol > strict and not uniform(w) and maxiter * m - products > steps and far(pairs):
+            space.tol, space.locked = strict, locked
+            continue
         if w.size == wanted and fine.all():
             # A rounding error among the inverse values can lead to any eigenvalue.
             seen = float(np.ldexp(1. / magnitudes[-1], exponent or 0)) if magnitudes[-1] else np.inf
@@ -1056,7 +1048,7 @@ def _near(solver, options, v0):
             except (_SolveFailed, la.LinAlgError):
                 pass
             refinements += products - before
-            complete, undecided = (pairs, limit), hasty or state != "done"
+            complete, undecided = (pairs, limit), state != "done"
             count = pairs[0].size
             if state != "more" or count > k + EXTRA:
                 break
