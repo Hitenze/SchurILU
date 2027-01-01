@@ -218,6 +218,7 @@ def _factor_block(method, block, zero_block_pivots, **options):
     return M
 
 
+_ZERO_BLOCK_PIVOT = 0.02
 # One term this far above the median of its sum: the rest of the sum is lost to rounding.
 _DOMINANT_TERM = 1e6
 
@@ -261,8 +262,8 @@ def _zero_block_pivots(A, rows, cols, eliminated=None):
                             A.indices, A.indptr), shape=A.shape)
         largest = np.maximum(sizes[rows].max(axis=1).toarray().ravel(),
                              sizes[:, cols].max(axis=0).toarray().ravel())
-        pivots = np.ldexp(_ZERO_ROW_PIVOT * largest, shift)
-    pivots[largest == 0] = _ZERO_ROW_PIVOT
+        pivots = np.ldexp(_ZERO_BLOCK_PIVOT * largest, shift)
+    pivots[largest == 0] = _ZERO_BLOCK_PIVOT
     if eliminated is None or not len(eliminated):
         return pivots
     scaled = csr_matrix((np.ldexp(parts, -shift).view(data.dtype), A.indices, A.indptr),

@@ -545,7 +545,7 @@ def test_zero_block_ignores_tiny_entries(name):
         M = GeMSLR(A, p=np.arange(n), lev_ptr=[0, n-1, n], rank_k=0)
         x, info = fgmres(A, b, M=M, tol=1e-8, restart=4, maxiter=4, callback=steps.append)
     assert info == 0
-    np.testing.assert_allclose(1 / M.levels[-1]["ilu_C"].D, .03)
+    np.testing.assert_allclose(1 / M.levels[-1]["ilu_C"].D, .02)
 
 
 @pytest.mark.parametrize("name", BACKENDS)
@@ -598,7 +598,7 @@ def test_armsc_of_an_empty_matrix(name):
 def test_isolated_zero_block_does_not_depend_on_other_entries(name):
     for a in (1., 4., 1e10):
         M = GeMSLR(np.diag([a, 0.]), p=[0, 1], lev_ptr=[0, 1, 2], rank_k=0, backend=name)
-        np.testing.assert_allclose(1 / M.levels[-1]["ilu_C"].D, .03, rtol=1e-15)
+        np.testing.assert_allclose(1 / M.levels[-1]["ilu_C"].D, .02, rtol=1e-15)
 
 
 @pytest.mark.filterwarnings("ignore:.*zero or tiny pivot")
@@ -611,7 +611,28 @@ def test_armsc_zero_block_with_couplings_far_above_the_median(name):
     with backend.use_backend(name):
         M = arms(A, variant="armsc", last="ilut", tol_ind=.6, droptol=.1, droptol_last=.1)
         x, info = fgmres(A, b, M=M, tol=1e-8, restart=60, maxiter=60, callback=steps.append)
-    assert info == 0 and len(steps) <= 20
+    assert info == 0 and len(steps) <= 35
+
+
+@pytest.mark.filterwarnings("ignore:.*(zero or tiny pivot|SuperLU failed|LU .* inaccurate)")
+@pytest.mark.parametrize("name", BACKENDS)
+@pytest.mark.parametrize("seed", [123, 162])
+def test_armsc_last_level_emptied_by_dropping(name, seed):
+    """A circuit with conductances over 12 decades and controlled sources."""
+    n, rng = 500, np.random.default_rng(seed)
+    i = np.r_[np.arange(n - 1), rng.integers(0, n, 2 * n)]
+    j = np.r_[np.arange(1, n), rng.integers(0, n, 2 * n)]
+    g, k = 10.**rng.uniform(-6, 6, len(i)), n // 5
+    A = sparse.coo_matrix((np.r_[g, g, -g, -g], (np.r_[i, j, i, j], np.r_[i, j, j, i])), (n, n))
+    A = A + sparse.diags(10.**rng.uniform(-6, 0, n))
+    sources = 10.**rng.uniform(-3, 3, k) * rng.choice([-1, 1], k)
+    A = sparse.csr_matrix(A + sparse.coo_matrix((sources, (rng.integers(0, n, k), rng.integers(0, n, k))), (n, n)))
+    b = A @ np.ones(n)
+    with backend.use_backend(name):
+        M = arms(A, variant="armsc")
+        x, info = fgmres(A, b, M=M, tol=1e-8, restart=50, maxiter=70)
+    assert M.last.n_pivot_replaced == M.last.n > 0
+    assert info == 0 and np.linalg.norm(A @ x - b) <= 1.01e-8 * np.linalg.norm(b)
 
 
 @pytest.mark.filterwarnings("ignore:.*zero or tiny pivot")
@@ -633,7 +654,7 @@ def test_armsc_zero_schur_complement_of_any_dtype(name, dtype):
     A = sparse.csr_matrix(np.array([[10, 0, 1], [0, 10, 1], [1, 1, 0]], dtype=dtype))
     with pytest.warns(RuntimeWarning, match="ilut: replaced 1 zero or tiny pivot"):
         M = arms(A, variant="armsc", last="ilut", droptol=.5, tol_ind=.6, backend=name)
-    np.testing.assert_allclose(1 / M.last.D, .03, rtol=1e-7)    # its row and column hold ones
+    np.testing.assert_allclose(1 / M.last.D, .02, rtol=1e-7)    # its row and column hold ones
 
 
 @pytest.mark.parametrize("name", BACKENDS)

@@ -195,10 +195,20 @@ def _armsc(
         S.sum_duplicates()
 
     def zero_block_pivots():
-        rows = cols = np.arange(n)
-        for lv in levels:
-            rows, cols = rows[lv.p][lv.nB:], cols[lv.q][lv.nB:]
-        return _zero_block_pivots(A, rows, cols)
+        # The diagonal of the Schur complement without dropping in it, if it is not just rounding.
+        rows = cols = np.arange(S.shape[0])
+        diagonal, sizes = np.zeros(len(rows), dtype=dtype), np.zeros(len(rows))
+        with np.errstate(all="ignore"):
+            for lv in reversed(levels):
+                terms = lv.E[rows].multiply(lv.F.tocsc()[:, cols].T.tocsr())
+                diagonal -= np.asarray(terms.sum(axis=1)).ravel()
+                sizes += np.asarray(abs(terms).sum(axis=1)).ravel()
+                rows, cols = lv.p[lv.nB + rows], lv.q[lv.nB + cols]
+            entries = np.asarray(A[rows, cols]).ravel()
+            diagonal += entries
+            sizes += abs(entries)
+            usable = np.isfinite(diagonal) & (abs(diagonal) > 16 * np.finfo(dtype).eps * sizes)
+        return np.where(usable, diagonal, _zero_block_pivots(A, rows, cols))
 
     factor, solver = _last_level(S, zero_block_pivots, last, droptol_last, lfil_last, drop_fill,
                                  check_finite, check_stability)
