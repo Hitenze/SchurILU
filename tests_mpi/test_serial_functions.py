@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 from scipy.sparse import csr_matrix, diags
-from scipy.sparse.linalg import LinearOperator
+from scipy.sparse.linalg import LinearOperator, aslinearoperator
 
 pytest.importorskip("mpi4py")
 from mpi4py import MPI
@@ -62,13 +62,34 @@ def test_distributed_operator_in_a_serial_function(name, owner):
     fails_everywhere("M is distributed", call, local, b, A.matvec)
 
 
+class Forwarded:
+    """A function that passes on the attributes of the method in it, such as __self__."""
+
+    def __init__(self, method):
+        self.method = method
+
+    def __getattr__(self, name):
+        return getattr(self.method, name)
+
+    def __call__(self, x):
+        return self.method(x)
+
+
 WRAPPERS = {
     "method": lambda f, n: f,
     "partial": lambda f, n: partial(f),
     "matvec": lambda f, n: SimpleNamespace(matvec=f),
     "LinearOperator": lambda f, n: LinearOperator((n, n), matvec=f, dtype=float),
     "matvec of a LinearOperator": lambda f, n: LinearOperator((n, n), matvec=f, dtype=float).matvec,
+    "scaled": lambda f, n: 2 * LinearOperator((n, n), matvec=f, dtype=float),
+    "sum and adjoint": lambda f, n: (aslinearoperator(np.eye(n)) + LinearOperator(
+        (n, n), matvec=f, rmatvec=f, dtype=float).H),
+    "matmat": lambda f, n: LinearOperator((n, n), matvec=np.copy, matmat=f, dtype=float),
+    "forwarded": lambda f, n: Forwarded(f),
     "solve": lambda f, n: SimpleNamespace(solve=f),
+    "solve of a sum": lambda f, n: SimpleNamespace(
+        solve=(aslinearoperator(np.eye(n)) + LinearOperator((n, n), matvec=f, dtype=float)).matvec),
+    "solve of mixed": lambda f, n: si.mixed(LinearOperator((n, n), matvec=f, dtype=float)),
     "solve of a partial": lambda f, n: SimpleNamespace(solve=partial(f)),
 }
 
@@ -131,6 +152,12 @@ EIGEN = {
     "trlan with a serial space": lambda f, n: si.eigen.trlan(
         f, n, 1, space=SequentialSpace(n, np.random.default_rng(0))),
     "extreme": lambda f, n: si.eigen.extreme(LinearOperator((n, n), matvec=f, dtype=float), 1),
+    "extreme, lobpcg": lambda f, n: si.eigen.extreme(
+        LinearOperator((n, n), matvec=f, dtype=float), 1, method="lobpcg"),
+    "extreme, M": lambda f, n: si.eigen.extreme(
+        np.eye(n), 1, M=LinearOperator((n, n), matvec=f, dtype=float)),
+    "extreme, preconditioner": lambda f, n: si.eigen.extreme(
+        np.eye(n), 1, preconditioner=LinearOperator((n, n), matvec=f, dtype=float)),
     "near": lambda f, n: si.eigen.near(f, 2, 5., n=n, solve_shift=lambda z, b: b),
     "near hermitian": lambda f, n: si.eigen.near(f, 2, 5., n=n, hermitian=True,
                                                  solve_shift=lambda z, b: b),
@@ -159,7 +186,8 @@ def test_distributed_preconditioner_of_a_tensor(name, owner):
 
 
 @pytest.mark.skipif(COMM.size > 1, reason="needs one process")
-@pytest.mark.parametrize("wrapper", [w for w in WRAPPERS if w != "matvec" and "solve" not in w])
+@pytest.mark.parametrize("wrapper", ["method", "partial", "LinearOperator", "matvec of a LinearOperator",
+                                     "forwarded"])
 def test_eigensolvers_with_the_product_of_one_process(wrapper):
     S = diags([-np.ones(39), 3.*np.ones(40), -np.ones(39)], [-1, 0, 1]).tocsr()
     D, w = dist.matrix(S), np.linalg.eigvalsh(S.toarray())

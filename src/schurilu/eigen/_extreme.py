@@ -8,7 +8,7 @@ from typing import Any, Callable, Optional
 import numpy as np
 import scipy.sparse as sp
 
-from schurilu.krylov._vectors import require_serial
+from schurilu.krylov._vectors import layout_of, require_serial
 from ._params import as_symmetric_csr, check_int, check_nonneg, check_tol, extreme_limits
 from ._lobpcg import choose_method, lobpcg
 from ._result import EigResult
@@ -183,6 +183,9 @@ def extreme(A: Any, k: int, *, which: str = "SA", method: str = "auto",
     requires explicit permission via `allow_dense=True`. LOBPCG uses maxiter
     for the number of subspace updates. It never assembles a matrix-free A.
     """
+    if layout_of(A) is None:
+        require_serial("pass the distributed operator itself", A=A, preconditioner=preconditioner,
+                       **{"the mass matrix": M})
     method = choose_method(A, method, M, preconditioner, constraints, v0)
     if method == "lobpcg":
         return ExtremeResult(*lobpcg(A, k, which=which, M=M, preconditioner=preconditioner,

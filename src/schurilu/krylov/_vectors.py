@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import sys
 from functools import partial
-from types import MethodType
 from typing import Any, List, Optional
 
 import numpy as np
@@ -58,28 +57,40 @@ def layout_of(A) -> Any:
 
 
 def rows_within(op, inverse=True) -> Any:
-    """The RowLayout of op, or of the distributed operator whose method op applies. Else None.
+    """The RowLayout of op, or of a distributed operator that op applies. Otherwise None.
 
-    The method can be bound, in functools.partial, in a SciPy LinearOperator or the solve or
-    matvec of another object. What a Python function calls is not known.
+    It can be the owner of a method or inside functools.partial, mixed or the operators of
+    SciPy, also several of them. What a function or an object of the user calls is not known.
     """
-    for _ in range(5):
+    left = [op]
+    for _ in range(1000):    # an object can hold itself
+        if not left:
+            break
+        op = left.pop()
         rows = layout_of(op)
-        if rows is not None or op is None:
+        if rows is not None:
             return rows
-        if isinstance(op, partial):
-            op = op.func
-        elif isinstance(op, MethodType):
-            if layout_of(op.__self__) is None and not isinstance(op.__self__, LinearOperator):
-                return None
-            op = op.__self__
+        owner = getattr(op, "__self__", None)
+        if isinstance(op, (tuple, list)):
+            left.extend(op)
+        elif isinstance(op, partial):
+            left.append(op.func)
+        elif _wrapper(op):
+            left.extend(vars(op).values())
+        elif owner is not None:
+            if layout_of(owner) is not None or _wrapper(owner):
+                left.append(owner)
         elif inverse and hasattr(op, "solve"):
-            op = op.solve
-        elif isinstance(op, LinearOperator):
-            op = getattr(op, "_CustomLinearOperator__matvec_impl", getattr(op, "A", None))
+            left.append(op.solve)
         else:
-            op = getattr(op, "matvec", None)
+            left.extend(getattr(op, name) for name in ("matvec", "matmat") if hasattr(op, name))
     return None
+
+
+def _wrapper(op):
+    """Whether op applies what it holds: an operator of SciPy, or mixed."""
+    module = type(op).__module__
+    return isinstance(op, LinearOperator) and module.startswith("scipy.") or module == "schurilu.mixed"
 
 
 def require_serial(advice, **operators):
@@ -89,7 +100,7 @@ def require_serial(advice, **operators):
     product for the others.
     """
     for name, op in operators.items():
-        rows = rows_within(op, name == "M")
+        rows = rows_within(op, name in ("M", "preconditioner"))
         if rows is not None and rows.size > 1:
             raise TypeError(f"{name} is distributed over {rows.size} processes, {advice}")
 
