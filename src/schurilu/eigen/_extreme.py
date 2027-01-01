@@ -8,6 +8,7 @@ from typing import Any, Callable, Optional
 import numpy as np
 import scipy.sparse as sp
 
+from schurilu.krylov._vectors import is_distributed
 from ._params import as_symmetric_csr, check_int, check_nonneg, check_tol, extreme_limits
 from ._lobpcg import choose_method, lobpcg
 from ._result import EigResult
@@ -93,7 +94,7 @@ def _check_operator(A):
 
 
 def _serial_operator(A: Any):
-    if getattr(A, "layout", None) is not None:
+    if is_distributed(A):
         raise TypeError("extreme does not take row-distributed operators")
     if sp.issparse(A) or isinstance(A, (np.ndarray, list, tuple)):
         explicit = as_symmetric_csr(A, option="method='lobpcg'")

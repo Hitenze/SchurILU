@@ -14,7 +14,8 @@ from schurilu._operators import checked, scale_power2, takes_blocks
 from schurilu.krylov import _shared
 from schurilu.krylov._common import _scaled_matrix, add_scaled, iteration_limit, use_block
 from schurilu.krylov._vectors import (
-    TorchVectors, Vectors, blocks_and_tolerances, columns_only, limit_shift, torch_module,
+    TorchVectors, Vectors, blocks_and_tolerances, columns_only, limit_shift, rows_within,
+    torch_module,
 )
 
 from ._block_pcg import BlockCG, _Breakdown
@@ -57,7 +58,7 @@ def _preconditioner_signature(rows, M):
     """Validate ownership and distinguish local actions from collective solves."""
     if M is None:
         return None
-    if (not rows.compatible(getattr(M, "layout", rows))
+    if (not rows.compatible(getattr(M, "layout", None) or rows_within(M) or rows)
             or not rows.compatible(getattr(M, "column_layout", rows))):
         raise ValueError("preconditioner layout must match A")
     distributed = hasattr(M, "layout")

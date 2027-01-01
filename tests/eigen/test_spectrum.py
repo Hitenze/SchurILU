@@ -674,3 +674,27 @@ def test_invalid_options():
         eigen.slice_spectrum(d, 2., 0., 4)
     with pytest.raises(TypeError):
         eigen.slice_spectrum(d, 0., 2., 2.5)
+
+
+@pytest.mark.parametrize("call", [
+    lambda A: eigen.spectrum_bounds(A.matvec, n=30),
+    lambda A: eigen.spectrum_bounds(A),
+    lambda A: eigen.trlan(A.matvec, 30, 2).eigenvalues,
+    lambda A: eigen.extreme(A, 2).eigenvalues,
+    lambda A: eigen.near(A, 2, 3.2, hermitian=True,
+                         solve_shift=lambda z, b: (b.T / (A.d - z)).T).eigenvalues,
+], ids=["product", "bounds", "trlan", "extreme", "near"])
+def test_operator_with_an_attribute_called_layout(call):
+    """Only the rows of a distributed matrix count as a layout."""
+    class Operator:
+        shape, dtype, d = (30, 30), np.dtype(float), np.arange(1., 31.)
+
+        def matvec(self, x):
+            return (self.d * x.T).T
+
+        __matmul__ = matvec
+
+    A = Operator()
+    want = call(A)
+    A.layout = "C"
+    np.testing.assert_array_equal(call(A), want)

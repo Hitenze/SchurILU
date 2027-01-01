@@ -1,15 +1,19 @@
 """Serial functions raise on every rank for an operator with rows on several processes."""
 import faulthandler
+from functools import partial
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
 from scipy.sparse import csr_matrix, diags
+from scipy.sparse.linalg import LinearOperator
 
 pytest.importorskip("mpi4py")
 from mpi4py import MPI
 
 import schurilu as si
 from schurilu import distributed as dist
+from schurilu.eigen.linalg._trlanczos import SequentialSpace
 
 COMM = MPI.COMM_WORLD
 CALLS = {
@@ -58,6 +62,57 @@ def test_distributed_operator_in_a_serial_function(name, owner):
     fails_everywhere("M is distributed", call, local, b, A.matvec)
 
 
+WRAPPERS = {
+    "method": lambda f, n: f,
+    "partial": lambda f, n: partial(f),
+    "matvec": lambda f, n: SimpleNamespace(matvec=f),
+    "LinearOperator": lambda f, n: LinearOperator((n, n), matvec=f, dtype=float),
+    "matvec of a LinearOperator": lambda f, n: LinearOperator((n, n), matvec=f, dtype=float).matvec,
+    "solve": lambda f, n: SimpleNamespace(solve=f),
+    "solve of a partial": lambda f, n: SimpleNamespace(solve=partial(f)),
+}
+
+
+@pytest.mark.skipif(COMM.size == 1, reason="needs several processes")
+@pytest.mark.parametrize("wrapper", WRAPPERS)
+@pytest.mark.parametrize("name", [*CALLS, "arnoldi"])
+def test_distributed_method_in_another_object(name, wrapper):
+    """One process has no rows and would be done at once, while the other waits in a product."""
+    A, local, b = problem(0)
+    op = WRAPPERS[wrapper](A.matvec, len(b))
+    if name == "arnoldi":
+        if "solve" not in wrapper:
+            fails_everywhere("matvec is distributed", si.arnoldi, op, len(b), 3)
+        return
+    if "solve" not in wrapper:
+        fails_everywhere("A is distributed", CALLS[name], op, b, None)
+    fails_everywhere("M is distributed", CALLS[name], local, b, op)
+
+
+@pytest.mark.skipif(COMM.size == 1, reason="needs several processes")
+@pytest.mark.parametrize("wrapper", WRAPPERS)
+@pytest.mark.parametrize("name", ["pcg", "fgmres"])
+def test_method_of_another_layout(name, wrapper):
+    """A has the rows of one process and M those of all."""
+    A, local, b = problem(0)
+    alone = dist.matrix(local, comm=MPI.COMM_SELF)
+    with pytest.raises(ValueError, match="layout must match"):
+        CALLS[name](alone, b, WRAPPERS[wrapper](A.matvec, len(b)))
+    COMM.Barrier()
+
+
+@pytest.mark.skipif(COMM.size == 1, reason="needs several processes")
+def test_function_around_a_distributed_product():
+    """Serial functions on complete vectors may call distributed products in step."""
+    A, _, _ = problem(0)
+    rows = A.layout
+    full = np.diag(np.full(rows.n, 3.)) - np.eye(rows.n, k=1) - np.eye(rows.n, k=-1)
+    b = np.random.default_rng(1).random(rows.n)
+    x, info = si.pcg(lambda x: rows.allgather(A @ rows.local(x)), b, tol=1e-10)
+    assert info == 0
+    np.testing.assert_allclose(x, np.linalg.solve(full, b), rtol=1e-8)
+
+
 @pytest.mark.skipif(COMM.size == 1, reason="needs several processes")
 def test_distributed_operator_in_arnoldi():
     A, _, b = problem(0)
@@ -65,8 +120,16 @@ def test_distributed_operator_in_arnoldi():
     fails_everywhere("matvec is distributed", si.arnoldi, A.matvec, len(b), 3)
 
 
+def test_distributed_operator_in_extreme():
+    A, _, _ = problem(0)
+    fails_everywhere("row-distributed", si.eigen.extreme, A, 2)
+
+
 EIGEN = {
     "trlan": lambda f, n: si.eigen.trlan(f, n, 2),
+    "trlan with a serial space": lambda f, n: si.eigen.trlan(
+        f, n, 1, space=SequentialSpace(n, np.random.default_rng(0))),
+    "extreme": lambda f, n: si.eigen.extreme(LinearOperator((n, n), matvec=f, dtype=float), 1),
     "near": lambda f, n: si.eigen.near(f, 2, 5., n=n, solve_shift=lambda z, b: b),
     "near hermitian": lambda f, n: si.eigen.near(f, 2, 5., n=n, hermitian=True,
                                                  solve_shift=lambda z, b: b),
@@ -76,20 +139,21 @@ EIGEN = {
 
 @pytest.mark.skipif(COMM.size == 1, reason="needs several processes")
 @pytest.mark.parametrize("owner", sorted({0, COMM.size-1}))
+@pytest.mark.parametrize("wrapper", [w for w in WRAPPERS if "solve" not in w])
 @pytest.mark.parametrize("name", list(EIGEN))
-def test_distributed_product_in_a_serial_eigensolver(name, owner):
+def test_distributed_product_in_a_serial_eigensolver(name, wrapper, owner):
     A, _, b = problem(owner)
-    fails_everywhere("distributed", EIGEN[name], A.matvec, len(b))
+    fails_everywhere("distributed", EIGEN[name], WRAPPERS[wrapper](A.matvec, len(b)), len(b))
 
 
 @pytest.mark.skipif(COMM.size == 1, reason="needs several processes")
 @pytest.mark.parametrize("owner", sorted({0, COMM.size-1}))
-@pytest.mark.parametrize("name", ["pcg", "fgmres"])
+@pytest.mark.parametrize("name", ["pcg", "fgmres", "fgmrez"])
 def test_distributed_preconditioner_of_a_tensor(name, owner):
     torch = pytest.importorskip("torch")
     A, local, b = problem(owner)
     tensors = torch.from_numpy(local.toarray()), torch.from_numpy(b.copy())
-    for M in (A, A.matvec):
+    for M in (A, A.matvec, partial(A.matvec), SimpleNamespace(solve=A.matvec)):
         fails_everywhere("M is distributed", CALLS[name], *tensors, M)
 
 

@@ -10,6 +10,7 @@ from scipy.sparse.linalg import LinearOperator, SuperLU
 
 from schurilu._operators import action, scale_power2, takes_blocks
 from schurilu._params import check_int
+from schurilu.krylov._vectors import layout_of
 from ._params import component_maximum
 
 
@@ -65,7 +66,7 @@ class BlockMap:
         self.size = 0.    # lower bound of the norm
 
         def prepare():
-            layout = getattr(A, "layout", None)
+            layout = layout_of(A)
             dim = space.n
             if layout is not None:
                 if (space.rows is None or not space.rows.compatible(layout)

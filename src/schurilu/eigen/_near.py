@@ -20,6 +20,7 @@ from schurilu.eigen._params import (check_int, check_positive, check_real, check
                                     component_maximum, residual_limits)
 from schurilu.eigen._result import EigResult
 from schurilu.eigen.linalg import trlan
+from schurilu.krylov._vectors import is_distributed
 
 # Lanczos accepts an inverse Ritz value at this error relative to its magnitude.
 INVERSE_TOL = 1e-12
@@ -1116,7 +1117,7 @@ def near(A: Any, k: int, sigma: float, *, M: Any = None, n: Optional[int] = None
     above the limit are left out with a warning, and `info["converged"]` is then
     false. So it is when rounding errors leave open which eigenvalues are the closest.
     """
-    if getattr(getattr(A, "__self__", A), "layout", None) is not None:
+    if is_distributed(A):
         raise TypeError("near does not take row-distributed operators")
     if hermitian_mode(hermitian):
         A, M = hermitian_pencil(A, M, n)

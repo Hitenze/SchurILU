@@ -389,9 +389,6 @@ def test_operator_checks():
     fake.matvec = lambda x: 1j * x
     with pytest.raises(TypeError, match="real"):
         eigen.extreme(fake, 2)
-    fake.layout = object()
-    with pytest.raises(TypeError, match="row-distributed"):
-        eigen.extreme(fake, 2)
 
 
 def test_repeated_zero_converges_after_independent_restarts():

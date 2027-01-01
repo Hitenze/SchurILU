@@ -12,6 +12,7 @@ from scipy.sparse.linalg import LinearOperator
 from schurilu._operators import scale_power2, takes_blocks
 from schurilu.eigen._params import (SYM_TOL, as_symmetric_csr, check_int, check_operator_metadata,
                                    component_maximum)
+from schurilu.krylov._vectors import is_distributed
 
 
 def hermitian_mode(value):
@@ -73,7 +74,7 @@ class _HermitianOperator(LinearOperator):
 
 
 def _operator(op, n, name):
-    if getattr(getattr(op, "__self__", op), "layout", None) is not None:
+    if is_distributed(op):
         raise TypeError(f"{name} is distributed, use a serial operator")
     if sp.issparse(op) or isinstance(op, (np.ndarray, list, tuple)):
         matrix = as_symmetric_csr(op, name, hermitian=True)

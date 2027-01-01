@@ -21,6 +21,7 @@ from schurilu.eigen._evsl._mass import (PROBE_TOL, apply_series, check_probe, fa
 from schurilu.eigen._evsl._ops import Pencil, _factor_spd
 from schurilu.eigen._hermitian import complex_output
 from schurilu.eigen._params import as_symmetric_csr, check_int, check_operator_metadata
+from schurilu.krylov._vectors import is_distributed
 
 Operand = Union[sp.spmatrix, np.ndarray, LinearOperator, Callable[[np.ndarray], np.ndarray]]
 
@@ -60,7 +61,7 @@ def as_operator(X: Any, n: Optional[int], name: str) -> Any:
         if n is not None and X.shape[0] != n:
             raise ValueError(f"{name} has shape {X.shape}, expected ({n}, {n})")
         return X
-    if getattr(getattr(X, "__self__", X), "layout", None) is not None:
+    if is_distributed(X):
         raise TypeError(f"{name} is distributed, use a serial operator")
     check_operator_metadata(X, name)
     if hasattr(X, "shape") and not isinstance(X, LinearOperator):

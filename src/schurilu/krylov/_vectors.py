@@ -8,9 +8,12 @@ same numbers and takes the same decisions.
 from __future__ import annotations
 
 import sys
+from functools import partial
+from types import MethodType
 from typing import Any, List, Optional
 
 import numpy as np
+from scipy.sparse.linalg import LinearOperator
 
 from schurilu._operators import action, own_action, own_method, scale_power2, takes_blocks
 
@@ -54,6 +57,36 @@ def layout_of(A) -> Any:
     return rows if module is not None and isinstance(rows, module.RowLayout) else None
 
 
+def rows_within(op, inverse=True) -> Any:
+    """The RowLayout of op, or of the distributed operator whose method op applies. Else None.
+
+    The method can be bound, in functools.partial, in a SciPy LinearOperator or the solve or
+    matvec of another object. What a Python function calls is not known.
+    """
+    for _ in range(5):
+        rows = layout_of(op)
+        if rows is not None or op is None:
+            return rows
+        if isinstance(op, partial):
+            op = op.func
+        elif isinstance(op, MethodType):
+            if layout_of(op.__self__) is None and not isinstance(op.__self__, LinearOperator):
+                return None
+            op = op.__self__
+        elif inverse and hasattr(op, "solve"):
+            op = op.solve
+        elif isinstance(op, LinearOperator):
+            op = getattr(op, "_CustomLinearOperator__matvec_impl", getattr(op, "A", None))
+        else:
+            op = getattr(op, "matvec", None)
+    return None
+
+
+def is_distributed(A) -> bool:
+    """Whether A has rows on processes, or is a method or wrapper of such an operator."""
+    return rows_within(A, inverse=False) is not None
+
+
 def require_serial(advice, **operators):
     """Reject operators with rows on several processes, on all of them before any communicates.
 
@@ -61,7 +94,7 @@ def require_serial(advice, **operators):
     product for the others.
     """
     for name, op in operators.items():
-        rows = layout_of(getattr(op, "__self__", op))
+        rows = rows_within(op, name == "M")
         if rows is not None and rows.size > 1:
             raise TypeError(f"{name} is distributed over {rows.size} processes, {advice}")
 
