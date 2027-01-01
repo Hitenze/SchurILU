@@ -28,11 +28,15 @@ class SuperLUResult:
     def _solve_part(self, part, shift):
         """Solve for part * 2**shift. A smaller part prevents an overflow in the solution."""
         step = np.finfo(self.dtype).maxexp // 2
+        x: Any = None
+        done: Any = None
         for down in (0, step, 2 * step):
             y = superlu_solve(self.lu.solve, self.dtype, scale_power2(part, -down) if down else part)
-            if np.isfinite(y).all():
+            finite, y = np.isfinite(y), scale_power2(y, shift + down)
+            x, done = (y, finite) if x is None else (np.where(done, x, y), done | finite)
+            if done.all():
                 break
-        return scale_power2(y, shift + down)
+        return x
 
     @property
     def nnz(self) -> int:
@@ -46,15 +50,15 @@ class SuperLUResult:
         if self.row_scale is None:
             y = superlu_solve(self.lu.solve, self.dtype, b)
         else:
-            y = None
+            y, again = None, True
             scaled = _scale_ordinary_rhs(b, self.row_scale, self.dtype)
             if scaled is not None:
                 y = superlu_solve(self.lu.solve, self.dtype, scaled)
-                if np.finfo(self.dtype).bits < 64 and not np.isfinite(y).all():
-                    y = None  # _solve_part leaves room for the substitution
-            if y is None:
-                y = sum(self._solve_part(part, shift)
-                        for part, shift in _scale_rhs(b, self.row_scale, self.dtype))
+                again = np.finfo(self.dtype).bits < 64 and not np.isfinite(y).all()
+            if again:  # _solve_part leaves room for the substitution
+                other = sum(self._solve_part(part, shift)
+                            for part, shift in _scale_rhs(b, self.row_scale, self.dtype))
+                y = other if y is None else np.where(np.isfinite(y), y, other)
         x = np.empty(y.shape, dtype=y.dtype)
         x[self.perm] = y
         return x

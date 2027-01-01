@@ -214,6 +214,19 @@ def test_solutions_with_entries_of_very_different_size(dtype, p):
         np.testing.assert_array_equal(M.solve(A @ column), column)
 
 
+@pytest.mark.parametrize("dtype", [np.float32, np.complex64])
+@pytest.mark.parametrize("units", [1, 64])
+def test_overflow_in_one_block_keeps_the_others(dtype, units):
+    n = 80
+    growth = np.eye(n) - np.tri(n, k=-1)
+    growth[:, -1] = 1
+    d = np.where(np.arange(n + 1) % 2, units, 1)
+    A = sp.diags(d) @ sp.block_diag(([[2.**-45]], 2.**45 * growth))
+    b = d * np.r_[2.**-45, np.full(n, 2.**50)]
+    M = schurilu.superlu(sp.csr_matrix(A, dtype=dtype), droptol=0, ordering="natural")
+    np.testing.assert_allclose(M.solve(b)[[0, -1]], [1, 32], rtol=1e-6)
+
+
 def test_scale_must_be_a_boolean():
     with pytest.raises(TypeError, match="scale must be a boolean"):
         schurilu.superlu(sp.eye(3), droptol=0, scale="rows")
