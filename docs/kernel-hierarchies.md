@@ -22,7 +22,7 @@ print(H.storage_stats()["total_bytes"], K.shape[0]**2 * 8)
 
 | Option | Meaning |
 |---|---|
-| `compression_tol` | Relative error allowed in the sampled blocks, `1e-6` by default. The precision of `K` limits it |
+| `compression_tol` | Relative error allowed in the sampled blocks, `1e-6` by default. For a `float32` kernel, values below `1e-6` bring nothing |
 | `leaf_size` | Largest number of points in a leaf |
 | `sample_size` | First number of points taken from each distant cluster |
 | `max_rank` | Limit for the ranks. The error can then exceed the tolerance |
