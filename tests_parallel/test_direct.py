@@ -301,7 +301,10 @@ def test_scaling_for_the_schur_complement():
     A = np.array([[L, L, 0], [1 / L, -1 / L, L], [0, 0, 1]], dtype=np.float32)
     M = fake(sparse.csr_matrix(A), 2)
     np.testing.assert_allclose(M.S.to_dense(), 1)
-    A[1, 2] = 1
+    A = np.array([[4 + 21 * 2.**-18, .125, 1], [64, 2, 0], [1, 1, 2]], dtype=np.float32)
+    S = fake(sparse.csr_matrix(A), 2, check_stability=False).S.to_dense()
+    np.testing.assert_allclose(S, 386976.476, rtol=1e-6)
+    A = np.array([[L, L, 0], [1 / L, -1 / L, 1], [0, 0, 1]], dtype=np.float32)
     M = fake(sparse.csr_matrix(A), 2)
     x = M.with_schur_solver(_dense.dense_lu(M.S)).solve(np.array([0, L, L], dtype=np.float32))
     np.testing.assert_array_equal(x, [0, 0, L])

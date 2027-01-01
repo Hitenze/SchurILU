@@ -347,12 +347,12 @@ class CuDSSResult(DirectSolver):
         depend on the scaling.
         """
         schur = np.arange(self.n) >= self.nB
-        tried: list[torch.Tensor] = []
+        tried: list = []
         for first in (None, "rows", "columns"):
-            exponents, scales, scaled = self._equilibrate(A, first)
-            if any(bool(((exponents - e).abs() < 4).all()) for e in tried):
+            scales, scaled = self._equilibrate(A, first)
+            if any(all(map(torch.equal, scales, other)) for other in tried):
                 continue
-            tried.append(exponents)
+            tried.append(scales)
             try:
                 handle = _factor(self._lib, scaled, schur, others=(A,), kept=self._handle)
                 if handle.schur_shape()[1] > _INT32_MAX and handle._index == torch.int32:
@@ -373,11 +373,10 @@ class CuDSSResult(DirectSolver):
                 break
 
     def _equilibrate(self, A, first):
-        """The exponents by which the entries of B are scaled, the scales, and the scaled matrix."""
+        """The scales of the rows and columns of B, and the scaled matrix."""
         n, nB, val = self.n, self.nB, A.values()
         rows, cols = self._positions(A)
-        inside = (rows < nB) & (cols < nB)
-        r, c = equilibrate(rows, cols, val * inside, (n, n), first)
+        r, c = equilibrate(rows, cols, val * ((rows < nB) & (cols < nB)), (n, n), first)
         kind = val.abs().dtype
         # Move a common factor between r and c if the scaled F or E would get much larger entries.
         size = torch.where(val != 0, torch.frexp(val.abs())[1], -torch.inf)
@@ -389,7 +388,7 @@ class CuDSSResult(DirectSolver):
         r[nB:] = c[nB:] = 0
         change = r[rows] + c[cols]
         scales = powers(r[:nB], kind), powers(c[:nB], kind)
-        return change[inside], scales, torch.sparse_csr_tensor(
+        return scales, torch.sparse_csr_tensor(
             A.crow_indices(), A.col_indices(), shifted(val, change, kind), size=A.shape,
             device=self.device, check_invariants=False)
 
