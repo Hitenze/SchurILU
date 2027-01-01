@@ -18,7 +18,7 @@ from scipy.sparse.linalg import LinearOperator
 import schurilu as si
 from schurilu import backend as _backend
 from schurilu._operators import (
-    _SOLVE, _ParallelPlan, action, checked, csr, has_own_solve, native_solve, own_action, own_method,
+    _ParallelPlan, action, checked, csr, has_own_solve, native_solve, own_action, own_method,
     permutation, takes_blocks,
 )
 from schurilu._params import check_int, check_nB
@@ -389,8 +389,6 @@ class Prepared(_Plan):
 
 def _copy_ilu(factor):
     own = copy.copy(factor)
-    for name in _SOLVE:    # a method that was replaced and put back belongs to factor
-        vars(own).pop(name, None)
     for name in ("L", "D", "U", "E", "F", "perm"):  # perm: ILUTP
         value = getattr(own, name, None)
         if value is not None:

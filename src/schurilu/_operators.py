@@ -119,7 +119,7 @@ def takes_blocks(op, inverse=True) -> bool:
     if _uses_matvec(op, inverse):
         # LinearOperator(..., matmat=None) and the default _matmat loop over matvec.
         own = type(op)._matmat is not LinearOperator._matmat
-        # Neither counts for a product that was replaced in a derived class or in the object.
+        # Neither counts if a derived class replaced the product.
         own = own and belongs(op, "_matmat", "_matvec") and belongs(op, "matmat", "matvec")
         return own and getattr(op, "_CustomLinearOperator__matmat_impl", op) is not None
     if not getattr(op, "accepts_blocks", False):
@@ -134,7 +134,7 @@ def takes_blocks(op, inverse=True) -> bool:
 
 
 def block_product(op) -> Any:
-    """The matmat of op, or None if it has none or only one for a product that was replaced."""
+    """The matmat of op, or None if it has none that goes with its product."""
     block = getattr(op, "matmat", None)
     if isinstance(op, LinearOperator):
         return block if takes_blocks(op, inverse=False) else None
@@ -153,20 +153,18 @@ def _acting(op, inverse):
     return next((name for name in names if getattr(op, name, None) is not None), "__call__")
 
 
-def _place(op, name):
-    """Where Python finds an attribute: 0 in the object, then its classes in their order."""
-    if not name.startswith("__") and name in getattr(op, "__dict__", {}):
-        return 0
-    classes = type(op).__mro__
-    return next((i for i, c in enumerate(classes, 1) if name in vars(c)), len(classes) + 1)
-
-
 def belongs(op, name, method) -> bool:
     """Whether an attribute, such as matmat or accepts_blocks, goes with a method of op.
 
-    It does not if the method was replaced, in the object or a derived class, and it was not.
+    It does not if a derived class replaced the method only. As in SciPy, nothing looks for
+    methods that were replaced in the object.
     """
-    return _place(op, name) <= _place(op, method)
+    for cls in type(op).__mro__:
+        if name in vars(cls):
+            return True
+        if method in vars(cls):
+            return not hasattr(type(op), name)
+    return True
 
 
 def _own(module):
@@ -174,7 +172,7 @@ def _own(module):
 
 
 def own_method(method) -> bool:
-    """Whether this package defines a bound method. A subclass or an instance can replace it."""
+    """Whether this package defines a bound method, and not a derived class."""
     # functools.wraps copies the module of a method to the function that replaces it.
     return type(method) is MethodType and _own(getattr(method.__func__, "__globals__", {}).get("__name__"))
 
@@ -288,15 +286,9 @@ def has_own_solve(op, ignore=()) -> bool:
     for cls in reversed(type(op).__mro__):
         own.update(vars(cls).get("_own_solve", {}))
     for name, function in own.items():
-        if name in ignore:
-            continue
-        if name.startswith("__"):    # op(x) and op @ x look at the class only
-            if getattr(type(op), name, None) is not function:
-                return False
-            continue
         method = getattr(op, name, None)
-        # A wrapper can pass on the attributes of the method in it.
-        if type(method) is not MethodType or method.__self__ is not op or method.__func__ is not function:
+        if name not in ignore and (getattr(method, "__self__", None) is not op
+                                   or getattr(method, "__func__", None) is not function):
             return False
     return bool(own)
 

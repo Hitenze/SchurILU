@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Any, Optional, Sequence, Tuple, overload
 import numpy as np
 import numpy.typing as npt
 
-from ._operators import has_own_solve, on_columns, takes_blocks
+from ._operators import on_columns, own_method, takes_blocks
 
 if TYPE_CHECKING:
     import torch
@@ -122,7 +122,7 @@ class Mixed:
             import torch
 
             return self._apply_tensor(torch.from_numpy(x).to(M.device)).cpu().numpy()
-        if hasattr(M, "_native") and has_own_solve(M):    # a solve of the user can be for one column
+        if hasattr(M, "_native") and own_method(M.solve):    # one of the user can be for one column
             return M.solve(x)
         return on_columns(M, self.n, self.dtype, finite=False)(x.reshape(self.n, -1))
 

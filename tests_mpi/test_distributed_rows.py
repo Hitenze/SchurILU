@@ -366,8 +366,8 @@ def test_replaced_product_keeps_the_adjoint(name):
     rows = RowLayout.from_local_size(2)
     A = np.random.default_rng(1).random((rows.n, rows.n))
     op = RowOperator.from_local_matrix(rows, A[rows.rows])
-    product = getattr(op, name)
-    setattr(op, name, lambda x: product(x))
+    product = getattr(RowOperator, name)
+    op.__class__ = type("Derived", (RowOperator,), {name: lambda self, x: product(self, x)})
     B = rows.random(2, 3)
     H = as_row_operator(op).H
     np.testing.assert_allclose(H @ B, (A.T @ rows.allgather(B))[rows.rows])

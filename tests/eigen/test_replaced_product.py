@@ -1,7 +1,6 @@
 """A class that replaces matvec does not use the matmat of the class it derives from."""
 import numpy as np
 import pytest
-from scipy.sparse.linalg import aslinearoperator
 
 from schurilu import eigen
 from schurilu.utils import fd3d
@@ -25,12 +24,6 @@ class Twice(Product):
         return 2 * (A @ x)
 
 
-def replaced():
-    op = Product()
-    op.matvec = lambda x: 2 * (A @ x)    # type: ignore[method-assign]
-    return op
-
-
 W = np.linalg.eigvalsh(2 * A)
 INTERVAL = dict(a=W[0] - .01, b=.5*(W[3] + W[4]))
 CALLS = {
@@ -44,10 +37,9 @@ CALLS = {
 }
 
 
-@pytest.mark.parametrize("make", [Twice, replaced])
 @pytest.mark.parametrize("name", list(CALLS))
-def test_replaced_matvec(name, make):
-    np.testing.assert_allclose(CALLS[name](make()), W[:3], rtol=1e-6)
+def test_replaced_matvec(name):
+    np.testing.assert_allclose(CALLS[name](Twice()), W[:3], rtol=1e-6)
 
 
 @pytest.mark.parametrize("name", list(CALLS))
@@ -64,14 +56,6 @@ def test_matmat_of_the_same_class_is_used(name):
 
     np.testing.assert_allclose(CALLS[name](Counted()), W[:3], rtol=1e-6)
     assert blocks or name == "trlan"
-
-
-def test_matvec_of_a_linear_operator_replaced_in_the_object():
-    op = aslinearoperator(np.diag([1., 2., 3.]))
-    d = np.array([2., 4., 6.])
-    op.matvec = lambda x: d * x.ravel()    # type: ignore[method-assign]
-    r = eigen.near(op, 2, 0., solve_shift=lambda z, b: b / (d - z))
-    np.testing.assert_allclose(r.eigenvalues, [2., 4.])
 
 
 def test_matvec_is_none():

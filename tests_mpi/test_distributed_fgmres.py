@@ -816,14 +816,21 @@ def test_reductions_per_step(monkeypatch):
 
 @pytest.mark.parametrize("method", ["pseudo", "block"])
 def test_products_of_the_user(method):
-    """Methods of another operator, and an @ that takes one vector."""
+    """Methods of a derived class, and an @ that takes one vector."""
     if MPI.COMM_WORLD.size > 1 and method == "block":
         pytest.skip("needs one process")
     rows = RowLayout.from_local_size(2)
     d = np.array([2., 3.])
-    other = RowOperator(rows, lambda x: d * x, matmat=lambda X: d[:, None] * X)
+
+    class Derived(RowOperator):
+        def matvec(self, x):
+            return d * x
+
+        def matmat(self, X):
+            return d[:, None] * X
+
     op = RowOperator.from_local_matrix(rows, np.eye(rows.n)[rows.rows])
-    op.matvec, op.matmat = other.matvec, other.matmat
+    op.__class__ = Derived
 
     class Product:
         layout, shape, dtype = rows, (rows.n, rows.n), float
@@ -843,8 +850,12 @@ def test_residual_with_a_replaced_adjoint():
     S = np.array([[1048577, -1048576], [-1048576, 1048577]], np.float32)
     A = np.kron(np.eye(rows.size, dtype=np.float32), S)
     op = RowOperator.from_local_matrix(rows, A[rows.rows])
-    adjoint = op.rmatvec
-    op.rmatvec = lambda x: adjoint(x)
+
+    class Derived(RowOperator):
+        def rmatvec(self, x):
+            return super().rmatvec(x)
+
+    op.__class__ = Derived
     b = np.full(2, 1.375, np.float32)
     for solver in (pcg, si.fgmres):
         x = solver(op, b, np.full(2, 1.33, np.float32), tol=1e-5, maxiter=4)[0]

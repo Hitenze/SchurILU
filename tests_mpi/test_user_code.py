@@ -97,18 +97,6 @@ def subclass(A, user):
     return Rows(A.layout, A.matvec, rmatvec=A.H.matvec, dtype=A.dtype)
 
 
-def replaced(A, user):
-    A.matvec = user.code(A.matvec)
-    A.matmat = lambda X: np.stack([A.matvec(x).copy() for x in X.T], 1)
-    return A
-
-
-def replaced_matvec(A, user):
-    """matmat stays that of the matrix, which does not go with the new matvec."""
-    A.matvec = user.code(A.matvec)
-    return A
-
-
 def derived_matvec(A, user):
     product = user.code(A.matvec)
 
@@ -121,8 +109,8 @@ def derived_matvec(A, user):
     return A
 
 
-OPERATORS = {f.__name__: f for f in (callbacks, block_callbacks, own_object, subclass, replaced,
-                                     replaced_matvec, derived_matvec)}
+OPERATORS = {f.__name__: f for f in (callbacks, block_callbacks, own_object, subclass,
+                                     derived_matvec)}
 
 
 # Preconditioners with the solve of a given one.
@@ -136,11 +124,6 @@ def local_object(M, user):
 
 def distributed_object(M, user):
     return SimpleNamespace(layout=M.layout, shape=M.shape, solve=user.code(M.solve))
-
-
-def replaced_solve(M, user):
-    M.solve = user.code(M.solve)
-    return M
 
 
 def derived_solve(M, user):
@@ -160,8 +143,8 @@ def product_as_solve(M, user):
     return SimpleNamespace(solve=dist.RowOperator(M.layout, user.code(M.solve)).matvec)
 
 
-INVERSES = {f.__name__: f for f in (function, local_object, distributed_object, replaced_solve,
-                                    derived_solve, product_as_solve)}
+INVERSES = {f.__name__: f for f in (function, local_object, distributed_object, derived_solve,
+                                    product_as_solve)}
 
 
 class Problem:
@@ -321,7 +304,6 @@ def factored(user, build):
 FACTORS = {
     "own class": lambda user: factored(user, lambda A: Factor(A, user)),
     "function": lambda user: factored(user, lambda A: user.code(si.ilu0(A).solve)),
-    "replaced solve": lambda user: factored(user, lambda A: replaced_solve(si.ilu0(A), user)),
 }
 SCHWARZ = {"block_jacobi": dist.block_jacobi, "ras": dist.ras, "schur": dist.schur}
 

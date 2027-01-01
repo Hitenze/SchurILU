@@ -144,7 +144,7 @@ BACKENDS = ["python"] + (["cpp"] if si.backend.compiled_available() else [])
 
 
 @pytest.mark.parametrize("backend", BACKENDS)
-@pytest.mark.parametrize("where", ["object", "derived class", "class"])
+@pytest.mark.parametrize("where", ["derived class", "class"])
 def test_replaced_solve(where, backend, monkeypatch):
     """A solve that the user has replaced gets one column at a time, as it does without mixed."""
     A = fd3d(6, 6, 6)
@@ -155,9 +155,7 @@ def test_replaced_solve(where, backend, monkeypatch):
         assert b.shape == (216,)
         return 2 * single(self, b)
 
-    if where == "object":
-        setattr(F, "solve", twice.__get__(F))
-    elif where == "derived class":
+    if where == "derived class":
         F.__class__ = type("Derived", (type(F),), {"solve": twice})
     else:
         monkeypatch.setattr(type(F), "solve", twice)

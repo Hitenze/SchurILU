@@ -13,7 +13,7 @@ from scipy.sparse.linalg import LinearOperator
 from schurilu import backend as _backend
 from schurilu._arith import _axpy, _dot, _mul
 from schurilu._operators import (
-    apply_native, checked, csr, has_own_solve, native, native_solve, permutation, solve_columns, vectors,
+    apply_native, checked, csr, native, native_solve, permutation, solve_columns, vectors,
 )
 from schurilu._params import (
     check_droptols,
@@ -445,7 +445,7 @@ class GeMSLR:
         return ("permute", self.p, self.p, self._native_level(0, dtype))
 
     def _apply(self, solver, method, x):
-        if method is None and has_own_solve(solver):
+        if method is None:
             return solver.solve(x)
         # A user's solver can overwrite its input or return the same storage again.
         return checked(solver, len(x), np.result_type(self.A_orig.dtype, x.dtype))(x)
