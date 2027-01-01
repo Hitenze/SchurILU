@@ -197,7 +197,7 @@ class _HSS:
         if self._ulv is not None:
             return self._ulv.solve(B)
         factor = self.factorize()
-        message = self._solution_warning(factor)
+        message = self._solution_warning(factor, B)
         factor.matrix = None    # it would refer back to this object
         self._ulv = factor
         x = factor.solve(B)
@@ -206,7 +206,7 @@ class _HSS:
             warnings.warn(message, RuntimeWarning, stacklevel=2)
         return x
 
-    def _solution_warning(self, factor, count=1024):
+    def _solution_warning(self, factor, B, count=1024):
         """A message if solutions of the compressed system miss the source by far.
 
         The compression error grows by up to the condition number. Compare
@@ -219,7 +219,8 @@ class _HSS:
         def signs():
             stream = np.random.PCG64(0).advance(0 if team.rows is None else team.rows.start)
             b = np.where(np.random.Generator(stream).random(len(self.X)) > .5, -1., 1.)
-            return b.astype(self.source.dtype)    # solutions are rounded to the dtype of B
+            dtype = np.result_type(self.source.dtype, getattr(B, "dtype", float))
+            return b.astype(np.zeros(0, dtype).real.dtype)    # solutions are rounded to it
         b = team.checked("HSS residual", signs)
         try:
             x = factor.solve(b)
@@ -241,7 +242,8 @@ class _HSS:
             return r
         r = team.total(team.checked("HSS residual", residual))
         error = float(np.sqrt(np.mean(r*r)))
-        if error <= min(100*tol, .1):
+        # The compression does not go below the precision of the source.
+        if error <= min(100*max(tol, float(np.finfo(self.source.dtype).eps)), .1):
             return None
         return (f"solutions of the HSS system leave a relative residual of about {error:.1g} "
                 f"in the kernel system (compression_tol={tol:g}). Reduce "

@@ -169,16 +169,21 @@ def test_check_of_the_first_solve_is_linear(monkeypatch):
 
 
 def test_poor_solution_in_single_precision_warns():
-    X = np.random.default_rng(5).random((300, 3)).astype(np.float32)
-    X[5] = X[200]
-    K = kernels.matrix(X, kind="matern32", length_scale=.3, noise=1e-10)
-    A = K.block(slice(None), slice(None)).astype(float)
-    b = np.random.default_rng(0).normal(size=300).astype(np.float32)
-    H = kernels.hss(K, compression_tol=1e-3)
-    with warnings.catch_warnings(record=True) as w:
-        warnings.simplefilter("always")
-        try:
-            x = H.solve(b)
-        except np.linalg.LinAlgError:
-            return
-    assert w or np.linalg.norm(A @ x - b) < .5*np.linalg.norm(b)
+    X = np.random.default_rng(0).random((300, 1)).astype(np.float32)
+    K = kernels.matrix(X, length_scale=.05, noise=1e-5)
+    b = np.random.default_rng(1).normal(size=300)
+    for t in (np.float32, float):
+        with pytest.warns(RuntimeWarning, match="relative residual"):
+            x = kernels.hss(K, compression_tol=1e-6).solve(b.astype(t))
+        assert np.linalg.norm(K @ x - b) > 1e-3*np.linalg.norm(b)
+
+
+def test_tolerance_below_the_precision_does_not_warn():
+    X = np.random.default_rng(0).random((300, 1)).astype(np.float32)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        for K in (kernels.matrix(X[:1], noise=2.), kernels.matrix(X, length_scale=.05, noise=.1)):
+            for t in (np.float32, float):
+                b = np.ones(len(K.X), dtype=t)
+                x = kernels.hss(K, compression_tol=1e-10).solve(b)
+                assert np.linalg.norm(K @ x - b) < 1e-5*np.linalg.norm(b)
