@@ -83,6 +83,19 @@ def test_duplicate_entries(solver):
 
 
 @both
+@pytest.mark.parametrize("values,total", [
+    (np.array([True, True]), 2), (np.array([100, 100], np.int8), 200),
+    (np.array([2**24, 1, -2**24, 1], np.float32), 2)])
+def test_duplicates_in_a_narrow_type(solver, values, total):
+    """They are added in double precision, as on the CPU."""
+    zeros = np.zeros(len(values), int)
+    A = sparse.coo_matrix((values, (zeros, zeros)), shape=(1, 1))
+    M = si.mixed(METHODS[solver](matrix(sparse.eye(1, format="csr"))))
+    x, info = getattr(si, solver)(A, np.ones(1), M=M, tol=1e-6)
+    assert info == 0 and abs(total * x[0] - 1) <= 1e-6
+
+
+@both
 @pytest.mark.parametrize("tol", [1e-2, 1e-5])
 @pytest.mark.parametrize("preconditioned", [True, False])
 def test_single_results(solver, tol, preconditioned):
@@ -546,6 +559,19 @@ def test_rows_in_different_units(seed, method):
     for tol in (.1, .02):
         x, info = si.fgmres(matrix(A), tensor(b), M=M, tol=tol)
         assert info == 0 and error(A.astype(np.float64), array(x), b) <= 1.001 * tol
+
+
+@both
+@pytest.mark.parametrize("start", [None, np.ones(5)])
+def test_cancellation_within_a_row(solver, start):
+    """The products of the first row are so large that its residual on the GPU is all rounding."""
+    t = 2.**-25
+    A = np.diag([0, t, t, t, t])
+    A[0] = [2.**25, 1, t, -1, -2.**25]
+    b = t * np.array([0., 1, 1, 1, 1])
+    x, info = getattr(si, solver)(matrix(sparse.csr_matrix(A)), tensor(b), tol=1e-6,
+                                  x0=None if start is None else tensor(start))
+    assert info != 0 or error(A, array(x), b) <= 1.001e-6
 
 
 @both

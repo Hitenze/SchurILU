@@ -20,6 +20,7 @@ from schurilu.krylov._common import (
 from schurilu.krylov._vectors import columns_only
 from schurilu.mixed import Mixed, _exponents, _times_power2, is_mixed
 from schurilu.preconditioners._base import _on_gpu
+from schurilu.utils._helpers import _canonical_csr
 
 from ._csr import (
     Csr, GpuMatrix, common_dtype, exponents, full_precision, is_gpu_matrix, power2, tensor, torch,
@@ -429,6 +430,13 @@ def _scaled(x, other=None):
     return x, norm ** .5, shift, float(np.ldexp(rest ** .5, -shift))
 
 
+def _rounding(A, x) -> float:
+    """A bound for the norm of the rounding errors in A.subtract_from(b, x)."""
+    size = Csr(A.ptr, A.col, A.val.abs(), A.shape) @ x.abs()
+    _, norm, exponent, _ = _scaled(size * ((A.ptr.diff() + 2) * (_EPS / 2)) ** 2)
+    return float(np.ldexp(norm, exponent))
+
+
 class _Action:
     """M on tensors, times a power of 2 that brings its results near 1."""
 
@@ -512,6 +520,8 @@ def corrected(A, M: Mixed, b, x0, dtype, tol, atol, maxiter, restart, callback):
         state = initial_state(A, b, x0, dtype, tol, atol)
     if state is None or state.lift or state.x.dtype not in (np.float32, np.float64):
         return x0, None, 0
+    if A.format != "csr":    # duplicates are added in double precision, as on the CPU
+        A = _canonical_csr(A, np.float64)
     A = csr_matrix(A)
     if A.dtype.kind not in "fc":
         A = A.astype(np.float64)
@@ -600,11 +610,12 @@ def single(A, b, x0, M, tol, atol, maxiter, restart, callback, backend, **option
         system = _OnGpu(work, b, unit, unit - scale)
         x, info, used = _run(work, solve, system, (x, None), tolerance, restart, maxiter, callback,
                              product)
+        exact = info != 0 or not incomplete and _rounding(work, x[0]) <= 1e-3 * tolerance(unit)
         x = system.rounded(x)
         if not torch.isfinite(x).all():
             raise ValueError("the solution is too large for float32")
-        if info == 0 and incomplete:    # the residual on the GPU leaves out entries of A
+        if not exact:    # the residual on the GPU leaves out entries of A or is all rounding
             v, y = (w.cpu().numpy().reshape(n).astype(np.float64) for w in (given.resolve_neg(), x))
-            if not np.linalg.norm(v - product(y)) <= (1 + 1e-6) * max(atol, tol * np.linalg.norm(v)):
+            if not np.linalg.norm(v - product(y)) <= 1.001 * max(atol, tol * np.linalg.norm(v)):
                 info = None
         return x, max(used, 1) if info is None else info
