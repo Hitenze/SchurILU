@@ -116,7 +116,9 @@ def csr_tensor(A, device, check_finite=True, copy=True) -> torch.Tensor:
             A = A.astype(dtype)
         if check_finite:
             _check_finite(A.data, dtype)
-    ptr, col, val = (torch.from_numpy(np.array(v)).to(device) for v in (A.indptr, A.indices, A.data))
+    # Where long double has 64 bits it equals float64, but PyTorch does not take it.
+    ptr, col, val = (torch.from_numpy(v.astype(v.dtype.str)).to(device)
+                     for v in (A.indptr, A.indices, A.data))
     return torch.sparse_csr_tensor(ptr, col, val, size=A.shape, device=device,
                                    check_invariants=False)
 
