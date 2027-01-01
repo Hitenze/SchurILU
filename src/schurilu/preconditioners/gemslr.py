@@ -48,6 +48,9 @@ def _check_partition(p, lev_ptr, n):
     return p, lev_ptr
 
 
+_INNER_UNIT_TOL = 1e-2
+
+
 def _drop_unit_eigenvalues(V, H, tol, smallest=0.):
     """Remove the Schur directions of H whose eigenvalue lies within tol of 1.
 
@@ -327,35 +330,32 @@ class GeMSLR:
             for level in self.levels:
                 self._hierarchy.add(level)
 
+        dropped = 0
         for levi in range(nlev - 2, -1, -1):
-            self._build_low_rank(levi)
+            dropped = self._build_low_rank(levi, self.rank_k + dropped if self.rank_k else 0)
             if self._hierarchy is not None:
                 level = self.levels[levi]
                 self._hierarchy.correct_with(levi, level["Z"], level["G"])
 
-    def _build_low_rank(self, levi: int) -> None:
+    def _build_low_rank(self, levi: int, rank_k: int) -> int:
+        """Return the number of directions left to the level above."""
         level = self.levels[levi]
         nC = level["nC"]
 
-        if nC == 0 or self.rank_k == 0:
+        if nC == 0 or rank_k == 0:
             level["Z"] = np.zeros((nC, 0))
             level["G"] = np.zeros((0, 0))
-            return
+            return 0
 
-        rank_k = min(self.rank_k, nC)
+        rank_k = min(rank_k, nC)
 
         schur_error: Any = (_SchurError(self, levi) if self._hierarchy is None
                             else self._hierarchy.schur_error(levi))
         work_dtype = np.result_type(self.dtype, np.float64)
-        unit_tol, smallest = float(np.sqrt(np.finfo(np.float64).eps)), 0.0
+        unit_tol = float(np.sqrt(np.finfo(np.float64).eps))
         if self.device is not None and self.dtype != work_dtype:
             # The device solves in single precision, where sqrt(eps) would drop useful directions.
-            eps = float(np.finfo(self.dtype).eps)
-            unit_tol = 10 * eps
-            # Inside, solves with a nearly singular S are worse. A level above with full rank makes
-            # up for a dropped direction.
-            if levi and self.rank_k >= self.levels[levi - 1]["nC"]:
-                smallest = eps**0.5
+            unit_tol = 10 * float(np.finfo(self.dtype).eps)
         if rank_k == nC and self.arnoldi_maxiter >= nC:
             m = nC
             V = np.eye(nC, dtype=work_dtype)
@@ -390,21 +390,24 @@ class GeMSLR:
         if m == 0:
             level["Z"] = np.zeros((nC, 0))
             level["G"] = np.zeros((0, 0))
-            return
+            return 0
 
-        V, H, dropped = _drop_unit_eigenvalues(V, H, unit_tol, smallest)
+        # An inner Schur complement can be nearly singular although A is not. Solves with it would
+        # blow up, so the level above handles these directions.
+        V, H, dropped = _drop_unit_eigenvalues(V, H, unit_tol, _INNER_UNIT_TOL if levi else 0.)
         if dropped:
-            warnings.warn(
-                f"GeMSLR: dropped {dropped} low-rank direction(s) with eigenvalue "
-                f"within {max(unit_tol, smallest):.0e} of 1 (near-singular Schur complement)",
-                RuntimeWarning,
-                stacklevel=2,
-            )
+            if not levi:
+                warnings.warn(
+                    f"GeMSLR: dropped {dropped} low-rank direction(s) with eigenvalue "
+                    f"within {unit_tol:.0e} of 1 (near-singular Schur complement)",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
             m = len(H)
             if m == 0:
                 level["Z"] = np.zeros((nC, 0))
                 level["G"] = np.zeros((0, 0))
-                return
+                return dropped
 
         try:
             G = inv(np.eye(m) - H)
@@ -419,6 +422,7 @@ class GeMSLR:
 
         level["Z"] = V
         level["G"] = G
+        return dropped
 
     def _native_level(self, index, dtype, error=False):
         level = self.levels[index]

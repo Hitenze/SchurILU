@@ -534,6 +534,22 @@ def test_gemslr_zero_block_with_a_dominant_coupling(name, huge):
 
 @pytest.mark.filterwarnings("ignore:.*zero or tiny pivot")
 @pytest.mark.parametrize("name", BACKENDS)
+@pytest.mark.parametrize("dtype, tol, steps", [(np.float32, 1e-4, 20), (np.float64, 1e-8, 26)])
+@pytest.mark.parametrize("seed", [1, 2])
+def test_gemslr_zero_block_below_a_nearly_singular_inner_level(name, dtype, tol, steps, seed):
+    """The constraints mostly act on the first level, so the second one is nearly singular."""
+    k, n, rng = 40, 144, np.random.default_rng(seed)
+    C = sparse.random(k, n, 4 / n, random_state=rng, format="csr") + sparse.eye(k, n)
+    A = sparse.csr_matrix(sparse.bmat([[fd3d(12, 12), C.T], [C, None]])).astype(dtype)
+    b = (A @ np.ones(n + k)).astype(dtype)
+    with backend.use_backend(name):
+        M = GeMSLR(A, p=np.arange(n + k), lev_ptr=[0, 72, n, n + k])
+        x, info = fgmres(A, b, M=M, tol=tol, restart=60, maxiter=steps)
+    assert info == 0
+
+
+@pytest.mark.filterwarnings("ignore:.*zero or tiny pivot")
+@pytest.mark.parametrize("name", BACKENDS)
 @pytest.mark.parametrize("dtype", [np.float64, np.complex128])
 @pytest.mark.parametrize("small", [1e-20, 1e-8])
 @pytest.mark.parametrize("scale", [1., 1e3])
