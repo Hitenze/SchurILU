@@ -1,6 +1,7 @@
 """A class that replaces matvec does not use the matmat of the class it derives from."""
 import numpy as np
 import pytest
+from scipy.sparse.linalg import aslinearoperator
 
 from schurilu import eigen
 from schurilu.utils import fd3d
@@ -63,3 +64,22 @@ def test_matmat_of_the_same_class_is_used(name):
 
     np.testing.assert_allclose(CALLS[name](Counted()), W[:3], rtol=1e-6)
     assert blocks or name == "trlan"
+
+
+def test_matvec_of_a_linear_operator_replaced_in_the_object():
+    op = aslinearoperator(np.diag([1., 2., 3.]))
+    d = np.array([2., 4., 6.])
+    op.matvec = lambda x: d * x.ravel()    # type: ignore[method-assign]
+    r = eigen.near(op, 2, 0., solve_shift=lambda z, b: b / (d - z))
+    np.testing.assert_allclose(r.eigenvalues, [2., 4.])
+
+
+def test_matvec_is_none():
+    class Double:
+        shape, dtype, matvec = (3, 3), np.dtype(float), None
+
+        def __matmul__(self, x):
+            return 2 * x
+
+    r = eigen.near(Double(), 1, 0., hermitian=True, solve_shift=lambda z, b: b / 2)
+    np.testing.assert_allclose(r.eigenvalues, [2.])

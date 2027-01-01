@@ -118,7 +118,7 @@ def action(op, inverse=True):
             return superlu_solve(op, dtype, x)
 
         return solve
-    if hasattr(op, "matvec"):
+    if getattr(op, "matvec", None) is not None:
         return op.matvec
     if _only_matmul(op):
         return partial(matmul, op)
@@ -134,6 +134,8 @@ def takes_blocks(op, inverse=True) -> bool:
     if _uses_matvec(op, inverse):
         # LinearOperator(..., matmat=None) and the default _matmat loop over matvec.
         own = type(op)._matmat is not LinearOperator._matmat
+        # Neither counts for a product that was replaced in a derived class or in the object.
+        own = own and belongs(op, "_matmat", "_matvec") and belongs(op, "matmat", "matvec")
         return own and getattr(op, "_CustomLinearOperator__matmat_impl", op) is not None
     if not getattr(op, "accepts_blocks", False):
         return False
