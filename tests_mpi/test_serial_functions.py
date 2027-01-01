@@ -141,12 +141,6 @@ def test_distributed_operator_in_arnoldi():
     fails_everywhere("matvec is distributed", si.arnoldi, A.matvec, len(b), 3)
 
 
-@pytest.mark.skipif(COMM.size == 1, reason="needs several processes")
-def test_distributed_operator_in_extreme():
-    A, _, _ = problem(0)
-    fails_everywhere("distributed", si.eigen.extreme, A, 2)
-
-
 EIGEN = {
     "trlan": lambda f, n: si.eigen.trlan(f, n, 2),
     "trlan with a serial space": lambda f, n: si.eigen.trlan(

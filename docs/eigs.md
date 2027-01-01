@@ -192,5 +192,12 @@ The driver accepts standard square problems in float64 or complex128.
 General singular matrix pencils and infinite eigenvalues are outside this
 interface.
 
+## Distributed matrices
+
+Pass a [distributed matrix](distributed.md) on all processes. `v0`, the right-hand sides and
+solutions of `solve_shift` and all vectors of the result hold the rows of each process, and
+`sigma` needs `solve_shift`. See [extreme eigenpairs](extreme.md#distributed-matrices) for an
+example.
+
 The restart follows [G. W. Stewart, SIAM J. Matrix Anal. Appl. 23
 (2002)](https://doi.org/10.1137/S0895479800371529).

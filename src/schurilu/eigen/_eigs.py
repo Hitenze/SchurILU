@@ -12,8 +12,9 @@ import scipy.linalg as la
 import scipy.sparse as sp
 from scipy.sparse.linalg import splu
 
+from schurilu.krylov._vectors import layout_of
 from ._block_space import BlockMap, BlockSpace
-from ._extreme import ExtremeResult
+from ._extreme import ExtremeResult, numpy_rows
 from ._krylov_schur import assign, search
 from ._params import EXTREME_FLOOR, check_int, check_positive, residual_limits
 
@@ -308,6 +309,12 @@ def eigs(A: Any, k: int, *, which: str = "LM", sigma: Any = None,
     `m` sets the size of the Arnoldi subspace and `maxiter` bounds the cycles
     per side. By default the subspace starts with `max(24, 3k + 4)` vectors
     and doubles in a long search, up to `max(4m, 2**23/n)`.
+    With a distributed A, call it on all processes with the same options. v0,
+    the shifted solves and all vectors of the result hold the local rows.
     """
+    rows = None
+    if layout_of(A) is not None:
+        A, rows = numpy_rows(A)
     return GeneralEigResult(*_eigs(A, k, which, sigma, left, solve_shift, solve_adjoint_shift,
-                                   shift_tol, tol, m, maxiter, v0, seed, allow_dense))
+                                   shift_tol, tol, m, maxiter, v0, seed, allow_dense,
+                                   rows=rows))

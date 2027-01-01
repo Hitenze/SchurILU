@@ -149,6 +149,30 @@ separately to real and imaginary parts.
   A singular preconditioner can stall the search and produce
   `info["reason"] == "rank_deficient"`.
 
+## Distributed matrices
+
+`extreme` also takes a [distributed matrix](distributed.md). Call it on all processes:
+
+```python
+# mpiexec -n 4 python example.py
+from scipy import sparse
+from schurilu import distributed as dist, eigen
+
+T = sparse.diags([-1., 2., -1.], [-1, 0, 1], shape=(30, 30))
+K = sparse.kronsum(T, T).tocsr()
+rows = dist.RowLayout.from_global_size(900)
+A = dist.matrix(K[rows.rows], layout=rows)
+r = eigen.extreme(A, k=4)
+assert r.converged and r.eigenvectors.shape == (rows.nloc, 4)
+V = rows.gather(r.eigenvectors)    # all rows on process 0, None on the others
+```
+
+`v0`, `constraints` and the eigenvectors hold the rows of each process. `M` is a distributed
+matrix with the same rows, and a [distributed preconditioner](distributed-preconditioners.md)
+or a function of the local rows can serve as `preconditioner`. The matrix takes NumPy vectors,
+so a matrix on a GPU is not accepted. Random directions do not depend on the number of
+processes. With `allow_dense=True` every process stores the dense matrix.
+
 The implementation follows the locally optimal block method in
 [A. V. Knyazev, SIAM J. Sci. Comput. 23 (2001)](https://doi.org/10.1137/S1064827500366124),
 TRLan the one in
