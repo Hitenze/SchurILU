@@ -523,6 +523,7 @@ def _near(solver, options, v0):
     # vector supplies the size of the rounding errors.
     x = space.random()[:, None]
     Ax, Mx = np.array(solver.A @ x), solver.mass(x)
+    inside = np.vdot(x, Ax).real / max(np.vdot(x, Mx).real, np.finfo(float).tiny)
     # A few huge entries need not harm the others. Compare typical components.
     tiny = np.finfo(float).tiny
     size, mass = (float(np.median(y[y > 0])) if y.any() else 0. for y in (np.abs(Ax), np.abs(Mx)))
@@ -591,7 +592,9 @@ def _near(solver, options, v0):
         least = 64 * np.finfo(float).eps * np.maximum(solver.rounding(U), typical)
         # Far from sigma the solves cannot tell the eigenvalues apart.
         least = np.minimum(least, 1e6 * own) if far else 0.
-        most = np.minimum(np.maximum(own, least), 1e-5 * width * mass)
+        # A dense M can hide most of the spectrum from a product with a random vector.
+        wide = np.maximum(width, np.abs(w - inside))
+        most = np.minimum(np.maximum(own, least), 1e-5 * wide * mass)
         # Rounding of the eigenvalue and of the shift is no fault of the vector.
         spacing = np.maximum(np.abs(w), np.minimum(distance, width))
         return np.maximum(most, 4 * np.finfo(float).eps * spacing * mass)
@@ -851,12 +854,12 @@ def _near(solver, options, v0):
         old, new = (np.sort(x[1])[:k] for x in (pairs, joint))
         return bool(np.all(new >= old - error))
 
-    def settle(pairs, limit, frontier, tied):
+    def settle(pairs, limit, frontier, following):
         """Is another eigenvalue closer than the k-th?
 
         ``frontier`` is the distance at which the solves see the next one outside the
-        pairs, and ``tied`` that one if it ties with them. Returns the pairs, and "done",
-        "more" to search on, or "open".
+        pairs, and ``following`` its vector. Returns the pairs, and "done", "more" to
+        search on, or "open".
         """
         eps, polished = np.finfo(float).eps, False
         for _ in range(8):
@@ -881,6 +884,10 @@ def _near(solver, options, v0):
             worst = 2 * level * eps * float(np.max(solver.units))
             if uniform(w):
                 return pairs, limit, "done"
+            # The errors would have to move another one across this gap.
+            gap = frontier - least
+            if solver.even and worst <= gap:
+                return pairs, limit, "done"
             if worst > allowed and not polished:
                 pairs, limit = polish(pairs, limit)
                 polished = True
@@ -889,14 +896,14 @@ def _near(solver, options, v0):
             rounded = 8 * eps * np.min(solver._absolute("shifted", U) / mass)
             if least <= min(rounded, 1e-12 * solver.softest) or worst <= allowed:
                 return pairs, limit, "done"
-            # The errors would have to move another one across this gap.
-            gap = frontier - least
             if worst <= gap:
                 return pairs, limit, "done"
-            # If the next one is a copy of the k-th, more searches would only find more copies.
-            copy = tied is not None and bool(np.all(np.abs(tied[0] - w[last]) <= allowed))
-            if gap < 1e-3 * least and not copy:
-                return pairs, limit, "more"
+            if gap < 1e-3 * least:
+                # If the next one is a copy of the k-th, a search would only find more copies.
+                same = 16 * eps * max(solver.least, abs(w[last]))
+                if not following.shape[1] or np.any(
+                        np.abs(_extract(solver, following)[0] - w[last]) > same):
+                    return pairs, limit, "more"
             if products + 3 > maxiter * m:
                 return pairs, limit, "open"
             others = rivals(U, max(SAME, .5 * min(gap / least, 1.)))
@@ -988,6 +995,13 @@ def _near(solver, options, v0):
             complete = pairs, limit
             break
         if w.size == wanted and fine.all():
+            # A rounding error among the inverse values can lead to any eigenvalue.
+            seen = float(np.ldexp(1. / magnitudes[-1], exponent or 0)) if magnitudes[-1] else np.inf
+            true = distance <= max(10 * seen, 1e-8 * width)
+            if found < np.count_nonzero(true) < wanted and (
+                    maxiter * m - products >= min(m, n - np.count_nonzero(true) - 1)):
+                space.locked = U[:, true]
+                continue
             if alone and wanted < n - 1 and not uniform(w):
                 # The start led to an invariant subspace without the next one.
                 space.locked, wanted = U, wanted + 1
@@ -1010,7 +1024,8 @@ def _near(solver, options, v0):
                         raise _SolveFailed
                     if not unmoved(pairs, inner, slack(w[i], distance[i], U[:, i:i+1])):
                         pairs, limit = inner, bound
-                pairs, limit, state = settle(pairs, limit, frontier, tied)
+                pairs, limit, state = settle(
+                    pairs, limit, frontier, guard if tied is None else tied[2])
             except (_SolveFailed, la.LinAlgError):
                 pass
             refinements += products - before

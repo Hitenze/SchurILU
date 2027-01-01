@@ -543,6 +543,42 @@ def test_shift_on_one_of_two_close_eigenvalues(apart):
         np.testing.assert_allclose(r.eigenvalues, d[:3], atol=1e-10)
 
 
+@pytest.mark.parametrize("nugget", [1e-5, 1e-8])
+def test_ill_conditioned_dense_mass_matrix(nugget):
+    """A product with a random vector does not show the largest eigenvalues."""
+    X = np.random.default_rng(0).random((150, 2))
+    D = np.sum((X[:, None] - X)**2, axis=-1)
+    A, M = np.exp(-np.sqrt(D)/.3), np.exp(-D/.18) + nugget*np.eye(150)
+    w = la.eigh(A, M, eigvals_only=True)
+    r = eigen.near(A, 3, 1.001*w[-1], M=M)
+    assert r.info["converged"]
+    np.testing.assert_allclose(r.eigenvalues, w[-3:], rtol=1e-3)
+
+
+@pytest.mark.parametrize("n, seed", [(5, 2), (5, 3), (5, 12), (8, 21), (10, 8), (19, 23)])
+def test_one_more_than_a_multiple_eigenvalue_at_sigma(n, seed):
+    """A rounding error among the inverse values is not the next eigenvalue."""
+    rng = np.random.default_rng([n, seed])
+    copies = int(rng.integers(2, max(3, n // 2)))
+    w = np.r_[np.ones(copies), 1. + np.sort(rng.integers(1, 4, n - copies))]
+    Q = np.linalg.qr(rng.standard_normal((n, n)))[0]
+    A = Q @ np.diag(w) @ Q.T
+    r = eigen.near((A + A.T)/2, copies + 1, 1.)
+    assert r.info["converged"]
+    np.testing.assert_allclose(r.eigenvalues, w[:copies+1])
+
+
+@pytest.mark.parametrize("distance", [1e-12, 1e-8, 1e-6])
+def test_shift_close_to_a_multiple_eigenvalue(distance):
+    T = sp.diags([-np.ones(11), 2*np.ones(12), -np.ones(11)], [-1, 0, 1])
+    one = sp.kron(T, sp.identity(12)) + sp.kron(sp.identity(12), T)
+    w = 4 - 4*np.cos(np.pi/13)
+    for k in (3, 20):
+        r = eigen.near(sp.block_diag([one]*20), k, w*(1 - distance))
+        assert r.info["converged"] and r.info["matvecs"] < 100
+        np.testing.assert_allclose(r.eigenvalues, w)
+
+
 @pytest.mark.parametrize("stiff", [2., 1e3, 1e9])
 def test_many_copies_take_one_search(stiff):
     r = eigen.near(sp.diags(np.r_[np.ones(99), stiff]), 2, 0.)
