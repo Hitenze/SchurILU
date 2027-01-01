@@ -272,6 +272,46 @@ def test_dense_factors_with_the_smallest_error_stay(monkeypatch):
     assert len(calls) == 3
 
 
+def test_scaling_for_the_schur_complement():
+    """One scaling leaves a pivot of 2**-18 in B, and a common factor must not overflow F."""
+    L = 2.**18
+    A = np.array([[L, L, 0, 0], [0, 1 / L, 1 / L, 1 / L], [0, 0, 1 / L, 0], [0, 1, 0, 2]], dtype=np.float32)
+    M = fake(sparse.csr_matrix(A), 3)
+    assert M.n_pivot_replaced == 0
+    np.testing.assert_allclose(M.S.to_dense(), 1)
+    np.testing.assert_allclose(M.with_schur_solver(_dense.dense_lu(M.S)).solve(A.sum(axis=1)), 1)
+    L = 2.**52
+    A = np.array([[L, L, 0], [1 / L, -1 / L, L], [0, 0, 1]], dtype=np.float32)
+    M = fake(sparse.csr_matrix(A), 2)
+    np.testing.assert_allclose(M.S.to_dense(), 1)
+    A[1, 2] = 1
+    M = fake(sparse.csr_matrix(A), 2)
+    x = M.with_schur_solver(_dense.dense_lu(M.S)).solve(np.array([0, L, L], dtype=np.float32))
+    np.testing.assert_array_equal(x, [0, 0, L])
+
+
+def test_the_scaling_with_the_fewest_replaced_pivots_stays(monkeypatch):
+    made, factor = [], _cudss._factor
+
+    def keep(*args, **kwargs):
+        made.append(factor(*args, **kwargs))
+        return made[-1]
+
+    monkeypatch.setattr(_cudss, "_factor", keep)
+    L = 2.**18
+    A = np.array([[L, L, 0, 0, 0], [0, 1 / L, 1 / L, 0, 1 / L], [0, 0, 1 / L, 0, 0],
+                  [0, 0, 0, 0, 1], [0, 1, 0, 1, 2]], dtype=np.float32)
+    with pytest.warns(RuntimeWarning, match="replaced 1 zero"):
+        M = fake(sparse.csr_matrix(A), 4, check_stability=False)
+    assert [h.perturbed for h in made] == [2, 1, 2]
+    assert M._handle is made[1]
+    assert [h.release.alive for h in made] == [False, True, False]
+    made.clear()
+    with pytest.warns(RuntimeWarning, match="replaced 2 zero"):
+        fake(sparse.diags([0., 0, 1], format="csr"), 2, check_stability=False)
+    assert len(made) == 1
+
+
 def test_integer_types_of_the_schur_complement(monkeypatch):
     A = matrix(60)
     expected = fake(A, 20)

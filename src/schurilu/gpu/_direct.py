@@ -221,16 +221,24 @@ def scaled(rows, scale, sign):
     return shifted(rows, torch.where(scale == EMPTY, 0, sign * scale), torch.float64)
 
 
-def equilibrate(rows, cols, val, shape, steps=10):
+def equilibrate(rows, cols, val, shape, first=None, steps=10):
     """Exponents r and c for which the rows and columns of 2**(r_i + c_j) a_ij have maxima near 1.
 
-    This is Ruiz's iteration on the exponents of the entries, which cannot overflow.
+    This is Ruiz's iteration on the exponents of the entries, which cannot overflow. With first="rows"
+    or "columns", these are scaled by their maxima, and then the others.
     """
     size = torch.view_as_real(val).abs().amax(-1) if val.is_complex() else val.abs()
     keep = size > 0
     rows, cols = rows[keep], cols[keep]
     exponent = torch.frexp(size[keep])[1].to(torch.float32)
     r, c = (torch.zeros(n, dtype=torch.float32, device=val.device) for n in shape)
+    if first is not None:
+        both = (r, rows), (c, cols)
+        for x, index in both if first == "rows" else both[::-1]:
+            now = exponent + r[rows] + c[cols]
+            largest = torch.full_like(x, -torch.inf).scatter_reduce(0, index, now, "amax")
+            x -= torch.where(largest > -torch.inf, largest, 0)
+        steps = 0
     for _ in range(steps):
         now = exponent + r[rows] + c[cols]
         for x, index in ((r, rows), (c, cols)):

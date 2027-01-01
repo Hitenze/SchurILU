@@ -276,12 +276,8 @@ class CuDSSResult(DirectSolver):
         if nB == self.n:
             self._handle = _factor(lib, A)
         else:
-            balanced = self._equilibrate(A)
-            schur = np.arange(self.n) >= nB
-            self._handle = _factor(lib, balanced, schur, others=(A,))
-            if self._handle.schur_shape()[1] > _INT32_MAX and self._handle._index == torch.int32:
-                self._handle.release()
-                self._handle = _factor(lib, balanced, schur, wide=True, others=(A,))
+            self._factor_block(A)
+            assert self._handle is not None
             self.S = self._handle.schur_complement()
         self.n_pivot_replaced = self._handle.perturbed
         if self.n_pivot_replaced:
@@ -341,17 +337,58 @@ class CuDSSResult(DirectSolver):
         rows = torch.arange(self.n, device=A.device)
         return torch.repeat_interleave(rows, A.crow_indices().diff()), A.col_indices().to(torch.int64)
 
-    def _equilibrate(self, A):
-        # cuDSS replaces pivots below an absolute threshold. Without matching it does not scale A,
-        # so scale B. S does not depend on the scaling of the rows and columns of B.
+    def _factor_block(self, A):
+        """Factor B with scaled rows and columns.
+
+        cuDSS replaces pivots below an absolute threshold, and without matching it does not scale A.
+        If pivots are replaced, try the other scalings and keep the one with the fewest. S does not
+        depend on the scaling.
+        """
+        schur = np.arange(self.n) >= self.nB
+        tried: list[torch.Tensor] = []
+        for first in (None, "rows", "columns"):
+            exponents, scales, scaled = self._equilibrate(A, first)
+            if any(bool(((exponents - e).abs() < 4).all()) for e in tried):
+                continue
+            tried.append(exponents)
+            try:
+                handle = _factor(self._lib, scaled, schur, others=(A,))
+                if handle.schur_shape()[1] > _INT32_MAX and handle._index == torch.int32:
+                    handle.release()
+                    handle = _factor(self._lib, scaled, schur, wide=True, others=(A,))
+            except RuntimeError:
+                if self._handle is None:
+                    raise
+                break
+            if self._handle is None or handle.perturbed < self._handle.perturbed:
+                if self._handle is not None:
+                    self._handle.release()
+                self._handle, self._scales = handle, scales
+            else:
+                handle.release()
+            if not self._handle.perturbed:
+                break
+
+    def _equilibrate(self, A, first):
+        """The exponents by which the entries of B are scaled, the scales, and the scaled matrix."""
         n, nB, val = self.n, self.nB, A.values()
         rows, cols = self._positions(A)
-        r, c = equilibrate(rows, cols, val * ((rows < nB) & (cols < nB)), (n, n))
+        inside = (rows < nB) & (cols < nB)
+        r, c = equilibrate(rows, cols, val * inside, (n, n), first)
         kind = val.abs().dtype
-        self._scales = powers(r[:nB], kind), powers(c[:nB], kind)
-        return torch.sparse_csr_tensor(A.crow_indices(), A.col_indices(),
-                                       shifted(val, r[rows] + c[cols], kind), size=A.shape,
-                                       device=self.device, check_invariants=False)
+        # Move a common factor between r and c if the scaled F or E would get much larger entries.
+        size = torch.where(val != 0, torch.frexp(val.abs())[1], -torch.inf)
+        f, e = (float(torch.where(block, size + x, 0).clamp(min=0).max()) if len(val) else 0.
+                for block, x in (((rows < nB) & (cols >= nB), r[rows]),
+                                 ((rows >= nB) & (cols < nB), c[cols])))
+        shift = round((f - e) / 2)
+        r, c = (limited(x + d, kind) for x, d in ((r, -shift), (c, shift)))
+        r[nB:] = c[nB:] = 0
+        change = r[rows] + c[cols]
+        scales = powers(r[:nB], kind), powers(c[:nB], kind)
+        return change[inside], scales, torch.sparse_csr_tensor(
+            A.crow_indices(), A.col_indices(), shifted(val, change, kind), size=A.shape,
+            device=self.device, check_invariants=False)
 
     @property
     def nnz(self) -> int:
