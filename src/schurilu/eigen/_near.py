@@ -999,7 +999,7 @@ def near(A: Any, k: int, sigma: float, *, M: Any = None, n: Optional[int] = None
     above the limit are left out with a warning, and `info["converged"]` is then
     false. So it is when rounding errors leave open which eigenvalues are the closest.
     """
-    if getattr(A, "layout", None) is not None:
+    if getattr(getattr(A, "__self__", A), "layout", None) is not None:
         raise TypeError("near does not take row-distributed operators")
     if hermitian_mode(hermitian):
         A, M = hermitian_pencil(A, M, n)

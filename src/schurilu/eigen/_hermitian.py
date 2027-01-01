@@ -73,7 +73,7 @@ class _HermitianOperator(LinearOperator):
 
 
 def _operator(op, n, name):
-    if getattr(op, "layout", None) is not None:
+    if getattr(getattr(op, "__self__", op), "layout", None) is not None:
         raise TypeError(f"{name} is distributed, use a serial operator")
     if sp.issparse(op) or isinstance(op, (np.ndarray, list, tuple)):
         matrix = as_symmetric_csr(op, name, hermitian=True)

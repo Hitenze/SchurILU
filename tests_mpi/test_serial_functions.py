@@ -65,6 +65,23 @@ def test_distributed_operator_in_arnoldi():
     fails_everywhere("matvec is distributed", si.arnoldi, A.matvec, len(b), 3)
 
 
+EIGEN = {
+    "trlan": lambda f, n: si.eigen.trlan(f, n, 2),
+    "near": lambda f, n: si.eigen.near(f, 2, 5., n=n, solve_shift=lambda z, b: b),
+    "near hermitian": lambda f, n: si.eigen.near(f, 2, 5., n=n, hermitian=True,
+                                                 solve_shift=lambda z, b: b),
+    "spectrum_bounds": lambda f, n: si.eigen.spectrum_bounds(f, n=n),
+}
+
+
+@pytest.mark.skipif(COMM.size == 1, reason="needs several processes")
+@pytest.mark.parametrize("owner", sorted({0, COMM.size-1}))
+@pytest.mark.parametrize("name", list(EIGEN))
+def test_distributed_product_in_a_serial_eigensolver(name, owner):
+    A, _, b = problem(owner)
+    fails_everywhere("distributed", EIGEN[name], A.matvec, len(b))
+
+
 @pytest.mark.skipif(COMM.size == 1, reason="needs several processes")
 @pytest.mark.parametrize("owner", sorted({0, COMM.size-1}))
 @pytest.mark.parametrize("name", ["pcg", "fgmres"])

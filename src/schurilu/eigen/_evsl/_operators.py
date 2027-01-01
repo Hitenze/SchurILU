@@ -60,7 +60,7 @@ def as_operator(X: Any, n: Optional[int], name: str) -> Any:
         if n is not None and X.shape[0] != n:
             raise ValueError(f"{name} has shape {X.shape}, expected ({n}, {n})")
         return X
-    if getattr(X, "layout", None) is not None:
+    if getattr(getattr(X, "__self__", X), "layout", None) is not None:
         raise TypeError(f"{name} is distributed, use a serial operator")
     check_operator_metadata(X, name)
     if hasattr(X, "shape") and not isinstance(X, LinearOperator):
