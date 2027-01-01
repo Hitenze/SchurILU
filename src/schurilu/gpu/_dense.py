@@ -1,8 +1,11 @@
 """Dense LU with partial pivoting."""
 from __future__ import annotations
 
+import numpy as np
+
 from ._direct import (
-    DirectSolver, csr_tensor, dense_tensor, limited, powers, torch, torch_device, unwrap,
+    DirectSolver, csr_tensor, dense_tensor, full_precision, limited, powers, torch, torch_device,
+    unwrap,
 )
 
 # Entries copied at once, with 16 extra bytes per entry for positions in CSR input.
@@ -21,50 +24,117 @@ def _largest(A, dim):
     return torch.linalg.vector_norm(A, ord=torch.inf, dim=dim)
 
 
-def _balance(A, own):
-    """Scale rows and columns to largest entries of about 1, unless all are within a factor of 10.
+def _row_scale(A):
+    """Powers of two that bring the largest entry of each row near 1, or None.
 
-    Without this, partial pivoting fails for equations in very different units. A is overwritten
-    if it is our own.
+    None if these entries are within a factor of 10. Otherwise partial pivoting would compare
+    equations in very different units.
     """
     if not A.numel():
-        return A, None
-    largest = _largest(A, 1), _largest(A, 0)
-    if not bool(torch.stack([x.min() < x.max() / 10 for x in largest]).any()):
-        return A, None
-    dtype = largest[0].dtype
-    exponents = [torch.zeros_like(x, dtype=torch.int32) for x in largest]
-    A = A if own else A.clone()
+        return None
+    largest = _largest(A, 1)
+    if not bool(largest.min() < largest.max() / 10):
+        return None
+    return _reciprocals(largest)
+
+
+def _reciprocals(largest):
+    """Powers of two near 1 / largest."""
+    return powers(limited(-torch.frexp(largest)[1], largest.dtype), largest.dtype)
+
+
+def _balance_rows(A, scale):
+    """Scales of the rows from Ruiz's iteration on rows and columns, for A scaled already."""
+    step = max(1, _CHUNK // A.shape[1])
+    given = torch.frexp(scale)[1] - 1
+    row, col = (torch.zeros_like(given, dtype=torch.float32) for _ in range(2))
     for _ in range(10):
-        for dim, x in ((1, exponents[0]), (0, exponents[1])):
-            half = torch.div(torch.frexp(_largest(A, dim))[1] + 1, 2, rounding_mode="floor")
-            step = powers(limited(x - half, dtype) - x, dtype)
-            A *= step[:, None] if dim else step
-            x.copy_(limited(x - half, dtype))
-    return A, [powers(x, dtype) for x in exponents]
+        rows, cols = [], torch.full_like(col, -torch.inf)
+        for batch, r in zip(A.split(step), (row - given).split(step)):
+            size = batch.abs()
+            now = torch.where(size > 0, torch.frexp(size)[1].to(r.dtype), -torch.inf) + r[:, None] + col
+            rows.append(now.amax(dim=1))
+            cols = torch.maximum(cols, now.amax(dim=0))
+        row -= torch.cat(rows) / 2
+        col -= cols / 2
+    return powers(limited(row.round().to(torch.int32), scale.dtype), scale.dtype)
+
+
+def _products(A, x, y):
+    """abs(A) @ x and A @ y, in batches of rows to save memory."""
+    parts = [(batch.abs() @ x, batch @ y) for batch in A.split(max(1, _CHUNK // A.shape[1]))]
+    return [torch.cat(part) for part in zip(*parts)]
 
 
 class DenseLU(DirectSolver):
 
     def __init__(self, A: torch.Tensor, own: bool = False) -> None:
+        """Factor A, which is overwritten if it is our own."""
         super().__init__(A.shape[0], A.dtype, A.device)
-        A, self._scales = _balance(A, own)
-        self._lu, self._pivots, info = torch.linalg.lu_factor_ex(A)
+        self._rows = scale = _row_scale(A)
+        if scale is None:
+            self._lu, self._pivots = self._factor(A)
+            return
+        # One unknown in large units would hide the errors in others. The units can be those of all
+        # columns, before and after the scaling.
+        sizes = [torch.ones_like(scale), _reciprocals(_largest(A, 0))]
+        if not own:
+            A = A.clone()
+        A *= scale[:, None]
+        sizes.append(_reciprocals(_largest(A, 0)))
+        self._lu, self._pivots = self._factor(A)
+        eps = torch.finfo(A.dtype).eps
+        limit = min(10 * max(self.n, 10) * eps, eps**0.5)
+        with full_precision(self.device):
+            smallest = self._trial_error(A, sizes)
+            # Other scales have better pivots at times.
+            for other in (_balance_rows, lambda A, scale: torch.ones_like(scale)):
+                if smallest <= limit:
+                    break
+                best = self._lu, self._pivots, self._rows
+                new = other(A, scale)
+                A *= (new / scale)[:, None]
+                scale = new
+                try:
+                    self._lu, self._pivots = self._factor(A)
+                    self._rows = scale
+                    error = self._trial_error(A, sizes)
+                except RuntimeError:  # singular or out of memory
+                    error = float("inf")
+                if error < smallest:
+                    smallest = error
+                else:
+                    self._lu, self._pivots, self._rows = best
+
+    def _factor(self, A):
+        lu, pivots, info = torch.linalg.lu_factor_ex(A)
         if self.n and int(info) != 0:
             raise RuntimeError(f"Factor is exactly singular (zero pivot in column {int(info) - 1})")
+        return lu, pivots
+
+    def _trial_error(self, A, sizes) -> float:
+        """Componentwise backward error of solves with the factors of A, the given or scaled matrix.
+
+        The entries of x have the given sizes.
+        """
+        x = torch.stack(sizes, dim=1)
+        noise = torch.from_numpy(np.random.default_rng(0).uniform(0.5, 1.5, x.shape))
+        b = _products(A, x, x.to(A.dtype))[0] * noise.to(x)
+        x = torch.linalg.lu_solve(self._lu, self._pivots, b.to(A.dtype))
+        size, product = _products(A, x.abs(), x)
+        error = float(((product - b).abs() / (size + b)).max())
+        return error if error == error else float("inf")
 
     @property
     def nnz(self) -> int:
         return self.n * self.n
 
     def _tensors(self):
-        return self._lu, self._pivots, *(self._scales or ())
+        return self._lu, self._pivots, *(() if self._rows is None else (self._rows,))
 
     def _solve(self, B):
-        if self._scales is None:
-            return torch.linalg.lu_solve(self._lu, self._pivots, B.T).T.contiguous()
-        r, c = self._scales
-        return torch.linalg.lu_solve(self._lu, self._pivots, (B * r).T).T * c
+        B = B if self._rows is None else B * self._rows
+        return torch.linalg.lu_solve(self._lu, self._pivots, B.T).T.contiguous()
 
     def __repr__(self) -> str:
         return f"DenseLU(n={self.n}, dtype={self.dtype}, device={self.device})"

@@ -221,10 +221,55 @@ def test_dense_factors_with_uneven_rows(cpu_as_gpu, dtype):
     A = np.array([[1, 1], [1000, 2000]], dtype=dtype)
     for given in (torch.from_numpy(A), torch.from_numpy(A).to_sparse_csr()):
         M = _dense.dense_lu(given)
-        assert M._scales is not None and M.nnz == 4
+        assert M._rows is not None and M.nnz == 4
         np.testing.assert_allclose(M.solve(A @ np.ones(2)), 1, rtol=1e-4)
         np.testing.assert_array_equal(given.to_dense(), A)
-    assert _dense.dense_lu(matrix(20, dtype).toarray())._scales is None
+    assert _dense.dense_lu(matrix(20, dtype).toarray())._rows is None
+
+
+@pytest.mark.parametrize("dtype,n", [(np.float32, 32), (np.complex64, 32), (np.float64, 64), (np.complex128, 64)])
+def test_dense_factors_take_the_better_pivots(dtype, n):
+    """Without the small first row, every pivot is on the diagonal and U doubles in each step."""
+    A = np.eye(n, dtype=dtype) - np.tri(n, k=-1, dtype=dtype)
+    A[:, -1] = 1
+    A[0] /= 16
+    for given in (A, torch.from_numpy(A).to_sparse_csr()):
+        M = _dense.dense_lu(given)
+        np.testing.assert_allclose(M.solve(A @ np.ones(n)), 1, rtol=1e-5)
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_dense_factors_without_the_scaling(dtype):
+    """The pivot of the scaled rows is 1 / big here."""
+    big = 2. / np.finfo(dtype).eps
+    A = np.array([[2 / big, 1, 0], [1, 0, big], [0, 1, big]], dtype=dtype)
+    b = np.array([1, 2, 2], dtype=dtype)
+    np.testing.assert_allclose(A @ _dense.dense_lu(A).solve(b), b, rtol=1e-5)
+
+
+def test_dense_factors_with_the_smallest_error_stay(monkeypatch):
+    A = np.array([[1e-3, 0, 0], [1, 1, 0], [64, 0, 1.]])
+    b, x = np.array([1e-3, 2, 65]), [1, 1, 1]
+    scales = []
+    for errors in ((.5, 1, 1), (1, .5, 1), (1, 1, .5)):
+        trials = iter(errors)
+        monkeypatch.setattr(_dense.DenseLU, "_trial_error", lambda *args: next(trials))
+        M = _dense.dense_lu(A)
+        np.testing.assert_allclose(M.solve(b), x)
+        scales.append(M._rows.tolist())
+    assert scales[2] == [1, 1, 1] and len({tuple(r) for r in scales}) == 3
+    factor, calls = _dense.DenseLU._factor, []
+
+    def full(self, A):
+        calls.append(A)
+        if len(calls) > 1:
+            raise torch.cuda.OutOfMemoryError
+        return factor(self, A)
+
+    monkeypatch.setattr(_dense.DenseLU, "_trial_error", lambda *args: 1.)
+    monkeypatch.setattr(_dense.DenseLU, "_factor", full)
+    np.testing.assert_allclose(_dense.dense_lu(A).solve(b), x)
+    assert len(calls) == 3
 
 
 def test_integer_types_of_the_schur_complement(monkeypatch):
