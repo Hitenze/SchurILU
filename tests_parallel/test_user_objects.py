@@ -14,6 +14,7 @@ import scipy.sparse as sp
 import torch
 
 import schurilu as si
+from schurilu import gpu
 from schurilu import parallel as sip
 from schurilu.utils import fd3d
 
@@ -111,6 +112,26 @@ def test_solve_of_the_user(factor, kind, behaviour, backend):
             got = call(A, M, b)
         assert method.calls, name
         np.testing.assert_allclose(got, want, rtol=1e-7, atol=1e-12, err_msg=name)
+
+
+DEVICES = ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(),
+                                                                reason="needs an NVIDIA GPU"))]
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("behaviour", ["reuse", "column"])
+@pytest.mark.parametrize("kind", KINDS)
+@pytest.mark.parametrize("method", [gpu.dense_lu, sip.fsai0])
+def test_solve_of_the_user_inside_mixed(method, kind, behaviour, device):
+    """For factors that hold tensors."""
+    F = method(gpu.GpuMatrix(matrix().astype(np.float32), device=device))
+    scale = Scale(behaviour)
+    M = si.mixed(KINDS[kind](F, "solve", scale))
+    for v in (b, B, B + 1j * B[:, ::-1]):
+        np.testing.assert_allclose(M.solve(v), v / 5, rtol=1e-6)
+        x = M.solve(torch.from_numpy(v).to(device))
+        np.testing.assert_allclose(x.cpu().numpy(), v / 5, rtol=1e-6)
+    assert scale.calls
 
 
 def called(A, method):

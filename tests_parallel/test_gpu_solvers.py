@@ -590,6 +590,16 @@ def test_cancellation_beyond_double_precision(solver):
     assert info != 0    # float32 cannot hold the solution
 
 
+@both
+def test_exact_solution_with_cancellation(solver):
+    """It is accepted, although a product in double precision misses it."""
+    t = 2.**-27
+    A = np.array([[2.**27, t, -2.**27], [0, t, 0], [0, 0, t]])
+    x, info = getattr(si, solver)(matrix(sparse.csr_matrix(A)), tensor([t, t, t]), x0=tensor([1, 1, 1]),
+                                  tol=1e-6)
+    assert info == 0 and array(x).tolist() == [1, 1, 1]
+
+
 @pytest.mark.parametrize("dtype", [torch.float16, torch.float64])
 def test_default_dtype_of_pytorch(dtype):
     """It must not decide the precision of a check."""

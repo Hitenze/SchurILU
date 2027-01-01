@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Any, Optional, Sequence, Tuple, overload
 import numpy as np
 import numpy.typing as npt
 
-from ._operators import has_own_solve, on_columns
+from ._operators import has_own_solve, on_columns, takes_blocks
 
 if TYPE_CHECKING:
     import torch
@@ -170,7 +170,7 @@ class Mixed:
 
     def _apply_tensor(self, x):
         M = self.M
-        if x.ndim == 1 or getattr(M, "accepts_blocks", False):
+        if x.ndim == 1 or takes_blocks(M):
             return M.solve(x)
         y = x.clone()
         for j in range(x.shape[1]):
