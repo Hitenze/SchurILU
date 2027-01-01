@@ -318,6 +318,25 @@ def test_iluc_replaces_pivots_that_bury_the_rest(name, A):
 
 
 @pytest.mark.parametrize("name", BACKENDS)
+@pytest.mark.parametrize("dtype", [np.float32, np.float64, np.complex128])
+def test_iluc_size_of_an_accurate_pivot_does_not_grow_with_droptol(name, dtype):
+    A = np.array([[np.finfo(dtype).eps / 4, 1], [1, 2]], dtype)
+    with pytest.warns(RuntimeWarning, match=r"replaced 1 zero or tiny pivot\(s\), first in row 0"):
+        M = iluc(A, droptol=.4999, backend=name)
+    np.testing.assert_allclose(M.solve(np.array([0, 1], dtype)), [1, 0], atol=2e-3)
+
+
+@pytest.mark.filterwarnings("ignore:.*zero or tiny pivot")
+@pytest.mark.parametrize("name", BACKENDS)
+def test_iluc_sign_of_a_rounding_error(name):
+    # The second pivot is zero, in 11 * A it is a negative rounding error.
+    A = np.array([[3., 3, 0], [2, 2, 1], [0, 1, -99]])
+    x = iluc(A, backend=name).solve(A[:, 1])
+    for c in (3, 7, 11):
+        np.testing.assert_allclose(iluc(c * A, backend=name).solve(c * A[:, 1]), x, rtol=1e-10)
+
+
+@pytest.mark.parametrize("name", BACKENDS)
 @pytest.mark.parametrize("k", [4, 20])
 def test_iluc_finds_singular_leading_blocks(name, k):
     # The pivot k-1 is zero, but many products cancel in it.

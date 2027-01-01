@@ -255,15 +255,16 @@ def _factor(A: csr_matrix, tol: float, lfil: int, drop: int, dtype) -> ILUResult
         pivot = piv[k]
         # Below this a pivot has no correct digits and can stand for an exact zero.
         size_k, rounding = abs(pivot), _ROUNDING * terms[k]
-        replace = _vanishing(pivot, limits) or size_k < rounding
-        if not replace and size_k < min(row_max[k], col_max[k]):
+        lost, buried = _vanishing(pivot, limits) or size_k < rounding, False
+        if not lost and size_k < min(row_max[k], col_max[k]):
             wu_eps, wl_eps = ({j: abs(v * eps) for j, v in w.items()} for w in (wu, wl))
-            replace = (_buries(wl_eps, size_k, wu_eps, row_max)
-                       and _buries(wu_eps, size_k, wl_eps, col_max))
-        if replace:
+            buried = (_buries(wl_eps, size_k, wu_eps, row_max)
+                      and _buries(wu_eps, size_k, wl_eps, col_max))
+        if lost or buried:
             if size_k < rounding:
                 pivot = piv.dtype.type(0)  # the sign of a rounding error is random
-            factor, count = 1.0e-4 + tol, len(wl) + len(wu)
+            # An accurate pivot that is too small to use gets a size that does not grow with tol.
+            factor, count = 1.0e-4 if buried else 1.0e-4 + tol, len(wl) + len(wu)
             rest = [vals[cols > k], entries[rows > k]]
             if not any(v.any() for v in rest):
                 # Nothing beyond the pivot: use the rest of the row and column of A.

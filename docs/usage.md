@@ -462,9 +462,9 @@ In an all-zero row the pivot becomes `0.03 * mean`, where `mean` is the mean
 magnitude of all stored entries of `A`, or 1 if they are all zero, and `mean`
 replaces `row_max`. `GeMSLR` and `arms(variant="armsc")` factor blocks and
 take the mean over the block. If the block is zero, they take it for each pivot
-over the nonzero entries of `A` in the row and column of that pivot. A nonpositive or nonfinite replacement size defaults to one before applying the
-floor. Nonzero pivots retain their sign or complex phase. Exact zeros receive a
-positive real value.
+over the nonzero entries of `A` in the row and column of that pivot. A nonpositive or nonfinite replacement size defaults to one
+before applying the floor. Nonzero pivots retain their sign or complex phase.
+Exact zeros receive a positive real value.
 
 Modified ILU(0) raises tiny pivots only to the floor to preserve near-zero
 row sums. These routines warn once per factorization with replacements.
@@ -477,7 +477,7 @@ below `16 * eps` times the sum of the magnitudes of the terms it was computed
 from, so that it can be the rounding error of a zero. The other is so small that
 elimination with it would bury the entries of a later row and of a later column
 of `A` under rounding errors. Other small pivots stay, also in badly scaled
-matrices. The new magnitude is `1e-4 + t` times the mean
+matrices. The new magnitude is `1e-4 + t` (`1e-4` in the second case) times the mean
 magnitude of the entries of the row (Crout ILU: of the entries right of and
 below the pivot, or `0.03` times the mean of the other entries of the row and
 column if these are all zero). An all-zero row of ILUTP gets the same pivot as

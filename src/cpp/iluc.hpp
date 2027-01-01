@@ -180,11 +180,12 @@ Factor<T> iluc(idx_t n, const I *Ap, const I *Aj, const T *Aa, double droptol,
         T pivot = D[k];
         // Below this a pivot has no correct digits and can stand for an exact zero.
         const R size_k = absval(pivot), rounding = R(iluc_rounding) * terms[k];
-        bool replace = size_k <= smallest || size_k < rounding;
-        if (!replace && size_k < std::min(row_max[k], col_max[k]))
-            replace = buries(lpat, wl, size_k, largest_of(upat, wu), row_max) &&
-                      buries(upat, wu, size_k, largest_of(lpat, wl), col_max);
-        if (replace) {
+        const bool lost = size_k <= smallest || size_k < rounding;
+        // An accurate pivot that is too small to use gets a size that does not grow with droptol.
+        const bool buried = !lost && size_k < std::min(row_max[k], col_max[k]) &&
+                            buries(lpat, wl, size_k, largest_of(upat, wu), row_max) &&
+                            buries(upat, wu, size_k, largest_of(lpat, wl), col_max);
+        if (lost || buried) {
             if (size_k < rounding) pivot = T(0);  // the sign of a rounding error is random
             auto sum = [&](bool beyond, R scale) {
                 R upper = 0, lower = 0;
@@ -196,7 +197,7 @@ Factor<T> iluc(idx_t n, const I *Ap, const I *Aj, const T *Aa, double droptol,
                 return upper + lower;
             };
             auto count = idx_t(upat.size() + lpat.size());
-            R factor = R(1.0e-4 + droptol), scale = 1;
+            R factor = R(buried ? 1.0e-4 : 1.0e-4 + droptol), scale = 1;
             const bool beyond = sum(true, scale) > R(0);
             if (!beyond) {
                 // Nothing beyond the pivot: use the rest of the row and column of A.

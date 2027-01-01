@@ -140,7 +140,7 @@ compensation (its §4) is not implemented.
     $\epsilon\,|z_j| \max|w| / |d_k| > \max_r |a_{rj}|$.
 
   Other small pivots stay, also in badly scaled matrices. The new magnitude is
-  $(10^{-4} + \tau)$ times the sum of the magnitudes of the original
+  $(10^{-4} + \tau)$ ($10^{-4}$ in the last case) times the sum of the magnitudes of the original
   entries right of and below the diagonal, divided by the number of
   entries in $z$ and $w$ before dropping, and at least that bound on the
   rounding error and the smallest normal number. If those entries are all zero, it is
