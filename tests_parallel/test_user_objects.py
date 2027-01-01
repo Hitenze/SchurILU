@@ -332,6 +332,21 @@ def test_arnoldi_of_a_matrix_with_a_solve(backend):
     np.testing.assert_allclose(si.arnoldi(A, 1, 1, backend=backend)[1], [[2.]])
 
 
+def test_operator_with_a_property_that_raises():
+    class Double:
+        shape, dtype = (3, 3), float
+
+        def matvec(self, x):
+            return 2 * x
+
+        @property
+        def solve(self):
+            raise NotImplementedError
+
+    for solver in (si.pcg, si.fgmres):
+        np.testing.assert_allclose(solver(Double(), np.ones(3))[0], np.full(3, .5))
+
+
 def test_class_that_cannot_be_hashed():
     class Meta(type):
         def __eq__(cls, other):

@@ -81,7 +81,11 @@ def rows_within(op) -> Any:
             if layout_of(owner) is not None or _wrapper(owner):
                 left.append(owner)
         else:
-            left.extend(getattr(op, name) for name in ("solve", "matvec", "matmat") if hasattr(op, name))
+            for name in ("solve", "matvec", "matmat"):
+                try:
+                    left.append(getattr(op, name))
+                except Exception:    # not there, or a property that raises
+                    pass
     return None
 
 
