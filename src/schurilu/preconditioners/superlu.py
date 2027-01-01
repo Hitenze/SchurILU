@@ -184,14 +184,18 @@ def _balance_rows(B):
 
 
 def _trial_error(lu, B, sizes):
-    """Componentwise backward error of solves for x with entries of the given sizes."""
+    """Componentwise backward error of solves for x with entries of the given sizes.
+
+    Also return by how much the solutions exceed these sizes.
+    """
     size = abs(B)
     with np.errstate(all="ignore"):
         x = np.asarray(sizes, dtype=size.dtype).T
         b = (size @ x) * np.random.default_rng(0).uniform(.5, 1.5, x.shape)
         x = lu.solve(b.astype(B.dtype))
         error = np.max(abs(B @ x - b) / (size @ abs(x) + b))
-    return error if error == error else np.inf
+        growth = np.min(np.max(abs(x).T / sizes, axis=1))
+    return (error if error == error else np.inf), growth
 
 
 def _factor(B, perm, scale, **opts):
@@ -213,23 +217,34 @@ def _factor(B, perm, scale, **opts):
                                for entries in (data, B.data))]
     eps = np.finfo(dtype).eps
     limit = min(10 * max(n, 10) * eps, eps**.5)
-    best, smallest = None, np.inf
+    best, smallest, growth, singular, regular = None, np.inf, 0., None, False
     for attempt in attempts:
         chosen: Any = attempt or (*(_balance_rows(B) or (data, row_scale)), opts)
         entries, r, options = chosen
         C = csc_matrix((entries, B.indices, B.indptr), shape=B.shape)
         try:
             lu = splu(C, permc_spec="NATURAL", **options)
-        except (RuntimeError, MemoryError):
+        except (RuntimeError, MemoryError) as exc:
             if best is None:
                 raise
+            if r is None and isinstance(exc, RuntimeError):
+                singular = exc
             continue
-        error = _trial_error(lu, C, sizes)
+        regular |= r is None
+        error, large = _trial_error(lu, C, sizes)
         if best is None or error < smallest:
-            best, smallest = (lu, r), error
+            best, smallest, growth = (lu, r), error, large
         if error <= limit:
             break
     assert best is not None
+    if not regular and not growth < 1e-3 / eps:
+        # A singular matrix can have a rounding error for a zero pivot after the scaling.
+        if singular is not None:
+            raise singular
+        try:
+            splu(B, permc_spec="NATURAL", **opts)
+        except MemoryError:
+            pass
     return SuperLUResult(best[0], perm, dtype, best[1])
 
 
