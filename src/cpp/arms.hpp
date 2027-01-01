@@ -159,15 +159,8 @@ template <class T> struct BlockRows {
     BlockRows(CsrBuilder<T> &matrix, bool parallel)
         : matrix(matrix), rows(parallel ? matrix.ptr.size() - 1 : 0) {}
 
-    // Returns the sum of the magnitudes.
-    real_t<T> store(idx_t i, std::vector<RowEntry<T>> &row, idx_t cap) {
+    void store(idx_t i, std::vector<RowEntry<T>> &row, idx_t cap) {
         keep_largest(row, cap);
-        return put(i, row);
-    }
-
-    real_t<T> put(idx_t i, std::vector<RowEntry<T>> &row) {
-        real_t<T> sum = 0;
-        for (const auto &e : row) sum += e.magnitude;
         if (rows.empty()) {
             for (const auto &e : row) matrix.push(e.col, e.value);
             matrix.ptr[i + 1] = idx_t(matrix.idx.size());
@@ -175,11 +168,6 @@ template <class T> struct BlockRows {
             rows[i] = row;
         }
         row.clear();
-        return sum;
-    }
-
-    bool empty(idx_t i) const {
-        return rows.empty() ? matrix.ptr[i] == matrix.ptr[i + 1] : rows[i].empty();
     }
 
     template <class F> void visit(idx_t i, const F &apply) const {
@@ -204,31 +192,6 @@ template <class T> struct BlockRows {
                 matrix.val[j++] = e.value;
             }
         });
-    }
-};
-
-// A sum of products in twice the working precision.
-template <class T> struct ExactSum {
-    T high = T(0), low = T(0);
-
-    void subtract(T a, T b) {
-        if constexpr (is_complex<T>::value) {
-            real_t<T> h[2] = {high.real(), high.imag()}, l[2] = {low.real(), low.imag()};
-            subtract(h[0], l[0], a.real(), b.real());
-            subtract(h[0], l[0], -a.imag(), b.imag());
-            subtract(h[1], l[1], a.real(), b.imag());
-            subtract(h[1], l[1], a.imag(), b.real());
-            high = T(h[0], h[1]);
-            low = T(l[0], l[1]);
-        } else {
-            subtract(high, low, a, b);
-        }
-    }
-
-    template <class R> static void subtract(R &high, R &low, R a, R b) {
-        const R p = a * b, s = high - p, t = s - high;
-        low += (high - (s - t)) - (p + t) - std::fma(a, b, -p);
-        high = s;
     }
 };
 
@@ -257,14 +220,10 @@ CsrBuilder<T> reduce(const CsrBuilder<Scaled<T>> &A, Level<T> &level, const Opti
         std::vector<T> values;
         std::vector<idx_t> mark, above, interface_cols;
         std::priority_queue<idx_t, std::vector<idx_t>, std::greater<idx_t>> pending;
-        std::vector<Entry> entries, multipliers;
-        std::vector<ExactSum<T>> exact;
-        std::vector<R> errors;
+        std::vector<Entry> entries;
         explicit Work(idx_t n) : values(n), mark(n, -1) {}
     };
 
-    const R eps = std::numeric_limits<R>::epsilon();
-    std::vector<R> coupling_noise(k);  // eps times the sums of the rows of W
     FirstFailure zero_b_row;
     std::vector<unsigned char> replaced(n, 0);
     // Scaled rows have size about one; other rows need the mean of |a_ij|.
@@ -272,43 +231,6 @@ CsrBuilder<T> reduce(const CsrBuilder<Scaled<T>> &A, Level<T> &level, const Opti
         if (opt.scale) return R(1);
         const std::vector<T> a(A.val.begin() + A.ptr[i], A.val.begin() + A.ptr[i + 1]);
         return row_mean_abs(a.data(), idx_t(a.size()));
-    };
-    // Whether rounding errors explain each entry of a row of S. If no operation was rounded, a small
-    // entry is exact and stays. An elimination or scaled rows can have rounded the terms before.
-    auto cancelled = [&](idx_t i, Work &work) {
-        const auto &w = work.values;
-        auto &exact = work.exact;
-        auto &errors = work.errors;
-        exact.resize(n);
-        errors.resize(n);
-        bool rounded = opt.scale;
-        for (idx_t c : work.interface_cols) {
-            exact[c] = {};
-            errors[c] = 0;
-        }
-        for (idx_t j = A.ptr[i]; j < A.ptr[i + 1]; ++j) {
-            const idx_t c = A.idx[j];
-            if (c < k) continue;
-            exact[c].high = T(A.val[j]);
-            errors[c] += absval(T(A.val[j]) * (eps / 2));
-        }
-        for (const auto &e : work.multipliers) {
-            ExactSum<T> left{w[e.col], T(0)};
-            left.subtract(e.value, f.pivots[e.col]);
-            if (!L.empty(e.col) || !U.empty(e.col) || left.high != T(0) || left.low != T(0))
-                rounded = true;
-            W.visit(e.col, [&](idx_t column, T value) {
-                exact[k + column].subtract(e.value, value);
-                errors[k + column] += absval(mul(e.value, value) * (eps / 2));
-            });
-        }
-        bool explained = true;
-        for (idx_t c : work.interface_cols) {
-            const T left = (exact[c].high - w[c]) + exact[c].low;
-            if (left != T(0)) rounded = true;
-            if (!(absval(w[c]) <= 2 * (errors[c] + absval(left)))) explained = false;
-        }
-        return rounded && explained;
     };
     auto eliminate = [&](idx_t i, Work &work) {
         auto &w = work.values;
@@ -374,17 +296,12 @@ CsrBuilder<T> reduce(const CsrBuilder<Scaled<T>> &A, Level<T> &level, const Opti
                 R mag = absval(w[c]);
                 if (mag > R(drop[2]) * size) row.push_back({c - k, w[c], mag});
             }
-            coupling_noise[i] = W.store(i, row, fill[2]) * eps;
+            W.store(i, row, fill[2]);
             return;
         }
 
         keep_largest(row, fill[3]);
-        R noise = 0;  // eps times the sum of the magnitudes of all terms
-        for (const auto &e : row) {
-            subtract(W, e.col, e.value, k);
-            noise += e.magnitude * coupling_noise[e.col];
-        }
-        work.multipliers.swap(row);
+        for (const auto &e : row) subtract(W, e.col, e.value, k);
         row.clear();
         std::sort(border.begin(), border.end());
         R sum = 0, peak = 0, weight = 1;
@@ -401,26 +318,18 @@ CsrBuilder<T> reduce(const CsrBuilder<Scaled<T>> &A, Level<T> &level, const Opti
             weight = std::numeric_limits<R>::min();
             measure();
         }
-        if (sum != 0) {
-            for (idx_t j = A.ptr[i]; j < A.ptr[i + 1]; ++j)
-                if (A.idx[j] >= k) noise += absval(T(A.val[j]) * eps);
-            if (weight == 1 && sum <= 2 * R(1 + work.multipliers.size()) * noise && cancelled(i, work))
-                sum = 0;
-        }
-        if (sum != 0) {
+        if (sum == 0) {
+            const R size = row_size(i);
+            row.push_back({i - k, T(size), size});
+            replaced[i] = 1;
+        } else {
             R threshold = R(drop[4] * (double(peak) / sum) * peak / border.size());
             for (idx_t c : border) {
                 R mag = absval(w[c] * weight);
                 if (mag > threshold) row.push_back({c - k, w[c], mag});
             }
         }
-        keep_largest(row, fill[4]);
-        if (row.empty()) {
-            const R size = row_size(i);
-            row.push_back({i - k, T(size), size});
-            replaced[i] = 1;
-        }
-        S.put(i - k, row);
+        S.store(i - k, row, fill[4]);
     };
     if (parallel) {
         auto schedule = factor_levels(n, k, A.ptr.data(), A.idx.data(), true);

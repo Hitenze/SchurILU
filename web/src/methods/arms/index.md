@@ -145,9 +145,8 @@ A pivot that is zero, or so small that its reciprocal overflows, is replaced
 by $(10^{-4} + \tau_7)$ times the row's mean magnitude in the last level. In
 $B$ the new pivot is $10^{-4} + \tau_2$ when the rows are scaled, and
 $(10^{-4} + \tau_2)$ times the row's mean magnitude with `scale=False`.
-If the elimination cancels a row of a Schur complement up to rounding errors, or
-the drop rule empties it, the row gets the diagonal entry 1 when the rows are
-scaled, and otherwise its mean magnitude before the elimination.
+If a row of a Schur complement is zero, it gets the diagonal entry 1 when the
+rows are scaled, and otherwise its mean magnitude before the elimination.
 `arms` warns about replaced pivots, and `M.n_pivot_replaced` counts them over
 all levels.
 

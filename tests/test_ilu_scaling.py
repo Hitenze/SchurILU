@@ -797,28 +797,12 @@ def test_arms_cancelled_row_with_fill_among_its_multipliers(name, scale):
 
 
 @pytest.mark.parametrize("name", BACKENDS)
-@pytest.mark.parametrize("scale", [False, True])
-def test_arms_schur_row_of_rounding_errors(name, scale):
-    A = np.array([[3., 0., 3.], [0., 4., 2.], [2., .5, 2.]])
-    options = dict(nlev=1, bsize=1, tol_dd=.5, last_ordering=False, droptol=.2, scale=scale, backend=name)
-    for c in range(1, 20):
-        with pytest.warns(RuntimeWarning, match="arms: replaced 1 zero or tiny .* in row 2"):
-            M = arms(c * A, **options)
-        assert np.abs(M.solve(c * A[:, 2])).max() < 2
-
-
-@pytest.mark.parametrize("name", BACKENDS)
-@pytest.mark.parametrize("scale", [False, True])
-def test_arms_schur_row_of_many_cancelled_terms(name, scale):
-    A = 10*np.eye(32)
-    A[:-1, -1] = A[-1, :-1] = 1
-    A[-1, -2:] = [.01, 3]       # dropping the .01 leaves 3 - 30/10
-    options = dict(nlev=1, bsize=1, tol_dd=.6, last_ordering=False, scale=scale,
-                   droptol=[0, 0, 0, .01, 0, 0, 0], backend=name)
-    for c in (1, 3, 7, .1):
-        with pytest.warns(RuntimeWarning, match="arms: replaced 1 zero or tiny .* in row 31"):
-            M = arms(c * A, **options)
-        assert np.abs(M.solve(c * A[:, -1])).max() < 2
+@pytest.mark.parametrize("scale, pivot", [(False, 4.5), (True, 1)])
+def test_arms_warns_about_a_zero_schur_row(name, scale, pivot):
+    with pytest.warns(RuntimeWarning, match="arms: replaced 1 zero or tiny .* in row 1"):
+        M = arms(np.array([[8., 1.], [8., 1.]]), nlev=1, bsize=1, tol_dd=0, scale=scale,
+                 last_ordering=False, droptol=0, backend=name)
+    np.testing.assert_allclose(M.last.piv, pivot)
 
 
 @pytest.mark.parametrize("name", BACKENDS)
@@ -836,27 +820,9 @@ def test_arms_keeps_exact_small_schur_entries(name, dtype, n, pivot):
         np.testing.assert_array_equal(M.last.piv, A.dtype.type(small))
 
 
-def test_arms_cancelled_rows_are_not_computed_twice(monkeypatch):
-    module = sys.modules["schurilu.preconditioners.arms"]
-    calls, subtract = [], module._subtract_scaled
-    monkeypatch.setattr(module, "_subtract_scaled", lambda *a: calls.append(1) or subtract(*a))
-    A = sparse.kron(sparse.eye(50), [[3., 0., 3.], [0., 4., 2.], [2., .5, 2.]], format="csr")
-    with pytest.warns(RuntimeWarning, match="arms: replaced 50 zero or tiny"):
-        arms(A, nlev=1, bsize=1, tol_dd=.5, last_ordering=False, backend="python", scale=False, droptol=.2)
-    assert len(calls) == 50
-
-
 @pytest.mark.parametrize("name", BACKENDS)
 def test_arms_keeps_a_small_schur_entry_next_to_cancelled_ones(name):
     # Column 2 cancels to rounding, column 3 has entries in units 1e20 times smaller.
     A = 11 * np.array([[3., 0, 3, 0], [0, 4, 2, 1e-20], [2, 0, 2, 1e-20], [0, 1, 1, 3e-20]])
     M = arms(A, nlev=1, bsize=1, tol_dd=.5, last_ordering=False, droptol=0, scale=False, backend=name)
     assert M.levels[0].nB == 2 and M.n_pivot_replaced == 0
-
-
-@pytest.mark.parametrize("name", BACKENDS)
-def test_arms_schur_row_emptied_by_dropping(name):
-    with pytest.warns(RuntimeWarning, match="arms: replaced 1 zero or tiny .* in row 1"):
-        M = arms(np.array([[8., 1.], [1., 1.]]), nlev=1, bsize=1, scale=False, last_ordering=False,
-                 droptol=[0, 0, 0, 0, 1, 0, 0], backend=name)
-    np.testing.assert_array_equal(M.last.piv, 1)

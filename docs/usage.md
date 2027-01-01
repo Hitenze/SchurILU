@@ -477,18 +477,18 @@ Check `M.n_pivot_replaced` and `M.first_pivot_replaced` (zero-based, `-1` if
 none).
 
 Crout ILU, ILUTP and ARMS replace a pivot if it is zero or so small that its
-reciprocal overflows. Crout ILU also replaces a pivot below `16 * 2.2e-16` times
-the sum of the magnitudes of the terms it was computed from, because it can be
-the rounding error of a zero. Other small pivots stay, also in badly scaled
-matrices. The new magnitude is `1e-4 + t` times the mean magnitude of the
-entries of the row (Crout ILU: of the entries right of and below the pivot, or
-`0.03` times the mean of the other entries of the row and column if these are
-all zero). Crout ILU makes the new pivot positive. An all-zero row of ILUTP gets the same pivot as in ILUT. In the leading blocks of
-ARMS it is `1e-4 + t` itself when `scale=True`, since scaled rows have size
-about one. If the elimination cancels a row of a Schur complement of ARMS up to
-rounding errors, or the drop rule empties it, its diagonal entry becomes the
-mean magnitude of the row before the elimination, or 1 with `scale=True`. These
-methods count and warn in the same way. For ARMS the counts cover all levels.
+reciprocal overflows. Crout ILU also replaces a pivot below `16 * 2.2e-16`
+times the sum of the magnitudes of the terms it was computed from, because it
+can be the rounding error of a zero. Other small pivots stay, also in badly
+scaled matrices. The new magnitude is `1e-4 + t` times the mean magnitude of
+the entries of the row (Crout ILU: of the entries right of and below the pivot,
+or `0.03` times the mean of the other entries of the row and column if these
+are all zero). Crout ILU makes the new pivot positive. An all-zero row of ILUTP
+gets the same pivot as in ILUT. In the leading blocks of ARMS it is `1e-4 + t`
+itself when `scale=True`, since scaled rows have size about one. If a row of a
+Schur complement of ARMS is zero, its diagonal entry becomes the mean magnitude
+of the row before the elimination, or 1 with `scale=True`. These methods count
+and warn in the same way. For ARMS the counts cover all levels.
 
 ### Schur complements and ILUResult
 

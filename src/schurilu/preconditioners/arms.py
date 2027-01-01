@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import heapq
-from fractions import Fraction
 from typing import Any, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
@@ -117,21 +116,9 @@ def ddpq_ordering(S: spmatrix, tol: float, scan: str = "c") -> Tuple[np.ndarray,
     return np.argsort(p), np.argsort(q), nB
 
 
-def _fractions(z):
-    """The real and the imaginary part as exact fractions."""
-    return Fraction(*z.real.as_integer_ratio()), Fraction(*z.imag.as_integer_ratio())
-
-
-def _minus_product(x, a, b):
-    """x - a * b without rounding, as fractions."""
-    (ar, ai), (br, bi) = _fractions(a), _fractions(b)
-    return x[0] - ar * br + ai * bi, x[1] - ar * bi - ai * br
-
-
 def _pilu(B, F, E, C, droptol, lfil, scaled, dtype):
     limits = np.finfo(dtype)
     replaced = []
-    coupling_noise: List[Any] = []  # eps times the sums of the rows of W
     nB = B.shape[0]
     nC = C.shape[0]
     drop0, drop1, drop2, drop3, drop4 = droptol[:5]
@@ -156,29 +143,6 @@ def _pilu(B, F, E, C, droptol, lfil, scaled, dtype):
     def row_size(left, right):
         # Scaled rows have size about one; other rows need the mean of |a_ij|.
         return 1 if scaled else _row_mean_abs(np.concatenate([left, right]))
-
-    def cancelled(cols, vals, cc, cv, multipliers, before):
-        # Whether rounding errors explain each entry. If no operation was rounded, a small entry is
-        # exact and stays. An elimination or scaled rows can have rounded the terms before.
-        half = limits.eps / 2
-        rounded = scaled or any(L_c[j].size or U_c[j].size for j, _ in multipliers)
-        errors = np.zeros(cols.size, dtype=limits.dtype)
-        exact = [_fractions(0.)] * cols.size
-        where = np.searchsorted(cols, cc)
-        errors[where] += _magnitudes(cv * half)
-        for at, v in zip(where.tolist(), cv):
-            exact[at] = _fractions(v)
-        for j, fact in multipliers:
-            rounded = rounded or any(_minus_product(_fractions(before[j]), fact, piv[j]))
-            term = np.zeros_like(W_v[j])
-            _subtract_scaled(term, slice(None), fact, W_v[j])
-            where = np.searchsorted(cols, W_c[j])
-            errors[where] += _magnitudes(term * half)
-            for at, v in zip(where.tolist(), W_v[j]):
-                exact[at] = _minus_product(exact[at], fact, v)
-        left = np.array([_minus_product(x, 1., v) for x, v in zip(exact, vals)], dtype=float)
-        errors += np.hypot(*left.astype(limits.dtype).T)
-        return bool((rounded or left.any()) and (_magnitudes(vals) <= 2 * errors).all())
 
     for i in range(nB):
         bc, bv = Brows[i]
@@ -250,7 +214,6 @@ def _pilu(B, F, E, C, droptol, lfil, scaled, dtype):
         wcols, wvals = _keep_largest(wcols[keep], wvals[keep], fil2)
         W_c.append(wcols)
         W_v.append(wvals.copy())
-        coupling_noise.append(_magnitudes(wvals).sum() * limits.eps)
         mark[i] = False
         w[i] = 0
         if upper:
@@ -274,11 +237,9 @@ def _pilu(B, F, E, C, droptol, lfil, scaled, dtype):
         heapq.heapify(heap)
         gc: List[int] = []
         gv: List[Any] = []
-        before = {}  # the entries that the multipliers eliminate
         while heap:
             j = heapq.heappop(heap)
             fact = w[j] * dinv[j]
-            before[j] = w[j]
             mark[j] = False
             w[j] = 0
             if abs(fact) > drop3:
@@ -298,14 +259,10 @@ def _pilu(B, F, E, C, droptol, lfil, scaled, dtype):
         if gcols.size > fil3:
             gcols, gvals = _keep_largest(gcols, gvals, fil3)
         cc, cv = Crows[i]
-        cv = cv.astype(dtype, copy=False)
         mark2[cc] = True
         w2[cc] = cv
         touched2 = cc.tolist()
-        multipliers = list(zip(gcols.tolist(), gvals.tolist()))
-        noise = _magnitudes(cv).sum() * limits.eps
-        for j, fact in multipliers:
-            noise += abs(fact) * coupling_noise[j]
+        for j, fact in zip(gcols.tolist(), gvals.tolist()):
             wc, wv = W_c[j], W_v[j]
             if wc.size:
                 new = wc[~mark2[wc]]
@@ -322,24 +279,19 @@ def _pilu(B, F, E, C, droptol, lfil, scaled, dtype):
         with np.errstate(over="ignore"):
             a = _magnitudes(svals)
             tnorm = float(np.cumsum(a)[-1]) if a.size else 0.
-        if (0 < tnorm <= 2 * (1 + len(multipliers)) * noise
-                and cancelled(scols, svals, cc, cv, multipliers, before)):
-            tnorm = 0.
         if np.isinf(tnorm):
             a = _magnitudes(svals * np.finfo(dtype).tiny)
             tnorm = float(np.cumsum(a)[-1])
         if tnorm == 0.0:
-            scols, svals = scols[:0], svals[:0]
+            scols = np.array([i], dtype=np.int64)
+            svals = np.full(1, row_size(ev, cv), dtype=dtype)
+            replaced.append(nB + i)
         else:
             tmax = float(a.max())
             tabs = drop4 * (tmax / tnorm) * tmax / a.size
             keep = a > tabs
             scols, svals = scols[keep], svals[keep]
         scols, svals = _keep_largest(scols, svals, fil4)
-        if not scols.size:
-            scols = np.array([i], dtype=np.int64)
-            svals = np.full(1, row_size(ev, cv), dtype=dtype)
-            replaced.append(nB + i)
         S_c.append(scols)
         S_v.append(svals)
 
@@ -574,23 +526,22 @@ class ARMSResult:
         self.n_pivot_replaced = 0
         self.first_pivot_replaced = -1
 
-    def _row_before(self, level, row):
-        """The position of a row of a level before its permutation."""
-        return np.flatnonzero(level.p == row)[0]
+    def _row_order(self, level):
+        return np.argsort(level.p)
 
     def _note_replaced(self, counts):
         """Add up (count, first row) over the levels, and name the first row as a row of A."""
         self.n_pivot_replaced = sum(count for count, _ in counts)
         if not self.n_pivot_replaced:
             return
-        depth, row = next((k, first) for k, (count, first) in enumerate(counts) if count)
-        levels = [*self.levels, self.last][:depth + 1]
-        for k in reversed(range(len(levels))):
-            if getattr(levels[k], "p", None) is not None:
-                row = self._row_before(levels[k], row)
-            if k:
-                row += levels[k-1].nB
-        self.first_pivot_replaced = int(row)
+        rows = np.arange(self.n)
+        for level, (count, first) in zip([*self.levels, self.last], counts):
+            if getattr(level, "p", None) is not None:
+                rows = rows[self._row_order(level)]
+            if count:
+                self.first_pivot_replaced = int(rows[first])
+                return
+            rows = rows[level.nB:]
 
     @property
     def nlev(self) -> int:

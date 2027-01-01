@@ -57,8 +57,8 @@ class _ArmsCResult(ARMSResult):
             op = ("permute", lv.p, lv.q, block)
         return op
 
-    def _row_before(self, level, row):
-        return level.p[row]
+    def _row_order(self, level):
+        return level.p
 
     def _apply(self, x):
         if x.ndim == 1:
