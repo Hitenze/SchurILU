@@ -24,10 +24,12 @@ def test_tiny_pivot_is_replaced(name, dtype, method, options):
     with pytest.warns(RuntimeWarning, match=r"replaced 1 zero or tiny pivot\(s\), first in row 0"):
         M = method(A, droptol=0, backend=name, **options)
     assert M.n_pivot_replaced == 1 and M.first_pivot_replaced == 0
-    # The replacement is about 1e-4 times the size of the row and keeps the phase.
+    # The replacement is about 1e-4 times the size of the row. ILUTP keeps the phase. Crout ILU
+    # lets the next pivot grow.
     pivot = 1 / M.D[0]
     assert 1e-5 < abs(pivot) < 2e-4
-    np.testing.assert_allclose(pivot / abs(pivot), 1j if np.iscomplexobj(A) else 1, atol=1e-6)
+    phase = 1j if np.iscomplexobj(A) else -1 if method is si.iluc else 1
+    np.testing.assert_allclose(pivot / abs(pivot), phase, atol=1e-6)
     np.testing.assert_allclose(M.solve(A @ np.ones(3, dtype)), 1, atol=5e-3)
 
 

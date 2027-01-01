@@ -145,9 +145,9 @@ compensation (its §4) is not implemented.
   entries in $z$ and $w$ before dropping, and at least that bound on the
   rounding error and the smallest normal number. If those entries are all zero, it is
   $0.03$ times the mean magnitude of the other entries of row and column
-  $k$ of $A$, or of all entries of $A$ if these are zero too and the pivot is exactly zero. A
-  zero or a rounding error becomes positive, other pivots keep their sign or
-  complex phase. The routine warns, and
+  $k$ of $A$, or of all entries of $A$ if these are zero too and the pivot is exactly zero. Of
+  the two signs the new pivot takes the one with which more of the later pivots
+  grow instead of cancelling. The routine warns, and
   replacements are counted in
   `M.n_pivot_replaced` and `M.first_pivot_replaced`.
 - **`symmetrize_pattern=True`** stores an explicit zero at $(j, i)$ for

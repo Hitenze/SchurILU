@@ -187,7 +187,7 @@ Factor<T> iluc(idx_t n, const I *Ap, const I *Aj, const T *Aa, double droptol,
                             buries(lpat, wl, size_k, largest_of(upat, wu), row_max) &&
                             buries(upat, wu, size_k, largest_of(lpat, wl), col_max);
         if (lost || buried) {
-            if (size_k < rounding) pivot = T(0);  // the sign of a rounding error is random
+            if (size_k < rounding) pivot = T(0);  // the phase of a rounding error is random
             auto sum = [&](bool beyond, R scale) {
                 R upper = 0, lower = 0;
                 for (idx_t p = rs; p < re; ++p)
@@ -218,6 +218,15 @@ Factor<T> iluc(idx_t n, const I *Ap, const I *Aj, const T *Aa, double droptol,
             else if (pivot == T(0))
                 size = typical.times(zero_row_pivot);
             pivot = replacement_pivot(pivot, std::max(size, rounding), largest);
+            // Take the sign with which more of the later pivots grow instead of cancelling.
+            idx_t grow = 0;
+            for (idx_t j : upat) {
+                if (!ml[j]) continue;
+                const T update = scalar_mul(scalar_mul(wl[j], reciprocal(pivot)), wu[j]);
+                const R plus = absval(D[j] - update), minus = absval(D[j] + update);
+                grow += idx_t(plus > minus) - idx_t(plus < minus);
+            }
+            if (grow < 0) pivot = -pivot;
             F.note_pivot(true, k);
         }
         D[k] = reciprocal(pivot);

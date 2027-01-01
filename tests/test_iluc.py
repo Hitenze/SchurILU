@@ -271,7 +271,7 @@ class TestILUCEdgeCases:
         tol = 1e-2
         r = iluc(A, droptol=tol, lfil=10)
         assert np.isfinite(r.D).all()
-        np.testing.assert_allclose(1.0 / r.D[0], (1e-4 + tol) * (2.0 + 4.0) / 2)
+        np.testing.assert_allclose(1.0 / r.D[0], -(1e-4 + tol) * (2.0 + 4.0) / 2)
 
     def test_zero_pivot_isolated(self):
         A = csr_matrix(np.diag([0.0, 2.0]))

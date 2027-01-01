@@ -279,8 +279,28 @@ def test_iluc_replaces_the_rounding_error_of_a_zero_pivot(name, drop):
     for c in np.linspace(1, 2, 11):
         with pytest.warns(RuntimeWarning, match=r"replaced 1 zero or tiny pivot\(s\), first in row 1"):
             M = iluc(c * A, droptol=0, drop=drop, backend=name)
-        np.testing.assert_allclose(M.D[1] * c, 1e4, rtol=1e-12)
+        np.testing.assert_allclose(M.D[1] * c, -1e4, rtol=1e-12)
         np.testing.assert_allclose(M.solve(c * A @ x), x, atol=1e-3)
+
+
+@pytest.mark.parametrize("name", BACKENDS)
+@pytest.mark.parametrize("drop", [0, 1, 2, 3, 4, "matlab"])
+@pytest.mark.parametrize("dtype, rows, droptol, sign", [
+    (np.float32, [[1e-12, 1], [1, 1e4]], 0, -1),
+    (np.float32, [[1e-12, 1], [1, -1e4]], 0, 1),
+    (np.float64, [[1, 1, 0], [1, 1 - 2**-52, 1], [0, 1, 2]], .4999, -1),
+    (np.float64, [[1, 1, 0], [1, 1 - 2**-52, 1], [0, 1, -2]], .4999, 1),
+    (np.complex128, [[0, 1j], [1j, 1e4]], 0, 1), (np.complex128, [[0, 1], [1, 1e4]], 0, -1),
+])
+def test_iluc_replaced_pivot_does_not_cancel_the_next_one(name, drop, dtype, rows, droptol, sign):
+    A = np.array(rows, dtype=dtype)
+    b = np.eye(len(A), dtype=dtype)[-1]
+    with pytest.warns(RuntimeWarning, match="replaced 1 zero or tiny pivot"):
+        M = iluc(A, droptol=droptol, drop=drop, backend=name)
+    assert np.sign((1 / M.D[len(A) - 2]).real) == sign
+    assert abs(1 / M.D[-1]) > 1.9 * abs(A[-1, -1])
+    x, info = fgmres(A, b, M=M, restart=1, maxiter=20, tol=1e-5)
+    assert info == 0 and np.linalg.norm(A @ x - b) <= 1.1e-5
 
 
 def test_iluc_replaces_a_cancelled_pivot_for_long_double_factors():
@@ -638,7 +658,7 @@ def test_iluc_replaced_pivot_near_the_overflow_limit(name, scale):
     np.testing.assert_allclose(1 / M.D[2] / scale, .03 * 2.002 / 4, rtol=1e-12)
     with pytest.warns(RuntimeWarning, match="replaced 1 zero or tiny pivot"):
         M = iluc(B, backend=name)
-    np.testing.assert_allclose(1 / M.D[0] / scale, 1e-4 + 1e-2, rtol=1e-12)
+    np.testing.assert_allclose(abs(1 / M.D[0] / scale), 1e-4 + 1e-2, rtol=1e-12)
 
 
 @pytest.mark.parametrize("name", BACKENDS)

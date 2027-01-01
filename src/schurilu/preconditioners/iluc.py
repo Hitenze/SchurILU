@@ -263,7 +263,7 @@ def _factor(A: csr_matrix, tol: float, lfil: int, drop: int, dtype) -> ILUResult
                       and _buries(wu_eps, size_k, wl_eps, col_max))
         if lost or buried:
             if size_k < rounding:
-                pivot = piv.dtype.type(0)  # the sign of a rounding error is random
+                pivot = piv.dtype.type(0)  # the phase of a rounding error is random
             # An accurate pivot that is too small to use gets a size that does not grow with tol.
             factor, count = 1.0e-4 if buried else 1.0e-4 + tol, len(wl) + len(wu)
             rest = [vals[cols > k], entries[rows > k]]
@@ -282,6 +282,14 @@ def _factor(A: csr_matrix, tol: float, lfil: int, drop: int, dtype) -> ILUResult
             elif pivot == 0:
                 size = typical.times(_ZERO_ROW_PIVOT)
             pivot = _replacement_pivot(pivot, max(size, rounding), limits)
+            # Take the sign with which more of the later pivots grow instead of cancelling.
+            inv, grow = _reciprocal(pivot), 0
+            for j in wl.keys() & wu.keys():
+                update = wl[j] * inv * wu[j]
+                plus, minus = abs(piv[j] - update), abs(piv[j] + update)
+                grow += int(plus > minus) - int(plus < minus)
+            if grow < 0:
+                pivot = -pivot
             if npiv == 0:
                 first = k
             npiv += 1
