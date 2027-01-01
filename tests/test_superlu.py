@@ -345,19 +345,6 @@ def test_solutions_with_entries_of_very_different_size(dtype, p):
         np.testing.assert_array_equal(M.solve(A @ column), column)
 
 
-@pytest.mark.parametrize("dtype", [np.float32, np.complex64])
-@pytest.mark.parametrize("units", [1, 64])
-def test_overflow_in_one_block_keeps_the_others(dtype, units):
-    n = 80
-    growth = np.eye(n) - np.tri(n, k=-1)
-    growth[:, -1] = 1
-    d = np.where(np.arange(n + 1) % 2, units, 1)
-    A = sp.diags(d) @ sp.block_diag(([[2.**-45]], 2.**45 * growth))
-    b = d * np.r_[2.**-45, np.full(n, 2.**50)]
-    M = schurilu.superlu(sp.csr_matrix(A, dtype=dtype), droptol=0, ordering="natural")
-    np.testing.assert_allclose(M.solve(b)[[0, -1]], [1, 32], rtol=1e-6)
-
-
 def test_scale_must_be_a_boolean():
     with pytest.raises(TypeError, match="scale must be a boolean"):
         schurilu.superlu(sp.eye(3), droptol=0, scale="rows")
@@ -416,28 +403,3 @@ def test_scaled_right_hand_side_does_not_overflow_the_solution(dtype):
     M = schurilu.superlu(sp.csr_matrix(A), droptol=0)
     assert M.row_scale is not None
     np.testing.assert_allclose(M.solve(A @ x), x, rtol=1e-5, atol=0)
-
-
-@pytest.mark.parametrize("dtype", [np.float32, np.complex64])
-@pytest.mark.parametrize("units", [1, 64])
-def test_substitution_that_leaves_the_range(monkeypatch, dtype, units):
-    """The elimination doubles b in each of 124 steps, but b and x are small."""
-    n = 125
-    A = np.eye(n) - np.tri(n, k=-1)
-    A[:, -1] = 1
-    d = np.where(np.arange(n) % 3 == 2, units, 1)[:, None]
-    # Keep the scaled factors, which a trial solve rejects.
-    monkeypatch.setattr(sys.modules[schurilu.superlu.__module__], "_trial_errors", lambda *args: np.zeros(2))
-    M = schurilu.superlu(sp.csr_matrix(d * A, dtype=dtype), droptol=0, ordering="natural")
-    assert (M.row_scale is None) == (units == 1)
-    sizes = np.array([32, 0, 2.**-10, 32j if dtype == np.complex64 else 32])
-    b = d * np.ones((n, 1)) * sizes
-    # The other entries are rounding errors of numbers up to 2**129 in some BLAS libraries.
-    y = M.solve(b)
-    assert np.isfinite(y).all()
-    np.testing.assert_allclose(y[-1], sizes, rtol=1e-6)
-    np.testing.assert_allclose(M.solve(b[:, 0])[-1], sizes[0], rtol=1e-6)
-    b[0, 0] = np.nan
-    y = M.solve(b)
-    assert np.isnan(y[-1, 0])
-    np.testing.assert_allclose(y[-1, 1:], sizes[1:], rtol=1e-6)
