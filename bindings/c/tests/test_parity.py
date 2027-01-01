@@ -701,7 +701,7 @@ def test_krylov_rescaled_matrices(lib, dtype, power, kind, solver):
     if kind == "shift":
         assert iteration_matrix(A, A.dtype)[1] > 0
     else:
-        assert lift_matrix(A, A.dtype, 0, x=np.zeros(A.shape[0]))[1] < 0
+        assert lift_matrix(A, A.dtype)[1] < 0
     b = exact_norm_rhs(A.shape[0], dtype) * (scale if scale < 1 else 1)
     tol = 1e-8 if np.finfo(dtype).bits == 64 else 1e-4
     x_ref, info_ref, hist_ref = python_solve(solver, A, b, None, tol=tol, **({"restart": 30} if solver == "fgmres" else {}))

@@ -184,7 +184,7 @@ end
 """
     ilut(A; droptol = 1e-2, lfil = 100, nb = nothing, modified = false,
          drop_fill = true, drop_row = true, row_scale = :mean,
-         drop_lower = :multiplier) -> ILUFactor
+         drop_lower = :coefficient) -> ILUFactor
 
 Threshold ILU. `droptol` and `lfil` (entries kept per row of L and U) take
 one value or three (leading block, coupling blocks, Schur complement).
@@ -193,7 +193,7 @@ one value or three (leading block, coupling blocks, Schur complement).
 """
 function ilut(A::AbstractMatrix; droptol = 1e-2, lfil = 100, nb = nothing, modified::Bool = false,
               drop_fill::Bool = true, drop_row::Bool = true, row_scale::Symbol = :mean,
-              drop_lower::Symbol = :multiplier)
+              drop_lower::Symbol = :coefficient)
     scale = row_scale === :mean ? 0 : row_scale === :l2 ? 1 : throw(ArgumentError("row_scale must be :mean or :l2"))
     lower_rule = drop_lower === :multiplier ? 0 : drop_lower === :coefficient ? 1 :
                  throw(ArgumentError("drop_lower must be :multiplier or :coefficient"))
