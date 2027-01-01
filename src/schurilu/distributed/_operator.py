@@ -6,7 +6,7 @@ from typing import Any, Callable, Optional
 
 import numpy as np
 
-from schurilu._operators import own_method
+from schurilu._operators import belongs, own_method
 
 from ._layout import RowLayout, _checked_same, _comm, _gathered
 
@@ -290,14 +290,26 @@ def as_row_operator(A: Any, *, comm: Any = None) -> RowOperator:
             mv = getattr(A, "__matmul__", None)
             if mm is None:
                 mm = mv
-        return (np.dtype(A.dtype), mv, mm), own_method(mv) and own_method(mm)
+        elif mm is not None and not belongs(A, "matmat", "matvec"):
+            mm = None
+        rmv = rmm = None
+        if isinstance(A, RowOperator) and (A._rmv is not None or not own_method(A.rmatvec)):
+            rmv = A.rmatvec
+            rmm = A.rmatmat if belongs(A, "rmatmat", "rmatvec") else None
+        own = all(f is None or own_method(f) for f in (mv, mm, rmv, rmm))
+        return (np.dtype(A.dtype), mv, mm, rmv, rmm), own
 
     group = layout.comm if isinstance(layout, RowLayout) else _comm(comm)
-    (dt, mv, mm), own = _gathered(group, "square operator", validate)
+    (dt, mv, mm, rmv, rmm), own = _gathered(group, "square operator", validate)
     assert isinstance(layout, RowLayout)
     layout.require_same((layout.counts, dt.str, isinstance(A, RowOperator),
                          getattr(A, "_local_rows", None) is not None), "square operator")
     if not isinstance(A, RowOperator):
         return RowOperator(layout, mv, matmat=mm, dtype=dt)
-    # An overridden product can raise on one rank only.
-    return A if all(own) else RowOperator(layout, mv, matmat=mm, dtype=dt, device=A.device)
+    if all(own):
+        return A
+    # A product of the user can raise on one rank only.
+    op: Any = RowOperator(layout, mv, matmat=mm, rmatvec=rmv, rmatmat=rmm, dtype=dt, device=A.device)
+    if hasattr(A, "is_symmetric"):
+        op.is_symmetric = A.is_symmetric
+    return op

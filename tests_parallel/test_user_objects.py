@@ -171,6 +171,56 @@ def test_solve_of_the_user_on_tensors(factor, kind, behaviour):
         np.testing.assert_allclose(got, want, rtol=1e-7, atol=1e-12, err_msg=name)
 
 
+def library_matmat(A):
+    """The user's matvec, with the block product of another object of this package."""
+    from schurilu.gpu import GpuMatrix
+
+    def matvec(x):
+        assert x.ndim == 1
+        return G @ x
+
+    G = GpuMatrix(A, device="cpu")
+    return SimpleNamespace(tensors=True, device="cpu", shape=A.shape, matvec=matvec,
+                           matmat=G.matmat, accepts_blocks=True)
+
+
+def old_matmat(A):
+    """A derived class with another matvec. The matmat of its base does not go with it."""
+    class Base:
+        tensors, device, shape = True, "cpu", A.shape
+
+        def matvec(self, x):
+            return dense.to(x.dtype) @ x
+
+        def matmat(self, X):
+            return dense.to(X.dtype) @ X
+
+    class Derived(Base):
+        def matvec(self, x):
+            assert x.ndim == 1
+            return 3 * super().matvec(x)
+
+    dense = torch.from_numpy(A.toarray()) / 3
+    return Derived()
+
+
+def replaced_matvec(A):
+    from schurilu.gpu import GpuMatrix
+
+    G = GpuMatrix(A / 3, device="cpu")
+    product = G.matvec
+    return replaced(G, "matvec", lambda x: 3 * product(x))
+
+
+@pytest.mark.parametrize("name", TENSORS)
+@pytest.mark.parametrize("product", [library_matmat, old_matmat, replaced_matvec])
+def test_block_product_goes_with_the_matvec(product, name):
+    A = matrix()
+    A = A + sp.diags(np.arange(N) / 9.)    # a product along the wrong axis differs
+    got = CALLS[name](product(A), None, torch.from_numpy(b))
+    np.testing.assert_allclose(got, CALLS[name](A, None, b), rtol=1e-7, atol=1e-12)
+
+
 class Passed(sip.SpMV):
     def __call__(self, x):
         return super().__call__(x)

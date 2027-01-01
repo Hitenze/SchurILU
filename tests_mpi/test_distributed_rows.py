@@ -341,6 +341,20 @@ def test_function_for_an_argument_can_communicate():
     faulthandler.cancel_dump_traceback_later()
 
 
+@pytest.mark.parametrize("name", ["matvec", "matmat"])
+def test_replaced_product_keeps_the_adjoint(name):
+    rows = RowLayout.from_local_size(2)
+    A = np.random.default_rng(1).random((rows.n, rows.n))
+    op = RowOperator.from_local_matrix(rows, A[rows.rows])
+    product = getattr(op, name)
+    setattr(op, name, lambda x: product(x))
+    B = rows.random(2, 3)
+    H = as_row_operator(op).H
+    np.testing.assert_allclose(H @ B, (A.T @ rows.allgather(B))[rows.rows])
+    np.testing.assert_allclose(H @ B[:, 0], (A.T @ rows.allgather(B[:, 0]))[rows.rows])
+    np.testing.assert_allclose(H.H @ B, A[rows.rows] @ rows.allgather(B))
+
+
 def test_equal_metadata_with_other_bytes():
     rows = RowLayout.from_local_size(1)
     word = "".join(["a", "b"])

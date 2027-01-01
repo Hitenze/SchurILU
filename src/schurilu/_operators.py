@@ -138,10 +138,34 @@ def takes_blocks(op, inverse=True) -> bool:
         return own and getattr(op, "_CustomLinearOperator__matmat_impl", op) is not None
     if not getattr(op, "accepts_blocks", False):
         return False
-    # A class of this package speaks for its own methods, not for one that replaces them.
+    name = _acting(op, inverse)
+    if name == "matvec" and callable(getattr(op, "matmat", None)) and not belongs(op, "matmat", name):
+        return False
+    # A user's class also speaks for the classes derived from it.
     declared = next((c for c in type(op).__mro__ if "accepts_blocks" in vars(c)), type(op))
-    return ("accepts_blocks" in getattr(op, "__dict__", {}) or not _own(declared.__module__)
-            or own_action(op, inverse))
+    return belongs(op, "accepts_blocks", name) or not _own(declared.__module__)
+
+
+def _acting(op, inverse):
+    """Name of the method that action(op, inverse) uses."""
+    names = ["solve"]*inverse + ["matvec", "__call__", "__matmul__"]
+    return next((name for name in names if getattr(op, name, None) is not None), "__call__")
+
+
+def _place(op, name):
+    """Where Python finds an attribute: 0 in the object, then its classes in their order."""
+    if not name.startswith("__") and name in getattr(op, "__dict__", {}):
+        return 0
+    classes = type(op).__mro__
+    return next((i for i, c in enumerate(classes, 1) if name in vars(c)), len(classes) + 1)
+
+
+def belongs(op, name, method) -> bool:
+    """Whether an attribute, such as matmat or accepts_blocks, goes with a method of op.
+
+    It does not if the method was replaced, in the object or a derived class, and it was not.
+    """
+    return _place(op, name) <= _place(op, method)
 
 
 def _own(module):
@@ -154,13 +178,13 @@ def own_method(method) -> bool:
     return type(method) is MethodType and _own(getattr(method.__func__, "__globals__", {}).get("__name__"))
 
 
-def own_action(op, inverse=True) -> bool:
-    """Whether op, or a bound method passed as op, acts by a method of this package."""
-    for name in ["solve"]*inverse + ["matvec", "__call__", "__matmul__"]:
-        method = op if isinstance(op, MethodType) else getattr(op, name, None)
-        if method is not None:
-            return own_method(method)
-    return False
+def own_action(op, inverse=True, blocks=False) -> bool:
+    """Whether op, or a bound method passed as op, acts by a method of this package.
+
+    With blocks, by one that takes several columns too. As in SciPy, matvec does not.
+    """
+    method: Any = op if isinstance(op, MethodType) else getattr(op, _acting(op, inverse), None)
+    return own_method(method) and not (blocks and method.__name__ in ("matvec", "rmatvec"))
 
 
 def _uses_matvec(op, inverse):

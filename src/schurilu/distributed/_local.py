@@ -199,7 +199,7 @@ class Local:
         self.dtype = arrays.dtype(solver if hasattr(solver, "dtype") else matrix)
         self.apply = action(solver)
         check_shape(solver, n)
-        self.blocks = takes_blocks(solver) or own_action(solver)
+        self.blocks = takes_blocks(solver) or own_action(solver, blocks=True)
 
     def _one(self, b, dtype):
         if self.arrays.device is None:

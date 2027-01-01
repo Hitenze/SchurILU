@@ -15,7 +15,7 @@ from typing import Any, List, Optional
 import numpy as np
 from scipy.sparse.linalg import LinearOperator
 
-from schurilu._operators import action, own_action, own_method, scale_power2, takes_blocks
+from schurilu._operators import action, belongs, own_action, scale_power2, takes_blocks
 
 from ._block_fgmres import DEFLATION
 from ._common import _scaled_matrix, add_scaled, block_guess, block_rhs, iteration_limit, tolerances
@@ -552,15 +552,16 @@ class TorchVectors(_Sums):
                 with self.full_precision():
                     return copies[x.dtype] @ x
             return self._checked(apply, name), True
-        # Matrices and factors of this package take blocks without saying so.
-        own = own_action(op, inverse) and (not inverse or hasattr(op, "solve"))
-        apply = action(op, inverse)
-        both = apply
+        factor = not inverse or hasattr(op, "solve")
+        own = factor and own_action(op, inverse)
+        apply = both = action(op, inverse)
         if (apply == getattr(op, "matvec", None) and callable(getattr(op, "matmat", None))
-                and (own or not own_method(op.matmat))):
+                and belongs(op, "matmat", "matvec")):
             both = op.matmat
-        # A matmat needs no further sign, but accepts_blocks = False rules blocks out.
-        blocks = own or (takes_blocks(op, inverse) if hasattr(op, "accepts_blocks") else both is not apply)
+        # Matrices and factors of this package take blocks without saying so. A matmat needs
+        # no further sign, but accepts_blocks = False rules blocks out.
+        blocks = factor and own_action(op, inverse, blocks=True) or (
+            takes_blocks(op, inverse) if hasattr(op, "accepts_blocks") else both is not apply)
         call = self._checked(lambda x: (apply if x.ndim == 1 else both)(x), name)
         # A function may overwrite its argument or return the same buffer each time. The solvers
         # hand M a copy, because a copy that fails here would keep a rank out of M.
