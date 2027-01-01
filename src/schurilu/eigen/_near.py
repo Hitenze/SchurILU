@@ -545,8 +545,10 @@ def _near(solver, options, v0):
         with np.errstate(over="ignore"):
             reach = max(reach, wide / max(abs(center - sigma), tiny))
     solver.width = width
-    # Rounding errors of A X would hide the differences within a cluster far from zero.
-    solver.precise = solver.explicit and max(np.max(solver.own), abs(sigma)) >= 1e3 * width
+    # Rounding errors of A X would hide a cluster far from zero, or soft parts next to very stiff ones.
+    solver.precise = solver.explicit and (
+        max(np.max(solver.own), abs(sigma)) >= 1e3 * width
+        or np.max(solver.own) >= 1e12 * solver.least)
     # From far away the inverse values differ little. Pairs that fail may need more digits.
     strict = min(INVERSE_TOL, max(4 * np.finfo(float).eps, 1e-5 * reach),
                     max(1e-14, INVERSE_TOL * 100 * reach))

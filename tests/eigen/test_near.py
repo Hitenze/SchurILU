@@ -1007,6 +1007,16 @@ def test_digits_of_a_fine_beam():
     np.testing.assert_allclose(r.eigenvalues[0], 1.8751040687119611**4, rtol=1e-7)
 
 
+@pytest.mark.parametrize("seed", [0, 2, 4, 7])
+def test_soft_chain_among_stiff_rows(seed):
+    rng = np.random.default_rng(seed)
+    A = sp.block_diag([free_chain(np.ones(59)), free_chain(np.full(rng.integers(20, 110), 1e15))]).tocsr()
+    p = rng.permutation(A.shape[0])
+    soft = 2. - 2. * np.cos(np.arange(3) * np.pi / 60)
+    r = near_or_warn(A[p][:, p], 2, soft[2], seed=seed)
+    assert not r.info["converged"] or np.min(abs(r.eigenvalues - soft[1])) < 1e-9
+
+
 def test_no_more_than_k_without_convergence():
     r = near_or_warn(np.diag([1., 2., 2.00000001, 2.00000002]), 1, -3., m=1, maxiter=2,
                      v0=[1., 0., 0., 0.], check_multiplicity=False)
