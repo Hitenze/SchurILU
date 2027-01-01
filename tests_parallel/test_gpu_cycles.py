@@ -9,10 +9,10 @@ from test_gpu_solvers import Script, canceling
 
 
 def test_cycles_that_make_the_residual_larger():
-    """In single precision no other solver goes on, so two cycles can fail before the next ones help."""
-    def solve(*changes, limit=100, patience=np.inf):
-        cycles = Script(1., *[(5, .01, d) for d in changes])
-        cycles.patience = patience
+    """In single precision no other solver goes on, so the next cycles can make up for it."""
+    def solve(*changes, limit=100, patience=np.inf, setbacks=2., rounding=0.):
+        cycles = Script(1., *[(5, .01, d) for d in changes], rounding=rounding)
+        cycles.patience, cycles.setbacks = patience, setbacks
         return _krylov._iterate(cycles, cycles, 0., lambda exponent: .1, limit, None)
 
     assert solve(3., -1.95) == (3. - 1.95, 0, 10)
@@ -22,6 +22,12 @@ def test_cycles_that_make_the_residual_larger():
     assert solve(.5, 3., 3., 3.) == (.5, None, 20)
     assert solve(np.inf) == (0., None, 5)
     assert solve(3., -1.95, patience=1000) == (0., None, 5)
+    # As for FGMRES, which goes on until x is as good as it can be or the steps are used.
+    assert solve(3., 3., 3., -7.95, setbacks=np.inf) == (9. - 7.95, 0, 20)
+    assert solve(*[3.] * 6, limit=30, setbacks=np.inf) == (0., 30, 30)
+    assert solve(.5, 3., -2., .2, limit=20, setbacks=np.inf) == (.5, 20, 20)
+    assert solve(3., -2.25, rounding=.5, setbacks=np.inf) == (.75, None, 10)
+    assert solve(3., np.inf, setbacks=np.inf) == (0., None, 10)
 
 
 @pytest.mark.parametrize("view", [lambda r: torch.stack((r, -r), 1)[:, 0], lambda r: r[:1].expand(4),

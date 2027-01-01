@@ -77,6 +77,7 @@ class _PCG:
     """The search direction is kept across the corrections, which saves many steps."""
 
     drop = _PCG_DROP
+    setbacks = 2.
 
     def __init__(self, A, product, solve, n, restart, device) -> None:
         self.A, self.product, self.solve = A, product, solve
@@ -142,6 +143,7 @@ class _PCG:
 
 class _FGMRES:
     drop = _FGMRES_DROP
+    setbacks = np.inf
 
     def __init__(self, A, product, solve, n, restart, device) -> None:
         self.A, self.solve = A, solve
@@ -230,7 +232,9 @@ def _iterate(cycles, system, x, tolerance, limit, callback):
 
     They fail where float32 is too coarse, for d or for the x that the caller gets, or if the
     residual is not halved in system.patience steps. Then fewer steps than limit are used, so
-    another solver can go on.
+    another solver can go on. Without one, up to cycles.setbacks cycles may make x worse, and x is
+    the best one in the end. If that number has no limit, the cycles go on after the first one until
+    x is as good as float32 can hold it or the steps are used.
     """
     def report(norms, exponent):
         if callback is not None:
@@ -250,8 +254,10 @@ def _iterate(cycles, system, x, tolerance, limit, callback):
         x = system.kept(x)
         r, norm, exponent, _ = system.residual(x)
     best, unit, share = norm, exponent, 1.
-    kept: Any = None    # the best x, its norm and exponent, while later ones are worse
-    worse = 0
+    # After a cycle that makes x worse: the best x, with the norm and exponent of its residual as the
+    # caller gets it.
+    kept: Any = None
+    setbacks = 0
     if not limit:
         return x, 1, 0
 
@@ -279,8 +285,10 @@ def _iterate(cycles, system, x, tolerance, limit, callback):
         report([after if finite else cycle.norm], power if finite else exponent)
         if final and after <= tolerance(power):
             return y, 0, used
-        if kept is not None and np.ldexp(after, power - kept[2]) < kept[1]:
-            kept = None
+        if kept is not None and finite:
+            size, place = (after, power) if final else system.returned(y, after, power)
+            if np.ldexp(size, place - kept[2]) < kept[1]:
+                kept = y, size, place
         if exhausted:
             return stop(y, used if used == limit else None)
         if reached and used < limit:    # the rounding of x for the caller matters
@@ -296,11 +304,11 @@ def _iterate(cycles, system, x, tolerance, limit, callback):
         drifted = not finite or true > 2 * cycle.norm and true > .5 * norm
         useless = drifted and not true < norm
         if (useless and finite and cycle.fresh and not cycle.broken and used < limit
-                and system.patience == np.inf and worse < 2):
+                and system.patience == np.inf and setbacks < cycles.setbacks):
             # A first d can be all rounding in the rows with large entries. The next cycles remove
             # that error, as in the solvers on the CPU.
-            worse += 1
-            kept = kept or (x, norm, exponent)
+            setbacks += 1
+            kept = kept or (x, *system.returned(x, norm, exponent))
             x, norm, exponent = y, after, power
             continue
         if not useless:
@@ -314,6 +322,8 @@ def _iterate(cycles, system, x, tolerance, limit, callback):
                 return stop(x, None)
             r, after, power, _ = system.residual(x)
         norm, exponent = after, power
+        if setbacks and cycles.setbacks == np.inf:
+            continue
         size = np.ldexp(norm, exponent - unit)
         if size < .5 * best:
             best, lost, since = size, 0, used

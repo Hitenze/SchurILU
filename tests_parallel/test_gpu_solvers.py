@@ -358,7 +358,7 @@ def test_solver_on_the_cpu_goes_on(monkeypatch):
 class Script:
     """Cycles with given norms and changes, for A = 1 and vectors of one entry."""
 
-    drop, patience = .1, 1000
+    drop, patience, setbacks = .1, 1000., 2.
 
     def __init__(self, b, *cycles, fresh=True, rounding=0.):
         self.b, self.cycles, self.fresh, self.rounding = b, list(cycles), fresh, rounding
@@ -567,6 +567,19 @@ def test_rows_in_different_units(seed, method):
     for tol in (.1, .02):
         x, info = si.fgmres(matrix(A), tensor(b), M=M, tol=tol)
         assert info == 0 and error(A.astype(np.float64), array(x), b) <= 1.001 * tol
+
+
+@pytest.mark.parametrize("ratio", [1e6, 1e7])
+def test_best_x_of_rows_in_different_units(ratio):
+    """FGMRES goes on after cycles that make x worse, to about the best x that float32 can hold."""
+    d = np.where(np.random.default_rng(0).permutation(1728) < 864, ratio, 1.)
+    A = (sparse.diags(d) @ grid(12)).tocsr().astype(np.float32).astype(np.float64)
+    G, b = matrix(A), rhs(1728).astype(np.float32)
+    best = splu(A.tocsc()).solve(b.astype(np.float64)).astype(np.float32)
+    norms: list = []
+    x, info = si.fgmres(G, tensor(b), M=si.ilu0(G), callback=norms.append)
+    assert 0 < info == len(norms) < 200
+    assert error(A, array(x), b) < 2 * error(A, best.astype(np.float64), b) < 1
 
 
 @both
