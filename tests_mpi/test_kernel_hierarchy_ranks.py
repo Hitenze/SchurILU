@@ -59,3 +59,9 @@ def test_tolerance_of_another_type_on_one_process():
         return
     with pytest.warns(RuntimeWarning, match="relative residual"):
         H.solve(np.ones(rows.nloc))
+
+
+def test_rank_limit_of_another_type_on_one_process():
+    rows, K = problem()
+    H = kernels.hss(K, max_rank=np.int64(1) if rows.rank else 1)
+    np.testing.assert_allclose(H @ np.ones(rows.nloc), K @ np.ones(rows.nloc), rtol=1.)

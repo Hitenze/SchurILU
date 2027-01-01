@@ -107,6 +107,9 @@ class _Methods(_ParameterSnapshot):
 
     def diag(self):
         """The diagonal is retained in the dense leaf blocks."""
+        if not isinstance(self.kind, CustomKernel):
+            return self.source.diag()
+        # The function can have changed since.
         rep = self._rep
 
         def leaves():

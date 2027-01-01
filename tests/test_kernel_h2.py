@@ -191,10 +191,11 @@ def test_kernel_function_with_a_state(compress):
 @pytest.mark.parametrize("compress", [kernels.h2, kernels.hss])
 def test_diagonal_of_torch_products(compress):
     pytest.importorskip("torch")
-    X = np.array([[0.]*4, [0., .1, 1.1, 2.1]])
-    K = kernels.matrix(X, engine="torch", direct=False, length_scale=2e-8)
-    H = compress(K)
-    np.testing.assert_array_equal(H @ np.eye(2), np.eye(2))
+    for x in ([0., .1, 1.1, 2.1], [.1, .4, .1, .2]):
+        K = kernels.matrix([[0.]*4, x], engine="torch", direct=False, length_scale=2e-8)
+        H = compress(K)
+        np.testing.assert_array_equal(H @ np.eye(2), np.eye(2))
+        np.testing.assert_array_equal(H.diag(), [1., 1.])
 
 
 @pytest.mark.parametrize("compress", [kernels.h2, kernels.hss])

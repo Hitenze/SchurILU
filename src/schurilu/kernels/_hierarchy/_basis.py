@@ -9,6 +9,7 @@ import numpy as np
 from scipy.linalg import qr, solve_triangular
 
 from schurilu._params import check_int, check_real
+from .._custom import CustomKernel
 from .._matrix import KernelOperator
 from ._clusters import ClusterTree
 
@@ -108,7 +109,11 @@ class Evaluator:
         op = KernelOperator(X, Y, **self.options)
         if self.name is not None:
             op = op.derivative(self.name, axis=self.axis)
-        return np.asarray(op.block(slice(None), slice(None), include_noise=False), dtype=float)
+        block = np.asarray(op.block(slice(None), slice(None), include_noise=False), dtype=float)
+        if Y is None and not isinstance(op.kind, CustomKernel):
+            # A squared distance from a matrix product is not exactly zero here.
+            np.fill_diagonal(block, op.diag() - op._diagonal_shift)
+        return block
 
 
 class NestedBasis:
