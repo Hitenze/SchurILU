@@ -263,11 +263,14 @@ class _HSS:
         else:
             error = self._sampled_residual(x, b, count)
         # The compression does not go below the precision of the source.
-        if error <= min(100*max(tol, float(np.finfo(self.source.dtype).eps)), .1):
+        eps = float(np.finfo(self.source.dtype).eps)
+        if error <= min(100*max(tol, eps), .1):
             return None
+        single = self.source.dtype == np.float32 and tol <= 10*eps
+        advice = "Use float64 points" if single else "Reduce compression_tol"
         return (f"solutions of the HSS system leave a relative residual of about {error:.1g} "
-                f"in the kernel system (compression_tol={float(tol):g}). Reduce "
-                "compression_tol, or use factorize() as a preconditioner for pcg")
+                f"in the kernel system (compression_tol={float(tol):g}). "
+                f"{advice}, or use factorize() as a preconditioner for pcg")
 
     def _sampled_residual(self, x, b, count):
         """Root mean square of ``K x - b`` on ``count`` rows."""

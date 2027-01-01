@@ -173,7 +173,7 @@ def test_poor_solution_in_single_precision_warns():
     K = kernels.matrix(X, length_scale=.05, noise=1e-5)
     b = np.random.default_rng(1).normal(size=300)
     for t in (np.float32, float):
-        with pytest.warns(RuntimeWarning, match="relative residual"):
+        with pytest.warns(RuntimeWarning, match="Use float64 points"):
             x = kernels.hss(K, compression_tol=1e-6).solve(b.astype(t))
         assert np.linalg.norm(K @ x - b) > 1e-3*np.linalg.norm(b)
 
