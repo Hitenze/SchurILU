@@ -218,23 +218,21 @@ def _factor_block(method, block, zero_block_pivots, **options):
 
 
 def _zero_block_pivots(A, rows, cols):
-    """The pivots of an all-zero block of A, relative to the mean magnitude of the entries of A
-    in the row and the column of each pivot. Huge entries elsewhere do not change them."""
+    """The pivots of an all-zero block of A, relative to the largest entry of A in the row and the
+    column of each pivot. Neither tiny entries there nor huge entries elsewhere change them."""
     data = A.data.astype(np.complex128 if A.dtype.kind == "c" else np.float64)
     parts = data.view(np.float64)
-    # Scaled by a power of two, the sums do not overflow.
+    # Scaled by a power of two, the moduli do not overflow.
     shift = int(np.frexp(np.max(np.abs(parts), initial=0))[1])
     with np.errstate(under="ignore"):
         sizes = csr_matrix((_magnitudes(np.ldexp(parts, -shift).view(data.dtype)),
                             A.indices, A.indptr), shape=A.shape)
-        stored = csr_matrix((A.data != 0, A.indices, A.indptr), shape=A.shape, dtype=np.int64)
-        total, count = ((B[rows].sum(axis=1).A1 + B[:, cols].sum(axis=0).A1)
-                        for B in (sizes, stored))
-        mean = total / np.maximum(count, 1)
-        if not mean.any():
-            mean[:] = 1
-        mean[mean == 0] = mean.mean()
-        return np.ldexp(_ZERO_ROW_PIVOT * mean, shift)
+        largest = np.maximum(sizes[rows].max(axis=1).toarray().ravel(),
+                             sizes[:, cols].max(axis=0).toarray().ravel())
+        if not largest.any():
+            largest[:] = 1
+        largest[largest == 0] = largest.mean()
+        return np.ldexp(_ZERO_ROW_PIVOT * largest, shift)
 
 
 def _warn_unstable_solve(result, name: str) -> None:

@@ -390,9 +390,8 @@ def test_gemslr_zero_block_does_not_depend_on_units(name, ilu_type, dtype):
             M = GeMSLR(A, **options)
         zero = M.levels[-1]["ilu_C"]
         assert (zero.n_pivot_replaced, zero.first_pivot_replaced) == (30, 0)
-        # Every row and column of the block holds four entries.
-        mean = np.asarray(abs(A[144:]).sum(axis=1) + abs(A[:, 144:]).sum(axis=0).T).ravel() / 8
-        np.testing.assert_allclose(1 / zero.D, .03 * mean, rtol=1e-6)
+        largest = np.maximum(abs(A[144:]).toarray().max(axis=1), abs(A[:, 144:]).toarray().max(axis=0))
+        np.testing.assert_allclose(1 / zero.D, .03 * largest, rtol=1e-6)
         assert zero.D.dtype == dtype
         x = M.solve(b)
         for exponent in (-20, 20):
@@ -440,6 +439,22 @@ def test_huge_entries_in_rows_of_a_zero_block(name, build):
             x, info = fgmres(A, b, M=build(A), tol=1e-8, restart=60, maxiter=60)
         assert info == 0
         assert np.linalg.norm(A @ x - b) <= 1.01e-8 * np.linalg.norm(b)
+
+
+@pytest.mark.filterwarnings("ignore:.*zero or tiny pivot")
+@pytest.mark.parametrize("name", BACKENDS)
+def test_zero_block_ignores_tiny_entries(name):
+    n = 60
+    A = np.full((n, n), 1e-16)
+    np.fill_diagonal(A, 1)
+    A[0, -1] = A[-1, 0] = 1
+    A[-1, -1] = 0
+    b, steps = np.arange(1., n + 1), []
+    with backend.use_backend(name):
+        M = GeMSLR(A, p=np.arange(n), lev_ptr=[0, n-1, n], rank_k=0)
+        x, info = fgmres(A, b, M=M, tol=1e-8, restart=4, maxiter=4, callback=steps.append)
+    assert info == 0
+    np.testing.assert_allclose(1 / M.levels[-1]["ilu_C"].D, .03)
 
 
 @pytest.mark.filterwarnings("ignore:.*zero or tiny pivot")
