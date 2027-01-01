@@ -600,6 +600,15 @@ def test_exact_solution_with_cancellation(solver):
     assert info == 0 and array(x).tolist() == [1, 1, 1]
 
 
+@both
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.int16])
+def test_final_check_for_narrow_types(solver, dtype):
+    """NumPy has no bfloat16. A tolerance below the rounding of the GPU asks for the check."""
+    b = torch.ones(3, dtype=dtype, device="mps")
+    x, info = getattr(si, solver)(matrix(sparse.eye(3, format="csr")), b, x0=tensor(np.ones(3)), tol=1e-12)
+    assert info == 0 and array(x).tolist() == [1, 1, 1]
+
+
 @pytest.mark.parametrize("dtype", [torch.float16, torch.float64])
 def test_default_dtype_of_pytorch(dtype):
     """It must not decide the precision of a check."""

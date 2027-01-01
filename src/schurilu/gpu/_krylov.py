@@ -627,7 +627,7 @@ def single(A, b, x0, M, tol, atol, maxiter, restart, callback, backend, **option
         if not torch.isfinite(x).all():
             raise ValueError("the solution is too large for float32")
         if not exact:    # the residual on the GPU leaves out entries of A or is all rounding
-            v, y = (w.cpu().numpy().reshape(n).astype(np.float64) for w in (given.resolve_neg(), x))
+            v, y = (w.resolve_neg().cpu().double().numpy().reshape(n) for w in (given, x))
             wanted = max(atol, tol * np.linalg.norm(v))
             if not _residual_norm(host, v, y, 1e-3 * wanted) <= 1.001 * wanted:
                 info = None
