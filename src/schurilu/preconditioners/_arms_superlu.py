@@ -47,8 +47,8 @@ def export(result, A):
     """L, U and the permutations of rows and columns, with A[rows][:, cols] = L U."""
     lu = result.lu
     L, U = lu.L, lu.U
-    # The bound on the rounding errors can be far too large after pivot growth.
-    if _cancelled(L, U).any() and _singular(result, A):
+    # The trial solve is cheap. The bound then tells rounding errors from exact small pivots.
+    if A.shape[0] and _singular(result, A) and _cancelled(L, U).any():
         raise RuntimeError("Factor is singular up to rounding errors")
     order = np.argsort(lu.perm_r)
     if result.row_scale is not None:
