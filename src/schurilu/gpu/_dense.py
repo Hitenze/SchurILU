@@ -1,8 +1,6 @@
 """Dense LU with partial pivoting."""
 from __future__ import annotations
 
-from schurilu.utils._helpers import _NONFINITE
-
 from ._direct import (
     DirectSolver, csr_tensor, dense_tensor, limited, powers, torch, torch_device, unwrap,
 )
@@ -72,24 +70,18 @@ class DenseLU(DirectSolver):
         return f"DenseLU(n={self.n}, dtype={self.dtype}, device={self.device})"
 
 
-def _to_dense(A: torch.Tensor, check_finite: bool) -> torch.Tensor:
+def _to_dense(A: torch.Tensor) -> torch.Tensor:
     """A CSR tensor without duplicates as a dense one. A.to_dense() takes several times the memory."""
     n, m = A.shape
     D = torch.zeros((n, m), dtype=A.dtype, device=A.device)
     ptr, col, val = A.crow_indices().to(torch.int64), A.col_indices(), A.values()
-    finite = torch.ones((), dtype=torch.bool, device=A.device)
     step = max(1, _CHUNK // max(1, m))
     starts = [*range(0, n, step), n]
     bounds = ptr[starts].tolist()
     for first, last, begin, end in zip(starts, starts[1:], bounds, bounds[1:]):
         rows = torch.arange(first, last, device=A.device)
         rows = torch.repeat_interleave(rows, ptr[first:last + 1].diff(), output_size=end - begin)
-        part = val[begin:end].clone()
-        if check_finite:
-            finite &= torch.isfinite(part).all()
-        D[rows, col[begin:end].to(torch.int64)] = part
-    if not bool(finite):
-        raise ValueError(_NONFINITE)
+        D[rows, col[begin:end].to(torch.int64)] = val[begin:end]
     return D
 
 
@@ -104,7 +96,7 @@ def dense_lu(A, *, device=None, check_finite: bool = True) -> DenseLU:
     if dense:
         A = dense_tensor(A, device, check_finite)
     else:
-        A = csr_tensor(A, device, False, copy=False)
+        A = csr_tensor(A, device, check_finite, copy=False)
     if A.shape[0] != A.shape[1]:
         raise ValueError(f"matrix must be square, got shape {tuple(A.shape)}")
-    return DenseLU(A) if dense else DenseLU(_to_dense(A, check_finite), own=True)
+    return DenseLU(A) if dense else DenseLU(_to_dense(A), own=True)

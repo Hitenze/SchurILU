@@ -46,6 +46,7 @@ def _increasing(ptr, col) -> bool:
 
 def _all_finite(values) -> bool:
     """torch.isfinite takes up to twice the memory of a tensor, so look at parts of it."""
+    values = values.detach()  # torch refuses a complex view of the entries of a CSR tensor
     finite = torch.ones((), dtype=torch.bool, device=values.device)
     width = max(1, values.numel() // max(1, len(values)))
     for part in values.split(max(1, _CHUNK // width)):

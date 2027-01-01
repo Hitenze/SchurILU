@@ -304,7 +304,7 @@ def test_memory_for_a_dense_schur_complement(monkeypatch, dtype):
     assert torch.cuda.max_memory_allocated() - before < limit * m**2
     b = rhs(m, 1, dtype)
     assert residual(corner, M.solve(b), b) < 1e3 * np.finfo(dtype).eps
-    D = _dense._to_dense(S, True)
+    D = _dense._to_dense(S)
 
     def peak(factor):
         torch.cuda.reset_peak_memory_stats()

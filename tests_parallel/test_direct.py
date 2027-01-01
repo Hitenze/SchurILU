@@ -783,7 +783,7 @@ def test_dense_matrix_in_parts(monkeypatch, dtype):
         T = _direct.csr_tensor(sparse.csr_matrix(A), CPU)
         for size in (1, 100, 2**20):
             monkeypatch.setattr(_dense, "_CHUNK", size)
-            np.testing.assert_array_equal(_dense._to_dense(T, True), A.toarray())
+            np.testing.assert_array_equal(_dense._to_dense(T), A.toarray())
     monkeypatch.setattr(torch.Tensor, "to_dense", None)
     A = matrix(30, dtype)
     b = rhs(30, 2, dtype)
@@ -882,6 +882,14 @@ def test_storage_of_prepared_factors():
     assert M.factor.nnz_ilu == factor_nnz(M) == 4
     M = si.GeMSLR(np.diag([2.0, 4]), [0, 1], [0, 2], last_method=Diagonal, backend="python")
     assert M.nnz_ilu == M.nnz == 2
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.complex128])
+def test_dense_lu_rejects_nan_before_it_takes_memory(monkeypatch, dtype):
+    A = sparse.csr_matrix((np.array([np.nan], dtype), ([0], [0])), shape=(50000, 50000))
+    monkeypatch.setattr(torch, "zeros", None)
+    with pytest.raises(ValueError, match="NaN"):
+        _dense.dense_lu(A)
 
 
 def test_eliminate_and_back_substitute_belong_together():
