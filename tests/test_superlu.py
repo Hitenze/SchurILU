@@ -165,6 +165,62 @@ def test_scaled_rows_keep_diagonal_pivots():
     assert M.nnz == schurilu.superlu(A, droptol=0).nnz
 
 
+def check_ones(A, M):
+    np.testing.assert_allclose(M.solve(A @ np.ones(A.shape[0])), 1, rtol=1e4 * np.finfo(A.dtype).eps)
+
+
+@pytest.mark.parametrize("dtype,n", [(np.float32, 22), (np.complex64, 22), (np.float64, 50), (np.complex128, 50)])
+def test_small_pivots_do_not_spoil_the_factors(dtype, n):
+    """A pivot of half the largest entry lets U grow by 2.5 in each step here."""
+    A = np.eye(n) - 1.5 * np.tri(n, k=-1)
+    A[:, -1] = 1
+    A[-1] *= 16
+    A = sp.csr_matrix(A, dtype=dtype)
+    check_ones(A, schurilu.superlu(A, droptol=0, ordering="natural"))
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64, np.complex64, np.complex128])
+def test_unscaled_rows_give_a_better_pivot(dtype):
+    big = 2. / np.finfo(dtype).eps
+    A = sp.csr_matrix(np.array([[2 / big, 1, 0], [1, 0, big], [0, 1, big]], dtype=dtype))
+    M = schurilu.superlu(A, droptol=0, ordering="natural")
+    np.testing.assert_allclose(A @ M.solve(np.array([1, 2, 2], dtype=dtype)), [1, 2, 2], rtol=1e-5)
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64, np.complex64, np.complex128])
+def test_scaled_rows_if_the_diagonal_does_not_stay_the_largest(dtype):
+    """Each diagonal entry is the largest in its column, but not after the first step."""
+    big = 2. / np.finfo(dtype).eps
+    A = sp.csr_matrix(np.array([[1, .75, 0], [.5, 1, 0], [0, .875, big]], dtype=dtype))
+    M = schurilu.superlu(A, droptol=0, ordering="natural")
+    assert M.row_scale is not None
+    np.testing.assert_allclose(M.solve(np.array([1.75, 1.5, big], dtype=dtype)), 1, rtol=1e-5)
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64, np.complex64, np.complex128])
+def test_unscaled_rows_when_their_pivots_are_better(dtype):
+    """The units of the columns hide a good pivot from the scaled rows."""
+    eps = np.finfo(dtype).eps
+    big = 2.**np.round(-np.log2(eps) + 4)
+    A = sp.csr_matrix(np.array([[1, big, 0], [1, 1, 0], [0, 0, 1]], dtype=dtype))
+    M = schurilu.superlu(A, droptol=0, ordering="natural")
+    np.testing.assert_allclose(M.solve(np.array([1 + big, 2, 1], dtype=dtype)), 1, rtol=1e-5)
+    At = sp.csr_matrix(A.T)
+    M = schurilu.superlu(At, droptol=0, ordering="natural")
+    np.testing.assert_allclose(M.solve(np.array([2, 1 + big, 1], dtype=dtype)), 1, rtol=1e-5)
+
+
+def test_arrow_with_one_large_row_does_not_fill():
+    n = 300
+    A = 2 * np.eye(n)
+    A[1:, 0] = A[-1] = 1
+    A[0, -1] = 64
+    A = sp.csr_matrix(A)
+    M = schurilu.superlu(A, droptol=0, ordering="natural")
+    assert M.nnz < 6 * n
+    check_ones(A, M)
+
+
 @pytest.mark.parametrize("dtype,units", [
     (np.float32, [1e20, 1e10, 1e-5, 1e-20]), (np.complex64, [1e20, 1e10, 1e-5, 1e-20]),
     (np.float64, [1e160, 1, 1e-150, 1e-165]), (np.complex128, [1e160, 1, 1e-150, 1e-165])])
@@ -289,12 +345,14 @@ def test_scaled_right_hand_side_does_not_overflow_the_solution(dtype):
 
 @pytest.mark.parametrize("dtype", [np.float32, np.complex64])
 @pytest.mark.parametrize("units", [1, 64])
-def test_substitution_that_leaves_the_range(dtype, units):
+def test_substitution_that_leaves_the_range(monkeypatch, dtype, units):
     """The elimination doubles b in each of 124 steps, but b and x are small."""
     n = 125
     A = np.eye(n) - np.tri(n, k=-1)
     A[:, -1] = 1
-    d = np.where(np.arange(n) % 2, units, 1)[:, None]
+    d = np.where(np.arange(n) % 3 == 2, units, 1)[:, None]
+    # Keep the scaled factors, which a trial solve rejects.
+    monkeypatch.setattr(sys.modules[schurilu.superlu.__module__], "_trial_error", lambda *args: 0)
     M = schurilu.superlu(sp.csr_matrix(d * A, dtype=dtype), droptol=0, ordering="natural")
     assert (M.row_scale is None) == (units == 1)
     sizes = np.array([32, 0, 2.**-10, 32j if dtype == np.complex64 else 32])

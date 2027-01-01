@@ -4,7 +4,7 @@ from typing import Any, Optional, Union
 
 import numpy as np
 import numpy.typing as npt
-from scipy.sparse import spmatrix
+from scipy.sparse import csc_matrix, spmatrix
 from scipy.sparse.csgraph import structural_rank
 from scipy.sparse.linalg import spilu, splu
 
@@ -132,26 +132,103 @@ def _scale_rhs(b, row_scale, dtype):
 def _scale_rows(B):
     """Scale the rows of B by powers of two that bring their largest entries into [0.5, 1).
 
-    Return the entries and the powers, or None if the rows stay as they are: if their sizes
-    differ by a factor of at most 10, as in SuperLU's dgssvx, if every diagonal entry is the
-    largest of its column and so a good pivot already, or if entries would underflow.
+    Return the entries, the powers and whether B itself promises less fill: whether the diagonal
+    entry is the largest in most of its columns, and in no fewer than after the scaling. Return None
+    if the rows stay as they are: if their sizes differ by a factor of at most 10, as in SuperLU's
+    dgssvx, or if entries would underflow.
     """
     # SuperLU returns zeros if the modulus of a complex entry exceeds the largest number.
     with np.errstate(over="ignore"):
-        half = np.isinf(_magnitudes(B.data)).any()
-    size = _magnitudes(B.data * .5 if half else B.data)
+        size = np.abs(B.data)
+        half = np.isinf(size).any()
+    if half:
+        size = np.abs(B.data * .5)
     rows = np.zeros(B.shape[0], dtype=size.dtype)
     np.maximum.at(rows, B.indices, size)
-    if not np.isfinite(rows).all():
+    if not np.isfinite(rows).all() or (not half and rows.min() >= 0.1 * rows.max()):
         return None
-    if not half and (rows.min() >= 0.1 * rows.max() or np.all(
-            _magnitudes(B.diagonal()) >= np.maximum.reduceat(size, B.indptr[:-1]))):
+    diagonal = np.abs(B.diagonal() * .5 if half else B.diagonal())
+    plain = np.count_nonzero(diagonal >= np.maximum.reduceat(size, B.indptr[:-1]))
+    scaled = _scaled(B, size, -np.frexp(rows)[1], half)
+    if scaled is None:
         return None
-    exponents = np.clip(-np.frexp(rows)[1], -1022, 1022)
+    ratio = size / rows[B.indices]
+    after = np.count_nonzero(diagonal / rows >= np.maximum.reduceat(ratio, B.indptr[:-1]))
+    return (*scaled, not half and plain >= after and 2 * plain > B.shape[0])
+
+
+def _scaled(B, size, exponents, half=False):
+    """The entries of B with scaled rows and the scale, or None if entries underflow."""
+    exponents = np.clip(exponents, -1022, 1022)
     if np.any(np.ldexp(size, exponents[B.indices]) < np.finfo(size.dtype).tiny):
         return None
     exponents -= half
-    return scale_power2(B.data, exponents[B.indices]).astype(B.dtype, copy=False), np.ldexp(1.0, exponents)
+    return (scale_power2(B.data, exponents[B.indices]).astype(B.dtype, copy=False),
+            np.ldexp(1.0, exponents))
+
+
+def _balance_rows(B):
+    """Scale the rows of B like _scale_rows, by Ruiz's iteration on rows and columns."""
+    size = np.abs(B.data)
+    now = np.frexp(size)[1].astype(float)
+    row, columns = np.zeros(B.shape[0]), np.diff(B.indptr)
+    for _ in range(10):
+        r = np.full(B.shape[0], -np.inf)
+        np.maximum.at(r, B.indices, now)
+        c = np.maximum.reduceat(now, B.indptr[:-1])
+        row -= r / 2
+        now -= r[B.indices] / 2 + np.repeat(c / 2, columns)
+    return _scaled(B, size, np.rint(row).astype(np.int32))
+
+
+def _trial_error(lu, B, sizes):
+    """Componentwise backward error of solves for x with entries of the given sizes."""
+    size = abs(B)
+    with np.errstate(all="ignore"):
+        x = np.asarray(sizes, dtype=size.dtype).T
+        b = (size @ x) * np.random.default_rng(0).uniform(.5, 1.5, x.shape)
+        x = lu.solve(b.astype(B.dtype))
+        error = np.max(abs(B @ x - b) / (size @ abs(x) + b))
+    return error if error == error else np.inf
+
+
+def _factor(B, perm, scale, **opts):
+    """Complete LU. Scaling rows of uneven size usually gives better pivots, but not always."""
+    dtype, n = B.dtype, B.shape[0]
+    scaled = _scale_rows(B) if scale and n else None
+    if scaled is None:
+        return SuperLUResult(splu(B, permc_spec="NATURAL", **opts), perm, dtype)
+    data, row_scale, plain_first = scaled
+    # A threshold below 1 keeps more pivots on the diagonal. The largest entries of the scaled rows
+    # differ by a factor of up to 2.
+    attempts = [(data, row_scale, {"diag_pivot_thresh": .5, **opts}), None, (B.data, None, opts)]
+    if plain_first:
+        attempts.reverse()
+    # One unknown in large units would hide the errors in others. The units can be those of all
+    # columns, before and after the scaling.
+    with np.errstate(all="ignore"):
+        sizes = [np.ones(n), *(1 / np.maximum.reduceat(np.abs(entries), B.indptr[:-1])
+                               for entries in (data, B.data))]
+    eps = np.finfo(dtype).eps
+    limit = min(10 * max(n, 10) * eps, eps**.5)
+    best, smallest = None, np.inf
+    for attempt in attempts:
+        chosen: Any = attempt or (*(_balance_rows(B) or (data, row_scale)), opts)
+        entries, r, options = chosen
+        C = csc_matrix((entries, B.indices, B.indptr), shape=B.shape)
+        try:
+            lu = splu(C, permc_spec="NATURAL", **options)
+        except (RuntimeError, MemoryError):
+            if best is None:
+                raise
+            continue
+        error = _trial_error(lu, C, sizes)
+        if best is None or error < smallest:
+            best, smallest = (lu, r), error
+        if error <= limit:
+            break
+    assert best is not None
+    return SuperLUResult(best[0], perm, dtype, best[1])
 
 
 def superlu(
@@ -167,7 +244,8 @@ def superlu(
 ) -> SuperLUResult:
     """Factor a permuted matrix with SuperLU. Set droptol to zero for full LU.
 
-    With scale=True, full LU scales the rows of A first if their sizes differ much.
+    With scale=True, full LU scales the rows of A first if their sizes differ much. A trial solve
+    then checks the factors. If it fails, try another scaling and none, and keep the best factors.
     """
     if getattr(A, "tensors", False) is True:
         device = getattr(A, "device", "a GPU")
@@ -201,19 +279,10 @@ def superlu(
             raise RuntimeError("Factor is exactly singular (empty row or column)")
         if np.any(B.diagonal() == 0) and structural_rank(B) < n:
             raise RuntimeError("Factor is exactly singular (structural rank deficient)")
-    row_scale = None
-    if not droptol and scale and n:
-        scaled = _scale_rows(B)
-        if scaled is not None:
-            B.data, row_scale = scaled
     opts = {}
-    if row_scale is not None:
-        # The largest entries of the scaled rows differ by a factor of up to 2.
-        opts["diag_pivot_thresh"] = 0.5
     if diag_pivot_thresh is not None:
         opts["diag_pivot_thresh"] = check_real(diag_pivot_thresh, "diag_pivot_thresh")
     if droptol is None or droptol == 0:
-        lu = splu(B, permc_spec="NATURAL", **opts)
-    else:
-        lu = spilu(B, drop_tol=float(droptol), fill_factor=float(fill_factor), permc_spec="NATURAL", **opts)
-    return SuperLUResult(lu, p, dtype, row_scale)
+        return _factor(B, p, scale, **opts)
+    lu = spilu(B, drop_tol=float(droptol), fill_factor=float(fill_factor), permc_spec="NATURAL", **opts)
+    return SuperLUResult(lu, p, dtype)

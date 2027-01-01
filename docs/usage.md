@@ -773,7 +773,9 @@ print(info)
 `spilu`. Use `droptol=0` or `None` for complete LU via `splu`. Both backends
 offer AMD and nested dissection. An explicit `perm` overrides `ordering`.
 Complete LU first scales the rows if their largest entries differ by more than
-a factor of 10, unless each diagonal entry is the largest in its column.
+a factor of 10, unless most diagonal entries are the largest in their columns. It
+then checks the factors with a trial solve. If they are inaccurate, it tries another
+scaling and none, and keeps the best factors.
 `scale=False` turns this off.
 
 ## Solvers and right-hand sides
