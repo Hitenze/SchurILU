@@ -239,11 +239,13 @@ def merge_slices(A: Any, bmul: Callable[[np.ndarray], np.ndarray], lams: List[np
 
 
 def _independent(A: Any, bmul: Callable[[np.ndarray], np.ndarray], Y: np.ndarray, tol: float,
-                 a: float, b: float) -> np.ndarray:
+                 a: float, b: float, error: float) -> np.ndarray:
     """Which normalized columns of ``Y`` are eigenvectors to ``tol`` with eigenvalues in [a, b]."""
     AY, BY = A @ Y, bmul(Y)
     mu = np.einsum("ij,ij->j", Y.conj(), AY).real
-    return (column_norms(AY - BY * mu) < tol) & (mu >= a) & (mu <= b)
+    res = column_norms(AY - BY * mu)
+    slack = np.minimum(res, 1e-3 * (b - a)) + error
+    return (res < tol) & (mu >= a - slack) & (mu <= b + slack)
 
 
 def _not_converged(records: Sequence[SliceResult], lam: np.ndarray, slack: Any) -> None:
@@ -342,7 +344,7 @@ def orthonormalize(A: Any, M: Any, lam: np.ndarray, X: np.ndarray, res: np.ndarr
     if np.any(rest):
         # Two slices can also find two vectors of one eigenspace that are almost parallel.
         keep[rest] = _independent(A, lambda Y: Y if M is None else M @ Y,
-                                  (X @ U[:, rest]) / np.sqrt(w[rest]), tol, a, b)
+                                  (X @ U[:, rest]) / np.sqrt(w[rest]), tol, a, b, error)
     Y = (X @ U[:, keep]) / np.sqrt(w[keep])
     MY = Y if M is None else M @ Y
     mu, Z, _ = project(A @ Y, Y, MY, np.eye(Y.shape[1]))

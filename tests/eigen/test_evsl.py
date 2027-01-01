@@ -1005,3 +1005,15 @@ def test_an_operator_and_an_ill_conditioned_mass(method):
     for A in (M + 1., aslinearoperator(M + 1.)):
         r = solve(A, M, 1. - 2.**-43, 1.5, method)
         np.testing.assert_allclose(r.eigenvalues, [1.])
+
+
+@pytest.mark.parametrize("b", [1.001, 1.001001])
+def test_almost_parallel_vectors_and_an_end_on_an_eigenvalue(b):
+    A = np.diag([1., 1.001])
+    u = np.array([1., .0006])
+    u /= np.linalg.norm(u)
+    X = np.c_[[1., 0.], u]
+    lam = np.diag(X.T @ A @ X)
+    res = np.linalg.norm(A @ X - X*lam, axis=0)
+    lam, _, _ = orthonormalize(A, None, lam, X, res, 2e-6, a=.9, b=b)
+    np.testing.assert_allclose(lam, [1., 1.001])
