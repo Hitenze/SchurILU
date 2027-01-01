@@ -44,7 +44,9 @@ class TwoLevel:
     def _inner(self):
         """The Schur solver. A given method G.solve stays the same if G.solve is replaced later."""
         owner, given = self.schur_solver, self._solver
-        return owner if owner is not self._owner or _solves_by(owner, given) else given
+        if owner is given or owner is not self._owner or _solves_by(owner, given):
+            return owner
+        return given
 
     def _native(self, dtype):
         f = self.factors

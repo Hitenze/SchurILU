@@ -111,3 +111,13 @@ def test_real_interior_complex_interface(name):
         np.testing.assert_allclose(M(np.ones(2)), [.45 + .1j, .1 - .2j])
     with pytest.raises(TypeError, match="complex"):
         f.with_schur_solver(lambda v: 1j * v)(np.ones(2))
+
+
+def test_schur_solver_derived_from_an_array():
+    class Solver(np.ndarray):
+        def solve(self, b):
+            return self @ b
+
+    F = si.ilu0(np.eye(3), nB=1)
+    M = F.with_schur_solver((2 * np.eye(2)).view(Solver))
+    np.testing.assert_array_equal(M.solve(np.ones(3)), [1, 2, 2])
