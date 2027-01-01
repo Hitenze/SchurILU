@@ -1,6 +1,7 @@
 """What the direct solvers share: devices, matrix input and right-hand sides."""
 from __future__ import annotations
 
+from types import MethodType
 from typing import Any, NamedTuple, Optional, Tuple
 
 import numpy as np
@@ -251,9 +252,10 @@ def equilibrate(rows, cols, val, shape, first=None, steps=10):
 
 def returns_new_memory(solve) -> bool:
     """Whether solve is a method of our own solvers, which also order the streams themselves."""
-    solver = getattr(solve, "__self__", None)
-    return (getattr(solve, "__func__", None) is DirectSolver.solve
-            and type(solver).__module__.startswith("schurilu.gpu.") and "_solve" not in vars(solver))
+    if type(solve) is not MethodType or solve.__func__ is not DirectSolver.solve:
+        return False
+    solver = solve.__self__
+    return type(solver).__module__.startswith("schurilu.gpu.") and "_solve" not in vars(solver)
 
 
 class DirectSolver:

@@ -1369,6 +1369,28 @@ def test_gemslr_with_a_replaced_solve(cpu_as_gpu, derived, where):
     assert M.solve(torch.tensor([1., 2], dtype=torch.float64)).tolist() == [1, 1]
 
 
+def test_gemslr_with_a_wrapper_around_our_solve(cpu_as_gpu):
+    """It passes on the attributes of the method, but returns the same storage each time."""
+    class Cached:
+        def __init__(self, solve):
+            self.solve, self.buffer = solve, torch.empty(1, 1, dtype=torch.float64)
+
+        def __getattr__(self, name):
+            return getattr(self.solve, name)
+
+        def __call__(self, b):
+            return self.buffer.copy_(self.solve(b))
+
+    def method(block):
+        M: Any = _dense.dense_lu(block)
+        M.solve = Cached(M.solve)
+        return M
+
+    A = np.array([[2., -1], [0, 2]])
+    M = si.GeMSLR(A, [0, 1], [0, 1, 2], rank_k=0, device="cuda", block_method=method)
+    assert M.solve(torch.tensor([1., 2], dtype=torch.float64)).tolist() == [1, 1]
+
+
 @pytest.mark.parametrize("dtype", [np.float32, np.complex64])
 def test_gemslr_with_direct_solvers_of_another_precision(cpu_as_gpu, dtype):
     A = sparse.csr_matrix(fd3d(6, 6), dtype=dtype)
