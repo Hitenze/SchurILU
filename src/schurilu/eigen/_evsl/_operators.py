@@ -14,7 +14,7 @@ import scipy.sparse as sp
 from scipy.sparse.linalg import LinearOperator
 
 from schurilu._operator_checks import real_product
-from schurilu._operators import takes_blocks
+from schurilu._operators import block_product, takes_blocks
 from schurilu.eigen._evsl._dos import bounds_or_point
 from schurilu.eigen._evsl._mass import (PROBE_TOL, apply_series, check_probe, factor_probe,
                                         interpolate_power, positive_bounds)
@@ -66,7 +66,7 @@ def as_operator(X: Any, n: Optional[int], name: str) -> Any:
     if hasattr(X, "shape") and not isinstance(X, LinearOperator):
         mv = getattr(X, "matvec", getattr(X, "__matmul__", None))
         if callable(mv):
-            X = LinearOperator(X.shape, matvec=mv, matmat=getattr(X, "matmat", None),
+            X = LinearOperator(X.shape, matvec=mv, matmat=block_product(X),
                                dtype=np.float64)
     if isinstance(X, LinearOperator):
         if len(X.shape) != 2 or X.shape[0] != X.shape[1]:

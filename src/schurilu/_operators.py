@@ -145,6 +145,14 @@ def takes_blocks(op, inverse=True) -> bool:
     return belongs(op, "accepts_blocks", name) or not _own(declared.__module__)
 
 
+def block_product(op) -> Any:
+    """The matmat of op, or None if it has none or only one for a product that was replaced."""
+    block = getattr(op, "matmat", None)
+    if isinstance(op, LinearOperator):
+        return block if takes_blocks(op, inverse=False) else None
+    return block if block is None or belongs(op, "matmat", _acting(op, False)) else None
+
+
 def _only_matmul(op):
     """Whether op @ x of a product for several threads was replaced, and op(x) was not."""
     return (isinstance(op, _ParallelPlan) and not has_own_solve(op) and has_own_solve(op, ("__matmul__",))

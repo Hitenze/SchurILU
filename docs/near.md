@@ -90,7 +90,8 @@ and `info["converged"]` is false.
 and a few that test the factorization.
 A second search with a new random vector looks for further copies of a repeated
 eigenvalue and for closer eigenvalues that the first one missed.
-`check_multiplicity=False` skips it and saves up to half of the solves.
+`check_multiplicity=False` skips it and saves up to half of the solves, except when
+`v0` is an eigenvector already.
 
 | `info` entry | Meaning |
 |---|---|
