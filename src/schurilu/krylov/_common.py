@@ -8,7 +8,7 @@ from scipy.sparse.linalg import LinearOperator
 
 from schurilu import backend as _backend
 from schurilu._operators import (
-    _ParallelPlan, checked, has_own_solve, native, python_action, scale_power2, takes_blocks, unwrap_product, vector,
+    _ParallelPlan, checked, native, own_action, python_action, scale_power2, takes_blocks, unwrap_product, vector,
     vectors,
 )
 from schurilu._params import check_int
@@ -449,7 +449,7 @@ def precise(A, apply, dtype):
     of several threads that the user has replaced, if it raises in double precision. An
     error that has another reason comes again.
     """
-    if isinstance(A, np.ndarray) or issparse(A) or isinstance(A, _ParallelPlan) and has_own_solve(A):
+    if isinstance(A, np.ndarray) or issparse(A) or isinstance(A, _ParallelPlan) and own_action(A, False):
         return apply
 
     def call(v, *width):

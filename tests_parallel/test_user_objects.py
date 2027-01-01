@@ -5,6 +5,7 @@ method gives the result of the original one.
 """
 
 import functools
+import itertools
 from types import SimpleNamespace
 from typing import Any
 
@@ -286,8 +287,8 @@ def test_derived_product_for_single_precision_only(product, columns, method, bac
             return call(x)
 
     rhs = np.ones(N if columns is None else (N, columns), np.float32)
-    for solve in (si.pcg, si.fgmres):
-        x, info = solve(Inverse(S), rhs, tol=1e-4, method=method, backend=backend)
+    for solve, A in itertools.product((si.pcg, si.fgmres), (Inverse(S), replaced(sip.SpMV(S), "matvec", call))):
+        x, info = solve(A, rhs, tol=1e-4, method=method, backend=backend)
         assert not np.any(info)
         np.testing.assert_allclose(x, matrix() @ rhs, rtol=1e-3, atol=1e-3)
 
