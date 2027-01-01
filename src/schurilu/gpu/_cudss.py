@@ -202,17 +202,18 @@ class _Handle:
         return csr_tensor(S, self.device, False, copy=False)
 
 
-def _return_memory(*matrices) -> None:
+def _return_memory(*matrices, fixed=()) -> None:
     """Give the memory that PyTorch caches back to the card, for cuDSS, which allocates there.
 
     A cached segment stays if a tensor lives in it, so the CSR tensors go to the host meanwhile.
-    They must not share their memory with a tensor of the user.
+    They must not share their memory with a tensor of the user. The tensors in fixed stay.
     """
     stores = {}
+    fixed = {part.untyped_storage()._cdata for part in fixed}
     for A in matrices:
         for part in (A.crow_indices(), A.col_indices(), A.values()):
             store = part.untyped_storage()
-            if store.resizable():
+            if store.resizable() and store._cdata not in fixed:
                 stores[store._cdata] = store
     copies = [(store, store.clone() if store.device.type == "cpu" else store.cpu())
               for store in stores.values()]
@@ -225,16 +226,17 @@ def _return_memory(*matrices) -> None:
         store.copy_(copy)
 
 
-def _factor(lib, A, schur=None, wide=False, others=()) -> _Handle:
+def _factor(lib, A, schur=None, wide=False, others=(), kept=None) -> _Handle:
     """Build a handle. If the card is full, return PyTorch's cached memory and try once more.
 
-    others holds further matrices of the caller on the card.
+    others holds further matrices of the caller on the card. kept is an earlier handle, whose arrays
+    must not move: cuDSS has their addresses.
     """
     try:
         return _Handle(lib, A, schur, wide)
     except torch.cuda.OutOfMemoryError:
         pass
-    _return_memory(A, *others)
+    _return_memory(A, *others, fixed=() if kept is None else kept._arrays)
     return _Handle(lib, A, schur, wide)
 
 
@@ -352,10 +354,11 @@ class CuDSSResult(DirectSolver):
                 continue
             tried.append(exponents)
             try:
-                handle = _factor(self._lib, scaled, schur, others=(A,))
+                handle = _factor(self._lib, scaled, schur, others=(A,), kept=self._handle)
                 if handle.schur_shape()[1] > _INT32_MAX and handle._index == torch.int32:
                     handle.release()
-                    handle = _factor(self._lib, scaled, schur, wide=True, others=(A,))
+                    handle = _factor(self._lib, scaled, schur, wide=True, others=(A,),
+                                     kept=self._handle)
             except RuntimeError:
                 if self._handle is None:
                     raise

@@ -312,6 +312,36 @@ def test_the_scaling_with_the_fewest_replaced_pivots_stays(monkeypatch):
     assert len(made) == 1
 
 
+def test_memory_for_another_scaling_leaves_the_first_factors_in_place(monkeypatch):
+    """cuDSS has the addresses of their arrays, and all scalings share the integers of A."""
+    L = 2.**18
+    A = torch.sparse_csr_tensor(
+        torch.tensor([0, 2, 5, 6, 8], dtype=torch.int32),
+        torch.tensor([0, 1, 1, 2, 3, 2, 1, 3], dtype=torch.int32),
+        torch.tensor([L, L, 1 / L, 1 / L, 1 / L, 1 / L, 1, 2]), size=(4, 4))
+    made: Any = []
+    moved: Any = []
+    factor = _cudss._factor
+
+    def second_runs_out(*args, **kwargs):
+        if len(made) == 1:
+            fake_cudss.fail_next[:] = ["ALLOC_FAILED (2)"] * 2
+        made.append(None)
+        made[-1] = factor(*args, **kwargs)
+        return made[-1]
+
+    def empty_cache():
+        moved.extend(store._cdata for store, _ in sys._getframe(1).f_locals["copies"])
+
+    monkeypatch.setattr(_cudss, "_factor", second_runs_out)
+    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.cuda, "empty_cache", empty_cache)
+    with pytest.warns(RuntimeWarning, match="replaced"):
+        M = fake(A, 3, check_stability=False)
+    assert len(made) == 2 and M._handle is made[0] and moved
+    assert not {part.untyped_storage()._cdata for part in M._handle._arrays} & set(moved)
+
+
 def test_back_substitution_with_another_default_device():
     M = fake(sparse.identity(3, format="csr", dtype=np.float32), 1)
     b = torch.arange(1., 4., dtype=torch.float64)
