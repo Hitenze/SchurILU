@@ -239,6 +239,8 @@ def test_right_hand_sides_of_python_numbers():
     for b in ([1, 2**70, 3], [Fraction(1, 2), Fraction(3), 1], [1, 2j, 2**70]):
         x = np.array([complex(v) for v in b]) / [1, 64, 1]
         np.testing.assert_array_equal(M.solve(np.array(b, dtype=object)), x)
+    b = np.array([np.complex64(2 + 3j), np.float32(64), np.complex64(1j)], dtype=object)
+    np.testing.assert_array_equal(M.solve(b), [2 + 3j, 1, 1j])
 
 
 @pytest.mark.parametrize("dtype,units", [

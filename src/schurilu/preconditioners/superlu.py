@@ -47,7 +47,7 @@ class SuperLUResult:
         if b.ndim not in (1, 2) or b.shape[0] != self.n:
             raise ValueError(f"b must have shape (n,) or (n, k) with n={self.n}, got {b.shape}")
         if b.dtype.kind == "O":  # Python integers of any size and fractions
-            b = b.astype(complex if any(isinstance(v, complex) for v in b.flat) else float)
+            b = b.astype(complex if any(np.iscomplexobj(v) for v in b.flat) else float)
         b = b[self.perm]
         if self.row_scale is None:
             y = superlu_solve(self.lu.solve, self.dtype, b)
