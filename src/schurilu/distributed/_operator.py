@@ -6,7 +6,7 @@ from typing import Any, Callable, Optional
 
 import numpy as np
 
-from schurilu._operators import belongs, own_method
+from schurilu._operators import belongs, own_method, takes_blocks
 
 from ._layout import RowLayout, _checked_same, _comm, _gathered
 
@@ -288,7 +288,7 @@ def as_row_operator(A: Any, *, comm: Any = None) -> RowOperator:
         mm = getattr(A, "matmat", None)
         if mv is None:
             mv = getattr(A, "__matmul__", None)
-            if mm is None:
+            if mm is None and takes_blocks(A, inverse=False):
                 mm = mv
         elif mm is not None and not belongs(A, "matmat", "matvec"):
             mm = None
@@ -296,7 +296,8 @@ def as_row_operator(A: Any, *, comm: Any = None) -> RowOperator:
         if isinstance(A, RowOperator) and (A._rmv is not None or not own_method(A.rmatvec)):
             rmv = A.rmatvec
             rmm = A.rmatmat if belongs(A, "rmatmat", "rmatvec") else None
-        own = all(f is None or own_method(f) for f in (mv, mm, rmv, rmm))
+        own = all(f is None or own_method(f) and getattr(f, "__self__", None) is A
+                  for f in (mv, mm, rmv, rmm))
         return (np.dtype(A.dtype), mv, mm, rmv, rmm), own
 
     group = layout.comm if isinstance(layout, RowLayout) else _comm(comm)

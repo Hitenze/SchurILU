@@ -814,6 +814,29 @@ def test_reductions_per_step(monkeypatch):
     assert 20 <= counts[2] - counts[0] <= 30
 
 
+@pytest.mark.parametrize("method", ["pseudo", "block"])
+def test_products_of_the_user(method):
+    """Methods of another operator, and an @ that takes one vector."""
+    if MPI.COMM_WORLD.size > 1 and method == "block":
+        pytest.skip("needs one process")
+    rows = RowLayout.from_local_size(2)
+    d = np.array([2., 3.])
+    other = RowOperator(rows, lambda x: d * x, matmat=lambda X: d[:, None] * X)
+    op = RowOperator.from_local_matrix(rows, np.eye(rows.n)[rows.rows])
+    op.matvec, op.matmat = other.matvec, other.matmat
+
+    class Product:
+        layout, shape, dtype = rows, (rows.n, rows.n), float
+
+        def __matmul__(self, x):
+            return d * x
+
+    for A in (op, Product()):
+        x, info = si.fgmres(A, np.ones((2, 2)), method=method)
+        assert not info.any()
+        np.testing.assert_allclose(x, [[1 / 2] * 2, [1 / 3] * 2], rtol=1e-12)
+
+
 def test_checks_per_application_of_a_preconditioner():
     """A function that works on local rows needs none. One that communicates is checked."""
     from schurilu.distributed._layout import _nested
