@@ -196,10 +196,11 @@ def _factor(A: csr_matrix, tol: float, lfil: int, drop: int, dtype) -> ILUResult
     piv = A.diagonal().copy()
     limits = np.finfo(dtype)
     eps = np.float64(limits.eps)
-    # All in units of eps: the largest entries of the rows and columns of A, and the sums of the
-    # magnitudes of the terms of each pivot, which bound its rounding error.
+    # The largest entries of the rows and columns of A times eps, and the sums of the magnitudes of
+    # the terms of each pivot times the working precision, which bound its rounding error.
     row_max, col_max = (_largest(X.data * eps, X.indptr) for X in (A, C))
-    terms = _magnitudes(piv * eps)
+    unit = np.finfo(piv.dtype).eps
+    terms = _magnitudes(piv * unit)
     typical = _TypicalSize(A.data)
     npiv, first = 0, -1
     strict = drop != _DROP_MATLAB
@@ -321,7 +322,7 @@ def _factor(A: csr_matrix, tol: float, lfil: int, drop: int, dtype) -> ILUResult
             if m in upper:
                 term = multiplier * wu[m]
                 piv[m] -= term
-                terms[m] += abs(term * eps)
+                terms[m] += abs(term * unit)
 
     result = _to_result(n, L_idx, L_val, U_idx, U_val, inv_piv, dtype)
     result.n_pivot_replaced = npiv

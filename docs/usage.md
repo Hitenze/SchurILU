@@ -474,7 +474,7 @@ none).
 
 Crout ILU, ILUTP and ARMS replace a pivot if it is zero or so small that its
 reciprocal overflows. Crout ILU also replaces two kinds of small pivots. One is
-below `16 * eps` times the sum of the magnitudes of the terms it was computed
+below `16 * 2.2e-16` times the sum of the magnitudes of the terms it was computed
 from, so that it can be the rounding error of a zero. The other is so small that
 elimination with it would bury the entries of a later row and of a later column
 of `A` under rounding errors. Other small pivots stay, also in badly scaled

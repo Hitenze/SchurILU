@@ -132,7 +132,7 @@ compensation (its §4) is not implemented.
   - it is zero;
   - its reciprocal overflows (below about $5.6 \cdot 10^{-309}$ in double and
     $2.9 \cdot 10^{-39}$ in single precision);
-  - $|d_k| < 16\,\epsilon\,(|a_{kk}| + \sum_i |l_{ki} u_{ik}|)$. The pivot can
+  - $|d_k| < 16 \cdot 2.2 \cdot 10^{-16}\,(|a_{kk}| + \sum_i |l_{ki} u_{ik}|)$. The pivot can
     then be the rounding error of a zero;
   - elimination with it would bury the entries of $A$ in a later row $i$ and
     in a later column $j$ under rounding errors:

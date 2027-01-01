@@ -89,11 +89,12 @@ Factor<T> iluc(idx_t n, const I *Ap, const I *Aj, const T *Aa, double droptol,
     std::vector<KeepEntry<T>> ukeep, lkeep;
     TypicalSize<T> typical(Aa, nnz);
     const R smallest = R(1) / largest;  // smaller pivots have no finite reciprocal
-    // All in units of eps: the largest entries of the rows and columns of A, and the sums of the
-    // magnitudes of the terms of each pivot, which bound its rounding error.
+    // The largest entries of the rows and columns of A times eps, and the sums of the magnitudes of
+    // the terms of each pivot times the precision of T, which bound its rounding error.
+    const R unit = std::numeric_limits<R>::epsilon();
     std::vector<R> row_max(n, R(0)), col_max(n, R(0)), terms(n);
     for (idx_t i = 0; i < n; ++i) {
-        terms[i] = absval(D[i] * eps);
+        terms[i] = absval(D[i] * unit);
         for (idx_t p = idx_t(Ap[i]); p < idx_t(Ap[i + 1]); ++p) {
             const idx_t j = idx_t(Aj[p]);
             const R size = absval(Aa[p] * eps);
@@ -267,7 +268,7 @@ Factor<T> iluc(idx_t n, const I *Ap, const I *Aj, const T *Aa, double droptol,
             if (col != ukeep.end() && col->col == e.col) {
                 const T term = scalar_mul(mult, wu[e.col]);
                 D[e.col] -= term;
-                terms[e.col] += absval(term * eps);
+                terms[e.col] += absval(term * unit);
             }
         }
 

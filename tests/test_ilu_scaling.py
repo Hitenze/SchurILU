@@ -279,6 +279,16 @@ def test_iluc_replaces_the_rounding_error_of_a_zero_pivot(name, drop):
 
 
 @pytest.mark.parametrize("name", BACKENDS)
+@pytest.mark.parametrize("drop", [0, 1, 2, 3, 4, "matlab"])
+@pytest.mark.parametrize("dtype", [np.float32, np.complex64])
+def test_iluc_keeps_exact_pivots_of_single_precision_matrices(name, drop, dtype):
+    A = np.array([[1, 1], [1, 1 + 2.**-20]], dtype)
+    M = iluc(A, droptol=0, drop=drop, backend=name)
+    assert M.n_pivot_replaced == 0
+    np.testing.assert_array_equal(M.solve(A[:, 1]), [0, 1])
+
+
+@pytest.mark.parametrize("name", BACKENDS)
 @pytest.mark.parametrize("A, pivots", [
     ([[1, 0], [1e20, 1]], [1, 1]), ([[1, 1e20], [0, 1]], [1, 1]),
     ([[1, 2, 0], [1e20, 3e20, 1e20], [0, 1, 4]], [1, 1e20, 3]),
