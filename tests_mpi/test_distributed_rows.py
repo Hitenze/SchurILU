@@ -1,5 +1,7 @@
 """MPI row contracts, including single-rank failure injection."""
 
+import faulthandler
+from functools import partial
 from types import SimpleNamespace
 
 import numpy as np
@@ -315,6 +317,28 @@ def test_norm_of_an_array_that_can_be_called():
     want = 5 * np.sqrt(rows.size)
     np.testing.assert_allclose(rows.norm(np.poly1d([3., 4.])), want)
     np.testing.assert_allclose(rows.column_norms(np.poly1d([3., 4.]).coeffs[:, None]), [want])
+
+
+def test_any_function_can_compute_an_argument():
+    rows = RowLayout.from_local_size(2)
+    x = np.array([3., 4.])
+    want = 5 * np.sqrt(rows.size)
+    np.testing.assert_allclose(rows.norm(partial(np.array, [3., 4.])), want)
+    np.testing.assert_allclose(rows.norm(x.copy), want)
+    assert rows.sum(x.sum) == 7 * rows.size
+
+
+@pytest.mark.skipif(SIZE == 1, reason="needs several processes")
+def test_function_for_an_argument_can_communicate():
+    """It can also fail on one process before that."""
+    rows = RowLayout.from_local_size(1)
+    last = RANK == SIZE - 1
+    faulthandler.dump_traceback_later(60, exit=True)    # if the processes wait for each other
+    for collect in (rows.allgather, rows.gather, rows.sum, rows.norm):
+        collect(lambda: np.array([rows.sum(1.)]))
+        with pytest.raises(RuntimeError, match="ZeroDivisionError"):
+            collect(lambda: 1 / 0 if last else np.array([rows.sum(1.)]))
+    faulthandler.cancel_dump_traceback_later()
 
 
 def test_equal_metadata_with_other_bytes():

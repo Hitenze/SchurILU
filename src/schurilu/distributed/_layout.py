@@ -7,7 +7,6 @@ import threading
 from dataclasses import dataclass
 from itertools import accumulate
 from math import prod, sqrt
-from types import FunctionType
 from typing import Any, Callable, Optional, Sequence, Tuple, TypeVar, cast
 
 import numpy as np
@@ -39,10 +38,14 @@ def _comm(comm):
 
 
 class _Nested(threading.local):
-    """How many checked steps of each communicator this process is inside of."""
+    """How many checked steps of each communicator this process is inside of.
+
+    Also the number of checks so far, which tells whether a function communicates.
+    """
 
     def __init__(self):
         self.levels: dict[int, int] = {}
+        self.checks = 0
 
 
 _nested = _Nested()
@@ -65,6 +68,7 @@ def _agree(comm, error, stage, value=None):
         except Exception:
             text = "no readable message"
         failure = type(error).__name__, text, getattr(error, "_agreed", False)
+    _nested.checks += 1
     level = _nested.levels.get(comm.py2f(), 0)
     status = stage, level, failure, value if error is None else None
     while True:
@@ -169,9 +173,9 @@ def _same(comm, value: Any, name: str):
 
 
 def _buffer(x: Any, n: Optional[int] = None) -> np.ndarray:
-    # A function computes the array here, where a failure is raised on all ranks. Other
-    # callables can be arrays, such as np.poly1d.
-    if isinstance(x, FunctionType):
+    # A function computes the array here, where a failure is raised on all ranks. An array can
+    # be callable too, such as np.poly1d.
+    if callable(x) and not (hasattr(x, "__array__") or hasattr(x, "__getitem__")):
         x = x()
     a = np.asarray(x)
     if n is not None and (a.ndim not in (1, 2) or a.shape[0] != n):
@@ -306,17 +310,12 @@ class RowLayout:
             a = _buffer(x, self.nloc)
             tail = a.shape[1:]
             out = np.empty((self.n,) + tail, a.dtype) if root is None or self.rank == root else None
-            return a, out, (root, tail, a.dtype.str)
+            # Different layouts can share a communicator and a global size.
+            # Exchange one count per rank to keep metadata linear in group size.
+            metadata = root, tail, a.dtype.str
+            return (a, out, metadata), (self.nloc, metadata)
 
-        a: Any = None
-        out = metadata = error = None
-        try:
-            a, out, metadata = prepare()
-        except Exception as exc:
-            error = exc
-        # Different layouts can share a communicator and a global size.
-        # Exchange one count per rank to keep metadata linear in group size.
-        reports = _agree(self.comm, error, "gather rows", (self.nloc, metadata))
+        (a, out, metadata), reports = _gathered(self.comm, "gather rows", prepare)
         # A rank can hold another partition without a change of its own size.
         # Then only some ranks see a difference, so agree on the outcome.
         same = all(report == (n, metadata) for n, report in zip(self.counts, reports))
