@@ -221,6 +221,12 @@ def _factor_block(method, block, zero_block_pivots, **options):
 _ZERO_BLOCK_PIVOT = 0.02
 # One term this far above the median of its sum: the rest of the sum is lost to rounding.
 _DOMINANT_TERM = 1e6
+# A diagonal entry so far below the size of its row and column says nothing about the pivot.
+_SMALL_DIAGONAL = 1e-5
+
+
+def _row_maxima(A):
+    return A.max(axis=1).toarray().ravel()
 
 
 def _schur_diagonal(A, ids, eliminated):
@@ -228,11 +234,14 @@ def _schur_diagonal(A, ids, eliminated):
     Zero where there is no usable estimate."""
     d = A.diagonal()[eliminated]
     used = d != 0
+    if not used.any():
+        return np.zeros(len(ids), dtype=A.dtype)
     eliminated, d = eliminated[used], d[used]
     size = _magnitudes(d)
     root = np.sqrt(size)
-    terms = csr_matrix((A[ids][:, eliminated] @ diags(1 / root)).multiply(
-        (diags(size / d / root) @ A[eliminated][:, ids]).T.tocsr()))
+    left = (A[ids][:, eliminated] @ diags(1 / root)).tocsr()
+    right = (diags(size / d / root) @ A[eliminated][:, ids]).T.tocsr()
+    terms = csr_matrix(left.multiply(right))
     terms.eliminate_zeros()
     count = np.diff(terms.indptr)
     sizes = _magnitudes(terms.data)
@@ -245,7 +254,14 @@ def _schur_diagonal(A, ids, eliminated):
     median = sizes[order[terms.indptr[some] + (count[some] - 1) // 2]]
     largest = sizes[order[terms.indptr[some + 1] - 1]]
     estimate[some[~(largest <= _DOMINANT_TERM * median)]] = 0
-    return np.where(np.isfinite(total), estimate, 0)
+    # The size of a row of E D^-1 F times that of a column, with E and F balanced.
+    left, right = (csr_matrix((_magnitudes(X.data), X.indices, X.indptr), shape=X.shape)
+                   for X in (left, right))
+    balance = np.sqrt(_row_maxima(right.T) / _row_maxima(left.T))
+    balance[~((balance > 0) & np.isfinite(balance))] = 1
+    bound = _row_maxima(left @ diags(balance)) * _row_maxima(right @ diags(1 / balance))
+    usable = np.isfinite(total) & (_magnitudes(estimate) >= _SMALL_DIAGONAL * bound)
+    return np.where(usable, estimate, 0)
 
 
 def _zero_block_pivots(A, rows, cols, eliminated=None):
@@ -260,8 +276,7 @@ def _zero_block_pivots(A, rows, cols, eliminated=None):
     with np.errstate(under="ignore"):
         sizes = csr_matrix((_magnitudes(np.ldexp(parts, -shift).view(data.dtype)),
                             A.indices, A.indptr), shape=A.shape)
-        largest = np.maximum(sizes[rows].max(axis=1).toarray().ravel(),
-                             sizes[:, cols].max(axis=0).toarray().ravel())
+        largest = np.maximum(_row_maxima(sizes[rows]), _row_maxima(sizes[:, cols].T))
         pivots = np.ldexp(_ZERO_BLOCK_PIVOT * largest, shift)
     pivots[largest == 0] = _ZERO_BLOCK_PIVOT
     if eliminated is None or not len(eliminated):

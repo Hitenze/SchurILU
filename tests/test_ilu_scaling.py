@@ -478,7 +478,7 @@ def test_huge_entries_in_rows_of_a_zero_block(name, build):
         A = _saddle_point(12, 30, .1)
         A[145, A[145].indices[0]] = A[A[:, 160].tocoo().row[0], 160] = huge
         with backend.use_backend(name):
-            x, info = fgmres(A, b, M=build(A), tol=1e-8, restart=60, maxiter=60)
+            x, info = fgmres(A, b, M=build(A), tol=1e-8, restart=60, maxiter=45)
         assert info == 0
         assert np.linalg.norm(A @ x - b) <= 1.01e-8 * np.linalg.norm(b)
 
@@ -511,7 +511,7 @@ def test_gemslr_converges_with_badly_scaled_rows_and_columns(name, seed):
     b = rng.standard_normal(174)
     with backend.use_backend(name):
         M = GeMSLR(A, p=np.arange(174), lev_ptr=[0, 144, 174], rank_k=0, ilu_type="iluk")
-        x, info = fgmres(A, b, M=M, tol=1e-8, restart=174, maxiter=174)
+        x, info = fgmres(A, b, M=M, tol=1e-8, restart=174, maxiter=60)
     assert info == 0
     assert np.linalg.norm(A @ x - b) <= 1.01e-8 * np.linalg.norm(b)
 
@@ -530,6 +530,22 @@ def test_gemslr_zero_block_with_a_dominant_coupling(name, huge):
         M = GeMSLR(A, p=np.arange(174), lev_ptr=[0, 144, 174])
         x, info = fgmres(A, b, M=M, tol=1e-8, restart=100, maxiter=100)
     assert info == 0
+
+
+@pytest.mark.filterwarnings("ignore:.*zero or tiny pivot")
+@pytest.mark.parametrize("name", BACKENDS)
+@pytest.mark.parametrize("dtype", [np.float64, np.complex128])
+@pytest.mark.parametrize("small", [1e-20, 1e-8])
+@pytest.mark.parametrize("scale", [1., 1e3])
+def test_gemslr_zero_block_with_a_misleading_diagonal(name, dtype, small, scale):
+    """Without the coupling in the first block, the Schur diagonal looks like -small instead of 1."""
+    A = np.array([[1, 1, 0, 1], [0, 1, 1, 1], [1, small, 0, 0], [0, 1, 0, 0]], dtype=dtype)
+    d = scale**np.array([1, -1, 1, -1])
+    A, b = d[:, None] * A / d, d * np.arange(1., 5.)
+    with backend.use_backend(name):
+        M = GeMSLR(A, p=np.arange(4), lev_ptr=[0, 2, 4])
+        x, info = fgmres(A, b, M=M, tol=1e-8, restart=4, maxiter=8)
+    assert info == 0 and np.linalg.norm(A @ x - b) <= 1.01e-8 * np.linalg.norm(b)
 
 
 @pytest.mark.filterwarnings("ignore:.*zero or tiny pivot")

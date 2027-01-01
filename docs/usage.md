@@ -464,11 +464,12 @@ replaces `row_max`. `GeMSLR` and `arms(variant="armsc")` factor blocks and take
 the mean over the block. If the block is zero, each pivot becomes `0.02` times
 the largest magnitude in its row and column of `A`. In `GeMSLR` it is the
 diagonal of `-E D^-1 F` instead, where `D` is the diagonal of the levels above,
-unless there is no such entry or one term is over `1e6` times the median of its
-sum. In `arms` it is the diagonal of the Schur complement before dropping,
-unless that is zero up to rounding errors. A nonpositive or nonfinite
-replacement size defaults to one before applying the floor. Nonzero pivots
-retain their sign or complex phase. Exact zeros receive a positive real value.
+unless that is zero or far smaller than the rest of its row and column, or one
+term is over `1e6` times the median of its sum. In `arms` it is the diagonal of
+the Schur complement before dropping, unless that is zero up to rounding
+errors. A nonpositive or nonfinite replacement size defaults to one before
+applying the floor. Nonzero pivots retain their sign or complex phase. Exact
+zeros receive a positive real value.
 
 Modified ILU(0) raises tiny pivots only to the floor to preserve near-zero
 row sums. These routines warn once per factorization with replacements.
