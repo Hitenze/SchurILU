@@ -752,6 +752,18 @@ def test_zero_row_ignores_unused_storage(name, factor, unused):
 
 @pytest.mark.parametrize("name", BACKENDS)
 @pytest.mark.parametrize("scale", [False, True])
+def test_arms_cancelled_row_with_fill_among_its_multipliers(name, scale):
+    """The fill limit keeps the multiplier of an entry that the row of A does not have."""
+    A = np.array([[4., -2, 0, 0], [0, 1, 1, 0], [4, 0, 2 + 2**-51, 1], [0, 0, 1, 1.25]])
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        M = arms(A, backend=name, droptol=0, nlev=1, bsize=1, scale=scale, tol_dd=0,
+                 lfil=[5, 5, 5, 1, 5, 5, 5])
+    np.testing.assert_allclose(M.solve(A[:, 3]), [0, 0, 0, 1], atol=1e-14)
+
+
+@pytest.mark.parametrize("name", BACKENDS)
+@pytest.mark.parametrize("scale", [False, True])
 def test_arms_schur_row_of_rounding_errors(name, scale):
     A = np.array([[3., 0., 3.], [0., 4., 2.], [2., .5, 2.]])
     options = dict(nlev=1, bsize=1, tol_dd=.5, last_ordering=False, droptol=.2, scale=scale, backend=name)

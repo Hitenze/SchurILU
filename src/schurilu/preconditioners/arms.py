@@ -157,12 +157,11 @@ def _pilu(B, F, E, C, droptol, lfil, scaled, dtype):
         # Scaled rows have size about one; other rows need the mean of |a_ij|.
         return 1 if scaled else _row_mean_abs(np.concatenate([left, right]))
 
-    def cancelled(cols, vals, ec, ev, cc, cv, multipliers):
+    def cancelled(cols, vals, cc, cv, multipliers, before):
         # Whether rounding errors explain each entry. If no operation was rounded, a small entry is
         # exact and stays. An elimination or scaled rows can have rounded the terms before.
         half = limits.eps / 2
         rounded = scaled or any(L_c[j].size or U_c[j].size for j, _ in multipliers)
-        given = dict(zip(ec.tolist(), ev.astype(dtype)))
         errors = np.zeros(cols.size, dtype=limits.dtype)
         exact = [_fractions(0.)] * cols.size
         where = np.searchsorted(cols, cc)
@@ -170,7 +169,7 @@ def _pilu(B, F, E, C, droptol, lfil, scaled, dtype):
         for at, v in zip(where.tolist(), cv):
             exact[at] = _fractions(v)
         for j, fact in multipliers:
-            rounded = rounded or any(_minus_product(_fractions(given[j]), fact, piv[j]))
+            rounded = rounded or any(_minus_product(_fractions(before[j]), fact, piv[j]))
             term = np.zeros_like(W_v[j])
             _subtract_scaled(term, slice(None), fact, W_v[j])
             where = np.searchsorted(cols, W_c[j])
@@ -275,9 +274,11 @@ def _pilu(B, F, E, C, droptol, lfil, scaled, dtype):
         heapq.heapify(heap)
         gc: List[int] = []
         gv: List[Any] = []
+        before = {}  # the entries that the multipliers eliminate
         while heap:
             j = heapq.heappop(heap)
             fact = w[j] * dinv[j]
+            before[j] = w[j]
             mark[j] = False
             w[j] = 0
             if abs(fact) > drop3:
@@ -322,7 +323,7 @@ def _pilu(B, F, E, C, droptol, lfil, scaled, dtype):
             a = _magnitudes(svals)
             tnorm = float(np.cumsum(a)[-1]) if a.size else 0.
         if (0 < tnorm <= 2 * (1 + len(multipliers)) * noise
-                and cancelled(scols, svals, ec, ev, cc, cv, multipliers)):
+                and cancelled(scols, svals, cc, cv, multipliers, before)):
             tnorm = 0.
         if np.isinf(tnorm):
             a = _magnitudes(svals * np.finfo(dtype).tiny)
