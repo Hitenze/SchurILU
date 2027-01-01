@@ -14,7 +14,7 @@ from typing import Any, List, Optional
 import numpy as np
 from scipy.sparse.linalg import LinearOperator
 
-from schurilu._operators import action, belongs, own_action, scale_power2, takes_blocks
+from schurilu._operators import action, belongs, own_action, own_method, scale_power2, takes_blocks
 
 from ._block_fgmres import DEFLATION
 from ._common import _scaled_matrix, add_scaled, block_guess, block_rhs, iteration_limit, tolerances
@@ -566,11 +566,11 @@ class TorchVectors(_Sums):
                     return copies[x.dtype] @ x
             return self._checked(apply, name), True
         factor = not inverse or hasattr(op, "solve")
-        own = factor and own_action(op, inverse)
         apply = both = action(op, inverse)
         if (apply == getattr(op, "matvec", None) and callable(getattr(op, "matmat", None))
                 and belongs(op, "matmat", "matvec")):
             both = op.matmat
+        own = factor and own_action(op, inverse) and (both is apply or own_method(both))
         # Matrices and factors of this package take blocks without saying so. A matmat needs
         # no further sign, but accepts_blocks = False rules blocks out.
         blocks = factor and own_action(op, inverse, blocks=True) or (

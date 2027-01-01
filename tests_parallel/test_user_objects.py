@@ -347,6 +347,18 @@ def test_operator_with_a_property_that_raises():
         np.testing.assert_allclose(solver(Double(), np.ones(3))[0], np.full(3, .5))
 
 
+def test_block_product_that_reuses_its_output():
+    class Product(gpu.GpuMatrix):
+        def matmat(self, X):
+            return buffer[:, :X.shape[1]].copy_(super().matmat(X))
+
+    rhs = torch.tensor([[1., 2, 1, 0], [1, 1, 0, 1]], dtype=torch.float64)
+    buffer = torch.empty(4, 2, dtype=rhs.dtype).T
+    x, info = si.fgmres(Product(np.diag([1., 2]), device="cpu"), rhs, maxiter=2, method="pseudo")
+    assert not np.any(info)
+    np.testing.assert_allclose(x[1], rhs[1] / 2)
+
+
 def test_class_that_cannot_be_hashed():
     class Meta(type):
         def __eq__(cls, other):
