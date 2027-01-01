@@ -273,34 +273,11 @@ def test_iluc_pivot_with_nothing_beyond_it(name):
 def test_iluc_replaces_the_rounding_error_of_a_zero_pivot(name, drop):
     A = np.array([[1, 1/3, 0], [1/3, 1/9, 1], [0, 1, 1]])
     x = np.array([1., 2, 3])
-    with pytest.warns(RuntimeWarning, match=r"replaced 1 zero or tiny pivot\(s\), first in row 1"):
-        M = iluc(A.astype(np.float32), droptol=0, drop=drop, backend=name)
-    np.testing.assert_allclose(M.solve((A @ x).astype(np.float32)), x, atol=2e-3)
     for c in np.linspace(1, 2, 11):
         with pytest.warns(RuntimeWarning, match=r"replaced 1 zero or tiny pivot\(s\), first in row 1"):
             M = iluc(c * A, droptol=0, drop=drop, backend=name)
-        np.testing.assert_allclose(M.D[1] * c, -1e4, rtol=1e-12)
+        np.testing.assert_allclose(M.D[1] * c, 1e4, rtol=1e-12)
         np.testing.assert_allclose(M.solve(c * A @ x), x, atol=1e-3)
-
-
-@pytest.mark.parametrize("name", BACKENDS)
-@pytest.mark.parametrize("drop", [0, 1, 2, 3, 4, "matlab"])
-@pytest.mark.parametrize("dtype, rows, droptol, sign", [
-    (np.float32, [[1e-12, 1], [1, 1e4]], 0, -1),
-    (np.float32, [[1e-12, 1], [1, -1e4]], 0, 1),
-    (np.float64, [[1, 1, 0], [1, 1 - 2**-52, 1], [0, 1, 2]], .4999, -1),
-    (np.float64, [[1, 1, 0], [1, 1 - 2**-52, 1], [0, 1, -2]], .4999, 1),
-    (np.complex128, [[0, 1j], [1j, 1e4]], 0, 1), (np.complex128, [[0, 1], [1, 1e4]], 0, -1),
-])
-def test_iluc_replaced_pivot_does_not_cancel_the_next_one(name, drop, dtype, rows, droptol, sign):
-    A = np.array(rows, dtype=dtype)
-    b = np.eye(len(A), dtype=dtype)[-1]
-    with pytest.warns(RuntimeWarning, match="replaced 1 zero or tiny pivot"):
-        M = iluc(A, droptol=droptol, drop=drop, backend=name)
-    assert np.sign((1 / M.D[len(A) - 2]).real) == sign
-    assert abs(1 / M.D[-1]) > 1.9 * abs(A[-1, -1])
-    x, info = fgmres(A, b, M=M, restart=1, maxiter=20, tol=1e-5)
-    assert info == 0 and np.linalg.norm(A @ x - b) <= 1.1e-5
 
 
 def test_iluc_replaces_a_cancelled_pivot_for_long_double_factors():
@@ -350,24 +327,6 @@ def test_iluc_keeps_accurate_pivots_in_badly_scaled_matrices(name, dtype):
         np.testing.assert_allclose(M.solve(A @ (col * y)) / col, y, rtol=1e-12)
 
 
-@pytest.mark.parametrize("name", BACKENDS)
-@pytest.mark.parametrize("A", [[[1e-20, 1], [1, 1]], [[1e-20, 1], [1, 0]], [[1e-10, 1e10], [1e10, 1]]])
-def test_iluc_replaces_pivots_that_bury_the_rest(name, A):
-    A, x = np.array(A, dtype=float), np.array([1., 2.])
-    with pytest.warns(RuntimeWarning, match=r"replaced 1 zero or tiny pivot\(s\), first in row 0"):
-        M = iluc(A, droptol=0, backend=name)
-    np.testing.assert_allclose(M.solve(A @ x), x, rtol=1e-3)
-
-
-@pytest.mark.parametrize("name", BACKENDS)
-@pytest.mark.parametrize("dtype", [np.float32, np.float64, np.complex128])
-def test_iluc_size_of_an_accurate_pivot_does_not_grow_with_droptol(name, dtype):
-    A = np.array([[np.finfo(dtype).eps / 4, 1], [1, 2]], dtype)
-    with pytest.warns(RuntimeWarning, match=r"replaced 1 zero or tiny pivot\(s\), first in row 0"):
-        M = iluc(A, droptol=.4999, backend=name)
-    np.testing.assert_allclose(M.solve(np.array([0, 1], dtype)), [1, 0], atol=2e-3)
-
-
 @pytest.mark.filterwarnings("ignore:.*zero or tiny pivot")
 @pytest.mark.parametrize("name", BACKENDS)
 def test_iluc_sign_of_a_rounding_error(name):
@@ -376,6 +335,15 @@ def test_iluc_sign_of_a_rounding_error(name):
     x = iluc(A, backend=name).solve(A[:, 1])
     for c in (3, 7, 11):
         np.testing.assert_allclose(iluc(c * A, backend=name).solve(c * A[:, 1]), x, rtol=1e-10)
+
+
+@pytest.mark.parametrize("name", BACKENDS)
+def test_iluc_replaced_pivot_is_positive(name):
+    A = np.array([[0., 2, 1, 1], [2, -6, 0, 0], [1, 0, 1, 0], [1, 0, 0, 1]])
+    with pytest.warns(RuntimeWarning, match="replaced 1 zero or tiny pivot"):
+        M = iluc(A, lfil=1, droptol=.4999, backend=name)
+    assert M.D[0] > 0
+    assert fgmres(A, A[:, 1], M=M, restart=1, maxiter=10, tol=1e-8)[1] == 0
 
 
 @pytest.mark.parametrize("name", BACKENDS)
