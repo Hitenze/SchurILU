@@ -439,15 +439,21 @@ def test_block_solver_that_reuses_its_output(backend):
     np.testing.assert_allclose(M.solve(b), want, rtol=1e-12)
 
 
-def test_copied_plan_moves_with_its_own_factor():
+@pytest.mark.parametrize("plan", [sip.Prepared, sip.prepare])
+def test_copied_plan_moves_with_its_own_factor(plan):
     """With readonly=False later changes to the factor do not reach the plan, nor its copies."""
     from schurilu.gpu import _prepare
 
-    F = si.ilu0(matrix())
-    for plan in (sip.Prepared(F, readonly=False), sip.prepare(F, readonly=False)):
-        want = plan.solve(b)
-        F.D[:] *= 4
-        np.testing.assert_allclose(_prepare.prepare(plan, "cpu").solve(torch.from_numpy(b)), want)
+    F = si.ilu0(matrix(), nB=20)
+    G: Any = _prepare.prepare(si.ilu0(matrix(), nB=20), "cpu")
+    P = plan(F, readonly=False)
+    F.D[:] *= 4
+    M: Any = _prepare.prepare(P, "cpu")
+    v = torch.from_numpy(b)
+    np.testing.assert_allclose(M.solve(v), P.solve(b), rtol=1e-12)
+    np.testing.assert_allclose(M.solve(v), G.solve(v), rtol=1e-12)
+    assert M.nB == 20 and M.S is not None
+    np.testing.assert_allclose(M.back_substitute(*M.eliminate(v)), G.back_substitute(*G.eliminate(v)), rtol=1e-12)
 
 
 def test_derived_class_names_an_argument_like_the_matrix():
