@@ -346,3 +346,14 @@ def test_copied_plan_moves_with_its_own_factor():
         want = plan.solve(b)
         F.D[:] *= 4
         np.testing.assert_allclose(_prepare.prepare(plan, "cpu").solve(torch.from_numpy(b)), want)
+
+
+def test_derived_class_names_an_argument_like_the_matrix():
+    class Named(sip.SpMV):
+        def __init__(self, name, A):
+            self.name = name
+            super().__init__(A)
+
+    A = matrix()
+    np.testing.assert_allclose(Named("example", A=A) @ b, A @ b)
+    np.testing.assert_allclose(sip.SpMV(A=A) @ b, A @ b)

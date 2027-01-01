@@ -273,8 +273,9 @@ class SpMV(_Plan):
     An Apple GPU ("mps") takes only float32.
     """
 
-    def __new__(cls, A: Any = None, *args: Any, device: Any = None, **options: Any) -> Any:
+    def __new__(cls, A: Any = None, /, *args: Any, device: Any = None, **options: Any) -> Any:
         # A derived class can take other arguments, which only its own __init__ knows.
+        A = options.pop("A", A)
         if cls is SpMV and _matrix_device(A, *args, device=device, **options).type != "cpu":
             from schurilu.gpu import GpuMatrix
 
