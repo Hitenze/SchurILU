@@ -321,6 +321,18 @@ def test_back_substitution_with_another_default_device():
     torch.testing.assert_close(x, b)
 
 
+@pytest.mark.parametrize("A", [[[1, 1, 0], [1, 1, 1], [0, 3, 3.000005]],
+                               [[1, 0, 4], [0, 1, 1], [4, 1, 1.00001]]])
+def test_single_precision_gemslr_with_a_nearly_singular_inner_level(cpu_as_gpu, A):
+    """A is well conditioned. A solve with its trailing block amplifies rounding errors by 1e5."""
+    A = np.array(A, dtype=np.float32)
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", "GeMSLR: dropped", RuntimeWarning)
+        M = si.GeMSLR(sparse.csr_matrix(A), device="cuda", p=np.arange(3), lev_ptr=[0, 1, 2, 3], rank_k=2,
+                      block_method=_dense.dense_lu)
+    np.testing.assert_allclose(M.solve(A[:, 1]), [0, 1, 0], atol=1e-5)
+
+
 def test_integer_types_of_the_schur_complement(monkeypatch):
     A = matrix(60)
     expected = fake(A, 20)

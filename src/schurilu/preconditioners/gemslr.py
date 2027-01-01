@@ -47,16 +47,19 @@ def _check_partition(p, lev_ptr, n):
     return p, lev_ptr
 
 
-def _drop_unit_eigenvalues(V, H, tol):
-    """Remove the Schur directions of H whose eigenvalue lies within tol of 1."""
+def _drop_unit_eigenvalues(V, H, tol, smallest=0.):
+    """Remove the Schur directions of H whose eigenvalue lies within tol of 1.
+
+    tol is relative to the largest eigenvalue. The distance kept is at least smallest.
+    """
     m = len(H)
     if m == 0:
         return V, H, 0
     values = np.linalg.eigvals(H)
     scale = max(1.0, float(np.max(np.abs(values))))
-    if not np.any(np.abs(1 - values) <= tol * scale):
+    cutoff = max(tol * scale, smallest)
+    if not np.any(np.abs(1 - values) <= cutoff):
         return V, H, 0
-    cutoff = tol * scale
     if np.iscomplexobj(H):
         T, Q, keep = schur(H, output="complex", sort=lambda z: abs(1 - z) > cutoff)
     else:
@@ -339,10 +342,13 @@ class GeMSLR:
         schur_error: Any = (_SchurError(self, levi) if self._hierarchy is None
                             else self._hierarchy.schur_error(levi))
         work_dtype = np.result_type(self.dtype, np.float64)
-        if self.device is None or self.dtype == work_dtype:
-            self._unit_tol = float(np.sqrt(np.finfo(np.float64).eps))
-        else:  # the device solves in single precision, where sqrt(eps) would drop useful directions
-            self._unit_tol = 10 * float(np.finfo(self.dtype).eps)
+        unit_tol, smallest = float(np.sqrt(np.finfo(np.float64).eps)), 0.0
+        if self.device is not None and self.dtype != work_dtype:
+            # The device solves in single precision, where sqrt(eps) would drop useful directions.
+            # Inside, solves with a nearly singular S are worse, and the level above makes up for
+            # a dropped direction.
+            eps = float(np.finfo(self.dtype).eps)
+            unit_tol, smallest = 10 * eps, eps**0.5 if levi else 0.0
         if rank_k == nC and self.arnoldi_maxiter >= nC:
             m = nC
             V = np.eye(nC, dtype=work_dtype)
@@ -379,11 +385,11 @@ class GeMSLR:
             level["G"] = np.zeros((0, 0))
             return
 
-        V, H, dropped = _drop_unit_eigenvalues(V, H, self._unit_tol)
+        V, H, dropped = _drop_unit_eigenvalues(V, H, unit_tol, smallest)
         if dropped:
             warnings.warn(
                 f"GeMSLR: dropped {dropped} low-rank direction(s) with eigenvalue "
-                f"within {self._unit_tol:.0e} of 1 (near-singular Schur complement)",
+                f"within {max(unit_tol, smallest):.0e} of 1 (near-singular Schur complement)",
                 RuntimeWarning,
                 stacklevel=2,
             )
