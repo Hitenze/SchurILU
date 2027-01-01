@@ -11,7 +11,7 @@ from schurilu import krylov
 from schurilu._params import check_int, check_real
 
 from ._probes import _Probes, _real, _stderr
-from ._slq import _factor
+from ._slq import _factor, _width
 
 _NAMES = ("length_scale", "amplitude", "noise")
 
@@ -141,7 +141,7 @@ class GradientEstimate:
 
 def logdet_gradient(A, *, parameters=None, derivatives=None, P=None,
                     control_variate: bool = False, probes=16, seed: int = 0,
-                    probe_start: int = 0, probe_comm=None, batch_size: int = 8,
+                    probe_start: int = 0, probe_comm=None, batch_size: Optional[int] = None,
                     tol=1.e-8, maxiter: int = 1000) -> GradientEstimate:
     """Estimate tr(A^-1 dA) for each real parameter of a positive definite A.
 
@@ -153,10 +153,10 @@ def logdet_gradient(A, *, parameters=None, derivatives=None, P=None,
     plan = _Probes(A, probes, seed, probe_start, probe_comm, P)
 
     def controls():
-        return (check_int(batch_size, "batch_size", 1), check_real(tol, "tol"),
-                check_int(maxiter, "maxiter", 1))
-    width, rt, limit = plan.all("gradient options", controls)
-    plan.same((width, rt, limit), "gradient options")
+        return check_real(tol, "tol"), check_int(maxiter, "maxiter", 1)
+    width = _width(plan, batch_size, A)
+    rt, limit = plan.all("gradient options", controls)
+    plan.same((rt, limit), "gradient options")
     # A single-precision iterate can stall well above its epsilon. Iterate
     # in float64 and keep the original operator with its product precision.
     plan.dtype = np.result_type(plan.dtype, np.float64)

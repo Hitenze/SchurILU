@@ -50,6 +50,16 @@ def test_nonsymmetric_matrices(dtype):
     assert abs(est.trace(real).value - 600.) < 5*est.trace(real).stderr
 
 
+def test_rounded_entries_are_symmetric():
+    """Entries computed in float32 differ from their mirror images by about 1e-7."""
+    x = np.random.default_rng(0).random((200, 2))
+    A = np.exp(-4*((x[:, None] - x)**2).sum(2)) + .1*np.eye(200)
+    A += np.triu(3e-7*A, 1)
+    exact = np.linalg.slogdet(A)[1]
+    assert est.logdet(A, probes="basis", m=60).value == pytest.approx(exact, abs=1e-3)
+    est.logdet_gradient(A, derivatives={"a": np.eye(200)})
+
+
 def test_truncation_of_unfinished_runs():
     A = sparse.diags(np.linspace(1., 50., 60)).tocsr()
     exact = np.log(np.linspace(1., 50., 60)).sum()
@@ -63,7 +73,7 @@ def test_default_batches():
     widths = []
 
     class Operator:
-        shape, dtype, accepts_blocks = (40, 40), np.dtype(float), True
+        shape, dtype, accepts_blocks = (30, 30), np.dtype(float), True
 
         def matvec(self, x):
             widths.append(1 if x.ndim == 1 else x.shape[1])
@@ -74,6 +84,10 @@ def test_default_batches():
     A = np.diag(np.arange(1., 31.))
     dense, one = (est.logdet(X, probes=10, seed=1) for X in (A, sparse.csr_matrix(A)))
     np.testing.assert_allclose(one.samples, dense.samples, rtol=1e-10)
+    for X, width in (A, 8), (sparse.csr_matrix(A), 1):
+        widths.clear()
+        est.logdet_gradient(X, derivatives={"a": Operator()}, probes=10)
+        assert max(widths) == width
 
 
 def test_preconditioned_logdet_and_offset():

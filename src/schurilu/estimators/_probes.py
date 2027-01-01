@@ -81,8 +81,8 @@ class _Probes:
         self.group = self.rows.comm if self.rows is not None else (
             None if probe_comm is None else schurilu.distributed._layout._comm(probe_comm))
         self.explicit: Any = None
-        single = np.dtype(getattr(A, "dtype", float)).char in "efF"
-        limit = np.sqrt(np.finfo(np.float32 if single else float).eps)
+        # A float64 matrix can hold entries that were computed in float32.
+        limit = np.sqrt(np.finfo(np.float32).eps)
 
         def setup():
             if self.rows is not None and probe_comm is not None:

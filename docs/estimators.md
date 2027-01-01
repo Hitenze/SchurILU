@@ -44,9 +44,9 @@ which needs fewer steps and has less variance. `logdet_P` supplies the log deter
   `m` is large enough when `truncation` is well below `stderr`. With `m=1` it is infinite.
 - `seed` fixes the probes, for any number of processes. `probe_start` continues
   with further ones.
-- `slq` and `logdet` run `batch_size` probes together, with one product of `A` in each
-  step: by default 8, which is much faster for kernel matrices, and one for a SciPy sparse
-  matrix. They keep `m` vectors for each of these probes, `2m` with `P`. A smaller
+- `batch_size` probes run together, with one product of `A` in each step: by default 8,
+  which is much faster for kernel matrices, and one for a SciPy sparse matrix. `slq` and
+  `logdet` keep `m` vectors for each of these probes, `2m` with `P`. A smaller
   `batch_size` or a window `reorth` needs less memory.
 - `probes` can also be an array with one probe `z` per column, drawn so that the mean of
   `z zᴴ` is the identity. `probes="basis"` uses all coordinate directions, for an exact trace.
