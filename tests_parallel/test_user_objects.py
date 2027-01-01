@@ -335,3 +335,14 @@ def test_block_solver_that_reuses_its_output(backend):
         part = level.get("ilu_B") or level["ilu_C"]
         part.solve = lambda x, solve=part.solve, out=np.empty(part.n): np.add(solve(x), 0, out=out)
     np.testing.assert_allclose(M.solve(b), want, rtol=1e-12)
+
+
+def test_copied_plan_moves_with_its_own_factor():
+    """With readonly=False later changes to the factor do not reach the plan, nor its copies."""
+    from schurilu.gpu import _prepare
+
+    F = si.ilu0(matrix())
+    for plan in (sip.Prepared(F, readonly=False), sip.prepare(F, readonly=False)):
+        want = plan.solve(b)
+        F.D[:] *= 4
+        np.testing.assert_allclose(_prepare.prepare(plan, "cpu").solve(torch.from_numpy(b)), want)

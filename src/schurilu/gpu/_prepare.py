@@ -302,7 +302,7 @@ def prepare(factor, device="cuda") -> GpuFactor:
     if getattr(factor, "backend", None) == "parallel" and hasattr(factor, "factor"):
         # With readonly=False the plan has a copy of its own, and `factor` can have changed since.
         host, p, op = getattr(factor, "_own", factor.factor), factor.p, factor._op
-    if type(host) is ILUResult:
+    if type(host) is ILUResult and (op is None or factor.readonly or hasattr(factor, "_own")):
         return from_factor(host, device, p)
     dtype = np.dtype(host.dtype)
     if isinstance(host, ARMSResult):
