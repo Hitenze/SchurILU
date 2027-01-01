@@ -500,22 +500,25 @@ def test_free_chain_with_stiff_links(stiffness):
         np.testing.assert_allclose(r.eigenvalues, w, atol=w[3] * (4 / stiffness) + 1e-15 * stiffness)
 
 
+def near_or_open(*args, **options):
+    """Rounding errors may leave the order open, which the result has to say."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        r = eigen.near(*args, **options)
+    assert r.info["status"] in ("converged", "order_open")
+    return r
+
+
 @pytest.mark.parametrize("stiffness", [1e10, 1e12, 1e13, 1e15, 1e16])
 def test_soft_and_stiff_free_chains(stiffness):
     A = sp.block_diag([free_chain(np.ones(59)), free_chain(np.full(99, stiffness))])
     soft = 2. - 2. * np.cos(np.arange(60) * np.pi / 60)
     for k in (1, 2, 3, 5):
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", RuntimeWarning)
-            r = eigen.near(A, k, 0.)
-        if stiffness < 1e14:
-            assert r.info["converged"]
+        r = near_or_open(A, k, 0.)
+        assert r.info["converged"] or stiffness > 1e14
         if r.info["converged"]:
             np.testing.assert_allclose(r.eigenvalues, np.r_[0., soft][:k],
                                        atol=1e-15 * min(stiffness, 1e13))
-        else:
-            assert r.info["status"] == "order_open"
-    assert r.info["converged"] == (stiffness < 1e14)
 
 
 @pytest.mark.parametrize("n", [3, 12])
@@ -634,10 +637,10 @@ def test_shift_too_far_to_tell_the_eigenvalues_apart():
     r = eigen.near(A, 3, -1e9)
     assert r.info["converged"]
     np.testing.assert_allclose(r.eigenvalues, w[:3], atol=1e-5)
-    for sigma in (-1e12, -1e16):
-        with pytest.warns(RuntimeWarning, match="did not converge"):
-            r = eigen.near(A, 3, sigma)
-        assert r.info["status"] == "order_open"
+    r = near_or_open(A, 3, -1e12)
+    if r.info["converged"]:
+        np.testing.assert_allclose(r.eigenvalues, w[:3], atol=1e-5)
+    assert near_or_open(A, 3, -1e16).info["status"] == "order_open"
 
 
 def test_default_limit_includes_the_rounding_of_the_shift():
@@ -720,7 +723,7 @@ def test_residuals_belong_to_the_returned_values():
     r = eigen.near(A, 1, 1e12 + .1)
     assert r.info["converged"] and abs(r.eigenvalues[0] - (1e12 + 1)) < 2e-4
     with pytest.warns(RuntimeWarning, match="did not converge"):
-        r = eigen.near(A, 1, 1e12 + .1, tol=1e-7)
+        r = eigen.near(A + np.diag([.1, 0.]), 1, 1e12 + .1, tol=1e-7)
     assert r.eigenvalues.size == 0 and r.info["status"] == "residual_rejected"
 
 
@@ -752,8 +755,66 @@ def test_order_in_a_cluster_of_inverse_values():
 @pytest.mark.parametrize("k", [1, 3])
 def test_far_shift_with_stiff_rows(stiff, k):
     A = sp.diags(np.r_[np.arange(10.), np.full(stiff, 1e15)])
-    with pytest.warns(RuntimeWarning, match="did not converge"):
-        assert eigen.near(A, k, -1e13).info["status"] == "order_open"
+    r = near_or_open(A, k, -1e13)
+    if r.info["converged"]:
+        np.testing.assert_allclose(r.eigenvalues, np.arange(k), atol=1e-4)
+
+
+def test_closest_eigenvalue_next_to_a_huge_one():
+    for big in (2.**52, 1e20, 1e36):
+        for M in (None, np.eye(3)):
+            r = eigen.near(np.diag([0., 1., big]), 1, 1., M=M)
+            assert r.info["converged"]
+            np.testing.assert_allclose(r.eigenvalues, [1.])
+            r = eigen.near(np.diag([0., 0., big]), 1, 0., M=M)
+            assert r.info["converged"]
+            np.testing.assert_allclose(r.eigenvalues, [0.], atol=1e-14)
+    # Its two rows cancel up to rounding errors.
+    h = 2.**51
+    r = eigen.near(np.array([[1., 0., 0.], [0., h, -h], [0., -h, h]]), 1, 1.)
+    assert r.info["converged"]
+    np.testing.assert_allclose(r.eigenvalues, [1.])
+    s = 2.**52
+    for M in (None, np.eye(3)):
+        r = eigen.near(np.diag([s - 3, s, .1]), 1, s, M=M)
+        assert r.info["converged"] and r.eigenvalues[0] == s
+
+
+def test_far_shift_returns_the_closest_or_says_it_is_open():
+    cases = [(1e14 + np.arange(4.), 0., 1e14), ([1., 2.], 1e14, 2.), ([1., 2.], -1e14, 1.),
+             ([1., 1.0001, 1e4], -9e9, 1.)]
+    for d, sigma, true in cases:
+        for seed in range(4):
+            for v0 in (None, np.eye(len(d))[0], np.eye(len(d))[1]):
+                r = near_or_open(np.diag(d), 1, sigma, seed=seed, v0=v0)
+                assert not r.info["converged"] or r.eigenvalues[0] == pytest.approx(true, rel=1e-14)
+
+
+@pytest.mark.parametrize("ratio", [1e10, 1e12, 1e20])
+def test_soft_eigenvalues_next_to_a_huge_mass(ratio):
+    d, m = np.array([1., 1.001, 1.002, 1.5]), np.array([ratio, 1., 1., 1.])
+    for tol in (None, 1e-11):
+        r = eigen.near(np.diag(d * m), 1, 1.1, M=np.diag(m), tol=tol)
+        assert r.info["converged"]
+        np.testing.assert_allclose(r.eigenvalues, [1.002], rtol=1e-12)
+    r = eigen.near(np.diag([1e-10, 2e-10, 3e10]), 2, 0., M=np.diag([1e-10, 1e-10, 1e10]))
+    assert r.info["converged"]
+    np.testing.assert_allclose(r.eigenvalues, [1., 2.], rtol=1e-12)
+
+
+def test_clusters_and_their_neighbours():
+    close = 1. + 1e-12
+    for sigma in (.9, close, 1.1):
+        r = eigen.near(np.diag([1., close, 2., 3.]), 3, sigma)
+        assert r.info["converged"]
+        np.testing.assert_allclose(r.eigenvalues, [1., close, 2.], rtol=1e-13)
+    d = 1. + 1e-12 * np.arange(30)
+    r = eigen.near(np.diag(d), 3, 0.)
+    assert r.info["converged"]
+    np.testing.assert_allclose(r.eigenvalues, np.ones(3), atol=1e-10)
+    r = eigen.near(np.diag(np.r_[d, np.arange(2., 40.)]), 30, .5)
+    assert r.info["converged"]
+    np.testing.assert_allclose(r.eigenvalues, d, atol=1e-13)
 
 
 def test_kernel_next_to_the_shift_is_not_far():

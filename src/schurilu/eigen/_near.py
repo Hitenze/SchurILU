@@ -12,6 +12,7 @@ import scipy.sparse as sp
 from scipy.sparse.linalg import splu
 
 from schurilu._operators import scale_power2
+from schurilu.eigen._accurate import AccurateResidual, shifted
 from schurilu.eigen._evsl._operators import as_operator
 from schurilu.eigen._hermitian import (check_products, complex_output, hermitian_mode,
                                        hermitian_pencil)
@@ -36,7 +37,9 @@ DEFER = 1e-3
 LIGHTEST = 1e-145
 # Added to the diagonal next to an eigenvalue, in rounding errors of each row.
 LEVELS = (0., 2., -2., 8., -8., 32., -32., 128.)
-# Further pairs to show that these errors have not hidden a closer one.
+# Errors that move a distance from sigma by less than this part of it do not matter.
+SAME = 1e-7
+# Further pairs to look at when these errors have moved the k-th one closer.
 EXTRA = 31
 
 
@@ -54,23 +57,22 @@ class _ShiftedSolver:
         self.absolute, self.signs = {}, np.random.default_rng(0)
         # A diagonal added to A - sigma M, in rounding errors of its rows.
         self.errors, self.level, self.moved_by = 0., 0, 0.
-        self.softest = self.stiffest = 0.
+        self.softest = 0.
         self.failure = ""
-        self.exact = False
         self.explicit = sp.issparse(A) and (M is None or sp.issparse(M))
         if self.explicit:
-            self.shifted = A - sigma * (sp.eye(A.shape[0], format="csr") if M is None else M)
-            sizes, self.weights, moves = _row_sizes(A, M, sigma)
-            self.units = moves
-            # A diagonal next to a large sigma cancels without rounding errors.
-            self.exact = M is None and _exact_shift(A.diagonal(), sigma)
-            if self.exact:
-                sizes, _, moves = _row_sizes(self.shifted, None, 0.)
-            self.sizes = sizes
-            self.rows = np.finfo(float).eps * sizes    # rounding errors of A - sigma M
+            self.shifted, error = shifted(A, M, sigma)
+            self.inexact = error / np.finfo(float).eps
+            self.accurate = AccurateResidual(A, M)
+            # The LU makes rounding errors in the rows of A - sigma M, which has some itself.
+            self.sizes, self.weights, self.units, self.own = _row_sizes(
+                A, M, sigma, self.shifted, error)
+            self.rows = np.finfo(float).eps * self.sizes
+            self.diagonals = (A.diagonal().real, np.ones(A.shape[0]) if M is None
+                              else M.diagonal().real)
             # Relative to the largest one, without underflow of their squares.
             self.roots = np.sqrt(self.weights) / np.sqrt(np.max(self.weights))
-            self.softest, self.stiffest = float(np.min(moves)), float(np.max(moves))
+            self.softest = float(np.min(self.units))
         if callback is None:
             if not self._factor():
                 raise ValueError(f"could not factor A - sigma M at sigma={sigma}: "
@@ -108,7 +110,7 @@ class _ShiftedSolver:
             if not np.isfinite(x).all():
                 return 0.
             x = scale_power2(x, -int(np.frexp(component_maximum(x))[1]))
-            error = np.finfo(float).eps * self.blur(x[:, None])[0]
+            error = np.finfo(float).eps * self._absolute("shifted", x[:, None])[0]
             ratio = float(la.norm(self.residual(0., x)) / error)
             if ratio > 8 * margin:
                 break
@@ -120,27 +122,27 @@ class _ShiftedSolver:
 
     def rounding(self, U):
         """Rounding errors of (A - sigma M) u in units of eps."""
+        if self.explicit:
+            return np.maximum(self._absolute("shifted", U), self._absolute("inexact", U))
         return np.maximum(self._absolute("A", U), abs(self.sigma) * self._absolute("M", U))
 
-    def blur(self, U):
-        """The same for the matrix A - sigma M that has been formed."""
-        if self.exact:
-            return self._absolute("shifted", U)
-        return self.rounding(U)
+    def difference(self, X, s=None):
+        """(A - s M) X with s = sigma by default, in twice the precision for sparse matrices.
 
-    def difference(self, X):
-        """(A - sigma M) X."""
-        if self.exact:
-            return np.array(self.shifted @ X)
-        return np.array(self.A @ X) - self.sigma * self.mass(X)
+        Rounding errors of A X would hide what sets the eigenvalues of a soft part
+        next to a stiff one, or of a cluster far from zero.
+        """
+        s = self.sigma if s is None else s
+        if self.explicit:
+            return self.accurate(X, s)
+        return np.array(self.A @ X) - self.mass(X) * s
 
-    def row_errors(self, w, distance, U):
-        """Residuals of A u = w M u where each row counts relative to its own size.
+    def row_errors(self, R, distance, U):
+        """The residuals R of A u = w M u where each row counts relative to its own size.
 
         In a vector that is small in the stiff rows, rounding errors there hide
         an error in the soft ones.
         """
-        R = np.array(self.A @ U) - self.mass(U) * w
         rows = self.units[:, None] + distance
         root = np.sqrt(self.weights)[:, None]
         return _lengths(R / (rows * root)) / _lengths(root * U)
@@ -189,7 +191,7 @@ class _ShiftedSolver:
         return x
 
     def residual(self, b, x):
-        r = b - self.difference(x)
+        r = b - (self.shifted @ x if self.explicit else self.difference(x))
         return r - self.errors * self.rows * x if self.errors else r
 
     def error(self, b, x):
@@ -226,11 +228,11 @@ class _ShiftedSolver:
                     max_relative_residual=self.worst)
 
 
-def _row_sizes(A, M, sigma):
-    """Sizes of the rows of A - sigma M and of M, and the former as a change of sigma.
+def _row_sizes(A, M, sigma, S, error):
+    """Sizes of the rows of S = A - sigma M and of M, and the former as a change of sigma.
 
     The size of a row is the sum of its entries, or less if they are large only because the
-    unknowns of other rows have a larger mass.
+    unknowns of other rows have a larger mass. Rounding errors in S count as well.
     """
     n = A.shape[0]
     mass = np.ones(n) if M is None else np.real(M.diagonal())
@@ -240,19 +242,13 @@ def _row_sizes(A, M, sigma):
         X = abs(X)
         return np.minimum(X @ np.ones(n), root * (X @ (1 / root)))
 
-    rows = np.maximum(size(A), abs(sigma) * (mass if M is None else size(M)))
-    moves = rows / mass
-    # An empty row takes the smallest change of the others.
-    moves[rows == 0] = np.min(moves[rows > 0]) if rows.any() else 1.
-    return np.where(rows > 0, rows, moves * mass), mass, moves
-
-
-def _exact_shift(d, sigma):
-    """Whether d - sigma has no rounding errors."""
-    d = np.real(d)
-    s = d - sigma
-    back = s - d
-    return not np.any((d - (s - back)) - (sigma + back))
+    rows = np.maximum(size(S), size(error) / np.finfo(float).eps)
+    own, moves = size(A), rows / mass
+    # A row that vanishes belongs to an eigenvalue at sigma. Any small number will do.
+    whole = np.maximum(own, abs(sigma) * (mass if M is None else size(M))) / mass
+    least = np.min(moves[rows > 0]) if rows.any() else 1.
+    moves[rows == 0] = np.minimum(np.where(whole > 0, whole, least), least)[rows == 0]
+    return np.where(rows > 0, rows, moves * mass), mass, moves, own / mass
 
 
 def _lu(S, rows):
@@ -442,13 +438,13 @@ def _extract(solver, V, mix=True):
     """
     sigma = solver.sigma
     MV = solver.mass(V)
-    AV = np.array(solver.A @ V)
-    # An offset common to all eigenvalues hides their differences in the
-    # projection. Subtract the shift unless it is the larger part.
-    B = solver.difference(V) if solver.exact else AV - sigma * MV
-    shift = sigma if la.norm(_lengths(B)) < la.norm(_lengths(AV)) else 0.
-    if not shift:
-        B = AV
+    B = np.array(solver.A @ V)
+    # An offset common to all eigenvalues hides their differences in the projection.
+    quotients = np.sum(V.conj() * B, axis=0).real / np.sum(V.conj() * MV, axis=0).real
+    shift = float(np.median(quotients))
+    if 2 * la.norm(_lengths(B - shift * MV)) >= la.norm(_lengths(B)):
+        shift = 0.
+    B = solver.difference(V, shift)
     H = V.conj().T @ B
     G = V.conj().T @ MV
     if mix:
@@ -457,10 +453,7 @@ def _extract(solver, V, mix=True):
         w = np.diagonal(H).real / np.diagonal(G).real
         Z = np.diag(1 / np.sqrt(np.diagonal(G).real))[:, np.argsort(w, kind="stable")]
         w = np.sort(w)
-    MU = MV @ Z
-    rounded = w + shift
-    residuals = np.maximum(_lengths(B @ Z - MU * w), np.abs(w - (rounded - shift)) * _lengths(MU))
-    return rounded, np.abs(w + (shift - sigma)), V @ Z, residuals
+    return w + shift, np.abs(w + (shift - sigma)), V @ Z, _lengths(B @ Z - MV @ Z * w)
 
 
 def _merge(*groups):
@@ -502,21 +495,28 @@ def _near(solver, options, v0):
     # A few huge entries need not harm the others. Compare typical components.
     tiny = np.finfo(float).tiny
     size, mass = (float(np.median(y[y > 0])) if y.any() else 0. for y in (np.abs(Ax), np.abs(Mx)))
+    if solver.explicit:    # an offset next to sigma cancels
+        y = np.abs(solver.difference(x))
+        size = min(size, float(np.median(y[y > 0]))) if y.any() else 0.
     rounding = 64 * np.finfo(float).eps * (size / max(mass, tiny) + abs(sigma))
     size /= float(np.median(np.abs(x)))
-    spread = float(_lengths(Ax)[0] / max(_lengths(Mx)[0], tiny))
     # The width of the spectrum, also relative to its distance from sigma. A few huge masses
     # hide it from the norm and many equal eigenvalues from the median.
+    if solver.explicit:
+        Ax, Mx = (y / solver.roots[:, None] for y in (Ax, Mx))
     width = reach = 0.
     ratios = (Ax[Mx != 0] / Mx[Mx != 0]).real
-    for typical, center in ((la.norm, np.vdot(Mx, Ax).real / max(np.vdot(Mx, Mx).real, tiny)),
-                            (lambda y: np.median(np.abs(y)), np.median(ratios) if ratios.size else 0.)):
+    for typical, center in (
+            (la.norm, np.vdot(Mx, Ax).real / max(np.vdot(Mx, Mx).real, tiny)),
+            (lambda y: np.median(np.abs(y)), np.median(ratios) if ratios.size else 0.)):
         wide = float(typical(Ax - center * Mx)) / max(float(typical(Mx)), tiny)
         width = max(width, wide)
         with np.errstate(over="ignore"):
             reach = max(reach, wide / max(abs(center - sigma), tiny))
     # From far away the inverse values differ little and need more digits.
-    space.tol = max(4 * np.finfo(float).eps, min(INVERSE_TOL, 1e-5 * reach))
+    far = abs(sigma) * mass > size
+    space.tol = min(INVERSE_TOL, max(4 * np.finfo(float).eps, 1e-5 * reach),
+                    max(1e-14, INVERSE_TOL * size / (abs(sigma) * mass)) if far else INVERSE_TOL)
 
     def measure():
         nonlocal products
@@ -544,16 +544,16 @@ def _near(solver, options, v0):
 
     space.measure = measure
 
-    def limits(w, distance, U):
-        if tol is not None:
+    def limits(w, distance, U, far=True):
+        if tol is not None and far:
             return np.full(len(w), tol)
         # The second term is for rows that vanish next to the others.
-        rounded = np.maximum(solver.rounding(U), size * _lengths(U))
         mass = _lengths(solver.mass(U))
-        # The errors must not reach the differences between the eigenvalues.
-        least = 10 * np.finfo(float).eps * rounded
-        rounded = np.minimum(rounded, 1e12 * np.maximum(1e-6 * width * mass, least))
-        return residual_limits(w, rounded, mass, spread=np.minimum(distance, width))
+        own = 1e-12 * np.maximum(solver._absolute("A", U), size * _lengths(U))
+        # Errors must not reach the differences between the eigenvalues.
+        own = np.maximum(1e-8 * np.minimum(np.abs(w), distance) * mass, own)
+        least = 64 * np.finfo(float).eps * np.maximum(solver.rounding(U), size * _lengths(U))
+        return np.maximum(np.minimum(own, 1e-5 * width * mass), least if far else 0.)
 
     def refine(pairs):
         # A small residual in the inverse equation may still be magnified by
@@ -562,6 +562,7 @@ def _near(solver, options, v0):
         space.locked = space.locked[:, :0]    # these are among the pairs
         limit = limits(*pairs[:3])
         while True:
+            pairs = sweep(pairs, limit)
             w, distance, U, res = pairs
             bad = res > limit
             if not bad.any() or products + bad.sum() > maxiter * m:
@@ -580,9 +581,29 @@ def _near(solver, options, v0):
             if np.count_nonzero(trial[3] <= bound) < np.count_nonzero(~bad) or gain >= 1:
                 break
             pairs, limit = trial, bound
-            if gain > .5:
+            if gain > .7:
                 break
         return pairs, limit
+
+    def sweep(pairs, limit):
+        # The entries of a vector in rows with a large mass are tiny, and rounding errors of
+        # the larger ones spoil them. One Jacobi step sets them from their own row.
+        w, distance, U, res = pairs
+        bad = np.flatnonzero(res > limit)
+        if solver.M is None or not solver.explicit or not bad.size:
+            return pairs
+        root = np.sqrt(solver.weights)[:, None]
+        step = np.zeros_like(U[:, bad])
+        R = solver.difference(U[:, bad], w[bad])
+        D = solver.diagonals[0][:, None] - solver.diagonals[1][:, None] * w[bad]
+        np.divide(R, D, out=step, where=np.abs(D) * 1e-8 > np.abs(R) * root)
+        trial = U.copy()
+        trial[:, bad] -= step
+        after = _lengths(solver.difference(trial[:, bad], w[bad]))
+        better = after < res[bad]
+        U, res = U.copy(), res.copy()
+        U[:, bad[better]], res[bad[better]] = trial[:, bad[better]], after[better]
+        return w, distance, U, res
 
     def polish(pairs, limit):
         # The pairs belong to a matrix with errors in its rows. Two steps with
@@ -596,7 +617,7 @@ def _near(solver, options, v0):
             MU = solver.mass(U)
             products += w.size
             Y = U
-            for r in (np.array(solver.A @ U) - MU * w).T:
+            for r in solver.difference(U, w).T:
                 y, _, before, after = space.orth(Y, scale_power2(solver.solve(r), exponent))
                 if after > 1e-10 * before:
                     Y = np.column_stack((Y, y / after))
@@ -618,82 +639,163 @@ def _near(solver, options, v0):
         products += 1
         return solver.solve(b)
 
-    def far(U):
-        # From far away the search cannot tell eigenvalues of the size of A
-        # apart. A few stiff rows or a pair in the kernel of A do not matter.
-        def blurred(x):
-            a, b = (solver.products(name, x[:, None])[:, 0] for name in ("A", "M"))
-            rows = (a < 1e-10 * abs(sigma) * b) | (reach < 1e-10)
-            return rows if la.norm(rows * b) > .5 * la.norm(b) else rows & False
+    def rivals(U, part):
+        """The vectors outside U whose distance from sigma the rounding errors blur.
 
-        if not any(blurred(u).any() for u in U.T):
-            return False
-        if products + 3 > maxiter * m:
-            return True
-        y = space.random()
-        for _ in range(3):
-            y = y - U @ (U.conj().T @ solver.mass(y))
-            y = scale_power2(inverse(solver.mass(y / la.norm(y))), exponent)
-        y = y - U @ (U.conj().T @ solver.mass(y))
-        rows = blurred(y)
-        if not rows.any():
-            return False
-        # Nothing is left to tell apart when these eigenvalues are all the same,
-        # or differ by less than the rounding errors of A and of the distances.
-        Ay, My = np.array(solver.A @ y)[rows], solver.mass(y)[rows]
-        if not My.any():    # the mass can cancel in rows without stiffness
-            return False
-        rest = Ay - My * (np.vdot(My, Ay) / np.vdot(My, My))
-        level = 64 * spread if reach < 1e-10 else min(spread, 100 * abs(sigma))
-        errors = np.finfo(float).eps * level * la.norm(My)
-        return bool(la.norm(rest) > errors)
-
-    def order_open(pairs):
-        # The errors in the rows of A - sigma M move the eigenvalues and may
-        # change their order around sigma. Can one be closer than the k-th?
-        if not solver.explicit:
-            return False
-        level = abs(solver.errors) or 2.    # the LU makes errors of its own
-        eps = np.finfo(float).eps
-        w, distance, U, _ = pairs
-        mass = _lengths(solver.mass(U))
-        moved = level * float(np.max(_lengths(solver.rows[:, None] * U) / mass))
-        if solver.errors:
-            solver.moved_by = moved
-        last = np.argsort(distance, kind="stable")[k - 1]
-        # Nothing is closer if the k-th value is at sigma up to rounding errors.
-        # Those of a stiff pair are no measure for softer ones.
-        rounded = 8 * eps * np.min(solver.blur(U) / mass)
-        if distance[last] <= min(rounded, 1e-12 * solver.softest):
-            return False
-        # Without an added diagonal only parts of very different stiffness matter.
-        if not solver.errors and (solver.stiffest < 1e3 * solver.softest
-                                  or level * eps * solver.stiffest <= 1e-6 * distance[last]):
-            return False
-        near = float(distance[last]) * (1 - 1e-6)
+        Lanczos for x* E x / x* (A - sigma M) x with the errors E in the rows. Where that
+        is above ``part``, x can be closer to sigma than the solves show. None if some are
+        left after m steps.
+        """
+        # The LU makes errors of its own.
+        errors = 2 * (abs(solver.errors) or 2.) * solver.rows
+        root = np.sqrt(errors)
+        steps = min(m, n - U.shape[1])
+        Q = np.zeros((n, steps), dtype=space.dtype)
+        T = np.zeros((steps, steps), dtype=space.dtype)
+        MU = solver.mass(U)
 
         def outside(x):
-            return x - U @ (U.conj().T @ solver.mass(x))
+            return x - U @ (MU.conj().T @ x)
 
-        y = outside(space.random())
-        if w.size < n - 1:
-            if near + 2 * moved > np.max(distance):
-                return True
-            if products + 3 > maxiter * m:
-                return True
-            # Stiff rows can move an eigenvalue farther that is not among these.
-            # Inverse iteration weighted by the errors finds it.
-            largest = float(np.max(solver.rows))
-            weights = solver.rows / largest
-            for _ in range(3):
-                x = y / la.norm(y)
-                y = outside(inverse(weights * x)) * (level * largest)
-            if la.norm(np.sqrt(weights) * y) < .01 * la.norm(np.sqrt(weights) * x):
+        y = outside(space.random() * (np.max(root) / root))
+        for j in range(steps):
+            Q[:, j] = y / la.norm(root * y)
+            y = errors * Q[:, j]
+            y = outside(inverse(y - MU @ (U.conj().T @ y)))
+            length = la.norm(root * y)
+            for _ in range(2):
+                h = Q[:, :j+1].conj().T @ (errors * y)
+                y = y - Q[:, :j+1] @ h
+                T[:j+1, j] += h
+            H = np.triu(T[:j+1, :j+1])
+            theta, Z = la.eigh(H + np.triu(H, 1).conj().T)
+            rest = la.norm(root * y)
+            left, theta = rest * np.abs(Z[-1]), np.abs(theta)
+            blurred = theta + left > part
+            if j > 1 and np.all(left[blurred] <= .01 * theta[blurred]) or rest <= 1e-12 * length:
+                break
+            if products >= maxiter * m:
+                return None
+        else:
+            if n > U.shape[1] + steps:
+                return None
+        Y = Q[:, :j+1] @ Z[:, blurred]
+        # Take out what the weights let in of the stiff eigenvectors.
+        for i, y in enumerate(Y.T):
+            y = outside(inverse(solver.mass(y / la.norm(y))))
+            Y[:, i] = y / la.norm(y)
+        return Y
+
+    def other(U):
+        """A vector outside U with eigenvalues close to sigma, by inverse iteration."""
+        y = space.random()
+        for _ in range(3 if products + 3 <= maxiter * m else 0):
+            y = inverse(solver.mass(y / la.norm(y)))
+            y = y - U @ (U.conj().T @ solver.mass(y))
+        for _ in range(2):
+            y = y - U @ (U.conj().T @ solver.mass(y))
+        return y[:, None] / la.norm(y)
+
+    def slack(value, distance, u):
+        """Up to this difference it does not matter which of two eigenvalues is closer."""
+        if solver.explicit:
+            # A mean of the rows of A that the stiff ones do not raise.
+            part = solver.weights * np.abs(u[:, 0])**2
+            rows = np.maximum(solver.own, max(abs(value), tiny))
+            with np.errstate(over="ignore"):
+                own = np.sum(part) / np.sum(part / rows)
+        else:
+            own = solver._absolute("A", u)[0] / _lengths(solver.mass(u))[0]
+        return float(min(1e-8 * own, 1e-5 * width)
+                     + 10 * np.finfo(float).eps * min(distance, width))
+
+    def resolved(pairs, tied):
+        """Whether pairs with the same inverse value are no mixtures of closer eigenvectors."""
+        if products + 2 > maxiter * m:
+            return False
+        w, distance, U, _ = pairs
+        last = np.argsort(distance, kind="stable")[-1]
+        V = np.column_stack((U, tied[2]))
+        MV = solver.mass(V)
+        u = U[:, last:last+1]
+        size = slack(w[last], distance[last], u)
+        for y, value in ((u, w[last]), (tied[2][:, :1], tied[0][0])):
+            # The parts of the residual far from sigma do not change the value.
+            x = inverse(solver.difference(y, value)[:, 0])
+            x = x - V @ (MV.conj().T @ x)
+            if distance[last] * la.norm(solver.mass(x)) > size * la.norm(solver.mass(y)):
                 return False
-        y = outside(y / la.norm(y))
-        rounded = 8 * eps * solver.blur(y[:, None])[0]
-        return bool(la.norm(solver.difference(y))
-                    < max(near * la.norm(solver.mass(y)), rounded))
+        return bool(tied[1][0] >= distance[last] - size)
+
+    def separate(pairs, tied):
+        """Correct such pairs with the residuals of A."""
+        both = _extract(solver, np.hstack((pairs[2], tied[2])))
+        both, _ = polish(both, limits(*both[:3]))
+        order = np.argsort(both[1], kind="stable")
+        inner, outer = (tuple(x[..., i] for x in both)
+                        for i in (np.sort(order[:pairs[0].size]), order[pairs[0].size:]))
+        return inner, limits(*inner[:3]), outer
+
+    def unmoved(pairs, joint, error):
+        """Whether the closest ones of a larger projection are not closer than these."""
+        old, new = (np.sort(x[1])[:k] for x in (pairs, joint))
+        return bool(np.all(new >= old - error))
+
+    def settle(pairs, limit, frontier):
+        """Is another eigenvalue closer than the k-th?
+
+        ``frontier`` is the distance at which the solves see the next one outside the
+        pairs. Returns the pairs, and "done", "more" to search on, or "open".
+        """
+        eps, polished = np.finfo(float).eps, False
+        for _ in range(8):
+            w, distance, U, res = pairs
+            mass = _lengths(solver.mass(U))
+            last = np.argsort(distance, kind="stable")[k - 1]
+            least = float(distance[last])
+            if w.size == n or not solver.explicit:
+                return pairs, limit, "done"
+            allowed = max(min(slack(w[last], least, U[:, last:last+1]), 1e-8 * least),
+                          1e-12 * min(least, width))
+            level = abs(solver.errors) or 2.
+            if solver.errors:
+                solver.moved_by = level * float(np.max(_lengths(solver.rows[:, None] * U) / mass))
+            worst = 2 * level * eps * float(np.max(solver.units))
+            # All eigenvalues are equal up to rounding.
+            if width <= min(worst, 64 * eps * np.max(abs(w))):
+                return pairs, limit, "done"
+            if worst > allowed and not polished:
+                pairs, limit = polish(pairs, limit)
+                polished = True
+                continue
+            # Nothing is closer than sigma up to rounding errors.
+            rounded = 8 * eps * np.min(solver._absolute("shifted", U) / mass)
+            if least <= min(rounded, 1e-12 * solver.softest) or worst <= allowed:
+                return pairs, limit, "done"
+            # The errors would have to move another one across this gap.
+            gap = frontier - least
+            if worst <= gap:
+                return pairs, limit, "done"
+            if gap < 1e-3 * least:
+                return pairs, limit, "more"
+            if products + 3 > maxiter * m:
+                return pairs, limit, "open"
+            others = rivals(U, max(SAME, .5 * min(gap / least, 1.)))
+            if others is None:
+                return pairs, limit, "open"
+            if not others.shape[1]:
+                return pairs, limit, "done"
+            others = _extract(solver, others)
+            off = others[3] / _lengths(solver.mass(others[2]))
+            closer = others[1] - off < least - allowed
+            if not closer.any():
+                return pairs, limit, "done"
+            joint = polish(*refine(_extract(solver, np.hstack((U, others[2][:, closer])))))
+            if unmoved(pairs, joint[0], allowed):
+                # They are not closer, and a smaller projection is more accurate.
+                return pairs, limit, "done"
+            pairs, limit = joint
+        return pairs, limit, "open"
 
     # The inverse equation and the original pencil have independent residual
     # tests, and only the latter uses the requested tol. Each search returns the
@@ -701,7 +803,7 @@ def _near(solver, options, v0):
     # rest in their complement.
     refinements = searches = 0
     peak = 0.
-    wanted, complete, undecided = k, None, False
+    wanted, extra, complete, undecided = k, 1, None, False
     while True:
         found = space.locked.shape[1]
         steps = min(m, n - found - 1)
@@ -710,15 +812,30 @@ def _near(solver, options, v0):
         if budget >= 2 * steps:
             budget -= 3 if budget < PATIENCE * steps else 6    # for measure()
         out = trlan(apply, n - found, wanted - found, which="SA", m=steps,
+                    nreturn=wanted - found + 1,
                     maxiter=max(1, budget // steps),
                     v0=None if searches else v0, space=space, check_multiplicity=check)
         searches += 1
         restarts += out.restarts
         magnitudes = np.abs(out.eigenvalues)
         peak = max(peak, magnitudes[0])
+        vectors, guard = np.split(out.eigenvectors, [wanted - found], axis=1)
+        magnitudes, behind = np.split(magnitudes, [wanted - found])
         good = int(np.count_nonzero(magnitudes >= DEFER * magnitudes[0]))
         # The values behind the closest ones have not converged yet.
-        kept = out.eigenvectors[:, :good] if out.converged else out.eigenvectors
+        kept = vectors[:, :good] if out.converged else vectors
+        tied = None
+        if out.converged and good == wanted - found:
+            if not guard.shape[1]:
+                guard, behind = other(np.hstack((space.locked, kept))), np.full(1, np.inf)
+            # Values that agree up to the errors of the search have a tie. Quotients decide.
+            close = 1 - 4 * max(space.tol, 64 * np.finfo(float).eps)
+            if guard.shape[1] and behind >= magnitudes[-1] * close:
+                trial = _extract(solver, np.hstack((kept, guard)))
+                order = np.argsort(trial[1], kind="stable")
+                inner, tied = (tuple(x[..., i] for x in trial)
+                               for i in (np.sort(order[:good]), order[good:]))
+                kept = inner[2]
         pairs = _extract(solver, np.hstack((space.locked, kept)))
         if found:
             # Eigenvalues of very different size spoil the small ones in one projection.
@@ -735,14 +852,29 @@ def _near(solver, options, v0):
         w, distance, U, res = pairs
         refinements += products - before
         if w.size == wanted and np.all(res <= limit):
-            complete = pairs, limit
-            too_far = far(U) or (solver.explicit and np.min(solver.roots) < LIGHTEST)
-            undecided = too_far or order_open(pairs)
-            if too_far or not undecided or wanted >= min(k + EXTRA, n - 1):
+            before = products
+            # The distance of the next one in the solves.
+            edge = behind[0] if behind.size else magnitudes[-1]
+            frontier = float(np.ldexp(1. / edge, exponent or 0))
+            state = ""
+            if tied is not None and not resolved(pairs, tied):
+                inner, bound, tied = separate(pairs, tied)
+                i = np.argmax(distance)
+                if not resolved(inner, tied):
+                    state = "open"
+                elif not unmoved(pairs, inner, slack(w[i], distance[i], U[:, i:i+1])):
+                    pairs, limit = inner, bound
+            if state != "open":
+                pairs, limit, state = settle(pairs, limit, frontier)
+            refinements += products - before
+            complete, undecided = (pairs, limit), state != "done"
+            size = pairs[0].size
+            if state != "more" or size > k + EXTRA:
                 break
-            wanted = min(2 * wanted - k + 1, n - 1)
-            space.locked = U
-            if maxiter * m - products < min(m, n - U.shape[1] - 1):
+            wanted = min(size + extra, n - 1)
+            extra *= 2
+            space.locked = pairs[2]
+            if wanted <= size or maxiter * m - products < min(m, n - size - 1):
                 break
             continue
         # A residual larger than the distance leaves the order next to sigma open.
@@ -759,20 +891,34 @@ def _near(solver, options, v0):
                 break
         if maxiter * m - products < min(m, n - space.locked.shape[1] - 1):
             break
+    if solver.explicit and np.min(solver.roots) < LIGHTEST:
+        undecided = True
     if complete is not None:
         pairs, limit = complete
-        if solver.moved_by > 1e-12 * solver.softest:
+        if pairs[0].size > k or solver.moved_by > 1e-12 * solver.softest:
             before = products
             pairs, limit = polish(pairs, limit)
             refinements += products - before
         order = np.sort(np.argsort(pairs[1], kind="stable")[:k])
         pairs, limit = tuple(x[..., order] for x in pairs), limit[order]
     w, distance, U, res = pairs
+    if solver.explicit and solver.M is not None:
+        # Residuals of the vectors themselves. Rounding shows in the rows with a large mass.
+        res = _lengths(solver.difference(U, w))
+        _, _, U, res = sweep((w, distance, U, res), limit)
     # Rounding has changed the pairs since the projection.
-    res = np.maximum(res, _lengths(np.array(solver.A @ U) - solver.mass(U) * w))
-    ok = res <= limit
-    if tol is None and solver.explicit:
-        ok &= solver.row_errors(w, distance, U) <= ROW_TOL
+    R, MU = solver.difference(U, w), solver.mass(U)
+    move = np.sum(U.conj() * R, axis=0).real / np.sum(U.conj() * MU, axis=0).real
+    rounded = w + move
+    ok = np.ones(w.size, dtype=bool)
+    if tol is None:
+        # The spacing of the numbers next to a large eigenvalue is no fault of its vector.
+        ok = _lengths(R - MU * move) <= limit
+        limit = np.maximum(limit, np.finfo(float).eps * np.abs(rounded) * _lengths(MU))
+        if solver.explicit:
+            ok &= solver.row_errors(R - MU * move, distance, U) <= ROW_TOL
+    res = _lengths(R - MU * (rounded - w))
+    w, ok = rounded, ok & (res <= limit)
     finished = complete is not None
     spent = not finished and (not out.converged or (w.size < k and bool(ok.all())))
     converged = finished and not undecided and bool(ok.all())
@@ -846,15 +992,12 @@ def near(A: Any, k: int, sigma: float, *, M: Any = None, n: Optional[int] = None
     `M`, with `m` steps per cycle (`k <= m < n`). Each solve must reach the
     relative residual `shift_tol`, and a caller's solver is applied up to three
     more times to correct its result. Every returned pair satisfies
-    `|A x - lambda M x| <= tol`. By default the limit is `1e-8 |lambda| |M x|`,
-    or `1e-12` times the larger norm of `|A| |x|` and `|sigma| |M| |x|`, with
-    entrywise absolute values, for eigenvalues close to zero. `|lambda - sigma|`
-    or the width of the spectrum replaces `|lambda|` where it is smaller, down to
-    `1e-12 |lambda|`, and the second limit stays below `1e-6` times the width or ten
-    rounding errors. Pairs above the limit are left out with a warning, and
-    `info["converged"]` is then false. So it is when rounding errors leave open which
-    eigenvalues are the closest, as for a shift that is `1e10` times farther away than
-    the spectrum is wide.
+    `|A x - lambda M x| <= tol`. By default the limit is `1e-8 |M x|` times the
+    smaller of `|lambda|` and `|lambda - sigma|`, or `1e-12` times the norm of
+    `|A| |x|`, with entrywise absolute values, where that is larger. It stays below
+    `1e-5` times the width of the spectrum unless rounding errors are larger. Pairs
+    above the limit are left out with a warning, and `info["converged"]` is then
+    false. So it is when rounding errors leave open which eigenvalues are the closest.
     """
     if getattr(A, "layout", None) is not None:
         raise TypeError("near does not take row-distributed operators")
