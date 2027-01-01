@@ -187,3 +187,28 @@ def test_tolerance_below_the_precision_does_not_warn():
                 b = np.ones(len(K.X), dtype=t)
                 x = kernels.hss(K, compression_tol=1e-10).solve(b)
                 assert np.linalg.norm(K @ x - b) < 1e-5*np.linalg.norm(b)
+
+
+@pytest.mark.parametrize("n", [2, 2000])
+def test_first_solve_compares_with_the_rounded_diagonal(n):
+    # In single precision the diagonal 1 + noise is a fifth of the noise off.
+    X = np.repeat(np.random.default_rng(0).random((n//2, 1)), 2, axis=0).astype(np.float32)
+    K = kernels.matrix(X, noise=1.75e-7, length_scale=1e-4)
+    b = np.where(np.random.default_rng(1).random(n) > .5, -1., 1.)
+    b[:2] = -1., 1.
+    with pytest.warns(RuntimeWarning, match="relative residual"):
+        x = kernels.hss(K).solve(b)
+    assert np.linalg.norm(K @ x - b) > .1*np.linalg.norm(b)
+
+
+@pytest.mark.parametrize("n", [512, 1500])
+def test_first_solve_takes_cached_entries(n, monkeypatch):
+    K = kernels.matrix(np.linspace(0., 1., n)[:, None], kind="matern", nu=1.1, noise=.1)
+    K = K.cached(max_bytes=8*n*n)
+    H = kernels.hss(K)
+
+    def evaluate(*args):
+        raise AssertionError("computed again")
+    monkeypatch.setattr("schurilu.kernels._hierarchy._basis.Evaluator.__call__", evaluate)
+    x = H.solve(np.ones(n))
+    np.testing.assert_allclose(K @ x, np.ones(n), rtol=1e-3)

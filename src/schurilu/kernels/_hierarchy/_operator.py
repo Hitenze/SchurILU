@@ -226,28 +226,41 @@ class _HSS:
             x = factor.solve(b)
         except FloatingPointError:    # out of range for this scale of B only
             return None
-        pairs = tree.perm.pull(team.checked(
-            "HSS residual", lambda: np.column_stack((x, b)).astype(float)))
-        count = min(count, tree.n)
-        rows = (2*np.arange(count) + 1)*tree.n//(2*count)
-        points = tree.samples(rows)
-
-        def residual():
-            r = np.zeros(count)
-            for k in range(0, len(tree.X), 4096):    # bound the memory
-                r += rep.eval(points, tree.X[k:k+4096]) @ pairs[k:k+4096, 0]
-            own = np.flatnonzero((rows >= tree.start) & (rows < tree.stop))
-            mine = pairs[rows[own] - tree.start]
-            r[own] += rep.shift*mine[:, 0] - mine[:, 1]
-            return r
-        r = team.total(team.checked("HSS residual", residual))
-        error = float(np.sqrt(np.mean(r*r)))
+        if tree.n <= count or self.source._cache is not None:
+            Kx = self.source @ np.asarray(x, dtype=float)
+            square = team.checked("HSS residual", lambda: float(np.sum((Kx - b)**2)))
+            error = float(np.sqrt(team.total(square)/tree.n))
+        else:
+            error = self._sampled_residual(x, b, count)
         # The compression does not go below the precision of the source.
         if error <= min(100*max(tol, float(np.finfo(self.source.dtype).eps)), .1):
             return None
         return (f"solutions of the HSS system leave a relative residual of about {error:.1g} "
                 f"in the kernel system (compression_tol={tol:g}). Reduce "
                 "compression_tol, or use factorize() as a preconditioner for pcg")
+
+    def _sampled_residual(self, x, b, count):
+        """Root mean square of ``K x - b`` on ``count`` rows."""
+        rep = self._rep
+        tree, team, dtype = rep.tree, rep.team, self.source.dtype
+        pairs = tree.perm.pull(team.checked(
+            "HSS residual", lambda: np.column_stack((x, b)).astype(float)))
+        rows = (2*np.arange(count) + 1)*tree.n//(2*count)
+        points = tree.samples(rows)
+
+        def residual():
+            r = np.zeros(count)
+            for k in range(0, len(tree.X), 4096):    # bound the memory
+                block, part = rep.eval(points, tree.X[k:k+4096]), pairs[k:k+4096]
+                j = rows - tree.start - k
+                i = np.flatnonzero((j >= 0) & (j < len(part)))
+                j = j[i]
+                block[i, j] = block[i, j].astype(dtype) + rep.shift    # as in the source
+                r += block @ part[:, 0]
+                r[i] -= part[j, 1]
+            return r
+        r = team.total(team.checked("HSS residual", residual))
+        return float(np.sqrt(np.mean(r*r)))
 
 
 class LocalHSS(_HSS, HierarchicalOperator):
