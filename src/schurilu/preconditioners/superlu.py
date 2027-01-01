@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Any, Optional, Union
+from typing import Any, Dict, Optional, Union
 
 import numpy as np
 import numpy.typing as npt
@@ -205,11 +205,6 @@ def _factor(B, perm, scale, **opts):
     if scaled is None:
         return SuperLUResult(splu(B, permc_spec="NATURAL", **opts), perm, dtype)
     data, row_scale, plain_first = scaled
-    # A threshold below 1 keeps more pivots on the diagonal. The largest entries of the scaled rows
-    # differ by a factor of up to 2.
-    attempts = [(data, row_scale, {"diag_pivot_thresh": .5, **opts}), None, (B.data, None, opts)]
-    if plain_first:
-        attempts.reverse()
     # One unknown in large units would hide the errors in others. The units can be those of all
     # columns, before and after the scaling.
     with np.errstate(all="ignore"):
@@ -217,35 +212,48 @@ def _factor(B, perm, scale, **opts):
                                for entries in (data, B.data))]
     eps = np.finfo(dtype).eps
     limit = min(10 * max(n, 10) * eps, eps**.5)
-    best, smallest, growth, singular, regular = None, np.inf, 0., None, False
-    for attempt in attempts:
-        chosen: Any = attempt or (*(_balance_rows(B) or (data, row_scale)), opts)
-        entries, r, options = chosen
+    factors: Dict[str, Any] = {}
+    failures: Dict[str, Exception] = {}
+
+    def good(name):
+        """Factor with these scales and look at the error."""
+        entries, r, options = B.data, None, opts
+        if name == "scaled":
+            # A threshold below 1 keeps more pivots on the diagonal. The largest entries of the
+            # scaled rows differ by a factor of up to 2.
+            entries, r, options = data, row_scale, {"diag_pivot_thresh": .5, **opts}
+        elif name == "balanced":
+            entries, r = _balance_rows(B) or (data, row_scale)
         C = csc_matrix((entries, B.indices, B.indptr), shape=B.shape)
         try:
             lu = splu(C, permc_spec="NATURAL", **options)
         except (RuntimeError, MemoryError) as exc:
-            if best is None:
-                raise
-            if r is None and isinstance(exc, RuntimeError):
-                singular = exc
-            continue
-        regular |= r is None
-        error, large = _trial_error(lu, C, sizes)
-        if best is None or error < smallest:
-            best, smallest, growth = (lu, r), error, large
-        if error <= limit:
-            break
-    assert best is not None
-    if not regular and not growth < 1e-3 / eps:
-        # A singular matrix can have a rounding error for a zero pivot after the scaling.
-        if singular is not None:
-            raise singular
-        try:
-            splu(B, permc_spec="NATURAL", **opts)
-        except MemoryError:
-            pass
-    return SuperLUResult(best[0], perm, dtype, best[1])
+            failures[name] = exc
+            return False
+        factors[name] = *_trial_error(lu, C, sizes), lu, r
+        return factors[name][0] <= limit
+
+    order = ["plain", "balanced", "scaled"] if plain_first else ["scaled", "balanced", "plain"]
+    name = next(filter(good, order), None)
+    if name is None:
+        if not factors:
+            raise failures[order[0]]
+        name = min(factors, key=lambda name: factors[name][0])
+    elif name == "plain" and plain_first:
+        # Pivots off the diagonal can fill the factors. Others may not.
+        lu = factors[name][2]
+        if lu.nnz > 4 * B.nnz and np.any(lu.perm_r != np.arange(n)) and good("scaled"):
+            name = min(factors, key=lambda name: factors[name][2].nnz)
+    error, growth, lu, r = factors[name]
+    if not growth < 1e-3 / eps:
+        # A singular matrix can have a rounding error for a zero pivot, with or without the scales.
+        for other in ("scaled", "plain"):
+            if other not in factors and other not in failures:
+                good(other)
+        for exc in failures.values():
+            if isinstance(exc, RuntimeError):
+                raise exc
+    return SuperLUResult(lu, perm, dtype, r)
 
 
 def superlu(

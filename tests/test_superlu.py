@@ -210,6 +210,19 @@ def test_unscaled_rows_when_their_pivots_are_better(dtype):
     np.testing.assert_allclose(M.solve(np.array([2, 1 + big, 1], dtype=dtype)), 1, rtol=1e-5)
 
 
+@pytest.mark.parametrize("n", [64, 256])
+def test_pivots_of_an_unscaled_matrix_do_not_fill(n):
+    """Most diagonal entries are the largest of their columns, but not the first one."""
+    A = 2 * np.eye(n)
+    A[1:, 0] = A[-1] = A[2, 1] = 1
+    A[-1, 0] = A[-1, -1] = 64
+    A[1, -1] = 16
+    A = sp.csr_matrix(A)
+    M = schurilu.superlu(A, droptol=0, ordering="natural")
+    assert M.nnz < 6 * n
+    check_ones(A, M)
+
+
 def test_arrow_with_one_large_row_does_not_fill():
     n = 300
     A = 2 * np.eye(n)
@@ -224,7 +237,8 @@ def test_arrow_with_one_large_row_does_not_fill():
 @pytest.mark.parametrize("dtype", [np.float32, np.float64, np.complex64, np.complex128])
 def test_singular_matrices_with_uneven_rows(dtype):
     """The scaled rows leave a rounding error in place of the last pivot."""
-    for A in ([[3, 9], [34, 102]], [[3, 9, 0], [34, 102, 0], [0, 0, 1]]):
+    for A in ([[3, 9], [34, 102]], [[3, 9, 0], [34, 102, 0], [0, 0, 1]],
+              [[5, 3, 0], [105, 63, 256], [0, 0, 512]]):
         for units in (1, 2.**20):
             with pytest.raises(RuntimeError, match="singular"):
                 schurilu.superlu(sp.csr_matrix(np.array(A, dtype=dtype) * units), droptol=0, ordering="natural")
