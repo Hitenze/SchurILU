@@ -2,7 +2,7 @@
 //!
 //! The fixtures come from `bindings/fixtures/generate.py`, which runs the Python
 //! package's C++ backend. Every factor entry and every preconditioner
-//! application must match exactly.
+//! application must match exactly, Krylov solves up to rounding.
 
 use std::collections::HashMap;
 use std::fs;
@@ -12,13 +12,15 @@ use schurilu::{
     CsrMatrix, CsrView, Fgmres, Fsai0, IluFactor, Ilu0, Iluc, IlucDrop, Iluk, Ilut, Operator, Pcg, Scalar,
 };
 
-trait Raw: Scalar {
+trait Raw: Scalar + Into<f64> {
     const SUFFIX: &'static str;
+    const EPS: f64;
     fn read(bytes: &[u8]) -> Vec<Self>;
 }
 
 impl Raw for f64 {
     const SUFFIX: &'static str = "f64";
+    const EPS: f64 = f64::EPSILON;
     fn read(bytes: &[u8]) -> Vec<Self> {
         bytes.chunks_exact(8).map(|c| f64::from_le_bytes(c.try_into().unwrap())).collect()
     }
@@ -26,6 +28,7 @@ impl Raw for f64 {
 
 impl Raw for f32 {
     const SUFFIX: &'static str = "f32";
+    const EPS: f64 = f32::EPSILON as f64;
     fn read(bytes: &[u8]) -> Vec<Self> {
         bytes.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect()
     }
@@ -290,6 +293,17 @@ fn fsai0_fixtures() {
     fsai::<f32>("fsai0_gram_f32");
 }
 
+/// Equal up to rounding, relative to the largest entry. The iterations use the C
+/// library's hypot, whose last bit differs between platforms.
+fn close<T: Raw>(ours: &[T], theirs: &[T], eps: f64, what: &str) {
+    assert_eq!(ours.len(), theirs.len(), "{what} length");
+    let size = theirs.iter().fold(0.0, |m: f64, &v| m.max(v.into().abs()));
+    for (&a, &b) in ours.iter().zip(theirs) {
+        let (a, b): (f64, f64) = (a.into(), b.into());
+        assert!((a - b).abs() <= 1e3 * eps * size, "{what}: {a} against {b}");
+    }
+}
+
 fn krylov<T: Raw>(name: &str) {
     let case = Case::open(name);
     let n = case.usize("n");
@@ -322,8 +336,8 @@ fn krylov<T: Raw>(name: &str) {
     }
     .unwrap();
     assert_eq!(outcome.info(), case.get("info").parse::<i64>().unwrap(), "{name} info");
-    assert_eq!(bits(&x), bits(&case.values::<T>("x")), "{name} x");
-    assert_eq!(bits(&history), bits(&case.values::<f64>("history")), "{name} history");
+    close(&x, &case.values::<T>("x"), T::EPS, &format!("{name} x"));
+    close(&history, &case.values::<f64>("history"), T::EPS, &format!("{name} history"));
 }
 
 fn orderings(name: &str) {

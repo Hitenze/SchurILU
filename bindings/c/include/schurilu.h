@@ -202,7 +202,7 @@ typedef struct schurilu_ilut_options {
     int32_t drop_row;
     /** Threshold scale: mean magnitude (default) or 2-norm of the row. */
     schurilu_row_scale row_scale;
-    /** Compare lower multipliers (default) or coefficients to the threshold. */
+    /** Compare lower coefficients (default) or multipliers to the threshold. */
     schurilu_drop_lower drop_lower;
     int32_t reserved;
 } schurilu_ilut_options;

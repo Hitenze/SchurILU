@@ -79,16 +79,18 @@ def _dot(x, y):
 
 
 def _length(x):
-    if np.iscomplexobj(x):
-        terms = x.real * x.real + x.imag * x.imag
-    else:
-        terms = x * x
-    total = float(_sum_terms(terms.astype(np.float64, copy=False)))
-    if np.isnan(total):
-        return total
-    if total >= np.finfo(np.float64).tiny and np.isfinite(total):
-        return float(np.sqrt(total))
-    return _row_norm2(x)
+    # Match krylov::squares by widening *before* multiplication. Outside
+    # the double square range the scaled path handles finite input.
+    with np.errstate(over="ignore", under="ignore"):
+        terms = np.square(x.real, dtype=np.float64)
+        if np.iscomplexobj(x):
+            terms += np.square(x.imag, dtype=np.float64)
+        total = float(_sum_terms(terms))
+        if np.isnan(total):
+            return total
+        if total >= np.finfo(np.float64).tiny and np.isfinite(total):
+            return float(np.sqrt(total))
+        return _row_norm2(x)
 
 
 def _row_norm2(x):

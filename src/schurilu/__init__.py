@@ -1,8 +1,23 @@
 """Sparse ILU preconditioners, Schur complements and Krylov solvers."""
 
+from importlib import import_module
+from types import ModuleType
+from typing import TYPE_CHECKING
+
 from schurilu import backend
 from schurilu.backend import get_backend, set_backend, use_backend
-from schurilu.krylov import fgmres, fgmrez, pcg, planczos
+from schurilu.krylov import (
+    LanczosResult,
+    PCGSnapshots,
+    fgmres,
+    fgmrez,
+    lanczos_tridiagonal,
+    pcg,
+    pcg_snapshots,
+    planczos,
+    solve,
+)
+from schurilu.mixed import mixed
 from schurilu.preconditioners import (
     ARMSResult,
     FSAI0Result,
@@ -35,9 +50,31 @@ from schurilu.reordering import (
     unweighted_laplacian,
 )
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
+
+if TYPE_CHECKING:
+    from schurilu import distributed as distributed
+    from schurilu import eigen as eigen
+    from schurilu import kernels as kernels
+
+
+_SUBMODULES = ("distributed", "eigen", "kernels")
+
+
+def __getattr__(name: str) -> ModuleType:
+    if name in _SUBMODULES:
+        return import_module(f"schurilu.{name}")
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__():
+    return sorted(set(globals()).union(_SUBMODULES))
+
 
 __all__ = [
+    "distributed",
+    "eigen",
+    "kernels",
     "backend",
     "get_backend",
     "set_backend",
@@ -57,10 +94,16 @@ __all__ = [
     "arms",
     "ARMSResult",
     "SuperLUResult",
+    "mixed",
     "fgmres",
     "fgmrez",
     "pcg",
     "planczos",
+    "lanczos_tridiagonal",
+    "LanczosResult",
+    "pcg_snapshots",
+    "PCGSnapshots",
+    "solve",
     "GeMSLR",
     "arnoldi",
     "multilevel_partition",

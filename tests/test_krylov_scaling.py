@@ -3,6 +3,7 @@ import pytest
 from scipy.sparse import csr_matrix
 
 from schurilu import backend, fgmres, fgmrez, pcg, planczos
+from schurilu._arith import _length
 
 BACKENDS = ["python"] + (["cpp"] if backend.compiled_available() else [])
 
@@ -103,9 +104,22 @@ def test_scaled_complex_triangular_solve(implementation, solver, exponent):
     scale = 2.**exponent
     A = np.diag([1., 3.]).astype(np.complex128)
     b = np.array([.5, .75])
-    x, info = solver(A * scale, b * scale, backend=implementation, maxiter=2, tol=1e-12)
+    with np.errstate(over="raise", under="raise"):
+        x, info = solver(A * scale, b * scale, backend=implementation, maxiter=2, tol=1e-12)
     assert info == 0
     np.testing.assert_allclose(A @ x, b, rtol=1e-12)
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.complex64])
+def test_krylov_norm_widens_before_squaring(dtype):
+    # Rounding the squares to subnormal float32 before accumulation
+    # changes this norm by about 0.4 percent.
+    x = np.array([1.e-22, 2.e-22], dtype=dtype)
+    if np.iscomplexobj(x):
+        x.imag = x.real[::-1]
+    expected = np.linalg.norm(x.astype(np.complex128))
+    with np.errstate(over="raise", under="raise"):
+        np.testing.assert_allclose(_length(x), expected, rtol=1.e-15, atol=0.)
 
 
 @pytest.mark.parametrize("implementation", BACKENDS)

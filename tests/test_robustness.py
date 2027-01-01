@@ -83,12 +83,12 @@ def test_partial_factorization_sizes(backend_name, kernel, nB):
 @pytest.mark.parametrize("bad", [np.nan, np.inf, -np.inf])
 def test_nonfinite_input_raises(backend_name, kernel, bad):
     A = sparse.csr_matrix(np.array([[4.0, bad], [1, 3]]))
-    with backend.use_backend(backend_name), pytest.raises(ValueError, match="NaN or Inf"):
+    with backend.use_backend(backend_name), pytest.raises(ValueError, match="array must not contain infs or NaNs"):
         KERNELS[kernel](A)
 
 
 def test_ddpq_nonfinite_raises():
-    with pytest.raises(ValueError, match="NaN or Inf"):
+    with pytest.raises(ValueError, match="array must not contain infs or NaNs"):
         ddpq(sparse.csr_matrix(np.array([[np.nan, 1.0], [1, 3]])))
 
 

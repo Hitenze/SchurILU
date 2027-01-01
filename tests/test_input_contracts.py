@@ -38,7 +38,7 @@ def test_valid_three_part_parameters_still_accepted():
 
 
 @pytest.mark.parametrize("factor", [ilu0, iluk, ilut])
-@pytest.mark.parametrize("shape", [(10, 2), (15,), (1, 10), (10, 1, 1)])
+@pytest.mark.parametrize("shape", [(15,), (15, 2), (1, 10), (10, 1, 1)])
 def test_ilu_solve_rejects_wrong_shape(factor, shape):
     with pytest.raises(ValueError, match="shape"):
         factor(fd3d(10, 1, 1)).solve(np.ones(shape))
@@ -52,7 +52,7 @@ def test_ilu_solve_column_vector(factor):
 
 def test_fsai_solve_rejects_wrong_shape():
     with pytest.raises(ValueError, match="shape"):
-        fsai0(fd3d(10, 1, 1)).solve(np.ones((10, 2)))
+        fsai0(fd3d(10, 1, 1)).solve(np.ones((5, 2)))
 
 
 def test_gemslr_solve_rejects_wrong_shape():
@@ -60,7 +60,7 @@ def test_gemslr_solve_rejects_wrong_shape():
     with pytest.raises(ValueError, match="shape"):
         pre.solve(np.ones(pre.n + 5))
     with pytest.raises(ValueError, match="shape"):
-        pre.solve(np.ones((pre.n, 2)))
+        pre.solve(np.ones((pre.n + 5, 2)))
 
 
 def test_gemslr_rejects_nonsquare():
@@ -158,7 +158,7 @@ def test_superlu_solve_shape_checked():
 
 @pytest.mark.parametrize("value", [np.nan, np.inf, -np.inf])
 def test_superlu_nonfinite_matrix(value):
-    with pytest.raises(ValueError, match="NaN or Inf"):
+    with pytest.raises(ValueError, match="array must not contain infs or NaNs"):
         superlu(sp.diags([1., value, 3.]))
 
 
@@ -187,5 +187,5 @@ def test_ilu_rejects_complex_to_real_cast(factor):
 
 @pytest.mark.parametrize("factor", [ilu0, iluk, ilut, ilutp])
 def test_ilu_checks_values_after_cast(factor):
-    with pytest.raises(ValueError, match="Inf"):
+    with pytest.raises(ValueError, match="infs or NaNs after conversion to float32"):
         factor([[1e100]], dtype=np.float32)

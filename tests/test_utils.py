@@ -136,3 +136,25 @@ def test_shift_preserves_real_precision():
     A = fd3d(3, 3, shift=np.float64(.5), dtype=np.float32)
     assert A.dtype == np.float32
     np.testing.assert_array_equal(A.diagonal(), np.full(9, 3.5))
+
+
+@pytest.mark.parametrize("storage", ["csr", "csc"])
+def test_stale_canonical_flag(storage):
+    from scipy import sparse
+
+    from schurilu import ilu0
+    from schurilu.utils import ensure_csr
+
+    constructor = sparse.csr_matrix if storage == "csr" else sparse.csc_matrix
+    data = np.array([3, 100, 100, 2], dtype=np.int8)
+    A = constructor((data, [1, 0, 0, 1], [0, 3, 4]), shape=(2, 2))
+    A.has_sorted_indices = True
+    A.has_canonical_format = True
+    expected = np.array([[200., 3.], [0., 2.]])
+    if storage == "csc":
+        expected = expected.T
+    B = ensure_csr(A)
+    np.testing.assert_array_equal(B.toarray(), expected)
+    np.testing.assert_array_equal(ilu0(A)(expected @ [1., 2.]), [1., 2.])
+    np.testing.assert_array_equal(A.indices, [1, 0, 0, 1])
+    np.testing.assert_array_equal(A.data, [3, 100, 100, 2])

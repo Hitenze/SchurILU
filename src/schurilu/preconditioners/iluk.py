@@ -11,6 +11,7 @@ from schurilu._params import check_levels, check_nB
 from schurilu.preconditioners._base import (
     ILUResult,
     _factor_input,
+    _on_gpu,
     _result_from_arrays,
     _warn_replaced_pivots,
     _warn_unstable_solve,
@@ -26,18 +27,24 @@ def iluk(
     dtype: Optional[npt.DTypeLike] = None,
     *,
     backend: Optional[str] = None,
+    check_finite: bool = True,
+    check_stability: bool = True,
 ) -> ILUResult:
     """Compute level-of-fill ILU, eliminating the first nB rows."""
-    A, dtype = _factor_input(A, dtype)
+    if _on_gpu(A, backend):
+        from schurilu import parallel
+
+        return parallel.iluk(A, lfil, nB, modified, dtype, check_finite=check_finite,
+                             check_stability=check_stability)  # type: ignore[return-value]
+    A, dtype = _factor_input(A, dtype, check_finite=check_finite)
     n = A.shape[0]
     nB = check_nB(nB, n)
     b, ef, s = check_levels(lfil)
     levels = min(n, b), min(n, ef), min(n, s)
 
     if _backend._use_compiled(dtype, backend):
-        indptr, indices, data = _backend._csr_args(A)
-        arrays = _backend._core.iluk(
-            indptr, indices, data, n, int(nB),
+        arrays = _backend._factorize(
+            "iluk", A, nB,
             *levels, bool(modified),
         )
         result = _result_from_arrays(arrays, n, nB, dtype)
@@ -45,7 +52,8 @@ def iluk(
         symbolic = _symbolic_rows(nB, *levels, dtype.type(0))
         result = fixed_pattern(A, nB, modified, symbolic)
     _warn_replaced_pivots(result.n_pivot_replaced, result.first_pivot_replaced, "iluk")
-    _warn_unstable_solve(result, "iluk")
+    if check_stability:
+        _warn_unstable_solve(result, "iluk")
     return result
 
 

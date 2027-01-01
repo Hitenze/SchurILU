@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: 2026 Tianshi Xu
+# SPDX-License-Identifier: LGPL-2.1-only
+
 from __future__ import annotations
 
 import warnings
@@ -6,14 +9,16 @@ from typing import NamedTuple
 import numpy as np
 from scipy.sparse import csr_matrix
 
-from schurilu._operators import csr, native
+from schurilu._operators import csr, described, native, native_solve
 from schurilu._params import check_int, check_real
-from schurilu.preconditioners._arms_superlu import ExportedLU
-from schurilu.preconditioners._base import ILUResult
+from schurilu.preconditioners._arms_superlu import ExportedLU, export
+from schurilu.preconditioners._base import ILUResult, _factor_block, _zero_block_pivots
 from schurilu.preconditioners.arms import ARMSResult, _coupling
 from schurilu.preconditioners.ilut import ilut
 from schurilu.reordering.ddpq import ddpq
 from schurilu.reordering.ordering import permute
+
+native_solve(ExportedLU)  # its module also runs as a script, which cannot import schurilu at the top
 
 
 def _triple(value, name, check):
@@ -41,15 +46,19 @@ class _Level(NamedTuple):
         return self.lower.L.nnz + self.upper.U.nnz + self.nB + self.E.nnz + self.F.nnz
 
 
+@native_solve
 class _ArmsCResult(ARMSResult):
     def _native(self, dtype):
         op = native(self.last, self.n - sum(lv.nB for lv in self.levels), dtype)
         for lv in reversed(self.levels):
-            lu = ("ilu", lv.nB, csr(lv.lower.L, dtype), csr(lv.upper.U, dtype),
-                  np.ascontiguousarray(lv.upper.D, dtype=dtype))
+            L, U = (described(f, dtype) for f in (lv.lower, lv.upper))
+            lu = ("ilu", lv.nB, L[2], U[3], U[4])
             block = ("armsc", lv.nB, lu, csr(lv.E, dtype), csr(lv.F, dtype), op)
             op = ("permute", lv.p, lv.q, block)
         return op
+
+    def _row_order(self, level):
+        return level.p
 
     def _apply(self, x):
         if x.ndim == 1:
@@ -75,7 +84,8 @@ class _ArmsCResult(ARMSResult):
         return x2
 
 
-def _last_level(S, last, droptol, lfil, drop_fill):
+def _last_level(S, zero_block_pivots, last, droptol, lfil, drop_fill, check_finite=True,
+                check_stability=True):
     if last == "superlu":
         if np.iscomplexobj(S.data):
             from schurilu.preconditioners._arms_superlu import (
@@ -87,13 +97,11 @@ def _last_level(S, last, droptol, lfil, drop_fill):
         errors = []
         for dt in [droptol, None] if droptol else [None]:
             try:
-                result = factor(S, droptol=dt)
+                result = factor(S, droptol=dt, check_finite=check_finite)
                 if not np.iscomplexobj(S.data):
-                    lu = result.lu
-                    if not np.isfinite(lu.U.data).all():
+                    if not np.isfinite(result.lu.U.data).all():
                         raise RuntimeError("SuperLU produced non-finite factors")
-                    result = ExportedLU(lu.L, lu.U, result.perm[np.argsort(lu.perm_r)],
-                                        result.perm[np.argsort(lu.perm_c)])
+                    result = ExportedLU(*export(result, S))
             except RuntimeError as exc:
                 errors.append(str(exc))
                 continue
@@ -109,7 +117,8 @@ def _last_level(S, last, droptol, lfil, drop_fill):
             RuntimeWarning,
             stacklevel=4,
         )
-    result = ilut(S, droptol=droptol, lfil=lfil, drop_fill=drop_fill)
+    result = _factor_block(ilut, S, zero_block_pivots, droptol=droptol, lfil=lfil, drop_fill=drop_fill,
+                           check_finite=check_finite, check_stability=check_stability)
     if not all(np.isfinite(a).all() for a in (result.L.data, result.U.data, result.D)):
         raise RuntimeError("ARMS last-level ILUT produced non-finite factors")
     return result, "ilut"
@@ -128,6 +137,8 @@ def _armsc(
     last: str = "superlu",
     drop_fill: bool = False,
     pq_scan: str = "matlab",
+    check_finite: bool = True,
+    check_stability: bool = True,
 ) -> ARMSResult:
     n = A.shape[0]
     if A.ndim != 2 or A.shape[1] != n:
@@ -163,13 +174,15 @@ def _armsc(
     dtype = np.result_type(A.dtype, np.float64)
     S = A.astype(dtype, copy=False)
     levels: list[_Level] = []
+    replaced = []
     while len(levels) < nlev and S.shape[0] > 0:
         m = S.shape[0]
         p, q, nB = ddpq(S, tol=tol_ind, scan=pq_scan)
         if nB >= m or nB == 0 or nB < min_block:
             break
         A1 = permute(S, p, q)
-        r = ilut(A1, droptol=droptol, lfil=lfil, nB=nB, drop_fill=drop_fill)
+        r = ilut(A1, droptol=droptol, lfil=lfil, nB=nB, drop_fill=drop_fill,
+                 check_finite=check_finite, check_stability=check_stability)
         LB = r.L[:nB, :nB].tocsr()
         UB = r.U[:nB, :nB].tocsr()
         empty = csr_matrix((nB, nB), dtype=dtype)
@@ -177,7 +190,30 @@ def _armsc(
         upper = ILUResult(empty, np.asarray(r.D[:nB]), UB, n=nB, nB=nB)
         assert r.E is not None and r.F is not None and r.S is not None
         levels.append(_Level(p, q, nB, lower, upper, r.E, r.F))
+        replaced.append((r.n_pivot_replaced, r.first_pivot_replaced))
         S = r.S.tocsr()
         S.sum_duplicates()
-    factor, solver = _last_level(S, last, droptol_last, lfil_last, drop_fill)
-    return _ArmsCResult(n, levels, factor, dtype, params, solver)
+
+    def zero_block_pivots():
+        # The diagonal of the Schur complement without dropping in it, if it is not just rounding.
+        rows = cols = np.arange(S.shape[0])
+        diagonal, sizes = np.zeros(len(rows), dtype=dtype), np.zeros(len(rows))
+        with np.errstate(all="ignore"):
+            for lv in reversed(levels):
+                terms = lv.E[rows].multiply(lv.F.tocsc()[:, cols].T.tocsr())
+                diagonal -= np.asarray(terms.sum(axis=1)).ravel()
+                sizes += np.asarray(abs(terms).sum(axis=1)).ravel()
+                rows, cols = lv.p[lv.nB + rows], lv.q[lv.nB + cols]
+            entries = np.asarray(A[rows, cols]).ravel()
+            diagonal += entries
+            sizes += abs(entries)
+            usable = np.isfinite(diagonal) & (abs(diagonal) > 16 * np.finfo(dtype).eps * sizes)
+        return np.where(usable, diagonal, _zero_block_pivots(A, rows, cols))
+
+    factor, solver = _last_level(S, zero_block_pivots, last, droptol_last, lfil_last, drop_fill,
+                                 check_finite, check_stability)
+    replaced.append((getattr(factor, "n_pivot_replaced", 0),
+                     getattr(factor, "first_pivot_replaced", -1)))
+    result = _ArmsCResult(n, levels, factor, dtype, params, solver)
+    result._note_replaced(replaced)
+    return result

@@ -23,6 +23,7 @@
 #include "ilutp.hpp"
 #endif
 #include "operators.hpp"
+#include "arms_solve.hpp"
 
 #include <algorithm>
 #include <array>
@@ -59,6 +60,10 @@ struct CallbackFailure : std::runtime_error {
 };
 
 [[noreturn]] inline void invalid(const std::string &message) { throw InvalidArgument(message); }
+
+inline void one_vector(idx_t w) {
+    if (w != 1) throw Unsupported("this operator applies to one vector at a time");
+}
 
 template <class T> struct Tag {
     using type = T;
@@ -316,6 +321,9 @@ struct Node {
     // Explicit matrices (sparse or dense) report their values; the Krylov
     // drivers rescale them by powers of two, as the Python package does.
     virtual const MatrixInfo *matrix() const { return nullptr; }
+    // Binary exponent of the largest component of |A| |x| (x given by its magnitudes), or
+    // INT_MAX if the product overflows.
+    virtual int product_exponent(const std::vector<double> &) const { return std::numeric_limits<int>::max(); }
     // The matrix with values cast to promote(dtype, work) and scaled by
     // 2^-exponent.
     virtual NodePtr scaled_matrix(std::int32_t, int) const { return nullptr; }
@@ -348,7 +356,7 @@ struct IdentityNode : NodeImpl<IdentityNode> {
         natural = dtype;
     }
     template <class T> Action<T> build() const {
-        return [n = n](const T *x, T *y) { std::copy_n(x, n, y); };
+        return [n = n](const T *x, T *y, idx_t w) { std::copy_n(x, n * w, y); };
     }
 };
 
@@ -380,6 +388,18 @@ template <class Tm> MatrixInfo info_of(const std::vector<Tm> &values, idx_t ncol
     return m;
 }
 
+template <class F> int product_exponent_of(idx_t rows, F &&row) {
+    double largest = 0;
+    for (idx_t i = 0; i < rows; ++i) {
+        const double v = row(i);
+        if (!std::isfinite(v)) return std::numeric_limits<int>::max();
+        largest = std::max(largest, v);
+    }
+    int e = 0;
+    std::frexp(largest, &e);
+    return e;
+}
+
 // Call f with promote_t<Tm, W> for the working type W named by a dtype code.
 template <class Tm, class F> auto with_promoted(std::int32_t work, F &&f) {
     switch (work) {
@@ -404,6 +424,14 @@ template <class Tm> struct MatrixNode : NodeImpl<MatrixNode<Tm>> {
 
     const MatrixInfo *matrix() const override { return &info; }
 
+    int product_exponent(const std::vector<double> &x) const override {
+        return product_exponent_of(a->nrows, [&](idx_t i) {
+            double sum = 0;
+            for (idx_t k = a->ptr[i]; k < a->ptr[i + 1]; ++k) sum += double(std::abs(a->val[k])) * x[a->idx[k]];
+            return sum;
+        });
+    }
+
     NodePtr scaled_matrix(std::int32_t work, int exponent) const override {
         return with_promoted<Tm>(work, [&](auto t) -> NodePtr {
             using Tl = typename decltype(t)::type;
@@ -417,10 +445,10 @@ template <class Tm> struct MatrixNode : NodeImpl<MatrixNode<Tm>> {
         if constexpr (!castable_v<T, Tm>) {
             complex_to_real<T, Tm>();
         } else if constexpr (std::is_same_v<T, Tm>) {
-            return [m = a, k = a->kernel()](const T *x, T *y) { k(x, y); };
+            return [m = a, k = a->kernel()](const T *x, T *y, idx_t w) { k(x, y, w); };
         } else {
             auto m = std::make_shared<const CsrOwned<T>>(cast_csr<T>(*a));
-            return [m, k = m->kernel()](const T *x, T *y) { k(x, y); };
+            return [m, k = m->kernel()](const T *x, T *y, idx_t w) { k(x, y, w); };
         }
     }
 };
@@ -438,6 +466,14 @@ template <class Tm> struct DenseNode : NodeImpl<DenseNode<Tm>> {
 
     const MatrixInfo *matrix() const override { return &info; }
 
+    int product_exponent(const std::vector<double> &x) const override {
+        return product_exponent_of(this->n, [&](idx_t i) {
+            double sum = 0;
+            for (idx_t j = 0; j < this->n; ++j) sum += double(std::abs((*a)[i * this->n + j])) * x[j];
+            return sum;
+        });
+    }
+
     NodePtr scaled_matrix(std::int32_t work, int exponent) const override {
         return with_promoted<Tm>(work, [&](auto t) -> NodePtr {
             using Tl = typename decltype(t)::type;
@@ -454,7 +490,8 @@ template <class Tm> struct DenseNode : NodeImpl<DenseNode<Tm>> {
             std::shared_ptr<const std::vector<T>> values;
             if constexpr (std::is_same_v<T, Tm>) values = a;
             else values = std::make_shared<const std::vector<T>>(cast_all<T>(*a));
-            return [values, n = this->n](const T *x, T *y) {
+            return [values, n = this->n](const T *x, T *y, idx_t w) {
+                one_vector(w);
                 const T *v = values->data();
                 for (idx_t i = 0; i < n; ++i) {
                     T sum = 0;
@@ -498,13 +535,15 @@ struct CallbackNode : NodeImpl<CallbackNode> {
         } else if constexpr (!castable_v<Tc, T>) {
             throw Unsupported("a real callback cannot act on complex vectors");
         } else if constexpr (std::is_same_v<T, Tc>) {
-            return [fn = fn, ctx = ctx, n = n](const T *x, T *y) {
+            return [fn = fn, ctx = ctx, n = n](const T *x, T *y, idx_t w) {
+                one_vector(w);
                 if (fn(ctx, x, y) != 0) throw CallbackFailure("operator callback failed");
                 check_output(y, n);
             };
         } else {
             return [fn = fn, ctx = ctx, n = n, in = std::vector<Tc>(n), out = std::vector<Tc>(n)](
-                       const T *x, T *y) mutable {
+                       const T *x, T *y, idx_t w) mutable {
+                one_vector(w);
                 for (idx_t i = 0; i < n; ++i) in[i] = cast<Tc>(x[i]);
                 if (fn(ctx, in.data(), out.data()) != 0) throw CallbackFailure("operator callback failed");
                 check_output(out.data(), n);
@@ -527,7 +566,7 @@ struct CallbackNode : NodeImpl<CallbackNode> {
 // kernels' loop-based chain.
 template <class T> Action<T> permuted(idx_t n, const idx_t *p, const idx_t *q, Action<T> inner) {
     std::vector<schurilu::Stage<T>> stage;
-    stage.push_back(schurilu::order_stage<T>(n, p, q));
+    stage.push_back(schurilu::order_stage<T>(n, p, q, {}));
     return schurilu::chain<T>(std::move(stage), std::move(inner));
 }
 
@@ -547,7 +586,7 @@ struct PermuteNode : NodeImpl<PermuteNode> {
     template <class T> Action<T> build() const {
         auto action = permuted<T>(n, p ? p->data() : nullptr, q ? q->data() : nullptr,
                                             inner->make<T>());
-        return [p = p, q = q, action = std::move(action)](const T *x, T *y) mutable { action(x, y); };
+        return [p = p, q = q, action = std::move(action)](const T *x, T *y, idx_t w) mutable { action(x, y, w); };
     }
 };
 
@@ -624,7 +663,7 @@ template <class Tf> struct TriangleNode : NodeImpl<TriangleNode<Tf>> {
 
     template <class T> Action<T> build() const {
         auto t = triangles<T>(s);
-        return [keep = t.keep, tri = t.tri](const T *x, T *y) { tri(x, y); };
+        return [keep = t.keep, tri = t.tri](const T *x, T *y, idx_t w) { tri(x, y, w); };
     }
 };
 
@@ -691,8 +730,8 @@ template <class Tf> struct TwoLevelNode : NodeImpl<TwoLevelNode<Tf>> {
             stage.push_back(schurilu::schur_stage<T>(t.tri, {m, E->ptr.data(), E->idx.data(), E->val.data()},
                                                      {k, F->ptr.data(), F->idx.data(), F->val.data()}, false));
             auto action = schurilu::chain<T>(std::move(stage), inner->make<T>());
-            return [keep = t.keep, E, F, action = std::move(action)](const T *x, T *y) mutable {
-                action(x, y);
+            return [keep = t.keep, E, F, action = std::move(action)](const T *x, T *y, idx_t w) mutable {
+                action(x, y, w);
             };
         }
     }
@@ -789,8 +828,15 @@ std::pair<NodePtr, int> lift_matrix(const NodePtr &A, int b_exp, bool tiny_rhs, 
     else if (tiny_rhs) exponent = -numpy_nmant<R> - 2;
     else return {A, 0};
     const int x_exp = std::max(0, vector_exponent(x, n));
-    const int headroom = bit_length(m->ncols) + 2;
-    exponent = std::max({exponent, b_exp + numpy_minexp<R>, a_exp + x_exp + headroom - numpy_maxexp<R>});
+    const int room = numpy_maxexp<R> - (bit_length(m->ncols) + 2);
+    int bound = a_exp + x_exp;
+    if (x_exp && a_exp < room && bound > room + exponent) {
+        std::vector<double> size(n);
+        for (idx_t i = 0; i < n; ++i) size[i] = double(std::abs(x[i]));
+        const int e = A->product_exponent(size);
+        if (e != std::numeric_limits<int>::max()) bound = std::max(a_exp, e);
+    }
+    exponent = std::max({exponent, b_exp + numpy_minexp<R>, bound - room});
     if (exponent >= 0) return {A, 0};
     return {A->scaled_matrix(dtype_of<T>(), exponent), exponent};
 }
@@ -841,7 +887,7 @@ idx_t krylov_solve(const NodePtr &A, const NodePtr &M, const T *b, T *x, const K
     // iterate
     auto [work, matrix_shift] = iteration_matrix<T>(lifted);
     schurilu::krylov::System<T> sys{n, rhs.data(), work->template make<T>(),
-                                    M ? M->make<T>() : Action<T>([n](const T *v, T *y) { std::copy_n(v, n, y); }),
+                                    M ? M->make<T>() : Action<T>{},
                                     {}, tolerance, {}, matrix_shift};
     if (!std::is_same_v<T, W> || matrix_shift) sys.wide_A = lifted->template make<W>();
     if (s.progress) {
@@ -1035,7 +1081,7 @@ template <class Tf> struct ArmsNode : NodeImpl<ArmsNode<Tf>> {
     static void scaled(std::vector<schurilu::Stage<T>> &stages, const ArmsStage<Tf> &s, idx_t size) {
         if (s.p.empty() && s.d1.empty()) return;
         auto data = [](const auto &v) { return v.empty() ? nullptr : v.data(); };
-        stages.push_back(schurilu::scale_stage<T>(size, data(s.p), data(s.q), data(s.d1), data(s.d2)));
+        stages.push_back(schurilu::scale_stage<T>(size, data(s.p), data(s.q), data(s.d1), data(s.d2), {}));
     }
 
     template <class T> Action<T> build() const {
@@ -1062,11 +1108,13 @@ template <class Tf> struct ArmsNode : NodeImpl<ArmsNode<Tf>> {
             }
             const ArmsStage<Tf> &l = a.last;
             scaled<T>(stages, l, l.size);
-            if (!a.colperm.empty()) stages.push_back(schurilu::order_stage<T>(l.size, nullptr, a.colperm.data()));
+            if (!a.colperm.empty()) stages.push_back(schurilu::order_stage<T>(l.size, nullptr, a.colperm.data(), {}));
             auto last = triangles<T>(TriangleStore<Tf>{f, &l.L, &l.U, &l.D, l.size, l.size});
             keep.push_back(last.keep);
-            auto op = schurilu::chain<T>(std::move(stages), [tri = last.tri](const T *x, T *y) { tri(x, y); });
-            return [keep = std::move(keep), f = f, n = this->n, op = std::move(op)](const T *x, T *y) mutable {
+            auto op = schurilu::chain<T>(std::move(stages),
+                                         [tri = last.tri](const T *x, T *y, idx_t w) { tri(x, y, w); });
+            return [keep = std::move(keep), f = f, n = this->n, op = std::move(op)](const T *x, T *y, idx_t w) mutable {
+                one_vector(w);
                 for (idx_t i = 0; i < n; ++i)
                     if (!finite(x[i])) invalid("b contains non-finite values");
                 op(x, y);
@@ -1195,7 +1243,8 @@ template <class Tf> struct FsaiNode : NodeImpl<FsaiNode<Tf>> {
             if constexpr (std::is_same_v<T, Tf>) L = std::shared_ptr<const CsrOwned<T>>(f, &f->L);
             else L = std::make_shared<const CsrOwned<T>>(cast_csr<T>(f->L));
             // The loop of the Python extension's "fsai" operator.
-            return [L, n = this->n](const T *x, T *y) {
+            return [L, n = this->n](const T *x, T *y, idx_t w) {
+                one_vector(w);
                 const CsrOwned<T> &l = *L;
                 std::fill_n(y, n, T(0));
                 for (idx_t i = 0; i < n; ++i) {
@@ -1389,19 +1438,20 @@ std::shared_ptr<IluFactor<T>> run_iluc(const CsrIn<T, I> &a, double droptol, idx
                                        bool symmetrize) {
     using W = Wide<T>;
     const idx_t n = a.nrows;
+    const auto largest = std::numeric_limits<real_t<T>>::max();  // of the type the factors are stored in
     if (symmetrize) {
         const CsrOwned<W> w = symmetrized<W>(a);
         return rounded_result<T>(
-            schurilu::iluc<W, idx_t>(n, w.ptr.data(), w.idx.data(), w.val.data(), droptol, lfil, drop),
+            schurilu::iluc<W, idx_t>(n, w.ptr.data(), w.idx.data(), w.val.data(), droptol, lfil, drop, largest),
             n);
     }
     if constexpr (std::is_same_v<T, W>) {
-        return rounded_result<T>(schurilu::iluc<W, I>(n, a.ptr, a.col, a.val, droptol, lfil, drop), n);
+        return rounded_result<T>(schurilu::iluc<W, I>(n, a.ptr, a.col, a.val, droptol, lfil, drop, largest), n);
     } else {
         std::vector<W> values(a.nnz());
         for (idx_t k = 0; k < a.nnz(); ++k) values[k] = cast<W>(a.val[k]);
         return rounded_result<T>(
-            schurilu::iluc<W, I>(n, a.ptr, a.col, values.data(), droptol, lfil, drop), n);
+            schurilu::iluc<W, I>(n, a.ptr, a.col, values.data(), droptol, lfil, drop, largest), n);
     }
 }
 

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.18...3.31)
-project(${SKBUILD_PROJECT_NAME} LANGUAGES NONE)
+project(schurilu LANGUAGES NONE)
 
 # Pure Python builds bypass CMake through pyproject.toml.
 include(CheckLanguage)
@@ -22,11 +22,16 @@ endif()
 nanobind_add_module(_core STABLE_ABI NB_STATIC NOMINSIZE
   src/cpp/bindings.cpp
   src/cpp/bind_arms.cpp
+  src/cpp/bind_block_cg.cpp
   src/cpp/bind_factor.cpp
+  src/cpp/bind_eigen.cpp
   src/cpp/bind_krylov.cpp
+  src/cpp/bind_block_fgmres.cpp
   src/cpp/bind_operators.cpp
+  src/cpp/bind_parallel.cpp
 )
 target_compile_features(_core PRIVATE cxx_std_17)
+target_link_libraries(_core PRIVATE ${CMAKE_DL_LIBS})
 # Keep multiply-add contraction explicit in the numerical kernels.
 if(MSVC)
   target_compile_options(_core PRIVATE /fp:precise /O2)
@@ -34,3 +39,6 @@ else()
   target_compile_options(_core PRIVATE -ffp-contract=off -fno-fast-math)
 endif()
 install(TARGETS _core LIBRARY DESTINATION schurilu)
+install(FILES CMakeLists.txt DESTINATION schurilu/_native_src)
+install(DIRECTORY src/cpp DESTINATION schurilu/_native_src/src
+        FILES_MATCHING PATTERN "*.hpp" PATTERN "*.cpp")

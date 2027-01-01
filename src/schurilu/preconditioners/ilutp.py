@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: 2026 Tianshi Xu
+# SPDX-License-Identifier: LGPL-2.1-only
+
 from __future__ import annotations
 
 import heapq
@@ -9,15 +12,16 @@ import numpy.typing as npt
 from scipy.sparse import csr_matrix, spmatrix
 
 from schurilu import backend as _backend
-from schurilu._operators import csr
+from schurilu._operators import csr, native_solve
 from schurilu.preconditioners._base import (
-    ILUResult, _factor_input, _magnitudes, _reciprocal, _subtract_scaled,
-    _warn_replaced_pivots, _warn_unstable_solve,
+    ILUResult, _TypicalSize, _ZERO_ROW_PIVOT, _factor_input, _magnitudes, _reciprocal,
+    _subtract_scaled, _replacement_pivot, _vanishing, _warn_replaced_pivots, _warn_unstable_solve,
 )
 
 __all__ = ["ilutp", "ILUTPResult"]
 
 
+@native_solve
 class ILUTPResult(ILUResult):
 
     _nonfinite_message = "ilutp: factors contain NaN or Inf"
@@ -109,6 +113,8 @@ def ilutp(
     dtype: Optional[npt.DTypeLike] = None,
     *,
     backend: Optional[str] = None,
+    check_finite: bool = True,
+    check_stability: bool = True,
 ) -> ILUTPResult:
     """Factor A[:, perm] using threshold dropping and column pivoting."""
     tol_L, tol_U = _pair("droptol", droptol, _real_nonneg)
@@ -117,7 +123,7 @@ def ilutp(
     if mband is not None:
         mband = _int_nonneg("mband", mband)
 
-    A, dtype = _factor_input(A, dtype)
+    A, dtype = _factor_input(A, dtype, check_finite=check_finite)
     n = A.shape[0]
     band = n if mband is None else mband
     if _backend._use_compiled(dtype, backend):
@@ -129,7 +135,8 @@ def ilutp(
         U = csr_matrix((ua, uj, up), shape=A.shape)
         result = ILUTPResult(L, d, U, perm, swaps, zeros, backend="cpp", first_zero=first)
         _warn_replaced_pivots(result.n_pivot_replaced, result.first_pivot_replaced, "ilutp")
-        _warn_unstable_solve(result, "ilutp")
+        if check_stability:
+            _warn_unstable_solve(result, "ilutp")
         return result
     pivoting = permtol > 0 and band > 0
 
@@ -161,7 +168,8 @@ def ilutp(
     U = _pack(U_pos, U_vals, n, dtype)
     result = ILUTPResult(L, dinv, U, col, npiv, nzero, backend="python", first_zero=first)
     _warn_replaced_pivots(result.n_pivot_replaced, result.first_pivot_replaced, "ilutp")
-    _warn_unstable_solve(result, "ilutp")
+    if check_stability:
+        _warn_unstable_solve(result, "ilutp")
     return result
 
 
@@ -169,6 +177,8 @@ def _factor(n, indptr, indices, data, tnorm, w, mark, col, pos, dinv,
             L_cols, L_vals, U_cols, U_vals, tol_L, tol_U, lfil_L, lfil_U,
             permtol, band, pivoting, dtype):
     zero = dtype.type(0)
+    limits = np.finfo(dtype)
+    typical = _TypicalSize(data[:indptr[-1]])
     npiv = 0
     nzero = 0
     first = -1
@@ -256,10 +266,10 @@ def _factor(n, indptr, indices, data, tnorm, w, mark, col, pos, dinv,
                     pos[cj], pos[ci] = i, jpos
                     npiv += 1
 
-        if diag == 0:
-            diag = dtype.type((1e-4 + tol_U) * mean / divisor)
-            if diag == 0:
-                diag = dtype.type(1.0)
+        if _vanishing(diag, limits):
+            size = ((1e-4 + tol_U) * mean / divisor if mean > 0
+                    else typical.times(_ZERO_ROW_PIVOT))
+            diag = _replacement_pivot(diag, size, limits)
             if nzero == 0:
                 first = i
             nzero += 1

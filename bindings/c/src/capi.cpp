@@ -186,7 +186,7 @@ void schurilu_ilut_options_init(schurilu_ilut_options *o) {
     o->drop_fill = 1;
     o->drop_row = 1;
     o->row_scale = SCHURILU_ROW_SCALE_MEAN;
-    o->drop_lower = SCHURILU_DROP_LOWER_MULTIPLIER;
+    o->drop_lower = SCHURILU_DROP_LOWER_COEFFICIENT;
 }
 
 schurilu_status schurilu_ilut(const schurilu_csr *a, const schurilu_ilut_options *options,

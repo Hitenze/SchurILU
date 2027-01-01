@@ -7,20 +7,24 @@ import numpy.typing as npt
 from scipy.sparse.linalg import LinearOperator, SuperLU
 
 from schurilu import backend as _backend
-from schurilu._operators import action, csr, native, permutation, vector
+from schurilu._operators import (
+    action, apply_native, csr, described, native, native_solve, permutation, solve_columns, vector,
+    vectors,
+)
 
 
+@native_solve
 class TwoLevel:
 
     def __init__(self, factors, solver, *, p=None, q=None):
         if factors.S is None or factors.E is None or factors.F is None:
             raise ValueError("a partial ILU with a Schur complement is required")
         owner = getattr(solver, "__self__", None)
-        if owner is not None and getattr(solver, "__name__", None) == "solve":
+        if owner is not None and getattr(owner, "solve", None) == solver:
             solver = owner
         self.factors = factors
         self.schur_solver = solver
-        self._apply = action(solver)
+        action(solver)    # raises if it cannot be applied
         self.n = factors.n
         m = self.n - factors.nB
         if getattr(solver, "shape", (m, m)) != (m, m) or getattr(solver, "n", m) != m:
@@ -34,15 +38,19 @@ class TwoLevel:
     def _native(self, dtype):
         f = self.factors
         inner = native(self.schur_solver, self.n - f.nB, dtype)
-        block = ("schur", f._native(dtype), csr(f.E, dtype), csr(f.F, dtype), inner)
+        # A two-level solve does not go through the complete solves of the factors.
+        ignore = ("solve", "__call__", "_solve_compiled", "_compiled_factors")
+        block = ("schur", described(f, dtype, ignore), csr(f.E, dtype), csr(f.F, dtype), inner)
         return ("permute", self.p, self.q, block) if self.q is not None else block
 
     def solve(self, b: npt.ArrayLike) -> npt.NDArray[Any]:
-        b = vector(b, self.n)
+        b = vectors(b, self.n)
         dtype = np.result_type(b.dtype, self.dtype)
         if self.backend == "cpp" and dtype in _backend._SUPPORTED:
-            return _backend._core.apply(self._native(dtype), np.ascontiguousarray(b, dtype=dtype))
+            return apply_native(self._native(dtype), np.ascontiguousarray(b, dtype=dtype))
 
+        if b.ndim == 2:
+            return solve_columns(self.solve, b, dtype)
         f = self.factors
         k = f.nB
         rhs = b.astype(dtype, copy=False)
@@ -50,7 +58,7 @@ class TwoLevel:
             rhs = rhs[self.p]
         z = rhs[:k].copy()
         f._forward(z)
-        y = vector(self._apply(rhs[k:] - f.E @ z), self.n - k, "Schur solver output")
+        y = vector(action(self.schur_solver)(rhs[k:] - f.E @ z), self.n - k, "Schur solver output")
         if not np.isfinite(y).all():
             raise ValueError("Schur solver returned NaN or Inf")
         if np.iscomplexobj(y) and dtype.kind != "c":

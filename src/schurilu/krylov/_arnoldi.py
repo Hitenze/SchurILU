@@ -10,9 +10,10 @@ from scipy.sparse import issparse
 
 from schurilu import backend as _backend
 from schurilu._arith import _axpy, _div_real, _dot, _length
-from schurilu._operators import action, native
+from schurilu._operators import action, has_own_solve, native, python_action
 from schurilu._params import check_int, check_real
 from schurilu.krylov._common import Operator, scaled_vector
+from schurilu.krylov._vectors import require_serial
 
 
 def _moduli(z):
@@ -112,8 +113,9 @@ def _project(values, n, rank):
 
 
 def _arnoldi_action(op, n, dtype):
-    if isinstance(op, np.ndarray) or issparse(op) or hasattr(op, "_native"):
-        return native(op, n, dtype)
+    matrix = isinstance(op, np.ndarray) or issparse(op)
+    if matrix or hasattr(op, "_native") and has_own_solve(op):
+        return native(op, n, dtype, inverse=not matrix)
     matvec = action(op, inverse=False)
 
     def apply(x):
@@ -124,7 +126,7 @@ def _arnoldi_action(op, n, dtype):
             raise TypeError("matvec returned complex values; pass a complex dtype")
         return np.ascontiguousarray(w.reshape(-1), dtype=dtype)
 
-    return ("callback", apply)
+    return python_action(apply)
 
 
 def arnoldi(
@@ -143,6 +145,7 @@ def arnoldi(
     backend: Optional[str] = None,
 ) -> Tuple[npt.NDArray[Any], npt.NDArray[Any], int, int]:
     """Return the dominant Schur basis, projected matrix, retained rank and matvec count."""
+    require_serial("but arnoldi is serial", matvec=matvec)
     n = check_int(n, "n")
     neig = check_int(neig, "neig")
     neig_keep = neig if neig_keep is None else check_int(neig_keep, "neig_keep")

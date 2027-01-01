@@ -6,7 +6,7 @@ from scipy.sparse import csgraph, csr_matrix
 
 from schurilu import multilevel_partition, spectral_kway, unweighted_laplacian, connected_components
 from schurilu.reordering import spectral
-from tests.conftest import fd3d
+from tests.conftest import REPRODUCIBLE_BLAS, fd3d
 
 
 class TestUnweightedLaplacian:
@@ -175,6 +175,7 @@ def test_connectivity_preserves_noncanonical_csr():
     np.testing.assert_array_equal(A.data, [4., 2., 3., 5.])
 
 
+@pytest.mark.skipif(not REPRODUCIBLE_BLAS, reason="the eigenvectors are not unique")
 def test_partition_deterministic_across_calls():
     A = fd3d(40, 40, 1)
     np.random.seed(1)

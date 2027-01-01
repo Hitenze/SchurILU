@@ -9,16 +9,22 @@ from schurilu.utils import fd3d
 pytestmark = pytest.mark.skipif(not si.backend.compiled_available(), reason="requires C++")
 
 
+@pytest.fixture
+def no_callbacks(monkeypatch):
+    """Fail when a solver gets a Python function in place of the compiled factors."""
+    monkeypatch.setattr("schurilu._operators.python_action",
+                        lambda *_: pytest.fail("entered a Python solve"))
+
+
 @pytest.mark.parametrize("solver", [si.fgmres, si.fgmrez, si.pcg])
 @pytest.mark.parametrize("dtype", [np.float32, np.float64, np.complex64, np.complex128])
-def test_krylov_with_native_factors(monkeypatch, solver, dtype):
+def test_krylov_with_native_factors(no_callbacks, solver, dtype):
     n = 101
     A = diags([np.full(n, 4.), np.ones(n-1), np.ones(n-1)], [0, -1, 1], format="csr").astype(dtype)
     if np.iscomplexobj(A):
         A += diags([np.full(n-1, .5j), np.full(n-1, -.5j)], [-1, 1], dtype=dtype)
     with si.use_backend("cpp"):
         M = si.ilu0(A)
-        monkeypatch.setattr(M, "solve", lambda _: pytest.fail("entered a Python solve"))
         b = np.linspace(-1, 2, n).astype(dtype)
         rtol = 2e-6 if np.finfo(dtype).eps > 1e-10 else 2e-13
         history = []
@@ -91,17 +97,15 @@ def test_callback_errors_propagate():
 
 
 @pytest.mark.parametrize("dtype", [np.float64, np.complex128])
-def test_native_schur_actions(monkeypatch, dtype):
+def test_native_schur_actions(no_callbacks, dtype):
     A = fd3d(9, 9, 1).astype(dtype)
     p = np.random.default_rng(42).permutation(A.shape[0])
     b = np.ones(len(p), dtype=dtype)
     with si.use_backend("cpp"):
         f = si.ilut(A[p][:, p], nB=64)
         two = f.with_schur_solver(si.iluc(f.S), p=p)
-        monkeypatch.setattr(si.ILUResult, "solve", lambda *_: pytest.fail("Python ILU solve"))
         gem = si.GeMSLR(A, p=p, lev_ptr=[0, 40, 64, 81], rank_k=5)
         for M in (two, gem):
-            monkeypatch.setattr(M, "solve", lambda _: pytest.fail("Python block solve"))
             x, info = si.fgmres(A, b, M=M, tol=1e-8)
             assert info == 0
             assert np.linalg.norm(A @ x - b) < 1e-8 * np.linalg.norm(b)
@@ -136,15 +140,12 @@ def test_arnoldi_sparse_and_callable(dtype):
     {"variant": "armsc", "last": "ilut"},
     {"variant": "armsc", "last": "superlu"},
 ])
-def test_krylov_with_arms(monkeypatch, options):
+def test_krylov_with_arms(no_callbacks, options):
     with si.use_backend("cpp"):
         A = fd3d(10, 10, 1)
         M = si.arms(A, nlev=3, **options)
         b = np.linspace(0., 1., 100)
         expected = M.solve(b)
-        monkeypatch.setattr(M, "solve", lambda _: pytest.fail("Python ARMS solve"))
-        if options["variant"] == "armsc":
-            monkeypatch.setattr(M.last, "solve", lambda _: pytest.fail("Python last solve"))
         x, info = si.fgmres(A, b, M=M, maxiter=100, tol=1e-10)
         assert info == 0
         assert np.linalg.norm(A @ x - b) < 1e-10 * np.linalg.norm(b)

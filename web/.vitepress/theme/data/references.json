@@ -1,0 +1,560 @@
+[
+  {
+    "id": "saad-2003",
+    "type": "book",
+    "title": "Iterative Methods for Sparse Linear Systems",
+    "author": [
+      {
+        "family": "Saad",
+        "given": "Yousef"
+      }
+    ],
+    "year": 2003,
+    "edition": "2",
+    "publisher": "SIAM",
+    "DOI": "10.1137/1.9780898718003",
+    "fulltext": "https://www-users.cse.umn.edu/~saad/IterMethBook_2ndEd.pdf"
+  },
+  {
+    "id": "saad-2011",
+    "type": "book",
+    "title": "Numerical Methods for Large Eigenvalue Problems",
+    "author": [
+      {
+        "family": "Saad",
+        "given": "Yousef"
+      }
+    ],
+    "year": 2011,
+    "edition": "2",
+    "publisher": "SIAM",
+    "DOI": "10.1137/1.9781611970739",
+    "fulltext": "https://www-users.cse.umn.edu/~saad/eig_book_2ndEd.pdf"
+  },
+  {
+    "id": "saad-1994",
+    "type": "article",
+    "title": "ILUT: A dual threshold incomplete LU factorization",
+    "author": [
+      {
+        "family": "Saad",
+        "given": "Yousef"
+      }
+    ],
+    "year": 1994,
+    "container": "Numerical Linear Algebra with Applications",
+    "volume": "1",
+    "issue": "4",
+    "page": "387-402",
+    "DOI": "10.1002/nla.1680010405"
+  },
+  {
+    "id": "li-saad-chow-2003",
+    "type": "article",
+    "title": "Crout versions of ILU for general sparse matrices",
+    "author": [
+      {
+        "family": "Li",
+        "given": "Na"
+      },
+      {
+        "family": "Saad",
+        "given": "Yousef"
+      },
+      {
+        "family": "Chow",
+        "given": "Edmond"
+      }
+    ],
+    "year": 2003,
+    "container": "SIAM Journal on Scientific Computing",
+    "volume": "25",
+    "issue": "2",
+    "page": "716-728",
+    "DOI": "10.1137/S1064827502405094",
+    "fulltext": "https://faculty.cc.gatech.edu/~echow/pubs/crout.pdf"
+  },
+  {
+    "id": "saad-suchomel-2002",
+    "type": "article",
+    "title": "ARMS: An algebraic recursive multilevel solver for general sparse linear systems",
+    "author": [
+      {
+        "family": "Saad",
+        "given": "Yousef"
+      },
+      {
+        "family": "Suchomel",
+        "given": "Brian"
+      }
+    ],
+    "year": 2002,
+    "container": "Numerical Linear Algebra with Applications",
+    "volume": "9",
+    "issue": "5",
+    "page": "359-378",
+    "DOI": "10.1002/nla.279"
+  },
+  {
+    "id": "saad-2005",
+    "type": "article",
+    "title": "Multilevel ILU with reorderings for diagonal dominance",
+    "author": [
+      {
+        "family": "Saad",
+        "given": "Yousef"
+      }
+    ],
+    "year": 2005,
+    "container": "SIAM Journal on Scientific Computing",
+    "volume": "27",
+    "issue": "3",
+    "page": "1032-1057",
+    "DOI": "10.1137/030602733"
+  },
+  {
+    "id": "xu-et-al-2022",
+    "type": "article",
+    "title": "parGeMSLR: A parallel multilevel Schur complement low-rank preconditioning and solution package for general sparse matrices",
+    "author": [
+      {
+        "family": "Xu",
+        "given": "Tianshi"
+      },
+      {
+        "family": "Kalantzis",
+        "given": "Vassilis"
+      },
+      {
+        "family": "Li",
+        "given": "Ruipeng"
+      },
+      {
+        "family": "Xi",
+        "given": "Yuanzhe"
+      },
+      {
+        "family": "Dillon",
+        "given": "Geoffrey"
+      },
+      {
+        "family": "Saad",
+        "given": "Yousef"
+      }
+    ],
+    "year": 2022,
+    "container": "Parallel Computing",
+    "volume": "113",
+    "page": "102956",
+    "DOI": "10.1016/j.parco.2022.102956",
+    "fulltext": "https://arxiv.org/abs/2205.03224"
+  },
+  {
+    "id": "xu-li-osei-kuffuor-2025",
+    "type": "article",
+    "title": "A two-level GPU-accelerated incomplete LU preconditioner for general sparse linear systems",
+    "author": [
+      {
+        "family": "Xu",
+        "given": "Tianshi"
+      },
+      {
+        "family": "Li",
+        "given": "Ruipeng"
+      },
+      {
+        "family": "Osei-Kuffuor",
+        "given": "Daniel"
+      }
+    ],
+    "year": 2025,
+    "container": "The International Journal of High Performance Computing Applications",
+    "volume": "39",
+    "issue": "3",
+    "page": "424-442",
+    "DOI": "10.1177/10943420251319334",
+    "fulltext": "https://arxiv.org/abs/2303.08881"
+  },
+  {
+    "id": "kolotilina-yeremin-1993",
+    "type": "article",
+    "title": "Factorized sparse approximate inverse preconditionings I. Theory",
+    "author": [
+      {
+        "family": "Kolotilina",
+        "given": "L. Yu."
+      },
+      {
+        "family": "Yeremin",
+        "given": "A. Yu."
+      }
+    ],
+    "year": 1993,
+    "container": "SIAM Journal on Matrix Analysis and Applications",
+    "volume": "14",
+    "issue": "1",
+    "page": "45-58",
+    "DOI": "10.1137/0614004"
+  },
+  {
+    "id": "amestoy-davis-duff-1996",
+    "type": "article",
+    "title": "An approximate minimum degree ordering algorithm",
+    "author": [
+      {
+        "family": "Amestoy",
+        "given": "Patrick R."
+      },
+      {
+        "family": "Davis",
+        "given": "Timothy A."
+      },
+      {
+        "family": "Duff",
+        "given": "Iain S."
+      }
+    ],
+    "year": 1996,
+    "container": "SIAM Journal on Matrix Analysis and Applications",
+    "volume": "17",
+    "issue": "4",
+    "page": "886-905",
+    "DOI": "10.1137/S0895479894278952"
+  },
+  {
+    "id": "amestoy-davis-duff-2005",
+    "type": "report",
+    "title": "AMD Version 1.2 User Guide",
+    "author": [
+      {
+        "family": "Amestoy",
+        "given": "Patrick R."
+      },
+      {
+        "family": "Davis",
+        "given": "Timothy A."
+      },
+      {
+        "family": "Duff",
+        "given": "Iain S."
+      }
+    ],
+    "year": 2005,
+    "publisher": "University of Florida",
+    "fulltext": "https://svn.r-project.org/R-packages/branches/Matrix-mer2/inst/doc/UFsparse/AMD_UserGuide.pdf"
+  },
+  {
+    "id": "george-1973",
+    "type": "article",
+    "title": "Nested dissection of a regular finite element mesh",
+    "author": [
+      {
+        "family": "George",
+        "given": "Alan"
+      }
+    ],
+    "year": 1973,
+    "container": "SIAM Journal on Numerical Analysis",
+    "volume": "10",
+    "issue": "2",
+    "page": "345-363",
+    "DOI": "10.1137/0710032"
+  },
+  {
+    "id": "george-liu-1978",
+    "type": "article",
+    "title": "An automatic nested dissection algorithm for irregular finite element problems",
+    "author": [
+      {
+        "family": "George",
+        "given": "Alan"
+      },
+      {
+        "family": "Liu",
+        "given": "Joseph W. H."
+      }
+    ],
+    "year": 1978,
+    "container": "SIAM Journal on Numerical Analysis",
+    "volume": "15",
+    "issue": "5",
+    "page": "1053-1069",
+    "DOI": "10.1137/0715069"
+  },
+  {
+    "id": "cuthill-mckee-1969",
+    "type": "paper-conference",
+    "title": "Reducing the bandwidth of sparse symmetric matrices",
+    "author": [
+      {
+        "family": "Cuthill",
+        "given": "E."
+      },
+      {
+        "family": "McKee",
+        "given": "J."
+      }
+    ],
+    "year": 1969,
+    "container": "Proceedings of the 24th National Conference of the ACM",
+    "page": "157-172",
+    "DOI": "10.1145/800195.805928"
+  },
+  {
+    "id": "karypis-kumar-1998a",
+    "type": "article",
+    "title": "A fast and high quality multilevel scheme for partitioning irregular graphs",
+    "author": [
+      {
+        "family": "Karypis",
+        "given": "George"
+      },
+      {
+        "family": "Kumar",
+        "given": "Vipin"
+      }
+    ],
+    "year": 1998,
+    "container": "SIAM Journal on Scientific Computing",
+    "volume": "20",
+    "issue": "1",
+    "page": "359-392",
+    "DOI": "10.1137/S1064827595287997"
+  },
+  {
+    "id": "karypis-kumar-1998b",
+    "type": "article",
+    "title": "Multilevel k-way partitioning scheme for irregular graphs",
+    "author": [
+      {
+        "family": "Karypis",
+        "given": "George"
+      },
+      {
+        "family": "Kumar",
+        "given": "Vipin"
+      }
+    ],
+    "year": 1998,
+    "container": "Journal of Parallel and Distributed Computing",
+    "volume": "48",
+    "issue": "1",
+    "page": "96-129",
+    "DOI": "10.1006/jpdc.1997.1404"
+  },
+  {
+    "id": "hestenes-stiefel-1952",
+    "type": "article",
+    "title": "Methods of conjugate gradients for solving linear systems",
+    "author": [
+      {
+        "family": "Hestenes",
+        "given": "Magnus R."
+      },
+      {
+        "family": "Stiefel",
+        "given": "Eduard"
+      }
+    ],
+    "year": 1952,
+    "container": "Journal of Research of the National Bureau of Standards",
+    "volume": "49",
+    "issue": "6",
+    "page": "409-436",
+    "DOI": "10.6028/jres.049.044"
+  },
+  {
+    "id": "saad-schultz-1986",
+    "type": "article",
+    "title": "GMRES: A generalized minimal residual algorithm for solving nonsymmetric linear systems",
+    "author": [
+      {
+        "family": "Saad",
+        "given": "Youcef"
+      },
+      {
+        "family": "Schultz",
+        "given": "Martin H."
+      }
+    ],
+    "year": 1986,
+    "container": "SIAM Journal on Scientific and Statistical Computing",
+    "volume": "7",
+    "issue": "3",
+    "page": "856-869",
+    "DOI": "10.1137/0907058"
+  },
+  {
+    "id": "saad-1993",
+    "type": "article",
+    "title": "A flexible inner-outer preconditioned GMRES algorithm",
+    "author": [
+      {
+        "family": "Saad",
+        "given": "Youcef"
+      }
+    ],
+    "year": 1993,
+    "container": "SIAM Journal on Scientific Computing",
+    "volume": "14",
+    "issue": "2",
+    "page": "461-469",
+    "DOI": "10.1137/0914028"
+  },
+  {
+    "id": "gustafsson-1978",
+    "type": "article",
+    "title": "A class of first order factorization methods",
+    "author": [
+      {
+        "family": "Gustafsson",
+        "given": "Ivar"
+      }
+    ],
+    "year": 1978,
+    "container": "BIT",
+    "volume": "18",
+    "issue": "2",
+    "page": "142-156",
+    "DOI": "10.1007/BF01931691"
+  },
+  {
+    "id": "pothen-simon-liou-1990",
+    "type": "article",
+    "title": "Partitioning sparse matrices with eigenvectors of graphs",
+    "author": [
+      {
+        "family": "Pothen",
+        "given": "Alex"
+      },
+      {
+        "family": "Simon",
+        "given": "Horst D."
+      },
+      {
+        "family": "Liou",
+        "given": "Kang-Pu"
+      }
+    ],
+    "year": 1990,
+    "container": "SIAM Journal on Matrix Analysis and Applications",
+    "volume": "11",
+    "issue": "3",
+    "page": "430-452",
+    "DOI": "10.1137/0611030"
+  },
+  {
+    "id": "demmel-et-al-1999",
+    "type": "article",
+    "title": "A supernodal approach to sparse partial pivoting",
+    "author": [
+      {
+        "family": "Demmel",
+        "given": "James W."
+      },
+      {
+        "family": "Eisenstat",
+        "given": "Stanley C."
+      },
+      {
+        "family": "Gilbert",
+        "given": "John R."
+      },
+      {
+        "family": "Li",
+        "given": "Xiaoye S."
+      },
+      {
+        "family": "Liu",
+        "given": "Joseph W. H."
+      }
+    ],
+    "year": 1999,
+    "container": "SIAM Journal on Matrix Analysis and Applications",
+    "volume": "20",
+    "issue": "3",
+    "page": "720-755",
+    "DOI": "10.1137/S0895479895291765"
+  },
+  {
+    "id": "meijerink-van-der-vorst-1977",
+    "type": "article",
+    "title": "An iterative solution method for linear systems of which the coefficient matrix is a symmetric M-matrix",
+    "author": [
+      {
+        "family": "Meijerink",
+        "given": "J. A."
+      },
+      {
+        "family": "van der Vorst",
+        "given": "H. A."
+      }
+    ],
+    "year": 1977,
+    "container": "Mathematics of Computation",
+    "volume": "31",
+    "issue": "137",
+    "page": "148-162",
+    "DOI": "10.1090/S0025-5718-1977-0438681-4"
+  },
+  {
+    "id": "arnoldi-1951",
+    "type": "article",
+    "title": "The principle of minimized iterations in the solution of the matrix eigenvalue problem",
+    "author": [
+      {
+        "family": "Arnoldi",
+        "given": "W. E."
+      }
+    ],
+    "year": 1951,
+    "container": "Quarterly of Applied Mathematics",
+    "volume": "9",
+    "issue": "1",
+    "page": "17-29",
+    "DOI": "10.1090/qam/42792"
+  },
+  {
+    "id": "lanczos-1950",
+    "type": "article",
+    "title": "An iteration method for the solution of the eigenvalue problem of linear differential and integral operators",
+    "author": [
+      {
+        "family": "Lanczos",
+        "given": "Cornelius"
+      }
+    ],
+    "year": 1950,
+    "container": "Journal of Research of the National Bureau of Standards",
+    "volume": "45",
+    "issue": "4",
+    "page": "255-282",
+    "DOI": "10.6028/jres.045.026"
+  },
+  {
+    "id": "osei-kuffuor-li-saad-2015",
+    "type": "article",
+    "title": "Matrix reordering using multilevel graph coarsening for ILU preconditioning",
+    "author": [
+      {
+        "family": "Osei-Kuffuor",
+        "given": "Daniel"
+      },
+      {
+        "family": "Li",
+        "given": "Ruipeng"
+      },
+      {
+        "family": "Saad",
+        "given": "Yousef"
+      }
+    ],
+    "year": 2015,
+    "container": "SIAM Journal on Scientific Computing",
+    "volume": "37",
+    "issue": "1",
+    "page": "A391-A419",
+    "DOI": "10.1137/130936610",
+    "fulltext": "https://www-users.cse.umn.edu/~saad/PDF/ys-2013-4.pdf"
+  }
+]

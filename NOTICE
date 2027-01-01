@@ -1,0 +1,73 @@
+SchurILU
+
+SchurILU's ARMS and ILUTP implementations were developed independently
+based on the published algorithms. We chose LGPL-2.1-only to match ITSOL
+2.0 and respect Yousef Saad's preference for a consistent license across
+implementations of the same algorithm. The threaded k-way partitioner
+keeps ParGeMSLR's LGPL-2.1. LICENSE lists the covered files.
+
+ARMS
+Yousef Saad and Brian Suchomel developed ARMS. The ddPQ ordering follows
+the method described by Yousef Saad. The variant names refer to ITSOL 2.0
+and Saad's MATLAB armsC teaching code.
+https://doi.org/10.1002/nla.279
+https://doi.org/10.1137/030602733
+
+ILUTP
+ILUTP extends Yousef Saad's ILUT algorithm with column pivoting.
+Reference routines include SPARSKIT2 ilutp and ITSOL 2.0 ilutpC.
+https://doi.org/10.1002/nla.1680010405
+
+Threaded k-way partitioner
+src/cpp/parallel_partition.hpp, used by schurilu.parallel.GeMSLR, follows
+the outline of ParPartKway in ParGeMSLR, with threads in place of MPI
+ranks. ParGeMSLR is by Tianshi Xu, Vassilis Kalantzis, Ruipeng Li,
+Yuanzhe Xi, Geoffrey Dillon and Yousef Saad.
+https://doi.org/10.1016/j.parco.2022.102956
+
+Eigenvalue solvers
+src/schurilu/eigen/linalg/_trlanczos.py implements the thick-restart
+Lanczos method of Kesheng Wu and Horst Simon.
+https://doi.org/10.1137/S0895479898334605
+
+src/schurilu/eigen/_lobpcg.py implements the locally optimal block method
+of Andrew Knyazev.
+https://doi.org/10.1137/S1064827500366124
+
+src/schurilu/eigen/_krylov_schur.py implements the Krylov-Schur method of
+G. W. Stewart.
+https://doi.org/10.1137/S0895479800371529
+
+src/schurilu/eigen/_evsl/_solver.py, _solvers.py and _filter.py implement the
+polynomial filtered eigensolvers described by Ruipeng Li, Yuanzhe Xi,
+Lucas Erlandson and Yousef Saad, and by Haw-ren Fang and Yousef Saad. Their
+defaults follow the test drivers of EVSL 1.1.1.
+https://doi.org/10.1137/18M1170935
+https://doi.org/10.1137/110836535
+
+src/schurilu/eigen/spectrum.py implements the spectral density estimates
+described by Lin Lin, Yousef Saad and Chao Yang. Its options follow EVSL by
+Ruipeng Li, Yuanzhe Xi, Lucas Erlandson and Yousef Saad.
+https://doi.org/10.1137/130934283
+https://doi.org/10.1137/18M1170935
+
+Reference software distributed separately
+  ITSOL 2.0 (LGPL-2.1-only)
+  https://www-users.cse.umn.edu/~saad/software/ITSOL/COPYRIGHT.html
+
+  SPARSKIT2 (LGPL-2.1-or-later)
+  https://www-users.cse.umn.edu/~saad/software/SPARSKIT/README
+
+  ParGeMSLR (LGPL-2.1)
+  https://github.com/Hitenze/pargemslr
+
+  MATLAB teaching suite (armsC)
+  https://www-users.cse.umn.edu/~saad/software/
+
+Native wheels
+The _core extension includes ARMS, ILUTP, the threaded k-way
+partitioner and the kernels of eigen.evsl. Its C++ sources and CMake build file are in
+schurilu/_native_src. The source distribution includes the Python
+modules, C++ sources and build configuration for the same release.
+The extension also includes nanobind (BSD-3-Clause, LICENSE.nanobind)
+and robin-map (MIT, LICENSE.robin-map).

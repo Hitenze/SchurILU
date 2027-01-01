@@ -1,19 +1,19 @@
 [build-system]
 requires = [
-    "scikit-build-core>=0.10",
+    "scikit-build-core>=1.0",
     "nanobind>=2.4; python_version >= '3.10'",
 ]
 build-backend = "scikit_build_core.build"
 
 [project]
 name = "schurilu"
-version = "0.2.0"
+version = "0.3.0"
 description = "Incomplete LU and Schur complement preconditioners for sparse linear systems."
 readme = "README.md"
-license = {text = "MIT"}
+dynamic = ["license", "license-files"]
 requires-python = ">=3.8"
 authors = [
-    {name = "Tianshi Xu", email = "txu41@emory.edu"}
+    {name = "Tianshi Xu", email = "tianshi.xu@uky.edu"}
 ]
 keywords = [
     "linear-algebra",
@@ -28,7 +28,6 @@ keywords = [
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Intended Audience :: Science/Research",
-    "License :: OSI Approved :: MIT License",
     "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.8",
@@ -47,6 +46,17 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+distributed = ["mpi4py>=3.1", "torch>=2.10"]
+parallel = ["torch>=2.10"]
+# cuDSS comes in one build per CUDA major version. The PyTorch on PyPI uses CUDA 13.
+gpu = [
+    "torch>=2.10",
+    "nvmath-python[cu13]>=1.1; python_version >= '3.11' and sys_platform != 'darwin'",
+]
+gpu-cu12 = [
+    "torch>=2.10",
+    "nvmath-python[cu12]>=1.1; python_version >= '3.11' and sys_platform != 'darwin'",
+]
 dev = [
     "pytest>=7.0.0",
     "pytest-cov>=4.0.0",
@@ -60,6 +70,10 @@ Homepage = "https://github.com/Hitenze/SchurILU"
 Repository = "https://github.com/Hitenze/SchurILU"
 Issues = "https://github.com/Hitenze/SchurILU/issues"
 
+[[tool.dynamic-metadata]]
+provider = {path = "tools", module = "schurilu_licenses:Licenses"}
+license = "MIT AND LGPL-2.1-only"
+
 [tool.scikit-build]
 minimum-version = "build-system.requires"
 build-dir = "build/{wheel_tag}"
@@ -67,8 +81,8 @@ cmake.build-type = "Release"
 wheel.packages = ["src/schurilu"]
 # One abi3 wheel per platform covers Python 3.12 and newer.
 wheel.py-api = "cp312"
-sdist.include = ["/src/cpp/", "/CMakeLists.txt"]
-sdist.exclude = ["/build/", "/.github/", "/examples/"]
+sdist.include = ["/src/cpp/", "/CMakeLists.txt", "/tools/schurilu_licenses.py"]
+sdist.exclude = ["/build/", "/.github/", "/examples/", "/skills/"]
 
 # Build a pure Python wheel on Python < 3.10 or when explicitly requested.
 [[tool.scikit-build.overrides]]

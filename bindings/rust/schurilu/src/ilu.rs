@@ -144,10 +144,10 @@ pub enum RowScale {
 /// Which lower-triangle values ILUT compares to the threshold.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DropLower {
-    /// The multipliers, after division by the pivot (default).
-    #[default]
+    /// The multipliers, after division by the pivot.
     Multiplier,
-    /// The coefficients before division, so the decision is scale invariant.
+    /// The coefficients before division, so the decision is scale invariant (default).
+    #[default]
     Coefficient,
 }
 
@@ -186,7 +186,7 @@ impl Default for Ilut {
             drop_fill: true,
             drop_row: true,
             row_scale: RowScale::Mean,
-            drop_lower: DropLower::Multiplier,
+            drop_lower: DropLower::Coefficient,
         }
     }
 }
