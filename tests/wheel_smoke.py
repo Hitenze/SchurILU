@@ -1,4 +1,7 @@
 import sys
+from importlib import import_module
+from importlib.metadata import distribution
+from importlib.util import find_spec
 from pathlib import Path
 
 import numpy as np
@@ -9,7 +12,28 @@ import schurilu
 from schurilu.utils import rlap2d
 
 
+def check_licenses(compiled: bool) -> None:
+    dist = distribution("schurilu")
+    root = Path(__file__).resolve().parents[1]
+    expression = "MIT AND LGPL-2.1-only"
+    notices = {"LICENSE", "LICENSE.LGPL-2.1-only", "NOTICE"}
+    if compiled:
+        expression += " AND BSD-3-Clause"
+        notices.update({"LICENSE.nanobind", "LICENSE.robin-map"})
+        sources = Path(schurilu.__file__).parent / "_native_src"
+        for path in [root / "CMakeLists.txt", *(root / "src/cpp").glob("*.[ch]pp")]:
+            assert (sources / path.relative_to(root)).read_bytes() == path.read_bytes(), path
+    assert dist.metadata["License-Expression"] == expression
+    assert set(dist.metadata.get_all("License-File") or ()) == notices
+    for name in notices:
+        assert dist.read_text(f"licenses/{name}") == (root / name).read_text(encoding="utf-8"), name
+
+
 def main():
+    assert "torch" not in sys.modules
+    metadata = distribution("schurilu").metadata
+    assert "parallel" in (metadata.get_all("Provides-Extra") or ())
+    assert metadata["Version"] == schurilu.__version__
     location = Path(schurilu.__file__).resolve()
     assert Path(sys.prefix).resolve() in location.parents, location
     A = csr_matrix([[2., 1.], [1., 3.]])
@@ -17,6 +41,16 @@ def main():
     expected = "cpp" if schurilu.backend.compiled_available() else "python"
     if "--require-cpp" in sys.argv:
         assert expected == "cpp"
+    check_licenses(expected == "cpp")
+    if expected == "python" or find_spec("torch") is None:
+        try:
+            import_module("schurilu.parallel")
+        except ImportError as exc:
+            hint = "native SchurILU wheel" if expected == "python" else "schurilu[parallel]"
+            assert hint in str(exc), exc
+        else:
+            raise AssertionError("parallel import succeeded without its dependencies")
+        assert "torch" not in sys.modules
     M = schurilu.ilu0(A)
     assert M.backend == expected
     assert schurilu.factor_nnz(M) == A.nnz

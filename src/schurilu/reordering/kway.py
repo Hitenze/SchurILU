@@ -73,7 +73,7 @@ def kway_partition(
     k = check_int(k, "k", 1)
     ufactor, niter, ncuts, seed = _common_options(ufactor, niter, ncuts, seed)
     indptr, indices, n = _pattern(A)
-    part = _backend._core.kway_partition(
+    part = (_backend._runtime() or _backend._core).kway_partition(
         indptr, indices, n, k, _method_code(method, k), ufactor, niter, ncuts, seed, bool(contig)
     )
     return np.asarray(part, dtype=np.int64)
@@ -123,7 +123,8 @@ def multilevel_partition_kway(
 
         return multilevel_partition(A, nlev=nlev, k=k, minsep=minsep)
     indptr, indices, n = _pattern(A)
-    p, lev_ptr, dom_ptr = _backend._core.multilevel_kway(
+    # schurilu.parallel partitions large graphs with its own threaded method.
+    p, lev_ptr, dom_ptr = (_backend._runtime() or _backend._core).multilevel_kway(
         indptr, indices, n, nlev, k, minsep, code, ufactor, niter, ncuts, seed, bool(contig)
     )
     p = np.asarray(p, dtype=np.int64)

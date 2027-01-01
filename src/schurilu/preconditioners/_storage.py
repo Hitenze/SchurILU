@@ -13,6 +13,10 @@ from .superlu import SuperLUResult
 
 def factor_nnz(M) -> int:
     """Count stored factor entries, including each pivot once."""
+    if getattr(M, "tensors", False) is True and hasattr(M, "_stored"):
+        return M._stored
+    if getattr(M, "backend", None) == "parallel" and hasattr(M, "factor"):
+        return factor_nnz(M.factor)
     if isinstance(M, ILUResult):
         return M.nnz + M.nB
     if isinstance(M, TwoLevel):
@@ -20,7 +24,7 @@ def factor_nnz(M) -> int:
         return factor_nnz(f) - f.S.nnz + factor_nnz(M.schur_solver)
     if isinstance(M, GeMSLR):
         couplings = sum(lv["E"].nnz + lv["F"].nnz for lv in M.levels[:-1])
-        return M.nnz + M.n + couplings
+        return M.nnz_lowrank + couplings + sum(factor_nnz(s) for s in M._solvers if s is not None)
     if isinstance(M, ARMSResult):
         if M.variant == "itsol":
             return M.nnz
@@ -33,4 +37,6 @@ def factor_nnz(M) -> int:
         return M.nnz
     if isinstance(M, np.ndarray):
         return M.size
+    if getattr(M, "tensors", False) and hasattr(M, "nnz"):
+        return M.nnz
     raise TypeError("factor storage is unknown for this operator")

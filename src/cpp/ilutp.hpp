@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Tianshi Xu
+// SPDX-License-Identifier: LGPL-2.1-only
+
 #pragma once
 
 #include "common.hpp"
@@ -15,6 +18,10 @@ template <class T> struct PivotedLU {
     explicit PivotedLU(idx_t n, bool save_pivots = false)
         : L(n), U(n), D(n), pivots(save_pivots ? n : 0), perm(n) {
         std::iota(perm.begin(), perm.end(), 0);
+    }
+
+    void note_zero(idx_t i) {
+        if (zeros++ == 0) first_zero = i;
     }
 };
 
@@ -55,6 +62,7 @@ PivotedLU<T> ilutp(idx_t n, const I *p, const I *a, const T *v,
     std::vector<idx_t> stamp(n, -1), upper;
     std::priority_queue<idx_t, std::vector<idx_t>, std::greater<idx_t>> lower;
     std::vector<Entry> row;
+    TypicalSize<T> typical(v, idx_t(p[n]));
     for (idx_t i = 0; i < n; ++i) {
         auto touch = [&](idx_t j) {
             if (stamp[j] == i) return;
@@ -133,11 +141,11 @@ PivotedLU<T> ilutp(idx_t n, const I *p, const I *a, const T *v,
                 break;
             }
         }
-        if (d == T(0)) {
-            d = T(R((1e-4 + tol_u) * mean / divisor));
-            if (d == T(0)) d = T(1);
-            if (f.zeros == 0) f.first_zero = i;
-            ++f.zeros;
+        if (vanishing(d)) {
+            const R size = mean > 0 ? R((1e-4 + tol_u) * mean / divisor)
+                                    : typical.times(zero_row_pivot);
+            d = replacement_pivot(d, size);
+            f.note_zero(i);
         }
         if (arms_means) f.pivots[i] = d;
         f.D[i] = reciprocal(d);

@@ -1,0 +1,17 @@
+[
+  {
+    "id": "li-shao-2011",
+    "type": "article",
+    "title": "A supernodal approach to incomplete LU factorization with partial pivoting",
+    "author": [
+      { "family": "Li", "given": "Xiaoye S." },
+      { "family": "Shao", "given": "Meiyue" }
+    ],
+    "year": 2011,
+    "container": "ACM Transactions on Mathematical Software",
+    "volume": "37",
+    "issue": "4",
+    "page": "1-20",
+    "DOI": "10.1145/1916461.1916467"
+  }
+]

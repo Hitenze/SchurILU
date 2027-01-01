@@ -5,21 +5,23 @@ from typing import Any, Callable, Optional, Tuple
 import numpy as np
 import numpy.typing as npt
 
-from schurilu import backend as _backend
 from schurilu._arith import _div, _div_real, _dot, _length, _mul, _scale
 
+from ._block_fgmres import DEFLATION, block_fgmres
 from ._common import (
     Operator,
     Preconditioner,
     add_scaled,
-    initial_state,
-    iterate,
+    block_rhs,
     iteration_limit,
     iteration_matrix,
+    on_apple_gpu,
     operators,
-    rhs,
+    run_solver,
     true_residual,
+    use_block,
 )
+from ._vectors import layout_of, require_serial, torch_module
 
 
 def _rotation(a, b):
@@ -69,28 +71,104 @@ def fgmres(
     b: npt.ArrayLike,
     x0: Optional[npt.ArrayLike] = None,
     M: Optional[Preconditioner] = None,
-    tol: float = 1e-6,
+    tol: npt.ArrayLike = 1e-6,
     maxiter: int = 1000,
     restart: int = 20,
-    atol: Optional[float] = None,
-    callback: Optional[Callable[[float], None]] = None,
+    atol: Optional[npt.ArrayLike] = None,
+    callback: Optional[Callable[[Any], None]] = None,
     *,
+    method: str = "auto",
+    block_size: Optional[int] = None,
+    deflation: Optional[str] = None,
     backend: Optional[str] = None,
-) -> Tuple[npt.NDArray[Any], int]:
-    """Solve Ax = b by restarted flexible GMRES. Return (x, info)."""
+) -> Tuple[npt.NDArray[Any], Any]:
+    """Solve Ax = b by restarted flexible GMRES. Return (x, info).
+
+    For b of shape (n, k), return X of this shape and an array info of length k. tol and atol
+    take one number or k numbers, and the callback receives k norms. A and M get several
+    vectors at once if they are a LinearOperator with matmat or have a true attribute
+    ``accepts_blocks``.
+
+    A can also be a RowOperator of schurilu.distributed, with the local rows of b, or a matrix
+    on a PyTorch device, with b as a tensor there. x is a tensor if A takes tensors. These run
+    "pseudo", also for "auto". Of them only a RowOperator of a single process on NumPy arrays
+    has "block". In "pseudo" a column that does not converge returns its best iterate, and
+    stops early if its residual has grown by 1/eps.
+
+    Parameters that matter only for k >= 2:
+
+    method : {"auto", "pseudo", "block"}
+        "pseudo" runs separate recurrences that share the products with A and M. Every column
+        matches a separate solve bit for bit. "block" searches all columns of a group in one
+        Krylov space, which takes fewer iterations, and maxiter and restart count
+        block iterations. "auto" is "block" in single and double precision.
+    block_size : int, default 8
+        Largest group for "block". Columns are solved in groups of equal size.
+    deflation : {"step", "restart", "rank"}, default "step"
+        For "block". "step" applies A and M only to the directions whose residual exceeds the
+        tolerance. The others are set aside and return when they matter. "restart" makes that
+        choice once per cycle. "rank" leaves out only numerically dependent directions.
+
+    A block cycle stores up to 2 * restart * block_size vectors. Blocks narrowed by deflation
+    run longer cycles in them. M may change between steps. info is 0 for a column whose
+    recomputed residual meets its tolerance, otherwise the number of iterations used.
+
+    On an Apple GPU, A is a matrix from ``sip.SpMV(A, device="mps")``. Then b, x0 and x are
+    float32 tensors of shape (n,) there, M is a preconditioner there or None, and all vectors
+    stay on the GPU. With b in double precision on the CPU and ``M=si.mixed(M)`` for such an M,
+    the iterations run on the GPU and x has the accuracy of double precision. This is for one
+    right-hand side at a time and can take more iterations than a solve on the CPU.
+    """
     return _fgmres(A, b, x0, M, tol, maxiter, restart, atol, callback,
-                   complex_work=False, backend=backend)
+                   complex_work=False, method=method, block_size=block_size, deflation=deflation,
+                   backend=backend)
 
 
-def _fgmres(A, b, x0, M, tol, maxiter, restart, atol, callback, *, complex_work, backend):
+def _fgmres(A, b, x0, M, tol, maxiter, restart, atol, callback, *, complex_work, method,
+            block_size, deflation, backend):
+    solvers: Any = None
+    rows = layout_of(A)
+    # Several processes have no block method yet, a single one can use that of the serial solver.
+    if (rows is not None and rows.size == 1 and getattr(A, "device", None) is None and np.ndim(b) == 2
+            and np.shape(b)[1] > 1 and (method == "block" or block_size is not None or deflation is not None)):
+        from schurilu.distributed._fgmres import serial_operator
+
+        complex_work = complex_work or any(getattr(op, "dtype", None) is not None
+                                           and np.dtype(op.dtype).kind == "c" for op in (A, M))
+        A = serial_operator(A)
+    elif rows is not None:
+        from schurilu.distributed import _fgmres as solvers
+    elif on_apple_gpu(A):    # before the tensors of other devices, whose sums take double precision
+        from schurilu.gpu._krylov import single
+
+        restart = iteration_limit(restart, "restart", 1)
+        if complex_work:
+            raise TypeError("fgmrez works in complex double precision, which an Apple GPU does not "
+                            "have; use fgmres")
+        return single(A, b, x0, M, tol, atol, maxiter, restart, callback, backend, method=method,
+                      block_size=block_size, deflation=deflation)
+    elif torch_module(A, b) is not None:
+        from . import _tensors as solvers
+    if solvers is not None:
+        return solvers.fgmres(A, b, x0, M, tol, maxiter, restart, atol, callback,
+                              complex_work=complex_work, method=method, block_size=block_size,
+                              deflation=deflation, backend=backend)
+    require_serial("but A is not a RowOperator", A=A, M=M)
     restart = iteration_limit(restart, "restart", 1)
     maxiter = iteration_limit(maxiter, "maxiter", 0)
-    b = rhs(b)
+    b = block_rhs(b)
     complex_basis = complex_work or any(np.iscomplexobj(v) for v in (A, M, x0))
     dtype = np.result_type(b.dtype, np.complex128 if complex_basis else np.float32)
-    A, b, x, tolerance, callback = initial_state(A, b, x0, dtype, tol, atol, callback)
-    if _backend._use_compiled(x.dtype, backend):
-        return iterate(A, M, b, x, tolerance, maxiter, restart, callback)
+    if deflation is not None and deflation not in DEFLATION:
+        raise ValueError(f"deflation must be one of {tuple(DEFLATION)}, got {deflation!r}")
+    if use_block(b, x0, dtype, method, block_size, deflation=deflation):
+        return block_fgmres(A, b, x0, M, tol, maxiter, restart, atol, callback, int(block_size or 8),
+                            deflation or "step", dtype, backend)
+    return run_solver(_iterations, A, M, b, x0, dtype, tol, atol, maxiter, restart, callback, backend)
+
+
+def _iterations(A, M, state, maxiter, restart, reports):
+    b, x, tolerance, _ = state
     dtype = x.dtype
     A_work, matrix_shift = iteration_matrix(A, dtype)
     matvec, psolve = operators(A_work, M, len(b), dtype)
@@ -100,10 +178,12 @@ def _fgmres(A, b, x0, M, tol, maxiter, restart, atol, callback, *, complex_work,
     r, exponent = true_residual(A, b, x)
     threshold = tolerance(exponent)
     beta = _length(r)
-    if beta <= threshold:
-        return x, 0
+    stop = beta <= threshold or maxiter == 0
+    yield 0, beta, exponent, stop
+    if stop:
+        return x, 0 if beta <= threshold else 1
 
-    while used < maxiter:
+    while True:
         m = min(restart, maxiter - used, len(b))
         V = np.empty((m + 1, len(b)), dtype=dtype)
         Z = np.empty((m, len(b)), dtype=dtype)
@@ -143,13 +223,10 @@ def _fgmres(A, b, x0, M, tol, maxiter, restart, atol, callback, *, complex_work,
                 r, exponent = true_residual(A, b, x)
                 threshold = tolerance(exponent)
                 beta = _length(r)
-                if callback is not None:
-                    callback(np.ldexp(beta, exponent))
-                if beta <= threshold:
-                    return x, 0
+                stop = beta <= threshold or used == maxiter
+                yield used, beta, exponent, stop
+                if stop:
+                    return x, 0 if beta <= threshold else used
                 break
 
-            if callback is not None:
-                callback(np.ldexp(estimate, exponent))
-
-    return x, max(1, used)
+            yield used, estimate, exponent, False

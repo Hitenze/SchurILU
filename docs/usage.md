@@ -1,5 +1,15 @@
 # Using SchurILU
 
+For matrices spread over MPI processes see [distributed matrices](distributed.md), with
+[preconditioners](distributed-preconditioners.md), [FGMRES](distributed-fgmres.md) and
+[PCG](distributed-pcg.md). For the smallest or largest eigenpairs of a symmetric or
+Hermitian operator see [extreme eigenpairs](extreme.md), for those closest to a given
+number [shift-invert Lanczos](near.md), for all in an interval
+[spectrum slicing](evsl.md), and for a general matrix [Krylov–Schur](eigs.md). Bounds and
+eigenvalue counts are in
+[spectral density](spectrum.md). Covariance matrices of point sets are in
+[kernel matrices](kernels.md).
+
 ## Choosing the kernels
 
 Use `backend="python"` or `backend="cpp"` on individual calls. Factors
@@ -12,8 +22,9 @@ import schurilu as si
 from schurilu.utils import fd3d
 
 A = fd3d(12, 12)
+b = np.random.default_rng(0).standard_normal(A.shape[0])
 M = si.ilut(A, backend="python")
-x, info = si.fgmres(A, np.ones(A.shape[0]), M=M, backend="auto")
+x, info = si.fgmres(A, b, M=M, backend="auto")
 print(M.backend, info, si.factor_nnz(M) / A.nnz)
 ```
 
@@ -34,7 +45,7 @@ and `TypeError` for an unsupported working type. Test availability with
 | `arms` | Python or C++ reduction and solves for ITSOL. The armsC level loop calls the selected ordering, permutation and partial ILUT kernels. |
 | `fsai0` | Python or C++ local factorizations and inverse application. Both use the same positive definiteness checks. |
 | `GeMSLR` | Python or C++ block extraction, ILU, Schur action and recursive solve. Partitioning is selected separately. |
-| `fgmres`, `fgmrez`, `pcg`, `planczos`, `arnoldi` | Python or C++ iterations. SciPy solves the small projected eigenproblems. |
+| `fgmres`, `fgmrez`, `pcg`, `planczos`, `arnoldi` | Python or C++ iterations. SciPy solves the small projected eigenproblems and provides the BLAS and LAPACK routines of block FGMRES. |
 | `ddpq`, RCM, AMD, nested dissection, `permute` | Python or C++. RCM uses SciPy in Python mode. |
 | k-way and spectral partitioning | k-way requires the extension. Spectral partitioning uses Python and SciPy. |
 | `superlu` | SciPy's `spilu` or `splu` |
@@ -44,7 +55,333 @@ solver to keep matrix-vector products and supported preconditioner
 applications in C++. A Python callable or SciPy `LinearOperator` invokes
 Python on each application.
 
+## Parallel CPU preconditioners
+
+The parallel module needs Python 3.10 or newer and PyTorch 2.10 or newer.
+Install PyTorch first, then the extra. If you don't need a GPU, use the
+CPU build:
+
+```bash
+python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+python -m pip install "schurilu[parallel]"
+```
+
+From a checkout, use `".[parallel]"` in the second line. For a GPU or
+another build, install PyTorch as described on pytorch.org first. Pip
+keeps the PyTorch you installed. Without the first step, pip on Linux
+x86-64 installs the default CUDA build from PyPI, about 5 GB, though the
+parallel module uses only the CPU. On macOS, the PyPI build is already
+CPU-only.
+
+The base install needs only NumPy and SciPy at runtime. Importing
+`schurilu` leaves PyTorch unloaded. Import `schurilu.parallel` to use its
+CPU thread pool. SchurILU ships no OpenMP runtime and leaves the process
+thread count unchanged. The parallel functions always run the C++ kernels,
+so they reject a `backend=` argument with `TypeError`.
+
+```python
+import numpy as np
+import torch
+import schurilu as si
+import schurilu.parallel as sip
+from schurilu.utils import fd3d
+
+torch.set_num_threads(4)
+A = fd3d(24, 24, 24)
+M = sip.ilut(A, droptol=1e-2, lfil=10, ordering="nd")
+B = torch.from_numpy(np.random.default_rng(0).standard_normal((A.shape[0], 8)))
+X = M.solve(B)
+b = np.random.default_rng(0).standard_normal(A.shape[0])
+x, info = si.fgmres(A, b, M=M, tol=1e-8)
+```
+
+Set the thread count to at most the number of physical cores. Sparse
+products and triangular solves are limited by memory traffic, and two
+hardware threads on one core share its caches and bandwidth, so extra
+threads beyond the physical cores usually add overhead.
+
+With a parallel preconditioner, the native `pcg`, `fgmres` and `fgmrez` solvers
+also use the thread pool for sparse products with `A`, including residual
+checks. To use the same kernel without a preconditioner, pass a
+`sip.SpMV` object. It takes a snapshot of the matrix. Products support
+rectangular matrices, and the solvers require a square system.
+
+```python
+op = sip.SpMV(A)
+Y = op @ B
+x, info = si.fgmres(op, b, tol=1e-8)
+```
+
+`si.planczos` also keeps a `sip.SpMV` operator and a parallel preconditioner
+in C++.
+
+For large vectors (65,536 entries or more), the C++ FGMRES, FGMREZ and PCG
+under `schurilu.parallel` split vectors into fixed blocks of 8,192 entries
+for inner products and norms, and combine the partial sums in block order,
+so their results do not depend on the thread count. The serial solvers sum
+in one piece, so the last bits can differ between the two. Each column of
+`method="pseudo"` uses the same sums as a single-vector solve, so it still
+equals a separate solve of that column.
+
+For right-hand sides of shape (n, k), the products with `A` and `M` use the
+thread pool for every method. Block PCG also splits its row updates and the
+sums of its small Gram matrices among threads, adding the partial sums in the
+serial order, so `method="block"` gives the serial C++ result at any thread
+count. With more than one thread, block FGMRES splits its dense products over
+the same threads in fixed blocks of 8,192 rows. Each block calls the BLAS inside
+PyTorch (MKL on x86-64, Accelerate on macOS), and the blocks' sums are added in
+block order, so repeating a solve with the same thread count gives the same
+bits. That BLAS also does the small dense steps and may divide them by thread
+count, so another thread count can change the last bits, and block FGMRES
+agrees with the serial solver to rounding, not bit for bit. With one thread,
+or where PyTorch has no BLAS that SchurILU can call, it uses SciPy's BLAS. In that second case set
+`OPENBLAS_NUM_THREADS=1`: idle OpenBLAS threads keep spinning and slow down
+PyTorch's threads.
+Without a preconditioner, native FGMRES stores a single Krylov basis.
+Small products and triangular sweeps with little parallel work run serially.
+With one thread, the factorizations call the serial kernels directly and
+`M.setup_widths` is empty. Triangular-solve schedules are built on the first
+solve that uses more than one thread.
+
+In a child process created with `fork`, PyTorch's thread pool cannot be used.
+`schurilu.parallel` then runs every operation serially in the child, with the
+same results, also when the child imports `schurilu.parallel` only after the
+fork. This needs `import schurilu` in the parent before the fork: a child
+forked earlier cannot tell that it was forked, and if the parent had already
+used PyTorch's threads, the child can hang in them, as PyTorch's own
+operations do. To use threads in worker processes, start them with
+`multiprocessing.get_context("spawn")` or `"forkserver"`.
+
+`sip.ilu0`, `sip.iluk` and `sip.ilut` take the usual factor
+options and one of three orderings.
+
+| `ordering` | Factorization order |
+| --- | --- |
+| `"wavefront"` | Keep the original numbering. This is the default. |
+| `"multicolor"` | Group a greedy coloring of the undirected nonzero pattern. |
+| `"nd"` | Use nested dissection with `leaf_size=64` by default. |
+
+For a partial factorization, only the first `nB` unknowns are reordered.
+`M.p` maps factor indices to the original matrix. `M.factor` holds the
+ordinary factors of `A[M.p][:, M.p]`. The solve takes and returns vectors
+in the original order. Changing the order can change fill and convergence.
+The default keeps the arithmetic order within each row. Level schedules
+account for fill dependencies. Independent subtrees can run together. The
+rows above them (the separators) are split into chains along the elimination
+tree; chains of the same height run together, so the separators of a nested
+dissection are factored and solved level by level instead of on one thread.
+With `ordering="nd"` the ordering itself is also computed on the threads:
+pieces split by a separator are ordered independently. The permutation is the
+same as `schurilu.nested_dissection(A, leaf_size, backend="cpp")` at any
+thread count.
+`sip.GeMSLR` also partitions the graph on the threads when it has at least
+16,384 vertices. This uses its own k-way method, so `M.factor.p` differs from
+`si.GeMSLR` on the same matrix. It depends on the matrix and not on the thread
+count. To use the serial partition, pass its `p` and `lev_ptr`.
+ILU(0) and triangular solves can group contiguous rows into a single task.
+On long wavefronts, each task waits only for blocks it reads.
+Multiple right-hand sides are distributed by column. To compare thread
+counts, keep the ordering and drop settings fixed and measure setup separately
+from repeated solves. Run
+`python benchmarks/parallel.py --size 24 --threads 1 4` for a 3D Poisson
+example with SpMV, single and batched solves, and a true FGMRES residual check.
+Use `--methods plain ilu0` to compare FGMRES with and without ILU(0).
+
+`sip.fsai0` builds local factors independently and applies both sparse
+products by row. `sip.arms` and `sip.GeMSLR` keep the hierarchy
+ordered and parallelize work inside levels. DD-PQ selection, column pivots
+and successive Arnoldi iterations retain their dependencies.
+
+Use `sip.prepare(factor)` to reuse existing native factors, including
+ILUC and ILUTP. A partial plan accepts a native Schur solver through
+`M.with_schur_solver(sip.ilut(M.factor.S))`. Use
+`M.to_linear_operator()` for SciPy.
+
+By default, a plan reads the factor arrays in place and marks the arrays it
+uses read-only, so `M.factor` cannot change under it. Writing to one of them
+raises `ValueError`. This applies to `sip.prepare(factor)` too, so arrays of
+`factor` that the plan uses become read-only. Pass `readonly=False` to
+`ilu0`, `iluk`, `ilut`, `fsai0`, `arms`, `GeMSLR` or `prepare` to copy the
+factors instead. `M.factor` then stays writable, and later changes to it do
+not affect `M`. Results are the same either way. Copying costs extra setup
+time and memory, about 7 ms for ILU(0) of a 64³ Poisson matrix. Arrays that
+you already hold views of before calling `prepare` stay writable, so keep
+those views unchanged or use `readonly=False`.
+
+Coefficient matrices can be SciPy sparse matrices, NumPy arrays, or dense
+or CSR CPU tensors. Dense right-hand sides have shape `(n,)` or `(n, k)`.
+The output preserves the shape and array family. The working dtype follows
+NumPy promotion for float32, float64, complex64 and complex128. ARMS solves
+use at least double precision. Tensor inputs must be on the CPU with
+`requires_grad=False`. The plans have no autograd rule.
+
+## Matrices on an NVIDIA GPU
+
+Install PyTorch with CUDA support as described on pytorch.org, then
+`schurilu[parallel]`. Pass `device="cuda"`, or `"cuda:1"` for the second card,
+to put a matrix on a GPU. Everything else stays on the CPU.
+
+```python
+import torch
+import schurilu as si
+import schurilu.parallel as sip
+from schurilu.utils import fd3d
+
+A = sip.SpMV(fd3d(64, 64, 64), device="cuda")
+b = torch.ones(A.shape[0], dtype=torch.float64, device="cuda")
+x, info = si.pcg(A, b, M=si.fsai0(A), tol=1e-8)
+```
+
+`fgmres`, `fgmrez`, `pcg` and `solve` run on the GPU with such a matrix, see
+[Tensors](#tensors). `A @ x` and `M.solve(b)` also work on their own.
+
+Vectors are tensors of shape `(n,)` or `(n, k)` on the device of the matrix,
+and the results have the same shape and device. A NumPy array or a tensor on
+another device raises an error instead of being copied. The dtype follows the
+promotion rules of the CPU version, so a `float32` factor applied to a
+`float64` vector computes in double precision. Products and solves don't look
+for NaN or Inf, because that would wait for the GPU. Subnormal numbers can become
+zero in both, so `float32` vectors below about `1e-35` lose digits. The first use
+of a wider dtype keeps a copy of the values in it on the GPU, also for factors.
+`torch.autocast` changes no result. If you solve on several CUDA streams, keep
+the matrix and the factors until all of them have finished.
+
+| Method | Setup | Solve |
+|---|---|---|
+| `fsai0` | GPU | two sparse products |
+| `ilu0` | GPU, or CPU if the levels are narrow | GPU, by levels |
+| `ilut`, `iluk`, `arms` | CPU threads | GPU, by levels |
+
+`fsai0` also checks that the matrix is Hermitian positive definite. Matrices with
+at most 64 rows, and those that CG on the GPU does not settle in 500 steps, are
+checked on the CPU, some with a sparse LU factorization. A row with `m` entries
+left of the diagonal needs a dense block of order `m`, and temporary memory of
+three to four times its size.
+
+`A` also keeps the matrix in host memory for the steps on the CPU.
+`sip.prepare(M, device="cuda")` copies the factors of this package to the GPU,
+also those of `iluc`, `ilutp` and `GeMSLR`, but not those of `superlu`. Factors with
+a `solve` of your own work in the solvers on the CPU, and `prepare` raises `TypeError`.
+
+ILU(0) keeps the order of the matrix, so the factors and the iterations are those
+of the CPU. The rows of one level are eliminated together. With fewer than 10,000
+entries of the matrix per level on average, the factors are computed on the CPU
+and moved, which is faster there: a 64³ grid is factored on the CPU, a 96³ grid
+on the GPU. The solves still run on the GPU level by level, which is slow for
+band matrices and 1D problems: a tridiagonal matrix of order 100,000 needs 6250
+steps for each of L and U (`M.levels`). Take `"nd"` or `"multicolor"` there, or
+solve on the CPU.
+`sip.ilu0(A, ordering="multicolor")` gives a few wide levels, and with them the
+fastest setup and solves, but often needs many more iterations. Take it for
+matrices from regular grids and compare the total time. `"nd"` often lies in
+between.
+
+Steps to a relative residual of `1e-8` with a random right-hand side, FGMRES with
+restart 50. The convection adds -0.8 and 0.8 to the off-diagonal entries in one
+direction.
+
+| Matrix | Solver | Colors | Original order | Multicolor | Nested dissection |
+|---|---|---|---|---|---|
+| 7-point Laplacian, 64³ | PCG | 2 | 75 | 117 | 107 |
+| Laplacian with convection, 40³ | FGMRES | 2 | 29 | 48 | 41 |
+| nos3 | PCG | 10 | 49 | 91 | 75 |
+| sherman3 | FGMRES | 4 | 200 | 1195 | 863 |
+| saylr4 | FGMRES | 4 | 83 | over 2000 | over 2000 |
+
+A triangular solve takes one sparse product per level. Consecutive small levels
+are merged into dense blocks of up to 256 rows, whose inverses are computed at
+setup. They take memory, most where the levels are narrow. Compared with the
+arrays of the ILU(0) factors on the CPU, those on the GPU take 1.7 times as much
+for a 64³ grid in double precision and 8 times for a chain. Factors in single
+precision applied to vectors in double precision need a second set of inverses
+and take 5 and 18 to 23 times as much.
+
+A block whose inverse has large entries gets a refinement step, or goes back to
+levels, so the solves are nearly as accurate as on the CPU. For very
+ill-conditioned factors they can lose a few digits more. `M.levels` holds the
+remaining steps for L and U. ILUT and ILU(k) factors of 3D problems have hundreds
+of levels, and `sip.ilut(A, ordering="nd")` usually has the fewest. Parallel sums
+on a GPU have no fixed order, so the last bits can differ from run to run.
+
+`python benchmarks/gpu_kernels.py` compares setup and solve times on the GPU and
+on the CPU threads.
+
+## Matrices on an Apple GPU
+
+Pass `device="mps"` on a Mac with Apple silicon. An Apple GPU has only single
+precision, so the matrix must be `float32`. For a solution in double precision,
+keep `A` and `b` on the CPU and pass the factors through
+[`si.mixed`](#preconditioners-in-single-precision):
+
+```python
+import numpy as np
+import schurilu as si
+import schurilu.parallel as sip
+from schurilu.utils import fd3d
+
+A = fd3d(64, 64, 64)
+b = np.ones(A.shape[0])
+G = sip.SpMV(A.astype(np.float32), device="mps")
+x, info = si.pcg(A, b, M=si.mixed(si.fsai0(G)), tol=1e-10)
+```
+
+`pcg` and `fgmres` then iterate on the GPU and correct `x` with residuals in double
+precision, so `info=0` means what it does on the CPU. If single precision is enough,
+keep the vectors on the GPU as well, as `float32` tensors:
+
+```python
+import torch
+
+g = torch.ones(A.shape[0], device="mps")
+y, info = si.pcg(G, g, M=si.fsai0(G), tol=1e-4)
+```
+
+This solves the system with the rounded matrix, to relative residuals of `1e-7` to
+`1e-3` depending on its condition. A solve ends early, with `info != 0`, where single
+precision gets no further. Otherwise a matrix works as on the
+[NVIDIA GPU](#matrices-on-an-nvidia-gpu), within these limits:
+
+- The solvers take one real right-hand side. With `si.mixed`, several right-hand sides
+  or a complex system also work, but iterate on the CPU, which is several times slower.
+- `float64` and complex matrices, ARMS, and GeMSLR with low-rank corrections raise
+  `TypeError`.
+- Numbers below `1.2e-38` in magnitude count as zero. Scale a matrix with such entries,
+  or one whose entries differ by many orders of magnitude.
+
+It pays off for large matrices and factors with few levels, such as FSAI(0) or multicolor
+ILU(0). Milliseconds (steps) to `1e-8` on an Apple M4 Pro, against 10 CPU threads:
+
+| Matrix | Rows | Solver | CPU | `si.mixed` |
+|---|---|---|---|---|
+| G3_circuit | 1,585,478 | PCG, FSAI(0) | 4535 (1718) | 2256 (1728) |
+| 7-point Laplacian, 100³ | 1,000,000 | PCG, FSAI(0) | 364 (182) | 232 (182) |
+| | | FGMRES, multicolor ILU(0) | 1540 (234) | 751 (234) |
+| | | FGMRES, ILUT | 503 (61) | 990 (71) |
+| bcsstk14 | 1,806 | PCG, FSAI(0) | 6.7 (116) | 16 (132) |
+
 ## ILU factorizations
+
+Every factorization (`ilu0`, `iluk`, `ilut`, `iluc`, `ilutp`, `fsai0`,
+`arms`, `GeMSLR` and `superlu`, and the `sip` versions) first checks `A`
+for NaN and Inf, as `scipy.linalg` does. It raises
+`ValueError("array must not contain infs or NaNs")`. A finite value that
+overflows a requested `float32` or `complex64` dtype raises the same message
+with "after conversion to" and the dtype. Pass `check_finite=False` to skip
+the check when you know `A` is finite. This saves one pass over the
+entries. With NaN or Inf entries, results are then undefined. ILU factors
+can contain NaN (with a `RuntimeWarning`), and the ARMS and GeMSLR ordering
+steps still reject them.
+
+After factoring, `ilu0`, `iluk`, `ilut`, `iluc` and `ilutp` check the
+triangular solves on the factored leading block. The trial right-hand side
+uses the pivot magnitudes so that uniform scaling of the matrix cancels
+out. If the magnitudes span too wide a range, the check probes large and
+small pivots separately. It issues a `RuntimeWarning` if finite factors
+produce overflow or excessive growth in the solve.
+This usually costs one preconditioner application. `GeMSLR`, `arms` with
+`variant="armsc"` and the `sip` versions check the ILU factors they build the
+same way. Pass `check_stability=False` to skip it, for example when timing
+setup. The factors are the same either way.
 
 Use a square matrix with finite entries. The ILU routines accept SciPy sparse
 matrices and dense arrays. They support `float32`, `float64`, `complex64` and
@@ -69,16 +406,21 @@ entries. They also support partial factorization through `nB`. The default
   scale zero. By default, ILUT drops small fill as it is created and filters
   the completed row. With `drop_row=False`, the threshold only screens new
   fill, as in hypre. With `drop_fill=False`, small fill can contribute to
-  later updates before the row is filtered. To reproduce the threshold
-  convention in 0.1.3, use `row_scale="l2", drop_fill=False`. The fill
-  limits for the factor, coupling and Schur blocks apply independently of
-  these choices, even at `droptol=0`.
+  later updates before the row is filtered. The fill limits for the factor,
+  coupling and Schur blocks apply independently of these choices, even at
+  `droptol=0`.
 
-  The completed row filter compares lower multipliers to the threshold by
-  default. For a threshold in the original matrix units, use
-  `drop_lower="coefficient"`. This compares each lower entry before division
-  by its pivot, so uniform rescaling preserves the drop decision. The fill
-  limit still ranks the surviving multipliers by magnitude.
+  The completed row filter compares each lower entry with the threshold
+  before division by its pivot (`drop_lower="coefficient"`), as MATLAB's
+  `ilu` does with column norms. Multiplying the matrix or one of its rows by a
+  constant does not change which entries fall below the threshold.
+  `drop_lower="multiplier"` drops multipliers below `droptol` itself, the
+  threshold of SPARSKIT's `ilut` and of ILUTP. Those skip a small multiplier
+  before it updates the row; `ilut` drops it afterwards. The fill limit ranks
+  the surviving multipliers by magnitude.
+
+  Columns of very different size, such as unknowns in different units, weaken
+  the factorization with either rule. Scale them to a similar size first.
 - **Crout ILU** uses the pivot-based rule `drop=0` (alias `"itsol"`).
   Rule `1` uses row and column averages. Rules `2`, `3` and `4` use inverse
   norm estimates. Use `drop="matlab", lfil=None` for original row and column
@@ -88,8 +430,27 @@ entries. They also support partial factorization through `nB`. The default
 - **ILUTP** searches the remaining row by default. Set `permtol=0` or
   `mband=0` to disable column swaps. For `M = ilutp(A)`, the factors approximate
   `A[:, M.perm]`. The `solve` method undoes the permutation. Inspect `M.npivots`
-  for column swaps and `M.nzero_pivots` for exact zero replacements.
+  for column swaps and `M.nzero_pivots` for replaced pivots.
   These replacements also appear in `M.n_pivot_replaced` and `M.first_pivot_replaced`.
+
+The same `droptol` means different things to the three methods. With `t`
+its value, an entry is dropped when its magnitude is below:
+
+| Method | Entry of L | Entry of U |
+|---|---|---|
+| `ilut` | `t * row_mean / abs(pivot)` | `t * row_mean` |
+| `ilut`, `row_scale="l2"` | `t * row_norm / abs(pivot)` | `t * row_norm` |
+| `ilut`, `drop_lower="multiplier"` | `t` | `t * row_mean` |
+| `iluc`, `drop=0` | `0.9 * t` | `0.9 * t * abs(pivot)` |
+| `iluc`, `drop=1` | `0.9 * t * column_mean / abs(pivot)` | `0.9 * t * row_mean` |
+| `iluc`, `drop="matlab"` | `t * column_norm / abs(pivot)` | `t * row_norm` |
+| `ilutp` | `t` | `t * row_mean` |
+
+L holds multipliers, that is, entries after division by the pivot of their
+column. The means and 2-norms are those of the original row or column. Only
+`iluc` with `drop=1` takes them from the working row and column, with the
+pivot included.
+Rules `2`, `3` and `4` tighten rule `0` where the inverse factors are large.
 
 ### Pivot handling
 
@@ -97,14 +458,37 @@ entries. They also support partial factorization through `nB`. The default
 `max(tiny, eps * row_max)` in magnitude. The replacement magnitude is
 `(1e-4 + t) * row_mean`, bounded below by that floor. Here `t` is zero
 for ILU(0) and ILU(k), or the leading block's drop tolerance for ILUT.
-A nonpositive or nonfinite replacement size defaults to one before applying
-the floor. An all-zero row uses `row_max=1`. Nonzero pivots retain their
-sign or complex phase. Exact zeros receive a positive real value.
+In an all-zero row the pivot becomes `0.03 * mean`, where `mean` is the mean
+magnitude of all stored entries of `A`, or 1 if they are all zero, and `mean`
+replaces `row_max`. `GeMSLR` and `arms(variant="armsc")` factor blocks and take
+the mean over the block. If the block is zero, each pivot becomes `0.02` times
+the largest magnitude in its row and column of `A`. In `GeMSLR` it is the
+diagonal of `-E D^-1 F` instead, where `D` is the diagonal of the levels above,
+unless that is zero or far smaller than the rest of its row and column, or one
+term is over `1e6` times the median of its sum. In `arms` it is the diagonal of
+the Schur complement before dropping, unless that is zero up to rounding
+errors. A nonpositive or nonfinite replacement size defaults to one before
+applying the floor. Nonzero pivots retain their sign or complex phase. Exact
+zeros receive a positive real value.
 
 Modified ILU(0) raises tiny pivots only to the floor to preserve near-zero
 row sums. These routines warn once per factorization with replacements.
 Check `M.n_pivot_replaced` and `M.first_pivot_replaced` (zero-based, `-1` if
-none). Crout ILU, ILUTP and ARMS use their own pivot rules.
+none).
+
+Crout ILU, ILUTP and ARMS replace a pivot if it is zero or so small that its
+reciprocal overflows. Crout ILU also replaces a pivot below `16 * 2.2e-16`
+times the sum of the magnitudes of the terms it was computed from, because it
+can be the rounding error of a zero. Other small pivots stay, also in badly
+scaled matrices. The new magnitude is `1e-4 + t` times the mean magnitude of
+the entries of the row (Crout ILU: of the entries right of and below the pivot,
+or `0.03` times the mean of the other entries of the row and column if these
+are all zero). Crout ILU makes the new pivot positive. An all-zero row of ILUTP
+gets the same pivot as in ILUT. In the leading blocks of ARMS it is `1e-4 + t`
+itself when `scale=True`, since scaled rows have size about one. If a row of a
+Schur complement of ARMS is zero, its diagonal entry becomes the mean magnitude
+of the row before the elimination, or 1 with `scale=True`. These methods count
+and warn in the same way. For ARMS the counts cover all levels.
 
 ### Schur complements and ILUResult
 
@@ -199,8 +583,14 @@ eliminating explicit zeros, or 50 for the empty matrix. Set
 `last_pivot=False` to use ILUT on the final block in place of ILUTP.
 
 The armsC variant starts with incomplete SuperLU on the final block, tries
-complete LU on failure, and then tries ILUT. It warns on fallback.
+complete LU on failure or if the block is singular up to rounding errors, and
+then tries ILUT. It warns on fallback.
 `droptol_last=0` starts with complete LU. `last="ilut"` uses ILUT directly.
+With `last="ilut"`, `drop_fill=True` makes the setup much cheaper: small fill
+is dropped as it is created and not at the end of each row. On a 20 x 20 x 20
+Laplacian the setup took 0.025 s and not 0.130 s, and FGMRES needed 11
+iterations and not 9.
+
 Complex SuperLU factorizations on this block run in a separate process with
 a 60-second timeout per attempt. Inspect `M.params` for expanded parameters
 and `M.last_solver` for the solver actually used.
@@ -223,7 +613,7 @@ from schurilu import GeMSLR, fgmres
 from schurilu.utils import fd3d
 
 A = fd3d(12, 12)
-b = np.ones(A.shape[0])
+b = np.random.default_rng(0).standard_normal(A.shape[0])
 M = GeMSLR(A, nlev=3, k=3, partition="spectral", rank_k=5)
 x, info = fgmres(A, b, M=M, tol=1e-8)
 print(info, M.partition, M.nlev, M.fill_factor())
@@ -252,6 +642,92 @@ print(info, M.partition, M.nlev, M.fill_factor())
   matrix-vector products and `arnoldi_maxits=3` cycles. Complex systems use
   conjugate inner products and the projector formed with `Z.conj().T`.
 
+#### Direct solvers for the blocks
+
+`block_method` and `last_method` replace the ILU of the interior blocks and of
+the last level. Each is a function that takes its own copy of a sparse block and
+returns an object with `solve`. The ILU options then apply only to the levels that
+still use ILU. `solve` can get double precision vectors for a single precision `A`,
+and complex ones for a real `A`. With exact factors everywhere, and `rank_k` and
+`arnoldi_maxiter` at least as large as the interface, the preconditioner is an
+exact inverse.
+
+```python
+from functools import partial
+from schurilu import superlu
+
+exact = partial(superlu, droptol=0)
+M = GeMSLR(A, rank_k=5, block_method=exact, last_method=exact)
+```
+
+`sip.GeMSLR` accepts only solvers that run in C++, such as
+`lambda B: sip.ilut(B, 0, B.shape[0], ordering="nd")` for exact factors.
+
+Exact factors of 3D blocks fill in. For the 7-point Laplacian on a 64³ grid with
+two levels and `k=8`, the preconditioner stores 43 times the entries of `A`,
+against 3.3 times with the default ILUT, and FGMRES takes 25 steps instead of 43
+(`rank_k=20`, relative residual `1e-8`, `restart=50`). A larger `k` makes the blocks smaller:
+with `k=32` the factor is 24 and FGMRES takes 34 steps.
+
+### GeMSLR on an NVIDIA GPU
+
+`GeMSLR(A, device="cuda")` partitions `A` on the CPU, factors each level on the
+GPU and solves there. Right-hand sides are tensors on that device, of shape `(n,)`
+or `(n, k)`. Interior blocks use cuDSS. The last level uses dense LU up to order
+4096 and cuDSS above it. `ilu_type`, `droptol`, `lfil` and `level_k` have no effect
+on a GPU. The solve runs in the precision of `A`. `A` can also be a dense, CSR or
+COO tensor or a matrix made by `sip.SpMV`. If it is on a GPU, it needs no `device`.
+
+`M.solve(b)` applies the preconditioner once. FGMRES takes it as `M` for a matrix and
+right-hand sides on the same device:
+
+```python
+import torch
+import schurilu.parallel as sip
+from schurilu import fgmres
+from schurilu.gpu import dense_lu
+
+A_gpu = sip.SpMV(A, device="cuda")
+M = GeMSLR(A_gpu, rank_k=20, last_method=dense_lu)
+x, info = fgmres(A_gpu, torch.from_numpy(b).cuda(), M=M, tol=1e-8)
+```
+
+A `block_method` or `last_method` of your own gets a block with `shape`, `dtype`,
+`device` and `tensor`, the block as a CSR tensor on the GPU. It returns an object
+whose `device` is that of the block and whose `solve` takes and returns tensors of
+shape `(m, k)` there, in the type of `A`. `solve` always runs on the CUDA stream on
+which `M` was built. `ilu0`, `iluk`, `ilut` and `fsai0` also work as such methods.
+
+The solvers also work alone:
+
+- `cudss(A)` is a sparse LU with cuDSS. `M.n_pivot_replaced` counts the pivots
+  that cuDSS had to replace, with a warning when there are any. A trial solve
+  after the factorization warns when the backward error exceeds the square root of
+  the machine precision. Pass `check_stability=False` to skip it.
+- `cudss(A, nB=nB)` factors only the leading block of `[B F; E C]`. `M.S` is
+  `C - E inv(B) F` as a CSR tensor. `w, g = M.eliminate(b)` gives the right-hand
+  side for `S`, and `M.back_substitute(w, y)` the full solution from its solution
+  `y`. Pass `w` on as it is, to the same `M`. `M.with_schur_solver(dense_lu(M.S))`
+  combines the steps. Here cuDSS pivots only within diagonal blocks, so a leading
+  block with zeros on its diagonal can need replaced pivots. The trial solve
+  checks the factors and `S`. When the leading block is close to singular, `S` has
+  large entries and the full solution loses digits without a warning.
+- `dense_lu(A)` is a dense LU with partial pivoting, on the CPU or the GPU. It scales
+  the rows and columns first when their largest entries differ by more than a factor
+  of 10. A trial solve then checks the factors. If they are inaccurate, it tries other
+  scales and keeps the best factors, with a warning if these are inaccurate too.
+
+A solve can run on any `torch.cuda.Stream`. Call the solvers from one host thread at
+a time, because cuDSS is not thread-safe. If the GPU runs out of memory in a solve
+with cuDSS, free some and factor the matrix again. Factors from cuDSS cannot be
+copied or pickled.
+
+Install PyTorch with CUDA support first, then `schurilu[gpu]` for CUDA 13 or
+`schurilu[gpu-cu12]` for CUDA 12. `python -c "import torch; print(torch.version.cuda)"`
+prints the version. cuDSS needs Python 3.11 or later. On Linux, pip cannot install
+cuDSS 1.0 next to PyTorch 2.16.0, because the two packages pin different versions
+of cuBLAS. Use PyTorch 2.15.
+
 For standalone Arnoldi, `V, H, m, iters = arnoldi(matvec, n, neig=5)`
 returns the retained Schur vectors, the small Schur form, the retained
 dimension and the number of matrix-vector products. Use
@@ -276,9 +752,13 @@ leaves the cycle count unrestricted within the `maxiter=600` budget.
 `fsai0(A)` builds a factorized sparse approximate inverse on the lower
 triangular pattern. It stores the factor as `M.L` and applies
 `M.L.conj().T @ M.L`. The default `repair=False` raises `LinAlgError`
-when the Hermitian positive definiteness check fails. With
-`repair=True`, the routine can take the Hermitian part and shift the
-diagonal to strict dominance. Each correction emits a warning. These corrections affect only the preconditioner.
+when the Hermitian positive definiteness check fails. In single precision, a
+matrix with more than 256 rows can pass although it is singular: with rounded row
+sums, the check cannot tell a barely definite matrix from a singular one. In double precision, a
+graph Laplacian usually fails it too, also where the rounded row sums on its
+diagonal make it barely definite. With `repair=True`, the routine can take the
+Hermitian part and shift the diagonal to strict dominance. Each correction emits
+a warning. These corrections affect only the preconditioner.
 
 ```python
 import numpy as np
@@ -286,7 +766,7 @@ from schurilu import fsai0, pcg
 from schurilu.utils import fd3d
 
 A = fd3d(12, 12)
-b = np.ones(A.shape[0])
+b = np.random.default_rng(0).standard_normal(A.shape[0])
 x, info = pcg(A, b, M=fsai0(A), tol=1e-8)
 print(info)
 ```
@@ -294,6 +774,11 @@ print(info)
 `superlu(A, droptol=1e-4, fill_factor=20.0, ordering="nd")` calls SciPy's
 `spilu`. Use `droptol=0` or `None` for complete LU via `splu`. Both backends
 offer AMD and nested dissection. An explicit `perm` overrides `ordering`.
+Complete LU first scales the rows if their largest entries differ by more than
+a factor of 10, unless every diagonal entry is the largest in its column. A trial
+solve then checks the factors. If they are inaccurate, it tries another scaling and
+none, and keeps the best factors. It warns if these are inaccurate too.
+`scale=False` turns this off.
 
 ## Solvers and right-hand sides
 
@@ -302,6 +787,9 @@ for Hermitian positive definite systems with a compatible positive definite
 preconditioner. `planczos` requires Hermitian `A` and a fixed Hermitian
 positive definite inverse action `M`. It estimates the eigenvalues of the
 left-preconditioned operator in the corresponding weighted inner product.
+A complex operator whose quadratic form is not real raises `ValueError`.
+[`lanczos_tridiagonal`](lanczos.md) also returns the tridiagonal matrix,
+for quadrature. [`pcg_snapshots`](pcg-snapshots.md) returns selected PCG iterates.
 
 `fgmres`, `fgmrez` and `pcg` return `(x, info)`. Success (`info=0`) requires
 the recomputed residual to satisfy `||b - A x|| <= max(atol, tol * ||b||)`.
@@ -310,8 +798,8 @@ FGMRES uses right preconditioning. On real systems, `fgmres` takes its
 working precision from `b` and `x0`, with at least single precision. For
 tolerances below single-precision roundoff, pass a double-precision `b`.
 `maxiter` counts inner iterations across
-restarts. Each solver accepts a vector or single-column right-hand side
-and returns a one-dimensional solution. With a zero right-hand side only
+restarts. For a vector or single-column right-hand side each solver
+returns a one-dimensional solution. With a zero right-hand side only
 `atol` applies. PCG uses the declared operator and vector precisions.
 `fgmrez` uses at least complex double precision.
 
@@ -326,7 +814,7 @@ from schurilu import fgmres
 from schurilu.utils import fd3d
 
 A = fd3d(8, 8)
-b = np.ones((A.shape[0], 1))
+b = np.random.default_rng(0).standard_normal((A.shape[0], 1))
 x, info = fgmres(A, b)
 rhs = b.ravel()
 error = norm(rhs - A @ x)
@@ -336,9 +824,169 @@ print(info, error / norm(rhs) if rhs.any() else error)
 PCG returns `info=-k` for breakdown at iteration `k`. A preconditioner that
 returns NaN or Inf raises `ValueError`.
 
-ILU, ILUTP, FSAI(0) and GeMSLR accept `solve(b)` with `b.shape` equal to
-`(n,)` or `(n, 1)` and return a vector. ARMS and SuperLU also accept
-`(n, k)` arrays and preserve the shape. SuperLU returns the factor precision
-and supports complex right-hand sides with real factors. GeMSLR computes
+`solve(A, b, M=M, solver="pcg", tol=1e-8)` calls the named solver, `"pcg"`,
+`"fgmres"` or `"fgmrez"`, with the same options and results as the direct call.
+It helps when the name comes from a configuration file. It never chooses the
+solver itself, and an option that the solver does not have raises `TypeError`.
+
+### Preconditioners in single precision
+
+A preconditioner only has to be approximate, so its factors can be in `float32`
+while the solver works in double precision. `si.mixed(M)` applies `M` in its own
+dtype:
+
+```python
+import numpy as np
+import schurilu as si
+from schurilu.utils import fd3d
+
+A = fd3d(32, 32, 32)
+b = np.ones(A.shape[0])
+M = si.mixed(si.ilu0(A.astype(np.float32)))
+x, info = si.fgmres(A, b, M=M, tol=1e-10)
+```
+
+The values of the factors take half the memory, and the solver usually needs the same
+number of steps. Use it for an [Apple GPU](#matrices-on-an-apple-gpu) or to save memory:
+on the CPU, factors in double precision were faster in our tests.
+
+`M` is any preconditioner with a `dtype`, on the CPU or on a GPU. The size of `b` does
+not matter, since each vector is scaled before it is rounded. With
+`schurilu.distributed`, make the local solvers mixed:
+`dist.block_jacobi(A, lambda B: si.mixed(si.ilu0(B.astype(np.float32))))`.
+
+### Tensors
+
+`fgmres`, `fgmrez`, `pcg` and `solve` also run on PyTorch tensors, on the device
+where they are. `A` is then a dense or sparse CSR tensor, or an object that maps
+tensors to tensors and has `shape`, `dtype`, `device` and `tensors = True`. `b`
+and `x0` are tensors on the same device, and so is `x`. `M` is a function or an
+object with `solve` that takes and returns such tensors. `pcg` works in the widest
+dtype of `A`, `M`, `b` and `x0`, and `fgmres` in that of `b` and `x0`, or in
+`complex128` if `A`, `M` or `x0` is complex. `fgmrez` always works in `complex128`.
+Functions get their vectors in this dtype. An object with a method `matmat` or with
+`accepts_blocks = True` gets several columns at once, others one after another.
+
+```python
+import torch
+import schurilu as si
+from schurilu.utils import fd3d
+
+device = "cuda" if torch.cuda.is_available() else "cpu"
+A = fd3d(16, 16, 16)
+T = torch.sparse_csr_tensor(torch.from_numpy(A.indptr), torch.from_numpy(A.indices),
+                            torch.from_numpy(A.data), size=A.shape, device=device)
+b = torch.ones(A.shape[0], dtype=torch.float64, device=device)
+x, info = si.fgmres(T, b, M=lambda r: r / 6, tol=1e-8)
+```
+
+The iteration is that of [FGMRES over distributed rows](distributed-fgmres.md) on
+one process, and the iteration counts are those of the serial solvers up to
+rounding. Vectors stay on the device, and only inner products and norms reach the
+host. For several right-hand sides these solvers have `method="pseudo"` only,
+which is also what `"auto"` selects. `fgmres` solves 8 columns at a time, and with
+a callback all at once. A column needs up to `2 * restart + 1` vectors of memory. For a tensor `A` in single precision the
+solvers keep a copy of its values in double precision, for the residuals. Tensors
+and the matrices of schurilu are scaled when their entries are near the limits of
+the dtype, other objects are used as they are. A SciPy matrix, a NumPy array or a CPU plan of
+`schurilu.parallel` keeps the solvers for host memory, which return NumPy arrays
+for a CPU tensor `b` as well.
+
+On an Apple GPU only `pcg` and `fgmres` work, with a matrix from
+[`sip.SpMV(A, device="mps")`](#matrices-on-an-apple-gpu).
+
+### Several right-hand sides
+
+`pcg`, `fgmres` and `fgmrez` accept `b` of shape `(n, k)`. They return `X` of the
+same shape and an integer array `info` of length `k`.
+
+```python
+import numpy as np
+from schurilu import ilu0, pcg
+from schurilu.utils import fd3d
+
+A = fd3d(20, 20, 20)
+B = np.random.default_rng(0).standard_normal((A.shape[0], 8))
+X, info = pcg(A, B, M=ilu0(A), tol=1e-8)
+residual = np.linalg.norm(B - A @ X, axis=0) / np.linalg.norm(B, axis=0)
+print(info, residual)
+```
+
+- `tol` and `atol` take one number or a sequence of `k` numbers. Each column
+  must meet its own tolerance. `x0` has the shape of `b`.
+- The callback receives an array of `k` norms after each iteration.
+- Zero, repeated and dependent columns are allowed.
+- Callables, `LinearOperator` objects and SuperLU factors receive one vector
+  at a time unless they accept blocks, see below. An exception for one column
+  ends the whole call.
+
+`method` selects the algorithm for two or more columns. A single column always
+uses the standard one.
+
+| `method` | Columns | Best for |
+|---|---|---|
+| `"block"` | share one Krylov space in groups of at most `block_size` (default 8) | most problems, above all slowly converging ones |
+| `"pseudo"` | separate recurrences, only the products with `A` and `M` are shared | nearly exact preconditioners, results that must equal separate solves |
+
+`"auto"`, the default, is `"block"`, or `"pseudo"` for extended precision. The input
+does not show how hard a problem is, and `"block"` is the safer choice: in our tests
+it took up to 2.4 times as long on easy problems, `"pseudo"` up to five times as
+long on hard ones, and some problems converged only with `"block"`. If neither
+converges, `"block"` can take about three times as long to reach `maxiter`. For many
+solves with the same matrix, time both.
+
+**`"block"`** needs fewer products with `A` and `M`, but more vector work for each.
+`maxiter` and `restart` count block iterations. Results of the two backends agree
+to the tolerance, not bit for bit. The groups have equal size and are solved one
+after another. A larger `block_size` such as 16 can pay off for hard problems and
+needs more memory.
+
+In `pcg`, `M` should be Hermitian positive definite: `fsai0(A)`, or `ilu0(A)` and
+`iluk(A)` of a Hermitian matrix with positive pivots. ILUT, ILUTP, ARMS, GeMSLR
+and SuperLU are not Hermitian in general. `"block"` detects this and
+orthogonalizes explicitly. That often converges but is not guaranteed to, so
+check `info`.
+
+In `fgmres`, a restart cycle stores up to `2 * restart * block_size` vectors, and a
+column that does not converge returns its best iterate. With `deflation="step"`,
+the default, each step applies `A` and `M` only to the directions whose residual
+still exceeds the tolerance and keeps the others for later steps. `"restart"`
+makes that choice once per cycle and `"rank"` leaves out only dependent
+directions. Narrower blocks run longer cycles in the same memory.
+
+**`"pseudo"`** stops each column by itself and matches a separate solve bit for
+bit. The exception is `pcg` with the Python backend on a BLAS whose rounding depends
+on memory alignment, such as Accelerate on Intel Macs, where two equal calls can
+already differ in the last digits. The C++ backend computes the products for up to 8 columns at once where `A`
+and `M` store enough entries per row to gain from it, and otherwise solves one
+column after another. This choice does not affect the results. With a callback
+all columns advance together, so FGMRES stores the bases of all `k` columns. A
+finished column repeats its last norm.
+
+**Operators that take several vectors at once.** `A` and `M` can receive an
+`(n, w)` array in one call. A `LinearOperator` does so if it defines `matmat`.
+For a function, or an `M` with a `solve` method, which comes before `matmat`,
+set `accepts_blocks`. An object with `matvec` and `matmat` then receives these
+arrays through `matmat`:
+
+```python
+def matvec(X):  # (n,) or (n, w)
+    return A @ X
+
+matvec.accepts_blocks = True
+X, info = pcg(matvec, B, M=ilu0(A), tol=1e-8)
+```
+
+The array is stored by rows and has the working precision. The result must have
+the same shape. `w` can change from call to call, for example when columns
+finish, and a single vector always comes as `(n,)`. The Python backend passes
+blocks only with `method="block"`. If the result for a block is rounded
+differently than for single vectors, `"pseudo"` no longer matches separate
+solves bit for bit.
+
+The `solve` method of every preconditioner accepts `(n,)`, `(n, 1)` and
+`(n, k)` arrays. ILU, ILUTP, FSAI(0), GeMSLR and two-level solves return a
+vector for `(n, 1)`. ARMS, SuperLU and all solves on a GPU preserve the shape.
+SuperLU returns the factor precision and supports complex right-hand sides with real factors. GeMSLR computes
 nonempty low-rank corrections in at least double precision. Its
 `LinearOperator` reports that precision.

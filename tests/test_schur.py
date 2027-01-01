@@ -11,6 +11,19 @@ BACKENDS = ["python", "cpp"] if si.backend.compiled_available() else ["python"]
 
 
 @pytest.mark.parametrize("name", BACKENDS)
+@pytest.mark.parametrize("modified", [False, True])
+@pytest.mark.parametrize("method, options", [
+    (si.ilu0, {}), (si.iluk, {"lfil": 2}), (si.ilut, {"droptol": 1e-3, "lfil": 20})])
+def test_factors_have_sorted_rows(name, modified, method, options):
+    A = fd3d(7, 6, 5, .1)
+    r = method(A, nB=130, modified=modified, backend=name, **options)
+    for block in (r.L, r.U, r.E, r.F, r.S):
+        # Rebuild the matrix, since SciPy may have cached the answer.
+        rows = csr_matrix((block.data, block.indices, block.indptr), shape=block.shape)
+        assert rows.has_canonical_format
+
+
+@pytest.mark.parametrize("name", BACKENDS)
 @pytest.mark.parametrize("k", [0, 1, 5, 11])
 @pytest.mark.parametrize("dtype", [np.float32, np.float64, np.complex64, np.complex128])
 def test_exact_two_level(name, k, dtype):
@@ -60,6 +73,17 @@ def test_fixed_factors(name, factor, modified):
 
 
 @pytest.mark.parametrize("name", BACKENDS)
+@pytest.mark.parametrize("first", [lambda x: x, si.ilu0(np.eye(1)), si.ilu0(np.eye(1)).solve])
+def test_new_schur_solver(name, first):
+    T = si.ilu0(np.eye(2), nB=1, backend=name).with_schur_solver(first)
+    np.testing.assert_array_equal(T.solve(np.ones(2)), [1, 1])
+    for solver, factor in ((lambda x: 2 * x, 2), (si.ilu0(np.eye(1) / 4), 4), (si.ilu0(np.eye(1) / 8).solve, 8)):
+        T.schur_solver = solver
+        np.testing.assert_array_equal(T.solve(np.ones(2)), [1, factor])
+        np.testing.assert_array_equal(T.solve(np.ones((2, 2))), [[1, 1], [factor, factor]])
+
+
+@pytest.mark.parametrize("name", BACKENDS)
 def test_invalid_schur_solvers(name):
     with si.use_backend(name):
         f = si.ilu0(np.eye(4), nB=2)
@@ -87,3 +111,13 @@ def test_real_interior_complex_interface(name):
         np.testing.assert_allclose(M(np.ones(2)), [.45 + .1j, .1 - .2j])
     with pytest.raises(TypeError, match="complex"):
         f.with_schur_solver(lambda v: 1j * v)(np.ones(2))
+
+
+def test_schur_solver_derived_from_an_array():
+    class Solver(np.ndarray):
+        def solve(self, b):
+            return self @ b
+
+    F = si.ilu0(np.eye(3), nB=1)
+    M = F.with_schur_solver((2 * np.eye(2)).view(Solver))
+    np.testing.assert_array_equal(M.solve(np.ones(3)), [1, 2, 2])

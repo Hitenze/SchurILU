@@ -12,6 +12,7 @@ from schurilu._params import check_droptols, check_fill_limits, check_nB
 from schurilu.preconditioners._base import (
     ILUResult,
     _factor_input,
+    _on_gpu,
     _reciprocal,
     _result_from_arrays,
     _row_mean_abs,
@@ -33,8 +34,10 @@ def ilut(
     *,
     drop_row: bool = True,
     row_scale: str = "mean",
-    drop_lower: str = "multiplier",
+    drop_lower: str = "coefficient",
     backend: Optional[str] = None,
+    check_finite: bool = True,
+    check_stability: bool = True,
 ) -> ILUResult:
     """Compute threshold ILU with separate drop and fill limits for B, E/F and S."""
     for name, flag in (("drop_fill", drop_fill), ("drop_row", drop_row)):
@@ -45,7 +48,13 @@ def ilut(
     if not isinstance(drop_lower, str) or drop_lower not in ("multiplier", "coefficient"):
         raise ValueError("drop_lower must be 'multiplier' or 'coefficient'")
     coefficient = drop_lower == "coefficient"
-    A, dtype = _factor_input(A, dtype)
+    if _on_gpu(A, backend):
+        from schurilu import parallel
+
+        return parallel.ilut(A, droptol, lfil, nB, modified, dtype, drop_fill, drop_row=drop_row,
+                             row_scale=row_scale, drop_lower=drop_lower, check_finite=check_finite,
+                             check_stability=check_stability)  # type: ignore[return-value]
+    A, dtype = _factor_input(A, dtype, check_finite=check_finite)
     n = A.shape[0]
     nB = check_nB(nB, n)
     tolerances = check_droptols(droptol)
@@ -53,9 +62,8 @@ def ilut(
     limits = min(n, b), min(n, ef), min(n, s)
 
     if _backend._use_compiled(dtype, backend):
-        indptr, indices, data = _backend._csr_args(A)
-        arrays = _backend._core.ilut(
-            indptr, indices, data, n, int(nB),
+        arrays = _backend._factorize(
+            "ilut", A, nB,
             *tolerances, *limits, bool(modified), bool(drop_fill), bool(drop_row),
             row_scale == "l2", coefficient,
         )
@@ -64,7 +72,8 @@ def ilut(
         norm = _row_norm2 if row_scale == "l2" else _row_mean_abs
         result = _factor(A, nB, tolerances, limits, modified, drop_fill, drop_row, norm, coefficient)
     _warn_replaced_pivots(result.n_pivot_replaced, result.first_pivot_replaced, "ilut")
-    _warn_unstable_solve(result, "ilut")
+    if check_stability:
+        _warn_unstable_solve(result, "ilut")
     return result
 
 
@@ -97,10 +106,12 @@ def _factor(A, nB, tolerances, limits, modified, drop_fill, drop_row, norm, coef
         scale = norm(values)
         split = min(i, nB)
         left, right = (tol_b, tol_ef) if i < nB else (tol_ef, tol_s)
+        tol_l = left
         half = A.dtype.kind == "c" and scale >= max_abs / max(1, values.size)
         magnitude = half_abs if half else abs
         if half:
             scale *= real(.5)
+            tol_l *= real(.5)
         if np.isinf(scale):
             tiny = np.finfo(A.dtype).tiny
             scale = norm(values * tiny)
@@ -131,10 +142,12 @@ def _factor(A, nB, tolerances, limits, modified, drop_fill, drop_row, norm, coef
                         heapq.heappush(pending, col)
 
         if not drop_row:
-            left = right = 0
+            left = right = tol_l = 0
         lower = [j for j in row if j < split]
         upper = [j for j in row if j >= split and j != i]
-        keep_l = _keep_entries(lower, row, left, fill_b if i < nB else fill_ef, coefficients, magnitude)
+        # A multiplier has no unit, so it is compared with the tolerance itself.
+        keep_l = _keep_entries(lower, row, left if coefficient else tol_l,
+                               fill_b if i < nB else fill_ef, coefficients, magnitude)
         if i < nB:
             keep_u = _keep_entries((j for j in upper if j < nB), row, left, fill_b, magnitude=magnitude)
             keep_u += _keep_entries((j for j in upper if j >= nB), row, right, fill_ef, magnitude=magnitude)

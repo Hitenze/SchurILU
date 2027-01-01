@@ -1,11 +1,12 @@
 #include "bind_common.hpp"
-#include "ilu.hpp"
+#include "block.hpp"
 #include "iluc.hpp"
 #include "order.hpp"
 #include "reorder.hpp"
 #include "ddpq.hpp"
 
 #include <nanobind/stl/complex.h>
+#include <nanobind/stl/optional.h>
 
 template <class Kernel, class... Args>
 static auto run_factor(Kernel kernel, Args... args) {
@@ -15,13 +16,17 @@ static auto run_factor(Kernel kernel, Args... args) {
 
 template <class T, class I> static void bind_type(nb::module_ &m) {
     m.def("ilu0",
-          [](In1<I> Ap, In1<I> Aj, In1<T> Aa, idx_t n, idx_t nB, bool modified) {
+          [](In1<I> Ap, In1<I> Aj, In1<T> Aa, idx_t n, idx_t nB, bool modified,
+             std::optional<In1<idx_t>> order) {
               check_csr<true>(n, nB, Ap, Aj, Aa.shape(0));
-              auto F = run_factor(ilu0<T, I>, n, nB, Ap.data(), Aj.data(), Aa.data(), modified);
+              if (order && order->shape(0) != static_cast<size_t>(n))
+                  throw std::invalid_argument("order must have n entries");
+              auto F = run_factor(ilu0<T, I>, n, nB, Ap.data(), Aj.data(), Aa.data(), modified,
+                                  order ? order->data() : nullptr);
               return factor_to_tuple(std::move(F));
           },
           nb::arg("indptr"), nb::arg("indices"), nb::arg("data"), nb::arg("n"),
-          nb::arg("nB"), nb::arg("modified"));
+          nb::arg("nB"), nb::arg("modified"), nb::arg("order") = nb::none());
     m.def("iluk",
           [](In1<I> Ap, In1<I> Aj, In1<T> Aa, idx_t n, idx_t nB, idx_t lb, idx_t lef,
              idx_t ls, bool modified) {
@@ -47,18 +52,18 @@ template <class T, class I> static void bind_type(nb::module_ &m) {
           nb::arg("nB"), nb::arg("drolb"), nb::arg("drolef"), nb::arg("drols"),
           nb::arg("lfilb"), nb::arg("lfilef"), nb::arg("lfils"), nb::arg("modified"),
           nb::arg("drop_fill") = true, nb::arg("drop_row") = true, nb::arg("l2") = false,
-          nb::arg("coefficient") = false);
+          nb::arg("coefficient") = true);
     m.def("iluc",
           [](In1<I> Ap, In1<I> Aj, In1<T> Aa, idx_t n, double droptol, idx_t lfil,
-             int drop) {
+             int drop, double largest) {
               check_csr<true>(n, n, Ap, Aj, Aa.shape(0));
               if (drop < -1 || drop > 4) throw nb::value_error("invalid iluc drop rule");
               auto F = run_factor(iluc<T, I>, n, Ap.data(), Aj.data(), Aa.data(),
-                                  droptol, lfil, drop);
+                                  droptol, lfil, drop, real_t<T>(largest));
               return factor_to_tuple(std::move(F));
           },
           nb::arg("indptr"), nb::arg("indices"), nb::arg("data"), nb::arg("n"),
-          nb::arg("droptol"), nb::arg("lfil"), nb::arg("drop") = 0);
+          nb::arg("droptol"), nb::arg("lfil"), nb::arg("drop"), nb::arg("largest"));
     m.def("lu_solve",
           [](In1<I> Lp, In1<I> Lj, In1<T> La, In1<I> Up, In1<I> Uj, In1<T> Ua, In1<T> D,
              In1<T> b, idx_t m_, bool restrict_cols) {
@@ -73,6 +78,25 @@ template <class T, class I> static void bind_type(nb::module_ &m) {
                   lu_solve<T, I>(n, m_, restrict_cols, Lp.data(), Lj.data(), La.data(),
                                  Up.data(), Uj.data(), Ua.data(), D.data(), b.data(),
                                  x.data());
+              }
+              return to_numpy(std::move(x));
+          },
+          nb::arg("Lp"), nb::arg("Lj"), nb::arg("La"), nb::arg("Up"), nb::arg("Uj"),
+          nb::arg("Ua"), nb::arg("D"), nb::arg("b"), nb::arg("m"), nb::arg("restrict_cols"));
+    m.def("lu_solve_block",
+          [](In1<I> Lp, In1<I> Lj, In1<T> La, In1<I> Up, In1<I> Uj, In1<T> Ua, In1<T> D,
+             InBlock<T> b, idx_t m_, bool restrict_cols) {
+              const idx_t n = b.shape(0), w = b.shape(1);
+              if (m_ < 0 || m_ > n || D.shape(0) < size_t(m_))
+                  throw nb::value_error("inconsistent factor sizes");
+              check_csr(n, m_, Lp, Lj, La.shape(0));
+              check_csr(n, m_, Up, Uj, Ua.shape(0));
+              std::vector<T> x(n * w);
+              if (w) {
+                  nb::gil_scoped_release release;
+                  lu_solve<T, I>(n, m_, restrict_cols, Lp.data(), Lj.data(), La.data(),
+                                 Up.data(), Uj.data(), Ua.data(), D.data(), b.data(),
+                                 x.data(), w);
               }
               return to_numpy(std::move(x));
           },
@@ -156,8 +180,12 @@ NB_MODULE(_core, m) {
     scalar_fma<double> = numpy_contraction<double>("complex128");
     m.doc() = "Compiled kernels for schurilu";
     bind_operators(m);
+    bind_parallel(m);
+    bind_eigen(m);
     bind_krylov(m);
+    bind_block_fgmres(m);
     bind_arms(m);
+    bind_block_cg(m);
     bind_factors(m);
     bind_index<std::int32_t>(m);
     bind_index<std::int64_t>(m);

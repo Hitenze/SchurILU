@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: 2026 Tianshi Xu
+# SPDX-License-Identifier: LGPL-2.1-only
+
 from __future__ import annotations
 
 import heapq
@@ -9,11 +12,15 @@ from scipy.sparse import csr_matrix, spmatrix
 from scipy.sparse.linalg import LinearOperator
 
 from schurilu import backend as _backend
-from schurilu._operators import csr
+from schurilu._operators import apply_native, csr, described, native_solve
 from schurilu._params import check_int, check_real
-from schurilu.preconditioners._base import _magnitudes, _reciprocal, _subtract_scaled
+from schurilu.preconditioners._base import (
+    _on_gpu,
+    _magnitudes, _reciprocal, _replacement_pivot, _row_mean_abs, _subtract_scaled, _vanishing,
+    _warn_replaced_pivots,
+)
 from schurilu.reordering.ddpq import ddpq
-from schurilu.utils._helpers import _canonical_csr, ensure_csr, get_dtype
+from schurilu.utils._helpers import _canonical_csr, _check_finite, ensure_csr, get_dtype
 
 __all__ = ["ARMSLastLevel", "ARMSLevel", "ARMSResult", "arms", "ddpq_ordering"]
 
@@ -109,7 +116,9 @@ def ddpq_ordering(S: spmatrix, tol: float, scan: str = "c") -> Tuple[np.ndarray,
     return np.argsort(p), np.argsort(q), nB
 
 
-def _pilu(B, F, E, C, droptol, lfil, dtype):
+def _pilu(B, F, E, C, droptol, lfil, scaled, dtype):
+    limits = np.finfo(dtype)
+    replaced = []
     nB = B.shape[0]
     nC = C.shape[0]
     drop0, drop1, drop2, drop3, drop4 = droptol[:5]
@@ -130,6 +139,10 @@ def _pilu(B, F, E, C, droptol, lfil, dtype):
     dinv = np.zeros(nB, dtype=dtype)
     Brows = _rows_of(B)
     Frows = _rows_of(F)
+
+    def row_size(left, right):
+        # Scaled rows have size about one; other rows need the mean of |a_ij|.
+        return 1 if scaled else _row_mean_abs(np.concatenate([left, right]))
 
     for i in range(nB):
         bc, bv = Brows[i]
@@ -190,8 +203,9 @@ def _pilu(B, F, E, C, droptol, lfil, dtype):
         ucols, uvals = _keep_largest(ucols[keep], uvals[keep], fil1 - 1)
         U_c.append(ucols)
         U_v.append(uvals.copy())
-        if t == 0:
-            t = dtype.type(0.0001 + drop1)
+        if _vanishing(t, limits):
+            t = _replacement_pivot(t, limits.dtype.type(0.0001 + drop1) * row_size(bv, fv), limits)
+            replaced.append(i)
         piv[i] = t
         dinv[i] = _reciprocal(t)
         wcols = np.asarray(touched2, dtype=np.int64)
@@ -270,7 +284,8 @@ def _pilu(B, F, E, C, droptol, lfil, dtype):
             tnorm = float(np.cumsum(a)[-1])
         if tnorm == 0.0:
             scols = np.array([i], dtype=np.int64)
-            svals = np.ones(1, dtype=dtype)
+            svals = np.full(1, row_size(ev, cv), dtype=dtype)
+            replaced.append(nB + i)
         else:
             tmax = float(a.max())
             tabs = drop4 * (tmax / tnorm) * tmax / a.size
@@ -283,11 +298,13 @@ def _pilu(B, F, E, C, droptol, lfil, dtype):
     L = _pack_rows(L_c, L_v, nB, nB, dtype)
     U = _pack_rows(U_c, U_v, nB, nB, dtype)
     S = _pack_rows(S_c, S_v, nC, nC, dtype)
-    return L, piv, dinv, U, S
+    return L, piv, dinv, U, S, (len(replaced), replaced[0] if replaced else -1)
 
 
 def _ilut_last(S, drop5, drop6, fil5, fil6, pivot, permtol, dtype):
     n = S.shape[0]
+    limits = np.finfo(dtype)
+    replaced = []
     rows = _rows_of(S)
     w = np.zeros(n, dtype=dtype)
     mark = np.zeros(n, dtype=bool)
@@ -370,8 +387,9 @@ def _ilut_last(S, drop5, drop6, fil5, fil6, pivot, permtol, dtype):
                 iprev[iperm[i]] = i
                 iprev[iperm[j]] = j
                 npiv += 1
-        if t == 0:
-            t = dtype.type((0.0001 + drop6) * avg / divisor)
+        if _vanishing(t, limits):
+            t = _replacement_pivot(t, (0.0001 + drop6) * avg / divisor, limits)
+            replaced.append(i)
         piv[i] = t
         dinv[i] = _reciprocal(t)
         if pivot:
@@ -386,9 +404,10 @@ def _ilut_last(S, drop5, drop6, fil5, fil6, pivot, permtol, dtype):
     L = _pack_rows(L_c, L_v, n, n, dtype)
     U = _pack_rows(U_c, U_v, n, n, dtype)
     colperm = iperm if pivot else None
-    return L, piv, dinv, U, colperm, npiv
+    return L, piv, dinv, U, colperm, npiv, (len(replaced), replaced[0] if replaced else -1)
 
 
+@native_solve
 class _TriFactors:
 
     def __init__(self, L, piv, dinv, U):
@@ -492,6 +511,7 @@ def _coupling(A, x):
     return result
 
 
+@native_solve
 class ARMSResult:
 
     def __init__(self, n, levels, last, dtype, params, last_solver):
@@ -503,6 +523,25 @@ class ARMSResult:
         self.variant = params["variant"]
         self.last_solver = last_solver
         self.backend = _backend._resolve(dtype=dtype)
+        self.n_pivot_replaced = 0
+        self.first_pivot_replaced = -1
+
+    def _row_order(self, level):
+        return np.argsort(level.p)
+
+    def _note_replaced(self, counts):
+        """Add up (count, first row) over the levels, and name the first row as a row of A."""
+        self.n_pivot_replaced = sum(count for count, _ in counts)
+        if not self.n_pivot_replaced:
+            return
+        rows = np.arange(self.n)
+        for level, (count, first) in zip([*self.levels, self.last], counts):
+            if getattr(level, "p", None) is not None:
+                rows = rows[self._row_order(level)]
+            if count:
+                self.first_pivot_replaced = int(rows[first])
+                return
+            rows = rows[level.nB:]
 
     @property
     def nlev(self) -> int:
@@ -525,7 +564,7 @@ class ARMSResult:
         x = self._check_b(b)
         if self.backend == "cpp" and x.dtype in _backend._SUPPORTED and self.n:
             op = self._native(x.dtype)
-            x = _backend._core.apply(op, x).reshape(x.shape, order="F")
+            x = np.asfortranarray(apply_native(op, np.ascontiguousarray(x)))
         else:
             x = self._apply(x)
         if not np.isfinite(x).all():
@@ -541,12 +580,12 @@ class ARMSResult:
                 return op
             return ("scaled_order", level.p, level.q, level.D1, level.D2, op)
 
-        op = self.last._fac._native(dtype)
+        op = described(self.last._fac, dtype)
         if self.last.colperm is not None:
             op = ("permute", None, self.last.colperm, op)
         op = scaled(self.last, op)
         for level in reversed(self.levels):
-            op = scaled(level, ("arms", level.nB, level._fac._native(dtype),
+            op = scaled(level, ("arms", level.nB, described(level._fac, dtype),
                                 csr(level.E, dtype), csr(level.F, dtype), op))
         return op
 
@@ -631,20 +670,32 @@ def arms(
     lfil: Union[int, Sequence[int], None] = None,
     variant: str = "itsol",
     backend: Optional[str] = None,
+    check_finite: bool = True,
+    check_stability: bool = True,
     **options: Any,
 ) -> ARMSResult:
     """Build a multilevel ARMS preconditioner using ITSOL or armsC ordering."""
     if not isinstance(variant, str) or variant not in ("itsol", "armsc"):
         raise ValueError(f"variant must be 'itsol' or 'armsc', got {variant!r}")
+    if _on_gpu(A, backend):
+        from schurilu import parallel
+
+        if variant == "armsc":
+            options["check_stability"] = check_stability
+        return parallel.arms(A, nlev, droptol=droptol, lfil=lfil, variant=variant,
+                             check_finite=check_finite, **options)  # type: ignore[return-value]
     if variant == "itsol":
-        A = _canonical_csr(A, options.get("dtype"))
+        A = _canonical_csr(A, options.get("dtype"), check_finite)
         dtype = get_dtype(A, options.get("dtype"))
         with _backend.use_backend(_backend._resolve(backend, dtype)):
-            return _arms_itsol(A, 10 if nlev is None else nlev, droptol, lfil, **options)
+            result = _arms_itsol(A, 10 if nlev is None else nlev, droptol, lfil,
+                                 check_finite=check_finite, **options)
+        _warn_replaced_pivots(result.n_pivot_replaced, result.first_pivot_replaced, "arms")
+        return result
 
     from schurilu.preconditioners._armsc import _armsc
 
-    A = ensure_csr(A, finite=True)
+    A = ensure_csr(A, finite=check_finite)
 
     with _backend.use_backend(_backend._resolve(backend, np.result_type(A.dtype, np.float64))):
         return _armsc(
@@ -652,6 +703,8 @@ def arms(
             4 if nlev is None else nlev,
             1e-2 if droptol is None else droptol,
             100 if lfil is None else lfil,
+            check_finite=check_finite,
+            check_stability=check_stability,
             **options,
         )
 
@@ -662,6 +715,7 @@ def _native_itsol(A, params, bsize, last_solver):
         *csr(A, A.dtype), n, params["droptol"], tuple(min(v, n) for v in params["lfil"]),
         min(params["nlev"], n), bsize, params["tol_dd"], params["permtol"],
         params["scale"], params["last_ordering"], params["last_pivot"], params["pq_scan"] == "c",
+        _backend._runtime(),
     )
 
     def matrix(arrays, width):
@@ -671,7 +725,7 @@ def _native_itsol(A, params, bsize, last_solver):
         return csr_matrix((a, j, p), shape=(len(p) - 1, width))
 
     def factors(tri):
-        L, pivots, dinv, U = tri
+        L, pivots, dinv, U = tri[:4]
         k = len(pivots)
         return _TriFactors(matrix(L, k), pivots, dinv, matrix(U, k))
 
@@ -689,7 +743,9 @@ def _native_itsol(A, params, bsize, last_solver):
         size -= k
     last = ARMSLastLevel(size, *ordering(order), factors(tri),
                          perm if params["last_pivot"] else None, swaps)
-    return ARMSResult(n, levels, last, A.dtype, params, last_solver)
+    result = ARMSResult(n, levels, last, A.dtype, params, last_solver)
+    result._note_replaced([data[4:] for _, data, _, _ in blocks] + [tri[4:]])
+    return result
 
 
 def _arms_itsol(
@@ -706,6 +762,7 @@ def _arms_itsol(
     permtol: float = 0.99,
     pq_scan: str = "c",
     dtype: Optional[npt.DTypeLike] = None,
+    check_finite: bool = True,
 ) -> ARMSResult:
     if dtype is not None and np.dtype(dtype).kind not in "fc":
         raise TypeError(f"dtype must be a floating or complex type, got {dtype}")
@@ -716,12 +773,14 @@ def _arms_itsol(
         raise TypeError(f"unsupported dtype {dt}")
     if A.dtype.kind == "c" and dt.kind != "c":
         raise ValueError(f"A is complex but dtype {dt} is real")
-    A = A.astype(dt, copy=True)
+    narrowed = A.dtype != dt
+    with np.errstate(over="ignore"):
+        A = A.astype(dt, copy=True)
     A.eliminate_zeros()
     A.sort_indices()
     n = A.shape[0]
-    if not np.all(np.isfinite(A.data)):
-        raise ValueError("A contains non-finite values")
+    if check_finite and narrowed:
+        _check_finite(A.data, dt)
     nlev = check_int(nlev, "nlev")
     bsize = check_int(bsize, "bsize")
     tol_dd = check_real(tol_dd, "tol_dd")
@@ -771,6 +830,7 @@ def _arms_itsol(
 
     S = A
     levels: List[ARMSLevel] = []
+    replaced = []
     for _ in range(nlev):
         nA = S.shape[0]
         if nA <= bsize_eff:
@@ -791,7 +851,8 @@ def _arms_itsol(
         C = P[nB:, nB:].tocsr()
         for M_ in (B, F, E, C):
             M_.sort_indices()
-        L, piv, dinv, U, S = _pilu(B, F, E, C, drops, fills, dt)
+        L, piv, dinv, U, S, count = _pilu(B, F, E, C, drops, fills, bool(scale), dt)
+        replaced.append(count)
         levels.append(ARMSLevel(nA, nB, D1, D2, p, q, _TriFactors(L, piv, dinv, U), E, F))
 
     nS = S.shape[0]
@@ -804,8 +865,10 @@ def _arms_itsol(
     if last_ordering:
         last_p, last_q, _ = ddpq_ordering(Ss, 0.0, pq_scan)
         Ss = _permute(Ss, last_p, last_q)
-    L, piv, dinv, U, colperm, npiv = _ilut_last(
+    L, piv, dinv, U, colperm, npiv, count = _ilut_last(
         Ss, drops[5], drops[6], fills[5], fills[6], bool(last_pivot), permtol, dt
     )
     last = ARMSLastLevel(nS, D1, D2, last_p, last_q, _TriFactors(L, piv, dinv, U), colperm, npiv)
-    return ARMSResult(n, levels, last, dt, params, last_solver)
+    result = ARMSResult(n, levels, last, dt, params, last_solver)
+    result._note_replaced([*replaced, count])
+    return result
