@@ -480,7 +480,7 @@ class CuDSSResult(DirectSolver):
                 scale = torch.where(like.scale == EMPTY, 0, like.scale) + room
                 x = _fill(x, self._leave(self._back(W, Y), like._replace(scale=scale)))
         if like.scale is not None:
-            x[self.nB:] = y if like.array else torch.as_tensor(y)  # the scale can round it
+            x[self.nB:] = y  # the scale can round it
         return x
 
     def with_schur_solver(self, solver) -> "TwoLevelSolver":

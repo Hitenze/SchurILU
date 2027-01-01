@@ -312,6 +312,15 @@ def test_the_scaling_with_the_fewest_replaced_pivots_stays(monkeypatch):
     assert len(made) == 1
 
 
+def test_back_substitution_with_another_default_device():
+    M = fake(sparse.identity(3, format="csr", dtype=np.float32), 1)
+    b = torch.arange(1., 4., dtype=torch.float64)
+    w, g = M.eliminate(b)
+    with torch.device("meta"):
+        x = M.back_substitute(w, g)
+    torch.testing.assert_close(x, b)
+
+
 def test_integer_types_of_the_schur_complement(monkeypatch):
     A = matrix(60)
     expected = fake(A, 20)
