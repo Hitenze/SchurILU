@@ -258,6 +258,17 @@ def test_hermitian_check_with_extreme_rows(wrap, scale):
     assert rows.sum(1) == rows.size
 
 
+def test_hermitian_check_adds_duplicates():
+    """Large duplicates that cancel do not hide a small matrix that is not Hermitian."""
+    rows = dist.RowLayout.from_global_size(4)
+    first = rows.start
+    A = csr_matrix((np.tile([10. + .1j, -9.], rows.nloc), np.repeat(np.arange(first, rows.stop), 2),
+                    2 * np.arange(rows.nloc + 1)), shape=(rows.nloc, rows.n))
+    for X in (A, A.toarray()):
+        with pytest.raises(ValueError, match="A must be Hermitian"):
+            dist.lanczos_tridiagonal(dist.RowOperator.from_local_matrix(rows, X), rows.random(1), m=2)
+
+
 def test_arithmetic_traps_on_one_rank():
     # Rows of very different size underflow in the global scale on some ranks only.
     rows = dist.RowLayout.from_global_size(8)
