@@ -628,6 +628,29 @@ def test_shift_beside_a_soft_eigenvalue(offset, stiffness):
             np.testing.assert_allclose(np.sort(abs(r.eigenvalues - sigma)), want, atol=1e-6)
 
 
+def test_soft_eigenvalues_next_to_a_stiff_part_keep_their_digits():
+    for stiffness in (1e12, 1e13, 4e14):
+        A, w = free_chains(30, 100, stiffness)
+        for seed in range(10):
+            r = eigen.near(A, 2, 1.001*w[2], seed=seed)
+            assert r.info["converged"]
+            np.testing.assert_allclose(r.eigenvalues, w[1:3], rtol=1e-10)
+
+
+def test_small_masses_do_not_loosen_the_residual_limit():
+    t = 1e-25
+    r = eigen.near(np.diag([1., 2., 3., 4*t, 1.]), 4, 1., M=np.diag([1., 1., 1., t, t]))
+    assert r.info["converged"]
+    np.testing.assert_allclose(r.eigenvalues, [1., 2., 3., 4.], rtol=1e-12)
+
+
+def test_no_direction_left_next_to_a_huge_mass():
+    d, m = np.arange(1., 4.), np.array([1., 1e52, 1.])
+    with pytest.raises(la.LinAlgError, match="direction"):
+        eigen.near(lambda x: d*m*x, 2, 1.0000001, n=3, M=np.diag(m), v0=[1., 0., 1.],
+                   solve_shift=lambda z, b: b/m/(d - z))
+
+
 def test_wrong_soft_eigenvalues_among_stiff_rows_are_rejected():
     for stiffness in (1e14, 4e14):
         A, w = free_chains(30, 100, stiffness)

@@ -530,6 +530,7 @@ def _near(solver, options, v0):
         y = np.abs(solver.shifted @ x)
         size = min(size, float(np.median(y[y > 0]))) if y.any() else 0.
     rounding = 64 * np.finfo(float).eps * (size / max(mass, tiny) + abs(sigma))
+    ratio = size / max(mass, tiny)
     size /= float(np.median(np.abs(x)))
     # The width of the spectrum, also relative to its distance from sigma. A few huge masses
     # hide it from the norm and many equal eigenvalues from the median.
@@ -583,10 +584,11 @@ def _near(solver, options, v0):
             return np.full(len(w), tol)
         # The second term is for rows that vanish next to the others.
         mass = _lengths(solver.mass(U))
-        own = 1e-12 * np.maximum(solver._absolute("A", U), size * _lengths(U))
+        typical = np.minimum(size * _lengths(U), ratio * mass)
+        own = 1e-12 * np.maximum(solver._absolute("A", U), typical)
         # Errors must not reach the differences between the eigenvalues.
         own = np.maximum(1e-8 * np.minimum(np.abs(w), distance) * mass, own)
-        least = 64 * np.finfo(float).eps * np.maximum(solver.rounding(U), size * _lengths(U))
+        least = 64 * np.finfo(float).eps * np.maximum(solver.rounding(U), typical)
         # Far from sigma the solves cannot tell the eigenvalues apart.
         least = np.minimum(least, 1e6 * own) if far else 0.
         most = np.minimum(np.maximum(own, least), 1e-5 * width * mass)
@@ -666,10 +668,14 @@ def _near(solver, options, v0):
     def rest(size, count):
         """The closest pairs when so few vectors are left that a cycle would contain them all."""
         Y = space.locked[:, :0]
-        while Y.shape[1] < size:
+        for _ in range(size + 20):
             y, _, before, after = space.orth(Y, space.random())
             if after > 1e-8 * before:
                 Y = np.column_stack((Y, y / after))
+                if Y.shape[1] == size:
+                    break
+        else:
+            raise la.LinAlgError("could not find a direction outside the eigenvectors")
         # Next to sigma the solves have no digits left for the others. A itself may serve.
         pairs = _extract(solver, Y)
         w, distance, U = pairs[:3]
@@ -709,6 +715,8 @@ def _near(solver, options, v0):
             # They can also blur soft pairs that were exact.
             rounded = 2 * np.finfo(float).eps * solver.rounding(trial[2])
             worse = np.any(trial[3] > np.minimum(bound, 2 * res + rounded))
+            # The norms only show the stiff rows.
+            worse |= np.any(trial[4] > np.maximum(1e-4, 2 * pairs[4]))
             old, new = np.max(misfit(pairs, limit)), np.max(misfit(trial, bound))
             if new > max(1., .5 * old) or old <= 1 and worse:
                 break
