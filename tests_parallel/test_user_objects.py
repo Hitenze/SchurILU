@@ -267,19 +267,22 @@ class Passed(sip.SpMV):
 @pytest.mark.parametrize("backend", ["cpp", "python"])
 @pytest.mark.parametrize("method", ["pseudo", "block"])
 @pytest.mark.parametrize("columns", [None, 2])
-@pytest.mark.parametrize("product", ["SciPy", "PyTorch", "check"])
+@pytest.mark.parametrize("product", ["SciPy", "PyTorch", "check", "overwrite"])
 def test_derived_product_for_single_precision_only(product, columns, method, backend):
-    """SciPy raises TypeError for float64, PyTorch RuntimeError and this check ValueError."""
+    """SciPy raises TypeError for float64, PyTorch RuntimeError and this check ValueError,
+    one of them after it has written into its input."""
     S = matrix().astype(np.float32)
     lu = sp.linalg.splu(S.tocsc())
     inverse = np.linalg.inv(S.toarray())
 
     def check(x):
         if x.dtype != np.float32:
+            if product == "overwrite":
+                x[:] = 0
             raise ValueError("float32 only")
         return inverse @ x
 
-    call = {"SciPy": lu.solve, "check": check,
+    call = {"SciPy": lu.solve, "check": check, "overwrite": check,
             "PyTorch": lambda x: (torch.from_numpy(inverse) @ torch.from_numpy(x)).numpy()}[product]
 
     class Inverse(sip.SpMV):

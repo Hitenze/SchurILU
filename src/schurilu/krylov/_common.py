@@ -455,7 +455,7 @@ def precise(A, apply, dtype):
     def call(v, *width):
         if isinstance(A, _ParallelPlan):
             try:
-                return apply(v, *width)
+                return apply(v.copy(order="K"), *width)
             except Exception:
                 pass
         return apply(v.astype(dtype, copy=False), *width)
