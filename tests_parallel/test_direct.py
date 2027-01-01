@@ -1034,6 +1034,14 @@ def test_dense_lu_rejects_nan_before_it_takes_memory(monkeypatch, dtype):
         _dense.dense_lu(A)
 
 
+@pytest.mark.parametrize("dtype", [np.float64, np.longdouble])
+def test_unused_storage_can_hold_nan(dtype):
+    A = sparse.csr_matrix(([2, 4, np.nan], [0, 1, 0], [0, 1, 3]), shape=(2, 2), dtype=dtype)
+    A.indptr[-1] = 2
+    for M in (_dense.dense_lu(A), fake(A)):
+        np.testing.assert_array_equal(M.solve(np.ones(2)), [0.5, 0.25])
+
+
 def test_eliminate_and_back_substitute_belong_together():
     A = matrix(20)
     M, other = fake(A, 12), fake(2 * A, 12)

@@ -47,6 +47,8 @@ def _canonical_csr(A, dtype=None, check_finite=False) -> csr_matrix:
         # Some SciPy versions leave the cached ordering flags stale after setdiag.
         matrix = type(A)((A.data, A.indices, A.indptr), shape=A.shape, copy=False)
         if matrix.has_canonical_format:
+            if len(A.data) > len(matrix.data):  # without the unused storage of A
+                A = matrix
             if check_finite:
                 _check_finite(A.data)
             return A.tocsr()

@@ -68,3 +68,17 @@ def test_gemslr_takes_nnz_of_a_solver_before_its_factor():
 
     M = si.GeMSLR(np.eye(2), p=[0, 1], lev_ptr=[0, 2], last_method=lambda B: Solver())
     assert M.nnz_ilu == 2
+
+
+@pytest.mark.parametrize("form", ["csr", "csc"])
+@pytest.mark.parametrize("build", [si.ilu0, si.iluk, si.ilut, si.ilutp, si.iluc, si.superlu,
+                                   si.fsai0, si.arms, si.GeMSLR])
+def test_unused_storage_can_hold_nan(build, form):
+    A = fd3d(4, 4).asformat(form)
+    # The constructor drops unused entries.
+    M = type(A)((np.append(A.data, np.nan), np.append(A.indices, A.indices[:1]),
+                 A.indptr + (np.arange(17) == 16)), shape=A.shape)
+    M.indptr[-1] -= 1
+    b = np.arange(1.0, 17)
+    options = dict(nlev=2, k=2) if build is si.GeMSLR else {}
+    np.testing.assert_array_equal(build(M, **options).solve(b), build(A, **options).solve(b))
