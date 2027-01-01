@@ -232,7 +232,7 @@ def lanczos_nr(pencil: Pencil, f: Any, a: float, b: float, *, mlan: int, tol: fl
         return _empty(pencil)
     # The locked vectors come first. Removing them in the same pass as the
     # Krylov basis keeps a direction at rounding level orthogonal to both.
-    V = np.zeros((pencil.n, nlock + mlan + 1), dtype=pencil.dtype)
+    V = np.zeros((pencil.n, nlock + mlan + 1), dtype=pencil.dtype, order="F")
     BV = V if pencil.B is None else np.zeros_like(V)
     if lock is not None:
         V[:, :nlock], BV[:, :nlock] = lock
@@ -297,7 +297,7 @@ def lanczos_tr(pencil: Pencil, f: Any, a: float, b: float, *, nev: int, mlan: in
     """Thick-restart Lanczos on ``f(B^{-1}A)``; ``max_its`` bounds the filter applications."""
     n = pencil.n
     m = min(max(mlan, 2 * nev + 10), n)
-    V = np.zeros((n, m + 1), dtype=pencil.dtype)
+    V = np.zeros((n, m + 1), dtype=pencil.dtype, order="F")
     BV = V if pencil.B is None else np.zeros_like(V)
     H = np.zeros((m + 1, m + 1), dtype=pencil.dtype)
     V[:, 0], BV[:, 0] = random_start(pencil, rng)
@@ -348,9 +348,9 @@ def lanczos_tr(pencil: Pencil, f: Any, a: float, b: float, *, nev: int, mlan: in
         if nwant + 10 >= m and m < n:
             # The space is too small for every wanted vector: grow it.
             grow = min(n, 2 * m)
-            V = np.hstack([V, np.zeros((n, grow - m), dtype=pencil.dtype)])
-            BV = V if pencil.B is None else np.hstack(
-                [BV, np.zeros((n, grow - m), dtype=pencil.dtype)])
+            more = np.zeros((n, grow - m), dtype=pencil.dtype, order="F")
+            V = np.hstack([V, more])
+            BV = V if pencil.B is None else np.hstack([BV, more])
             H2 = np.zeros((grow + 1, grow + 1), dtype=pencil.dtype)
             H2[:m + 1, :m + 1] = H
             H = H2
