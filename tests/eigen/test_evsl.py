@@ -996,3 +996,12 @@ def test_bounds_that_are_far_too_wide(method):
         for top in (1e8, 1e16, 1e30):
             r = solve(sp.diags([0., 1., 2.]), M, .5, 1.5, method, bounds=(0., top))
             np.testing.assert_allclose(r.eigenvalues, [1.])
+
+
+@pytest.mark.parametrize("method", METHODS)
+def test_an_operator_and_an_ill_conditioned_mass(method):
+    d = 2.**-13
+    M = np.array([[1. + d, 1. - d], [1. - d, 1. + d]])
+    for A in (M + 1., aslinearoperator(M + 1.)):
+        r = solve(A, M, 1. - 2.**-43, 1.5, method)
+        np.testing.assert_allclose(r.eigenvalues, [1.])

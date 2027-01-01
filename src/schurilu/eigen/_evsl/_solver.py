@@ -554,7 +554,7 @@ def evsl(A: Any, M: Any = None, a: float = 0.0, b: float = 1.0, method: str = "P
         own = quotient_errors(pencil, lam, X)
         # The quotients are computed again from A and M, and decide.
         wide = slack + np.maximum(fuzz, 10. * own)
-        fuzz = np.where(fuzz > 0., np.minimum(fuzz, own), own)
+        fuzz = np.where((fuzz > 0.) & (own > 0.), np.minimum(fuzz, own), np.maximum(fuzz, own))
         inside = (lam >= a - wide) & (lam <= b + wide)
         A = _Counted(A, pencil)
         lam, X, res = original_pairs(A, M, lam[inside], X[:, inside], dscale, limit, records,
