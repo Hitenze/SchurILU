@@ -85,7 +85,9 @@ class Hierarchy(DirectSolver):
         if not X.numel():
             return X
         solver = level["solver"]
-        if isinstance(solver, DirectSolver) and solver.dtype == self.dtype:
+        # A solve that the user has replaced can return the same storage again.
+        own = getattr(solver.solve, "__func__", None) is DirectSolver.solve
+        if own and solver.dtype == self.dtype:
             return solver.solve(X.T).T
 
         def solve(B):

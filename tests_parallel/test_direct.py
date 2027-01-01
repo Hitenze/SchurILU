@@ -1096,6 +1096,27 @@ def test_gemslr_with_a_users_solver_on_the_device(cpu_as_gpu, dtype):
             si.GeMSLR(A, last_method=Bad, **options)
 
 
+@pytest.mark.parametrize("derived", [False, True])
+def test_gemslr_with_a_replaced_solve(cpu_as_gpu, derived):
+    """The solve that a user gives our solver can return the same storage again."""
+    def method(block):
+        M = _dense.dense_lu(block)
+        solve, buffer = M.solve, torch.empty(1, 1, dtype=torch.float64)
+
+        def cached(b):
+            return buffer.copy_(solve(b))
+
+        if derived:
+            M.__class__ = type("Derived", (type(M),), {"solve": staticmethod(cached)})
+        else:
+            setattr(M, "solve", cached)
+        return M
+
+    A = np.array([[2., -1], [0, 2]])
+    M = si.GeMSLR(A, [0, 1], [0, 1, 2], rank_k=0, device="cuda", block_method=method)
+    assert M.solve(torch.tensor([1., 2], dtype=torch.float64)).tolist() == [1, 1]
+
+
 @pytest.mark.parametrize("dtype", [np.float32, np.complex64])
 def test_gemslr_with_direct_solvers_of_another_precision(cpu_as_gpu, dtype):
     A = sparse.csr_matrix(fd3d(6, 6), dtype=dtype)
