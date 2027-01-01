@@ -5,7 +5,9 @@ import numpy as np
 import pytest
 from scipy import sparse
 
-from schurilu import GeMSLR, arms, backend, factor_nnz, fgmres, ilu0, iluc, iluk, ilut, ilutp
+from schurilu import (
+    GeMSLR, arms, backend, factor_nnz, fgmres, ilu0, iluc, iluk, ilut, ilutp, nested_dissection,
+)
 from schurilu.preconditioners._base import _TypicalSize
 from schurilu.utils import fd3d
 
@@ -281,6 +283,13 @@ def test_iluc_replaces_the_rounding_error_of_a_zero_pivot(name, drop):
         np.testing.assert_allclose(M.solve(c * A @ x), x, atol=1e-3)
 
 
+def test_iluc_replaces_a_cancelled_pivot_for_long_double_factors():
+    A = np.array([[5., 5, 0], [3, 3, 4], [0, 1, 1]])
+    with pytest.warns(RuntimeWarning, match=r"replaced 1 zero or tiny pivot\(s\), first in row 1"):
+        M = iluc(A, droptol=0, dtype=np.longdouble, backend="python")
+    np.testing.assert_allclose(M.solve(A[:, 2]).astype(float), [0, 0, 1], atol=1e-10)
+
+
 @pytest.mark.parametrize("name", BACKENDS)
 @pytest.mark.parametrize("drop", [0, 1, 2, 3, 4, "matlab"])
 @pytest.mark.parametrize("dtype", [np.float32, np.complex64])
@@ -498,6 +507,18 @@ def test_armsc_keeps_exact_small_pivots_of_the_last_level(name, dtype, A):
 
 
 @pytest.mark.parametrize("name", BACKENDS)
+def test_armsc_keeps_the_lu_of_a_last_level_with_growth(name):
+    n = 103
+    A = np.eye(n) - np.tri(n, k=-1)
+    A[:, -2:] = 1
+    A[-1, :-1] = 0
+    q = np.argsort(nested_dissection(A, backend="python"))
+    A = A[q][:, q]
+    M = arms(A, variant="armsc", nlev=0, droptol_last=0, backend=name)
+    np.testing.assert_allclose(A @ M.solve(np.ones(n)), 1, atol=1e-12)
+
+
+@pytest.mark.parametrize("name", BACKENDS)
 def test_armsc_of_an_empty_matrix(name):
     M = arms(np.empty((0, 0)), variant="armsc", backend=name)
     assert M.solve(np.empty(0)).shape == (0,)
@@ -643,13 +664,21 @@ def test_zero_block_next_to_tiny_entries_with_strict_underflow(name, dtype, smal
     np.testing.assert_allclose(1 / M.levels[-1]["ilu_C"].D, .03, rtol=1e-6)
 
 
+@pytest.mark.filterwarnings("ignore:.*zero or tiny pivot")
 @pytest.mark.parametrize("name", BACKENDS)
-def test_ilutp_zero_row_ignores_unused_storage(name):
-    A = sparse.csr_matrix(np.diag([2., 100.]))
-    A.indptr[-1] = 1
-    with pytest.warns(RuntimeWarning, match="zero or tiny pivot"):
-        M = ilutp(A, backend=name)
-    np.testing.assert_allclose(1 / M.D, [2, .06])
+@pytest.mark.parametrize("factor", [
+    ilu0, iluk, ilut, ilutp, iluc, lambda A: GeMSLR(A, p=np.arange(4), lev_ptr=[0, 2, 4], rank_k=0),
+    lambda A: arms(A, variant="armsc", last="ilut"),
+], ids=["ilu0", "iluk", "ilut", "ilutp", "iluc", "gemslr", "armsc"])
+@pytest.mark.parametrize("unused", [1., 2.**30, np.nan])
+def test_zero_row_ignores_unused_storage(name, factor, unused):
+    A = sparse.csr_matrix([[2., 1, 0, 0], [1, 2, 0, 1], [0, 3, 1, 0], [0, 0, 0, 1]])
+    A.data[-1] = unused
+    A.indptr[-1] -= 1
+    with backend.use_backend(name):
+        x = factor(A).solve(np.ones(4))
+        np.testing.assert_array_equal(x, factor(sparse.csr_matrix(A.toarray())).solve(np.ones(4)))
+    assert len(A.data) == A.indptr[-1] + 1
 
 
 @pytest.mark.parametrize("name", BACKENDS)
