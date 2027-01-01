@@ -318,9 +318,10 @@ def native(op, n, dtype, inverse=True, *, compact=False):
         kinds = ("cpp", "parallel", "python") if describe_python.get() else ("cpp", "parallel")
         if kind in kinds and has_own_solve(op):
             return op._native(dtype)
-    if issparse(op):
+    matrix = not (inverse and hasattr(op, "solve"))    # action(op) prefers solve
+    if matrix and issparse(op):
         return ("csr", csr(op, dtype, compact=compact))
-    if isinstance(op, np.ndarray) and op.ndim == 2:
+    if matrix and isinstance(op, np.ndarray) and op.ndim == 2:
         return ("dense", np.ascontiguousarray(op, dtype=dtype).ravel())
     # Compiled code passes a new array to every call.
     return python_action(checked(op, n, dtype, inverse, owned=True), takes_blocks(op, inverse))

@@ -313,3 +313,25 @@ def test_class_that_cannot_be_hashed():
         pass
 
     assert si.pcg(Product(2 * np.eye(3)), np.ones(3))[0].tolist() == [.5, .5, .5]
+
+
+@pytest.mark.parametrize("backend", ["cpp", "python"])
+def test_solve_of_a_sparse_matrix(backend):
+    """A matrix with a solve is a solver, and not the product with its entries."""
+    def method(S):
+        return replaced(sp.csr_matrix(S), "solve", lambda x: 3 * x)
+
+    M = si.GeMSLR(np.eye(2), p=[0, 1], lev_ptr=[0, 1, 2], rank_k=0, block_method=method,
+                  last_method=method, backend=backend)
+    np.testing.assert_array_equal(M.solve(np.array([1., 2.])), [3., 6.])
+
+
+@pytest.mark.parametrize("backend", ["cpp", "python"])
+def test_block_solver_that_reuses_its_output(backend):
+    A = sp.csr_matrix(fd3d(4, 3, 3))
+    M = si.GeMSLR(A, nlev=2, rank_k=4, backend=backend)
+    want = M.solve(b)
+    for level in M.levels:
+        part = level.get("ilu_B") or level["ilu_C"]
+        part.solve = lambda x, solve=part.solve, out=np.empty(part.n): np.add(solve(x), 0, out=out)
+    np.testing.assert_allclose(M.solve(b), want, rtol=1e-12)
