@@ -1,3 +1,4 @@
+import sys
 import warnings
 
 import numpy as np
@@ -652,6 +653,45 @@ def test_arms_schur_row_of_rounding_errors(name, scale):
         with pytest.warns(RuntimeWarning, match="arms: replaced 1 zero or tiny .* in row 2"):
             M = arms(c * A, **options)
         assert np.abs(M.solve(c * A[:, 2])).max() < 2
+
+
+@pytest.mark.parametrize("name", BACKENDS)
+@pytest.mark.parametrize("scale", [False, True])
+def test_arms_schur_row_of_many_cancelled_terms(name, scale):
+    A = 10*np.eye(32)
+    A[:-1, -1] = A[-1, :-1] = 1
+    A[-1, -2:] = [.01, 3]       # dropping the .01 leaves 3 - 30/10
+    options = dict(nlev=1, bsize=1, tol_dd=.6, last_ordering=False, scale=scale,
+                   droptol=[0, 0, 0, .01, 0, 0, 0], backend=name)
+    for c in (1, 3, 7, .1):
+        with pytest.warns(RuntimeWarning, match="arms: replaced 1 zero or tiny .* in row 31"):
+            M = arms(c * A, **options)
+        assert np.abs(M.solve(c * A[:, -1])).max() < 2
+
+
+@pytest.mark.parametrize("name", BACKENDS)
+@pytest.mark.parametrize("dtype", [np.float32, np.float64, np.complex64, np.complex128])
+@pytest.mark.parametrize("n, pivot", [(3, 2), (3, 8), (32, 8)])
+def test_arms_keeps_exact_small_schur_entries(name, dtype, n, pivot):
+    # No operation is rounded.
+    A = pivot * np.eye(n, dtype=dtype)
+    A[:-1, -1] = A[-1, :-1] = 1
+    for small in (4, 1, -1):
+        small = small * np.finfo(dtype).eps * 4
+        A[-1, -1] = (n - 1) / pivot + small
+        M = arms(A, nlev=1, bsize=1, tol_dd=0, last_ordering=False, droptol=0, scale=False, backend=name)
+        assert M.levels[0].nB == n - 1 and M.n_pivot_replaced == 0
+        np.testing.assert_array_equal(M.last.piv, A.dtype.type(small))
+
+
+def test_arms_cancelled_rows_are_not_computed_twice(monkeypatch):
+    module = sys.modules["schurilu.preconditioners.arms"]
+    calls, subtract = [], module._subtract_scaled
+    monkeypatch.setattr(module, "_subtract_scaled", lambda *a: calls.append(1) or subtract(*a))
+    A = sparse.kron(sparse.eye(50), [[3., 0., 3.], [0., 4., 2.], [2., .5, 2.]], format="csr")
+    with pytest.warns(RuntimeWarning, match="arms: replaced 50 zero or tiny"):
+        arms(A, nlev=1, bsize=1, tol_dd=.5, last_ordering=False, backend="python", scale=False, droptol=.2)
+    assert len(calls) == 50
 
 
 @pytest.mark.parametrize("name", BACKENDS)
