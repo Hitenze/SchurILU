@@ -7,6 +7,7 @@ import copy
 import functools
 import sys
 from pathlib import Path
+from types import MethodType
 from typing import TYPE_CHECKING, Any, Sequence, Union, overload
 
 import numpy as np
@@ -17,7 +18,7 @@ from scipy.sparse.linalg import LinearOperator
 import schurilu as si
 from schurilu import backend as _backend
 from schurilu._operators import (
-    _SOLVE, _ParallelPlan, action, checked, csr, has_own_solve, native_solve, own_action,
+    _SOLVE, _ParallelPlan, action, checked, csr, has_own_solve, native_solve, own_action, own_method,
     permutation,
 )
 from schurilu._params import check_int, check_nB
@@ -254,7 +255,8 @@ class _Plan(_ParallelPlan):
         return torch.from_numpy(x) if isinstance(b, torch.Tensor) else x
 
     def to_linear_operator(self) -> LinearOperator:
-        apply = action(self)
+        # If op(x) was replaced in a derived class, it comes before the solve or matvec of this package.
+        apply: Any = action(self) if own_method(MethodType(type(self).__call__, self)) else self
         if has_own_solve(self) and own_action(self):
             return LinearOperator(self.shape, matvec=apply, matmat=apply, dtype=self.dtype)
 

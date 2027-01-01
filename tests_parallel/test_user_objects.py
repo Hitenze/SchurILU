@@ -177,11 +177,13 @@ def test_product_of_the_user(name, product, behaviour, backend):
 
 
 @pytest.mark.parametrize("behaviour", ["reuse", "column"])
-@pytest.mark.parametrize("name", ["matvec", "A.matvec", "__call__", "__matmul__", "solve", "M.solve"])
+@pytest.mark.parametrize("name", ["matvec", "A.matvec", "__call__", "__matmul__", "solve", "M.solve", "M()"])
 def test_to_linear_operator_with_a_method_of_the_user(name, behaviour):
     method = Scale(behaviour)
     op: Any
-    if name.endswith("solve"):
+    if name == "M()":
+        op = derived(sip.ilu0(matrix()), "__call__", method)
+    elif name.endswith("solve"):
         op = (derived if name == "solve" else replaced)(sip.ilu0(matrix()), "solve", method)
     else:
         op = PRODUCTS[name](sip.SpMV(matrix()), method)
