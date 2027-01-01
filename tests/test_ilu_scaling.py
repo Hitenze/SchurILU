@@ -412,8 +412,8 @@ def test_gemslr_zero_block_does_not_depend_on_units(name, ilu_type, dtype):
             M = GeMSLR(A, **options)
         zero = M.levels[-1]["ilu_C"]
         assert (zero.n_pivot_replaced, zero.first_pivot_replaced) == (30, 0)
-        largest = np.maximum(abs(A[144:]).toarray().max(axis=1), abs(A[:, 144:]).toarray().max(axis=0))
-        np.testing.assert_allclose(1 / zero.D, .03 * largest, rtol=1e-6)
+        schur = -(A[144:, :144] @ sparse.diags(1 / A.diagonal()[:144]) @ A[:144, 144:]).diagonal()
+        np.testing.assert_allclose(1 / zero.D, schur, rtol=1e-5)
         assert zero.D.dtype == dtype
         x = M.solve(b)
         for exponent in (-20, 20):
@@ -461,6 +461,55 @@ def test_huge_entries_in_rows_of_a_zero_block(name, build):
             x, info = fgmres(A, b, M=build(A), tol=1e-8, restart=60, maxiter=60)
         assert info == 0
         assert np.linalg.norm(A @ x - b) <= 1.01e-8 * np.linalg.norm(b)
+
+
+@pytest.mark.filterwarnings("ignore:.*zero or tiny pivot")
+@pytest.mark.parametrize("name", BACKENDS)
+@pytest.mark.parametrize("dtype", [np.float64, np.complex128])
+@pytest.mark.parametrize("seed", range(3))
+def test_gemslr_zero_block_follows_row_and_column_scaling(name, dtype, seed):
+    rng = np.random.default_rng(seed)
+    A = _saddle_point(12, 30, .1).astype(dtype)
+    if dtype is np.complex128:
+        A.data *= np.exp(.3j * rng.standard_normal(A.nnz))
+    rows, columns = 2.**rng.integers(-10, 11, (2, 174))
+    K = sparse.csr_matrix(sparse.diags(rows) @ A @ sparse.diags(columns))
+    options = dict(p=np.arange(174), lev_ptr=[0, 144, 174], rank_k=0, ilu_type="iluk")
+    b = rng.standard_normal(174).astype(dtype)
+    with backend.use_backend(name):
+        x = GeMSLR(A, **options).solve(b)
+        np.testing.assert_allclose(columns * GeMSLR(K, **options).solve(rows * b), x, rtol=1e-12)
+
+
+@pytest.mark.filterwarnings("ignore:.*zero or tiny pivot")
+@pytest.mark.parametrize("name", BACKENDS)
+@pytest.mark.parametrize("seed", [2, 3, 4])
+def test_gemslr_converges_with_badly_scaled_rows_and_columns(name, seed):
+    rng = np.random.default_rng(seed)
+    rows, columns = 10.**rng.uniform(-3, 3, (2, 174))
+    A = sparse.csr_matrix(sparse.diags(rows) @ _saddle_point(12, 30, .1) @ sparse.diags(columns))
+    b = rng.standard_normal(174)
+    with backend.use_backend(name):
+        M = GeMSLR(A, p=np.arange(174), lev_ptr=[0, 144, 174], rank_k=0, ilu_type="iluk")
+        x, info = fgmres(A, b, M=M, tol=1e-8, restart=174, maxiter=174)
+    assert info == 0
+    assert np.linalg.norm(A @ x - b) <= 1.01e-8 * np.linalg.norm(b)
+
+
+@pytest.mark.filterwarnings("ignore:.*zero or tiny pivot")
+@pytest.mark.parametrize("name", BACKENDS)
+@pytest.mark.parametrize("huge", [1e8, 1e12])
+def test_gemslr_zero_block_with_a_dominant_coupling(name, huge):
+    """Its square would be a Schur pivot that hides the rest of its row."""
+    A = _saddle_point(12, 30, .1)
+    for row in (145, 159):
+        column = A[row].indices[0]
+        A[row, column] = A[column, row] = huge
+    b = A @ np.random.default_rng(0).standard_normal(174)
+    with backend.use_backend(name):
+        M = GeMSLR(A, p=np.arange(174), lev_ptr=[0, 144, 174])
+        x, info = fgmres(A, b, M=M, tol=1e-8, restart=100, maxiter=100)
+    assert info == 0
 
 
 @pytest.mark.filterwarnings("ignore:.*zero or tiny pivot")
@@ -661,7 +710,7 @@ def test_zero_block_next_to_tiny_entries_with_strict_underflow(name, dtype, smal
     A = np.array([[1, small, 1, 0], [0, 1, 0, 1], [1, 0, 0, 0], [0, 1, 0, 0]], dtype=dtype)
     with np.errstate(under="raise"):
         M = GeMSLR(sparse.csr_matrix(A), lev_ptr=[0, 2, 4], p=np.arange(4), rank_k=0, backend=name)
-    np.testing.assert_allclose(1 / M.levels[-1]["ilu_C"].D, .03, rtol=1e-6)
+    np.testing.assert_allclose(1 / M.levels[-1]["ilu_C"].D, -1, rtol=1e-6)
 
 
 @pytest.mark.filterwarnings("ignore:.*zero or tiny pivot")

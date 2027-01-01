@@ -245,8 +245,9 @@ class GeMSLR:
             return self._factor_with(method, block, levi, last)
 
         def pivots():
-            ids = self.p[self.lev_ptr[levi]:self.lev_ptr[levi] + block.shape[0]]
-            return _zero_block_pivots(self.A_orig, ids, ids)
+            start = self.lev_ptr[levi]
+            ids = self.p[start:start + block.shape[0]]
+            return _zero_block_pivots(self.A_orig, ids, ids, self.p[:start])
 
         if self.ilu_type == "iluk":
             return _factor_block(iluk, block, pivots, lfil=self.level_k,
