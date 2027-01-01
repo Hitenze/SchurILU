@@ -327,6 +327,26 @@ def test_any_function_can_compute_an_argument():
     np.testing.assert_allclose(rows.norm(x.copy), want)
     assert rows.sum(x.sum) == 7 * rows.size
 
+    class Table:
+        def __getitem__(self, i):
+            return np.arange(rows.n)
+
+        def __call__(self):
+            return self[0]
+
+    np.testing.assert_array_equal(rows.local(Table()), np.arange(rows.start, rows.stop))
+
+
+def test_exception_with_attributes_of_its_own():
+    """Its look-up can raise anything. The other processes still hear of the failure."""
+    class Failure(Exception):
+        def __getattr__(self, name):
+            return vars(self)[name]
+
+    rows = RowLayout.from_local_size(1)
+    with pytest.raises(RuntimeError, match="Failure.*on purpose"):
+        rows.agree(Failure("on purpose") if RANK == SIZE - 1 else None)
+
 
 @pytest.mark.skipif(SIZE == 1, reason="needs several processes")
 def test_function_for_an_argument_can_communicate():
