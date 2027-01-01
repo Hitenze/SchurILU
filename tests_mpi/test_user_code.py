@@ -452,6 +452,24 @@ def test_processes_disagree_on_blocks(name):
         np.testing.assert_allclose(x, y, rtol=1e-11, atol=1e-13)
 
 
+@pytest.mark.parametrize("name", CALLS)
+def test_flag_of_a_derived_operator_that_raises_on_one_process(name):
+    class Rows(type(Problem().A)):
+        def matvec(self, x):
+            return super().matvec(x)
+
+        @property
+        def is_symmetric(self):
+            if RANK == LAST:
+                raise KeyError("on purpose")
+            return True
+
+    p = Problem()
+    p.A.__class__ = Rows
+    _, errors = together(lambda: CALLS[name](p))
+    assert errors and all("on purpose" in e for e in errors), errors
+
+
 ATTRIBUTES = ["solve", "matvec", "matmat", "__call__", "accepts_blocks", "dtype", "shape", "layout",
               "column_layout", "is_symmetric", "is_hermitian"]
 

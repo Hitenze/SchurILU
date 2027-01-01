@@ -837,6 +837,20 @@ def test_products_of_the_user(method):
         np.testing.assert_allclose(x, [[1 / 2] * 2, [1 / 3] * 2], rtol=1e-12)
 
 
+def test_residual_with_a_replaced_adjoint():
+    """The residual still uses the stored rows, in double precision."""
+    rows = RowLayout.from_local_size(2)
+    S = np.array([[1048577, -1048576], [-1048576, 1048577]], np.float32)
+    A = np.kron(np.eye(rows.size, dtype=np.float32), S)
+    op = RowOperator.from_local_matrix(rows, A[rows.rows])
+    adjoint = op.rmatvec
+    op.rmatvec = lambda x: adjoint(x)
+    b = np.full(2, 1.375, np.float32)
+    for solver in (pcg, si.fgmres):
+        x = solver(op, b, np.full(2, 1.33, np.float32), tol=1e-5, maxiter=4)[0]
+        assert np.linalg.norm(b - S.astype(float) @ x) <= 1e-4 * np.linalg.norm(b)
+
+
 def test_checks_per_application_of_a_preconditioner():
     """A function that works on local rows needs none. One that communicates is checked."""
     from schurilu.distributed._layout import _nested
