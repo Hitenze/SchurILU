@@ -46,10 +46,13 @@ class SuperLUResult:
         if self.row_scale is None:
             y = superlu_solve(self.lu.solve, self.dtype, b)
         else:
+            y = None
             scaled = _scale_ordinary_rhs(b, self.row_scale, self.dtype)
             if scaled is not None:
                 y = superlu_solve(self.lu.solve, self.dtype, scaled)
-            else:
+                if np.finfo(self.dtype).bits < 64 and not np.isfinite(y).all():
+                    y = None  # _solve_part leaves room for the substitution
+            if y is None:
                 y = sum(self._solve_part(part, shift)
                         for part, shift in _scale_rhs(b, self.row_scale, self.dtype))
         x = np.empty(y.shape, dtype=y.dtype)

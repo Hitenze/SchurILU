@@ -77,9 +77,21 @@ def superlu_solve(solve, dtype, b):
         if np.iscomplexobj(b):
             peak = np.maximum(peak, np.max(np.abs(b.imag), axis=0, initial=0))
         shift = np.where((peak > limits.max) | (peak < limits.tiny), np.frexp(peak)[1], 0)
-        if np.any(shift):
+        if not np.any(shift):
+            y = solve(np.ascontiguousarray(b, dtype=dtype))
+            finite = np.isfinite(y)
+            if finite.all():
+                return y
+            # The substitution can leave the range of dtype. Leave room for it above these columns.
+            left = ~finite.all(axis=0) & np.isfinite(peak)
+            if not left.any():
+                return y
+            shift = np.where(left, np.frexp(peak)[1] + limits.maxexp // 2, 0)
             rhs = scale_power2(b, -shift)
-            return scale_power2(solve(np.ascontiguousarray(rhs, dtype=dtype)), shift)
+            with np.errstate(over="ignore"):
+                return scale_power2(solve(np.ascontiguousarray(rhs, dtype=dtype)), shift)
+        rhs = scale_power2(b, -shift)
+        return scale_power2(solve(np.ascontiguousarray(rhs, dtype=dtype)), shift)
     return solve(np.ascontiguousarray(b, dtype=dtype))
 
 
