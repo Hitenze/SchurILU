@@ -350,10 +350,12 @@ class GeMSLR:
         unit_tol, smallest = float(np.sqrt(np.finfo(np.float64).eps)), 0.0
         if self.device is not None and self.dtype != work_dtype:
             # The device solves in single precision, where sqrt(eps) would drop useful directions.
-            # Inside, solves with a nearly singular S are worse, and the level above makes up for
-            # a dropped direction.
             eps = float(np.finfo(self.dtype).eps)
-            unit_tol, smallest = 10 * eps, eps**0.5 if levi else 0.0
+            unit_tol = 10 * eps
+            # Inside, solves with a nearly singular S are worse. A level above with full rank makes
+            # up for a dropped direction.
+            if levi and self.rank_k >= self.levels[levi - 1]["nC"]:
+                smallest = eps**0.5
         if rank_k == nC and self.arnoldi_maxiter >= nC:
             m = nC
             V = np.eye(nC, dtype=work_dtype)

@@ -380,6 +380,16 @@ def test_single_precision_gemslr_with_a_nearly_singular_inner_level(cpu_as_gpu, 
     np.testing.assert_allclose(M.solve(A[:, 1]), [0, 1, 0], atol=1e-5)
 
 
+def test_single_precision_gemslr_keeps_inner_directions_without_rank_above(cpu_as_gpu):
+    """The one direction of the outer level belongs to the first block."""
+    A = np.array([[1, 2, 0, 0], [2, 1, 0, 0], [0, 0, 1, 1], [0, 0, 1, 1 + 2**-13]], dtype=np.float32)
+    M = si.GeMSLR(sparse.csr_matrix(A), device="cuda", p=np.arange(4), lev_ptr=[0, 1, 3, 4], rank_k=1,
+                  block_method=_dense.dense_lu, arnoldi_seed=0)
+    b = np.array([1., 0, 0, 1])
+    x, info = si.fgmres(A, b, M=M.solve, restart=1, maxiter=5, tol=1e-5)
+    assert info == 0 and np.linalg.norm(A @ x - b) <= 1e-5 * np.linalg.norm(b)
+
+
 def test_integer_types_of_the_schur_complement(monkeypatch):
     A = matrix(60)
     expected = fake(A, 20)
