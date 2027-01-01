@@ -12,7 +12,7 @@ from typing import Any, List, Optional
 
 import numpy as np
 
-from schurilu._operators import action, scale_power2
+from schurilu._operators import action, own_action, own_method, scale_power2, takes_blocks
 
 from ._block_fgmres import DEFLATION
 from ._common import _scaled_matrix, add_scaled, block_guess, block_rhs, iteration_limit, tolerances
@@ -523,13 +523,14 @@ class TorchVectors(_Sums):
                     return copies[x.dtype] @ x
             return self._checked(apply, name), True
         # Matrices and factors of this package take blocks without saying so.
-        own = type(op).__module__.startswith("schurilu.") and (not inverse or hasattr(op, "solve"))
+        own = own_action(op, inverse) and (not inverse or hasattr(op, "solve"))
         apply = action(op, inverse)
         both = apply
-        if apply == getattr(op, "matvec", None) and callable(getattr(op, "matmat", None)):
+        if (apply == getattr(op, "matvec", None) and callable(getattr(op, "matmat", None))
+                and (own or not own_method(op.matmat))):
             both = op.matmat
         # A matmat needs no further sign, but accepts_blocks = False rules blocks out.
-        blocks = own or bool(getattr(op, "accepts_blocks", both is not apply))
+        blocks = own or (takes_blocks(op, inverse) if hasattr(op, "accepts_blocks") else both is not apply)
         call = self._checked(lambda x: (apply if x.ndim == 1 else both)(x), name)
         # A function may overwrite its argument or return the same buffer each time. The solvers
         # hand M a copy, because a copy that fails here would keep a rank out of M.

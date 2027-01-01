@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from contextvars import ContextVar
+from types import MethodType
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -129,7 +130,30 @@ def takes_blocks(op, inverse=True) -> bool:
         # LinearOperator(..., matmat=None) and the default _matmat loop over matvec.
         own = type(op)._matmat is not LinearOperator._matmat
         return own and getattr(op, "_CustomLinearOperator__matmat_impl", op) is not None
-    return bool(getattr(op, "accepts_blocks", False))
+    if not getattr(op, "accepts_blocks", False):
+        return False
+    # A class of this package speaks for its own methods, not for one that replaces them.
+    declared = next((c for c in type(op).__mro__ if "accepts_blocks" in vars(c)), type(op))
+    return ("accepts_blocks" in getattr(op, "__dict__", {}) or not _own(declared.__module__)
+            or own_action(op, inverse))
+
+
+def _own(module):
+    return str(module).startswith("schurilu.")
+
+
+def own_method(method) -> bool:
+    """Whether this package defines a bound method. A subclass or an instance can replace it."""
+    return _own(getattr(getattr(method, "__func__", None), "__module__", ""))
+
+
+def own_action(op, inverse=True) -> bool:
+    """Whether op, or a bound method passed as op, acts by a method of this package."""
+    for name in ["solve"]*inverse + ["matvec", "__call__", "__matmul__"]:
+        method = op if isinstance(op, MethodType) else getattr(op, name, None)
+        if method is not None:
+            return own_method(method)
+    return False
 
 
 def _uses_matvec(op, inverse):
