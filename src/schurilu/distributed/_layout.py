@@ -67,7 +67,7 @@ def _agree(comm, error, stage, value=None):
             text = str(error)
         except Exception:
             text = "no readable message"
-        failure = type(error).__name__, text, "_agreed" in vars(error)
+        failure = type(error).__name__, text, "_agreed" in (vars(error) or ())
     _nested.checks += 1
     level = _nested.levels.get(comm.py2f(), 0)
     status = stage, level, failure, value if error is None else None

@@ -346,6 +346,9 @@ def test_exception_with_attributes_of_its_own():
     rows = RowLayout.from_local_size(1)
     with pytest.raises(RuntimeError, match="Failure.*on purpose"):
         rows.agree(Failure("on purpose") if RANK == SIZE - 1 else None)
+    with pytest.raises(RuntimeError, match="Failure.*on purpose"):
+        rows.agree(type("Failure", (Exception,), {"__dict__": None})("on purpose")
+                   if RANK == SIZE - 1 else None)
 
 
 @pytest.mark.skipif(SIZE == 1, reason="needs several processes")
