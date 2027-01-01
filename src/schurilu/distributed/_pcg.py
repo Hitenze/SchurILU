@@ -151,9 +151,10 @@ def _prepare(v, kind, A, op, b, x0, M, tol, maxiter, atol, callback, method, blo
     scalar, B, X, rt, at = blocks_and_tolerances(v, b, x0, tol, atol, dtype)
     solve, blocks = _inverse(v, M, dtype)
     signature = (scalar, B.shape[1], dtype.str, maxiter, rt.tolist(), at.tolist(), x0 is None,
-                 preconditioner, blocks, callback is None, observe is None, method, width,
+                 preconditioner, callback is None, observe is None, method, width,
                  resolved, v.device is None)
-    return (B, X, rt, at, scalar, maxiter, solve, blocks, callback, x0 is None), width, signature
+    data = [B, X, rt, at, scalar, maxiter, solve, blocks, callback, x0 is None]
+    return (data, width, signature), blocks
 
 
 def _pcg(A, b, x0=None, M=None, tol=1e-6, maxiter=1000, atol=None, callback=None, *,
@@ -161,10 +162,11 @@ def _pcg(A, b, x0=None, M=None, tol=1e-6, maxiter=1000, atol=None, callback=None
     op = as_row_operator(A, comm=comm)
     rows = op.layout
     v, kind = _vectors("PCG inputs", op, M)
-    data, width, signature = rows.checked(
-        "PCG inputs", _prepare, v, kind, A, op, b, x0, M, tol, maxiter, atol, callback, method,
-        block_size, backend, _observe)
+    (data, width, signature), blocks = _gathered(
+        rows.comm, "PCG inputs", _prepare, v, kind, A, op, b, x0, M, tol, maxiter, atol, callback,
+        method, block_size, backend, _observe)
     rows.require_same(signature, "PCG options")
+    data[7] = all(blocks)    # every rank makes the same calls
     with _backend.use_backend(signature[-2]):
         info = _shared.pcg(v, op, *data, width=width, group=_group, observe=_observe,
                            scaled=_iteration_operator)

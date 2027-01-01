@@ -814,6 +814,25 @@ def test_reductions_per_step(monkeypatch):
     assert 20 <= counts[2] - counts[0] <= 30
 
 
+def test_checks_per_application_of_a_preconditioner():
+    """A function that works on local rows needs none. One that communicates is checked."""
+    from schurilu.distributed._layout import _nested
+    A = convection()
+    rows = RowLayout.from_global_size(A.shape[0])
+    op = dist.matrix(A[rows.rows], layout=rows)
+    inner = dist.matrix(A[rows.rows], layout=rows)
+    op @ rows.random(3, 8)    # the first product allocates its buffers
+    counts = {}
+    for name, M in (("none", None), ("local", lambda x: x / 3), ("shared", lambda x: inner @ x)):
+        for steps in (5, 15):
+            before = _nested.checks
+            si.fgmres(op, rows.random(3, 8), M=M, tol=0, restart=30, maxiter=steps)
+            counts[name, steps] = _nested.checks - before
+    added = {name: counts[name, 15] - counts[name, 5] for name in ("none", "local", "shared")}
+    assert added["none"] == added["local"]
+    assert added["shared"] >= added["none"] + 10 * 8
+
+
 def test_decisions_do_not_depend_on_the_processor(monkeypatch):
     """hypot and BLAS may round differently on some ranks. The step counts must not use them."""
     A = convection()

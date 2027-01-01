@@ -5,7 +5,7 @@ code failing on one process, and with processes that own no rows.
 """
 
 import faulthandler
-from functools import partial
+from functools import partial, wraps
 from types import SimpleNamespace
 
 import numpy as np
@@ -103,7 +103,26 @@ def replaced(A, user):
     return A
 
 
-OPERATORS = {f.__name__: f for f in (callbacks, block_callbacks, own_object, subclass, replaced)}
+def replaced_matvec(A, user):
+    """matmat stays that of the matrix, which does not go with the new matvec."""
+    A.matvec = user.code(A.matvec)
+    return A
+
+
+def derived_matvec(A, user):
+    product = user.code(A.matvec)
+
+    class Rows(type(A)):
+        @wraps(dist.RowOperator.matvec)
+        def matvec(self, x):
+            return product(x)
+
+    A.__class__ = Rows
+    return A
+
+
+OPERATORS = {f.__name__: f for f in (callbacks, block_callbacks, own_object, subclass, replaced,
+                                     replaced_matvec, derived_matvec)}
 
 
 # Preconditioners with the solve of a given one.
@@ -136,8 +155,13 @@ def derived_solve(M, user):
     return M
 
 
+def product_as_solve(M, user):
+    """A method of this package that communicates and takes one column."""
+    return SimpleNamespace(solve=dist.RowOperator(M.layout, user.code(M.solve)).matvec)
+
+
 INVERSES = {f.__name__: f for f in (function, local_object, distributed_object, replaced_solve,
-                                    derived_solve)}
+                                    derived_solve, product_as_solve)}
 
 
 class Problem:
@@ -364,6 +388,10 @@ def other_solver(change):
     return apply
 
 
+def blocks_too(M, user):
+    return SimpleNamespace(solve=M.solve, accepts_blocks=True)
+
+
 def other_vectors(change):
     def apply(p, q):
         q.b, q.B = change(q.b), change(q.B)
@@ -379,6 +407,7 @@ def nan(x):
 CHANGES = {
     "no M": other_solver(lambda M, user: None),
     "M.solve": other_solver(lambda M, user: M.solve),
+    "accepts_blocks": other_solver(blocks_too),
     **{f.__name__: other_solver(f) for f in INVERSES.values()},
     **{f.__name__: other_matrix(f) for f in OPERATORS.values()},
     "float32": other_vectors(lambda x: x.astype(np.float32)),
@@ -402,3 +431,52 @@ def test_one_process_passes_something_else(name, what):
     if not errors and what != "no M":
         for x, y in zip(got, want):
             np.testing.assert_allclose(x, y, rtol=1e-6)
+
+
+@several
+@pytest.mark.parametrize("name", CALLS)
+def test_processes_disagree_on_blocks(name):
+    """Every process makes the same calls. One with a local M for blocks would make fewer."""
+    d = 6. + np.arange(48) % 5
+
+    def run(blocks):
+        p = Problem()
+        mine = d[p.rows.rows]
+        p.M = SimpleNamespace(solve=lambda x: (x.T / mine).T, accepts_blocks=blocks)
+        return CALLS[name](p)
+
+    want = run(False)
+    got, errors = together(lambda: run(RANK == LAST))
+    assert not errors, errors
+    for x, y in zip(got, want):
+        np.testing.assert_allclose(x, y, rtol=1e-11, atol=1e-13)
+
+
+ATTRIBUTES = ["solve", "matvec", "matmat", "__call__", "accepts_blocks", "dtype", "shape", "layout",
+              "column_layout", "is_symmetric", "is_hermitian"]
+
+
+# Without the layout of A nobody knows the communicator.
+@pytest.mark.parametrize("which,attribute", [
+    (which, name) for which in "AM" for name in ATTRIBUTES if (which, name) != ("A", "layout")])
+@pytest.mark.parametrize("name", CALLS)
+def test_attribute_that_raises_on_one_process(name, which, attribute):
+    p = Problem()
+    plain = {"A": p.A, "M": p.M}[which]
+    given = {"matvec": p.A.matvec}
+    if which == "M":
+        given = {attribute if attribute in ("matvec", "__call__") else "solve": p.M.solve}
+    given.update(layout=p.rows, shape=plain.shape, dtype=plain.dtype, is_symmetric=True,
+                 is_hermitian=True)
+
+    def get(self):
+        if RANK == LAST:
+            raise KeyError("on purpose")
+        if attribute not in given:
+            raise AttributeError(attribute)
+        return given[attribute]
+
+    members = {k: property(lambda self, v=v: v) for k, v in given.items()}
+    setattr(p, which, type("Object", (), {**members, attribute: property(get)})())
+    _, errors = together(lambda: CALLS[name](p))
+    assert all("on purpose" in e for e in errors or []), errors
