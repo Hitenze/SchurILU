@@ -694,13 +694,12 @@ def _near(solver, options, v0):
         theta, Z = space.eigh(.5 * (T + T.conj().T))
         return theta[:count], Y @ Z[:, :count]
 
-    def polish(pairs, limit):
-        # The pairs belong to a matrix with errors in its rows. Two steps with
-        # the residuals of A itself take their effect out.
+    def correct(pairs, limit):
+        """Up to two steps with the residuals of A itself for pairs above their limit."""
         nonlocal products
         space.locked = space.locked[:, :0]
         for _ in range(2):
-            w, _, U, res, _ = pairs
+            w, _, U, _, _ = pairs
             if products + w.size > maxiter * m:
                 break
             MU = solver.mass(U)
@@ -720,15 +719,12 @@ def _near(solver, options, v0):
             # the large projection. Project once more without them.
             trial = _extract(solver, V[:, np.sort(same)])
             bound = limits(*trial[:3])
-            # They can also blur soft pairs that were exact.
-            rounded = 2 * np.finfo(float).eps * solver.rounding(trial[2])
-            worse = np.any(trial[3] > np.minimum(bound, 2 * res + rounded))
-            # The norms only show the stiff rows.
-            worse |= np.any(trial[4] > np.maximum(1e-4, 2 * pairs[4]))
             old, new = np.max(misfit(pairs, limit)), np.max(misfit(trial, bound))
-            if new > max(1., .5 * old) or old <= 1 and worse:
+            if new > max(1., .5 * old):
                 break
             pairs, limit = trial, bound
+            if new <= 1:
+                break
         return pairs, limit
 
     def inverse(b):
@@ -843,9 +839,8 @@ def _near(solver, options, v0):
         return bool(tied[1][0] >= distance[last] - size)
 
     def separate(pairs, tied):
-        """Correct such pairs with the residuals of A."""
+        """Project on both together."""
         both = _extract(solver, np.hstack((pairs[2], tied[2])))
-        both, _ = polish(*with_limits(both))
         order = np.argsort(both[1], kind="stable")
         inner, outer = (tuple(x[..., i] for x in both)
                         for i in (np.sort(order[:pairs[0].size]), order[pairs[0].size:]))
@@ -877,7 +872,7 @@ def _near(solver, options, v0):
         pairs, and ``following`` its vector. Returns the pairs, and "done", "more" to
         search on, or "open".
         """
-        eps, polished = np.finfo(float).eps, False
+        eps = np.finfo(float).eps
         for _ in range(8):
             w, distance, U = pairs[:3]
             mass = _lengths(solver.mass(U))
@@ -904,10 +899,6 @@ def _near(solver, options, v0):
             gap = frontier - least
             if solver.even and worst <= gap:
                 return pairs, limit, "done"
-            if worst > allowed and not polished:
-                pairs, limit = polish(pairs, limit)
-                polished = True
-                continue
             if not least or worst <= allowed:
                 return pairs, limit, "done"
             if worst <= gap:
@@ -933,7 +924,7 @@ def _near(solver, options, v0):
             if not closer.any():
                 return pairs, limit, "done"
             joint = _extract(solver, np.hstack((U, others[2][:, closer])))
-            joint = polish(*with_limits(joint))
+            joint = with_limits(joint)
             if unmoved(pairs, joint[0], allowed):
                 # They are not closer, and a smaller projection is more accurate.
                 others = tuple(x[..., np.argsort(joint[0][1], kind="stable")[w.size:]]
@@ -1001,7 +992,7 @@ def _near(solver, options, v0):
         before = products
         pairs, limit = refine(pairs)
         if solver.explicit and np.any(misfit(pairs, limit) > 1):
-            pairs, limit = polish(pairs, limit)
+            pairs, limit = correct(pairs, limit)
         w, distance, U, res, _ = pairs
         fine = misfit(pairs, limit) <= 1
         refinements += products - before
@@ -1080,10 +1071,6 @@ def _near(solver, options, v0):
         undecided = True
     if complete is not None:
         pairs, limit = complete
-        if pairs[0].size > k or solver.moved_by > 1e-12 * solver.softest:
-            before = products
-            pairs, limit = polish(pairs, limit)
-            refinements += products - before
         order = np.sort(np.argsort(pairs[1], kind="stable")[:k])
         pairs, limit = tuple(x[..., order] for x in pairs), limit[order]
     w, distance, U = pairs[:3]

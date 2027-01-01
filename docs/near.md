@@ -33,8 +33,8 @@ np.testing.assert_allclose(r.eigenvalues, 2. - 2.*np.cos(np.arange(3)*np.pi/n), 
 ```
 
 If `A - sigma M` is singular up to rounding errors, `near` adds two rounding
-errors of each row to its diagonal before the factorization and corrects the
-result with `A` itself. `info["shift_solver"]["moved_by"]` reports how far this
+errors of each row to its diagonal before the factorization. Eigenvalues and
+residuals come from `A` itself. `info["shift_solver"]["moved_by"]` reports how far this
 moves the eigenvalues in the search.
 
 Rounding errors can leave open which eigenvalues are the closest, next to parts
