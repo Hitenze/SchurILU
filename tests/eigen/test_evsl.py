@@ -955,15 +955,29 @@ def test_an_ill_conditioned_block_does_not_loosen_the_others(method):
         np.testing.assert_allclose(r.eigenvalues, np.arange(48., 53.), atol=1e-6)
 
 
-def test_slices_that_find_almost_parallel_vectors():
+@pytest.mark.parametrize("method", METHODS)
+def test_a_large_eigenvalue_and_an_ill_conditioned_block(method):
+    # Neither makes the other values uncertain.
     block = np.array([[1., 1. - 2.**-32], [1. - 2.**-32, 1.]])
-    A, M = la.block_diag(0., 3.*block, 4.), la.block_diag(1., block, 1.)
-    for seed in range(40):
-        with warnings.catch_warnings(record=True) as caught:
-            warnings.simplefilter("always")
-            r = eigen.evsl(A, M, 2.999999, 3.000001, nslices=2, seed=seed, dos_deg=4, dos_nvec=1,
-                           max_deg=10, tol=5e-7)
-        assert len(r) == 2 or caught
+    A, M = la.block_diag(0., 3.*block, 1000.), la.block_diag(1., block, 1.)
+    r = solve(A, M, 0., 2.998, method)
+    np.testing.assert_allclose(r.eigenvalues, [0.], atol=1e-12)
+
+
+def test_the_last_step_keeps_to_the_interval():
+    A = np.diag([1., 1.1])
+    u = np.array([1., 1e-3]) / np.sqrt(1. + 1e-6)
+    X = np.c_[[1., 0.], u]
+    lam = np.array([1., u @ A @ u])
+    res = np.linalg.norm(A @ X - X*lam, axis=0)
+    lam, _, _ = orthonormalize(A, None, lam, X, res, 1e-3, a=.95, b=1.09999999)
+    np.testing.assert_allclose(lam, [1.])
+
+
+def test_wide_bounds_and_few_iterations():
+    r = eigen.evsl(np.diag(np.arange(8.)), a=3.5, b=4.5, method="PSI", bounds=(0., 1e14),
+                   max_deg=30, dos_deg=2, dos_nvec=1, max_its=10)
+    np.testing.assert_allclose(r.eigenvalues, [4.])
 
 
 def test_a_pair_lost_in_the_last_step_is_reported():
