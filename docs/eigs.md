@@ -196,8 +196,28 @@ interface.
 
 Pass a [distributed matrix](distributed.md) on all processes. `v0`, the right-hand sides and
 solutions of `solve_shift` and all vectors of the result hold the rows of each process, and
-`sigma` needs `solve_shift`. See [extreme eigenpairs](extreme.md#distributed-matrices) for an
-example.
+`sigma` needs `solve_shift`:
+
+```python
+# mpiexec -n 4 python example.py
+import schurilu as si
+from schurilu import distributed as dist
+
+n = 900
+T = sp.diags([-1.2, 2., -.8], [-1, 0, 1], shape=(30, 30))
+K = sp.kronsum(T, T).tocsr()
+rows = dist.RowLayout.from_global_size(n)
+A = dist.matrix(K[rows.rows], layout=rows)
+sigma = .1
+shifted = dist.matrix((K - sigma*sp.eye(n)).tocsr()[rows.rows], layout=rows)
+M = dist.ras(shifted, si.ilut, droptol=1e-3, lfil=30)
+
+def solve_shift(z, b):
+    return si.fgmres(shifted, b, M=M, tol=1e-10)[0]
+
+r = eigen.eigs(A, k=3, sigma=sigma, solve_shift=solve_shift)
+assert r.converged
+```
 
 The restart follows [G. W. Stewart, SIAM J. Matrix Anal. Appl. 23
 (2002)](https://doi.org/10.1137/S0895479800371529).

@@ -144,3 +144,28 @@ def test_selection_is_confirmed():
             np.testing.assert_allclose(np.sort(got), np.sort(merit)[n-len(got):], atol=1e-6)
     with pytest.raises(ValueError, match="interior eigenvalues"):
         eigen.eigs(op, 3, which="SI")
+
+
+@pytest.mark.parametrize("sigma", [None, 3.3])
+def test_object_with_an_adjoint_that_writes_into_its_input(sigma):
+    rows = RowLayout.from_global_size(40)
+    d = np.arange(1., 41.)[rows.rows]
+
+    class Operator:
+        layout, shape, dtype = rows, (40, 40), np.dtype(float)
+
+        def matvec(self, x):
+            x *= d
+            return x
+
+        rmatvec = matvec
+
+    def shifted(sigma, b):
+        b /= d - sigma
+        return b
+
+    options = {} if sigma is None else dict(sigma=sigma, solve_shift=shifted,
+                                            solve_adjoint_shift=shifted)
+    r = eigen.eigs(Operator(), 2, left=True, **options)
+    assert r.converged
+    np.testing.assert_allclose(r.eigenvalues, [40., 39.] if sigma is None else [3., 4.], atol=1e-7)

@@ -9,7 +9,7 @@ import numpy as np
 import scipy.sparse as sp
 
 from schurilu.krylov._vectors import layout_of, require_serial
-from ._params import as_symmetric_csr, check_int, check_nonneg, check_tol, extreme_limits
+from ._params import SYM_TOL, as_symmetric_csr, check_int, check_nonneg, check_tol, extreme_limits
 from ._lobpcg import choose_method, lobpcg
 from ._result import EigResult
 from .linalg import trlan
@@ -165,6 +165,18 @@ def _run(apply: Callable, n: int, opts: _Options, v0, space=None):
     return w, V, result.residuals, info
 
 
+def _check_symmetric_rows(A, rows):
+    """Compare products of stored rows with random vectors."""
+    from schurilu.distributed._matrix import DistributedMatrix
+
+    if isinstance(A, DistributedMatrix) or getattr(A, "_local_rows", None) is not None:
+        X = rows.random(columns=3)
+        AX = A.matmat(X)
+        G = rows.dot(X, AX)
+        if np.max(np.abs(G - G.T)) > SYM_TOL * rows.norm(X) * rows.norm(AX) / np.sqrt(rows.n):
+            raise ValueError("A is not symmetric")
+
+
 def _run_rows(A, rows, args, v0):
     rows.checked("operator", _check_operator, A)
     opts = rows.checked("options", _options, rows.n, *args)
@@ -175,7 +187,8 @@ def _run_rows(A, rows, args, v0):
         if not largest:
             raise ValueError("v0 must be nonzero")
         v0 = np.ldexp(v0, -np.frexp(largest)[1])
-    return _run(A.matvec, rows.n, opts, v0, RowSpace(rows, opts.seed))
+    _check_symmetric_rows(A, rows)
+    return _run(lambda x: A.matvec(x.copy()), rows.n, opts, v0, RowSpace(rows, opts.seed))
 
 
 @np.errstate(under="ignore")

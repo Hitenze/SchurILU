@@ -24,7 +24,7 @@ class RowSpace:
 
     def _sum_and_norm(self, dots, x):
         """Sum the coefficients and compute the norm of x in the same reduction."""
-        local = float(norm(x, check_finite=False))
+        local = float(norm(x, check_finite=False)) if x.size else 0.    # SciPy 1.6 rejects size 0
         square, limits = local * local, np.finfo(float)
         safe = local == 0. or limits.tiny <= square <= .5 * limits.max / self.comm.size
         sums = np.concatenate([dots, [square if safe else 0., float(not safe)]])

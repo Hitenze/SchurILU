@@ -74,7 +74,8 @@ class BlockMap:
                     raise ValueError(f"{name} layout must match A")
             elif space.rows is not None:
                 if not inverse:
-                    raise ValueError(f"{name} must use a row layout")
+                    raise ValueError(f"{name} must be a distributed matrix with the rows of A, "
+                                         "such as distributed.matrix(rows, layout=A.layout)")
                 dim = space.nloc
             if (not inverse or hasattr(A, "shape")) and _shape(A) != (dim, dim):
                 raise ValueError(f"{name} must have square shape {(dim, dim)}")

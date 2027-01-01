@@ -169,7 +169,11 @@ def test_distributed_matrix(method):
 
 
 def test_threads():
-    parallel = pytest.importorskip("schurilu.parallel")
+    pytest.importorskip("torch")
+    try:
+        from schurilu import parallel
+    except ImportError as exc:    # a pure Python build
+        pytest.skip(str(exc))
     rows = RowLayout.from_global_size(40)
     K = sparse.diags([-1., 2., -1.], [-1, 0, 1], shape=(40, 40)).tocsr()
     A = dist.matrix(parallel.SpMV(K[rows.rows]), layout=rows)
@@ -186,3 +190,74 @@ def test_tensors_are_rejected():
     for solver in (eigen.extreme, eigen.eigs):
         with pytest.raises(TypeError, match="NumPy"):
             solver(A, 1)
+
+
+@pytest.mark.parametrize("method", ["trlan", "lobpcg"])
+def test_callbacks_that_write_into_their_input(method):
+    rows = RowLayout.from_global_size(60)
+    diag = np.arange(1., 61.)
+    fixed = np.isin(np.arange(60), [0, 7, 59])
+    d, f = diag[rows.rows], fixed[rows.rows]
+
+    def product(x):
+        x[f] = 0.
+        x *= d if x.ndim == 1 else d[:, None]
+        return x
+
+    def inverse(x):
+        x /= d if x.ndim == 1 else d[:, None]
+        return x
+
+    def mass(x):
+        x *= 2.
+        return x
+
+    options = {} if method == "trlan" else dict(M=RowOperator(rows, mass), preconditioner=inverse)
+    r = eigen.extreme(RowOperator(rows, product), 5, method=method, maxiter=300, **options)
+    expected = np.array([0., 0., 0., 2., 3.]) / (1. if method == "trlan" else 2.)
+    assert r.converged
+    np.testing.assert_allclose(r.eigenvalues, expected, atol=1e-7)
+
+
+@pytest.mark.parametrize("flag", ["is_symmetric", "is_hermitian"])
+def test_declared_nonsymmetric(flag):
+    rows = RowLayout.from_global_size(30)
+    A = SimpleNamespace(shape=(30, 30), dtype=float, layout=rows, matvec=lambda x: 2.*x)
+    setattr(A, flag, False)
+    for method in ("trlan", "lobpcg"):
+        with pytest.raises(ValueError, match="symmetric|Hermitian"):
+            eigen.extreme(A, 2, method=method)
+
+
+@pytest.mark.parametrize("entry", [1e-5, .6])
+def test_nonsymmetric_matrix(entry):
+    rows = RowLayout.from_global_size(400)
+    A = (sparse.diags([-1., 2., -1.], [-1, 0, 1], shape=(400, 400)) * 1e200).tocsr()
+    assert eigen.extreme(dist.matrix(A[rows.rows], layout=rows), 1, maxiter=1).matvecs
+    A = (A + sparse.eye(400, k=1) * entry * 1e200).tocsr()
+    for op in (dist.matrix(A[rows.rows], layout=rows),
+               RowOperator.from_local_matrix(rows, A[rows.rows])):
+        with pytest.raises(ValueError, match="not symmetric"):
+            eigen.extreme(op, 1)
+
+
+def test_process_without_rows(monkeypatch):
+    """SciPy 1.6 rejects the norm of an empty array."""
+    from scipy.linalg import norm
+    from schurilu.eigen.linalg import _rows
+
+    def strict(x, **options):
+        if not np.size(x):
+            raise ValueError("size 0")
+        return norm(x, **options)
+
+    monkeypatch.setattr(_rows, "norm", strict)
+    space = _rows.RowSpace(RowLayout.from_local_size(0, MPI.COMM_SELF), 0)
+    assert space.norm(np.zeros(0)) == 0.
+
+
+def test_mass_without_rows():
+    rows = RowLayout.from_global_size(12)
+    A = dist.matrix(sparse.eye(12).tocsr()[rows.rows], layout=rows)
+    with pytest.raises(ValueError, match="M must be a distributed matrix"):
+        eigen.extreme(A, 1, M=sparse.eye(12).tocsr()[rows.rows])

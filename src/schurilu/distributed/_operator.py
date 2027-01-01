@@ -293,13 +293,17 @@ def as_row_operator(A: Any, *, comm: Any = None) -> RowOperator:
         elif mm is not None and not belongs(A, "matmat", "matvec"):
             mm = None
         rmv = rmm = None
-        if isinstance(A, RowOperator) and (A._rmv is not None or not own_method(A.rmatvec)):
+        if isinstance(A, RowOperator):
+            adjoint = A._rmv is not None or not own_method(A.rmatvec)
+        else:
+            adjoint = getattr(A, "rmatvec", None) is not None
+        if adjoint:
             rmv = A.rmatvec
-            rmm = A.rmatmat if belongs(A, "rmatmat", "rmatvec") else None
+            rmm = getattr(A, "rmatmat", None) if belongs(A, "rmatmat", "rmatvec") else None
         # The solvers do not use the adjoint, so a replaced one can stay where it is.
         own = all(f is None or own_method(f) and getattr(f, "__self__", None) is A for f in (mv, mm))
         flags = {name: getattr(A, name) for name in ("is_symmetric", "is_hermitian")
-                 if isinstance(A, RowOperator) and hasattr(A, name)}
+                 if getattr(A, name, None) is not None}
         return (np.dtype(A.dtype), mv, mm, rmv, rmm, flags), own
 
     group = layout.comm if isinstance(layout, RowLayout) else _comm(comm)
@@ -307,11 +311,11 @@ def as_row_operator(A: Any, *, comm: Any = None) -> RowOperator:
     assert isinstance(layout, RowLayout)
     layout.require_same((layout.counts, dt.str, isinstance(A, RowOperator),
                          getattr(A, "_local_rows", None) is not None), "square operator")
-    if not isinstance(A, RowOperator):
-        return RowOperator(layout, mv, matmat=mm, dtype=dt)
-    if all(own):
+    given = isinstance(A, RowOperator)
+    if given and all(own):
         return A
     # A product of the user can raise on one rank only.
-    op: Any = RowOperator(layout, mv, matmat=mm, rmatvec=rmv, rmatmat=rmm, dtype=dt, device=A.device)
+    op: Any = RowOperator(layout, mv, matmat=mm, rmatvec=rmv, rmatmat=rmm, dtype=dt,
+                          device=A.device if given else None)
     vars(op).update(flags)
     return op
