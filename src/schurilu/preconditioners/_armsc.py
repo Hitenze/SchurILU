@@ -101,7 +101,7 @@ def _last_level(S, zero_block_pivots, last, droptol, lfil, drop_fill, check_fini
                 if not np.iscomplexobj(S.data):
                     if not np.isfinite(result.lu.U.data).all():
                         raise RuntimeError("SuperLU produced non-finite factors")
-                    result = ExportedLU(*export(result))
+                    result = ExportedLU(*export(result, S))
             except RuntimeError as exc:
                 errors.append(str(exc))
                 continue

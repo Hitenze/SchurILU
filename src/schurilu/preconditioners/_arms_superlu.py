@@ -18,7 +18,7 @@ def _worker():
 
     S = sparse.load_npz("schur.npz")
     result = superlu(S, droptol=float(sys.argv[1]) or None, check_finite=sys.argv[2] == "1")
-    L, U, rows, cols = export(result)
+    L, U, rows, cols = export(result, S)
     sparse.save_npz("lower.npz", L, compressed=False)
     sparse.save_npz("upper.npz", U, compressed=False)
     np.savez("perm.npz", rows=rows, cols=cols)
@@ -34,11 +34,21 @@ def _cancelled(L, U):
         return pivots < products * np.finfo(U.dtype).eps * bound
 
 
-def export(result):
+def _singular(result, A):
+    """Whether a solve gives a solution so large that A must be singular up to rounding errors."""
+    with np.errstate(all="ignore"):
+        size = abs(A)
+        b = size.max(axis=1).toarray().ravel() * np.random.default_rng(0).uniform(1, 2, A.shape[0])
+        x = result.solve(b.astype(A.dtype))
+        return not (size @ abs(x) <= 1e10 * b).all()
+
+
+def export(result, A):
     """L, U and the permutations of rows and columns, with A[rows][:, cols] = L U."""
     lu = result.lu
     L, U = lu.L, lu.U
-    if _cancelled(L, U).any():
+    # The bound on the rounding errors can be far too large after pivot growth.
+    if _cancelled(L, U).any() and _singular(result, A):
         raise RuntimeError("Factor is singular up to rounding errors")
     order = np.argsort(lu.perm_r)
     if result.row_scale is not None:

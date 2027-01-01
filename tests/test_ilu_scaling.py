@@ -588,6 +588,19 @@ def test_armsc_keeps_the_lu_of_a_last_level_with_growth(name):
 
 
 @pytest.mark.parametrize("name", BACKENDS)
+@pytest.mark.parametrize("dtype", [np.float64, np.complex128])
+@pytest.mark.parametrize("n", [50, 53])
+def test_armsc_keeps_an_exact_lu_whose_error_bound_is_large(name, dtype, n):
+    B = np.eye(n, dtype=dtype) - np.tri(n, k=-1)
+    B[:, -2:] = B[0, 1] = 1
+    B[-2, -1] = B[1, 1] = 0
+    q = np.r_[1:n, 0]
+    A = B[q][:, q]
+    M = arms(A, variant="armsc", nlev=0, droptol_last=0, backend=name)
+    np.testing.assert_allclose(A @ M.solve(A[:, -2]), A[:, -2], atol=1e-12)
+
+
+@pytest.mark.parametrize("name", BACKENDS)
 def test_armsc_of_an_empty_matrix(name):
     M = arms(np.empty((0, 0)), variant="armsc", backend=name)
     assert M.solve(np.empty(0)).shape == (0,)
