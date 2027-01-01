@@ -291,7 +291,8 @@ def native_matrix(A, n, dtype, compact=False):
     if dtype != wide or shift:
         if matvec[0] == "callback":
             apply = checked(A, n, wide, inverse=False, owned=True)
-            verify = python_action(lambda v: apply(v.astype(dtype)), takes_blocks(A, inverse=False))
+            verify = python_action(lambda v: apply(v if in_double(A) else v.astype(dtype)),
+                                   takes_blocks(A, inverse=False))
         else:
             verify = native(A, n, wide, inverse=False, compact=compact)
     return matvec, verify, shift
@@ -442,9 +443,14 @@ def _finish(runs, report):
     return results
 
 
+def in_double(A) -> bool:
+    """Whether A applies to double precision in double precision. A function may not expect it."""
+    return isinstance(A, (np.ndarray, _ParallelPlan)) or issparse(A)
+
+
 def true_residual(A, b, x):
     wide = np.result_type(x.dtype, np.float64)
-    v = x.astype(wide, copy=False) if isinstance(A, np.ndarray) or issparse(A) else x
+    v = x.astype(wide, copy=False) if in_double(A) else x
     product = checked(A, len(b), wide, inverse=False)(v)
     b = b.astype(wide, copy=False)
     with np.errstate(over="ignore"):

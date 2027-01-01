@@ -14,6 +14,7 @@ from ._common import (
     Tolerance,
     add_scaled,
     block_guess,
+    in_double,
     iteration_matrix,
     lift_exponent,
     lift_matrix,
@@ -139,7 +140,7 @@ def _residuals(A, B, X):
     """Scaled true residuals of the columns, their norms and exponents."""
     wide = np.result_type(X.dtype, np.float64)
     matrix = isinstance(A, np.ndarray) or issparse(A)
-    V = X.astype(wide, copy=False) if matrix else X
+    V = X.astype(wide, copy=False) if in_double(A) else X
     with np.errstate(over="ignore", invalid="ignore"):
         R = B.astype(wide) - (A @ V if matrix else _block_action(A, len(B), wide, False)(V))
     if np.isfinite(R).all():
