@@ -851,11 +851,12 @@ def _near(solver, options, v0):
         old, new = (np.sort(x[1])[:k] for x in (pairs, joint))
         return bool(np.all(new >= old - error))
 
-    def settle(pairs, limit, frontier):
+    def settle(pairs, limit, frontier, tied):
         """Is another eigenvalue closer than the k-th?
 
         ``frontier`` is the distance at which the solves see the next one outside the
-        pairs. Returns the pairs, and "done", "more" to search on, or "open".
+        pairs, and ``tied`` that one if it ties with them. Returns the pairs, and "done",
+        "more" to search on, or "open".
         """
         eps, polished = np.finfo(float).eps, False
         for _ in range(8):
@@ -892,7 +893,9 @@ def _near(solver, options, v0):
             gap = frontier - least
             if worst <= gap:
                 return pairs, limit, "done"
-            if gap < 1e-3 * least:
+            # If the next one is a copy of the k-th, more searches would only find more copies.
+            copy = tied is not None and bool(np.all(np.abs(tied[0] - w[last]) <= allowed))
+            if gap < 1e-3 * least and not copy:
                 return pairs, limit, "more"
             if products + 3 > maxiter * m:
                 return pairs, limit, "open"
@@ -985,7 +988,7 @@ def _near(solver, options, v0):
             complete = pairs, limit
             break
         if w.size == wanted and fine.all():
-            if alone and wanted < n - 1:
+            if alone and wanted < n - 1 and not uniform(w):
                 # The start led to an invariant subspace without the next one.
                 space.locked, wanted = U, wanted + 1
                 if maxiter * m - products >= min(m, n - wanted):
@@ -995,7 +998,7 @@ def _near(solver, options, v0):
             before = products
             # The distance of the next one in the solves.
             edge = behind[0] if behind.size else magnitudes[-1]
-            frontier = float(np.ldexp(1. / edge, exponent or 0))
+            frontier = float(np.ldexp(1. / edge, exponent or 0)) if edge else np.inf
             # A tie farther away than the k-th does not matter.
             reaches = frontier <= 1.001 * np.sort(distance)[k - 1]
             state = "open"
@@ -1007,7 +1010,7 @@ def _near(solver, options, v0):
                         raise _SolveFailed
                     if not unmoved(pairs, inner, slack(w[i], distance[i], U[:, i:i+1])):
                         pairs, limit = inner, bound
-                pairs, limit, state = settle(pairs, limit, frontier)
+                pairs, limit, state = settle(pairs, limit, frontier, tied)
             except (_SolveFailed, la.LinAlgError):
                 pass
             refinements += products - before

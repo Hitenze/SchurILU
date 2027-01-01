@@ -543,6 +543,27 @@ def test_shift_on_one_of_two_close_eigenvalues(apart):
         np.testing.assert_allclose(r.eigenvalues, d[:3], atol=1e-10)
 
 
+@pytest.mark.parametrize("stiff", [2., 1e3, 1e9])
+def test_many_copies_take_one_search(stiff):
+    r = eigen.near(sp.diags(np.r_[np.ones(99), stiff]), 2, 0.)
+    assert r.info["converged"] and r.info["searches"] == 1 and r.info["matvecs"] < 40
+    np.testing.assert_allclose(r.eigenvalues, [1., 1.])
+
+
+def test_identity_with_one_lanczos_step():
+    r = eigen.near(sp.identity(110), 1, 0., m=1, check_multiplicity=False)
+    assert r.info["converged"] and r.info["searches"] == 1
+    np.testing.assert_allclose(r.eigenvalues, [1.])
+
+
+def test_solves_without_a_value_for_a_huge_eigenvalue():
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        r = eigen.near(np.diag([0., 1., 1e20]), 2, 0.)
+    assert r.info["converged"]
+    np.testing.assert_allclose(r.eigenvalues, [0., 1.], atol=1e-10)
+
+
 @pytest.mark.parametrize("seed", range(3))
 def test_tie_of_stiff_eigenvalues_behind_the_wanted(seed):
     stiff = 2.**45 * np.array([[1., -1.], [-1., 1.]])
