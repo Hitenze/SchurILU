@@ -292,9 +292,13 @@ def lanczos_nr(pencil: Pencil, f: Any, a: float, b: float, *, mlan: int, tol: fl
 
 
 def lanczos_tr(pencil: Pencil, f: Any, a: float, b: float, *, nev: int, mlan: int,
-               max_its: int, tol: float, rng: np.random.Generator,
-               sides: Sides = Sides()) -> SliceSolve:
-    """Thick-restart Lanczos on ``f(B^{-1}A)``; ``max_its`` bounds the filter applications."""
+               max_its: int, tol: float, rng: np.random.Generator, ntest: int = 30,
+               cycle: int = 20, sides: Sides = Sides()) -> SliceSolve:
+    """Thick-restart Lanczos on ``f(B^{-1}A)``; ``max_its`` bounds the filter applications.
+
+    A cycle ends before the basis is full if the sum of the wanted Ritz values stops changing,
+    as in :func:`lanczos_nr`. If a wanted pair has not converged then, later cycles are full.
+    """
     n = pencil.n
     m = min(max(mlan, 2 * nev + 10), n)
     V = np.zeros((n, m + 1), dtype=pencil.dtype, order="F")
@@ -304,9 +308,11 @@ def lanczos_tr(pencil: Pencil, f: Any, a: float, b: float, *, nev: int, mlan: in
     start = 0
     its = 0
     last = None
+    early = getattr(f, "kind", 0) != 3
     test = _Emptiness(f.bar, n)      # until the first restart
     while True:
         mm = min(m, start + max_its - its)
+        tr0, steady = None, False
         for j in range(start, mm):
             w, Bw, h, nrm0, bt = _apply(pencil, f, V[:, j], V[:, :j + 1], BV[:, :j + 1])
             its += 1
@@ -327,6 +333,14 @@ def lanczos_tr(pencil: Pencil, f: Any, a: float, b: float, *, nev: int, mlan: in
             else:
                 V[:, j + 1], BV[:, j + 1] = w / bt, Bw / bt
                 H[j + 1, j] = bt
+            steps = j + 1 - start
+            if early and steps >= ntest and (steps - ntest) % cycle == 0:
+                values = sla.eigvalsh(H[:j + 1, :j + 1])      # of the lower triangle
+                tr1 = float(values[values >= f.bar].sum())
+                if tr0 is not None and values[-1] >= f.bar and abs(tr1 - tr0) < 2e-12:
+                    mm, steady = j + 1, True
+                    break
+                tr0 = tr1
         T = H[:mm, :mm]
         T = 0.5 * (T + T.conj().T)
         theta, S = sla.eigh(T)
@@ -337,8 +351,8 @@ def lanczos_tr(pencil: Pencil, f: Any, a: float, b: float, *, nev: int, mlan: in
         # How many of the wanted Ritz pairs are inside [a, b] (converged or not)?
         found = len(out.eigenvalues)
         full = mm >= n
-        settled = (last is not None and found == last and found == out.candidates
-                   and nwant < mm - 5)
+        settled = ((steady or found == last) and found == out.candidates and nwant < mm - 5)
+        early = early and not steady
         if full or settled or its >= max_its:
             out.steps = its
             out.converged = (full or settled) and found == out.candidates

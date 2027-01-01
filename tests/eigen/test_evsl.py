@@ -534,6 +534,19 @@ def test_gram_schmidt(kind):
     assert borth(Q, BQ, Q @ np.ones(12), pencil)[-1] < 1e-14
 
 
+def test_restarted_lanczos_stops_with_its_basis_half_full():
+    # Both methods stop at the same step if no restart is needed.
+    A = grid(11, 12, 13)
+    A = A + sp.diags(np.random.default_rng(0).uniform(-.1, .1, A.shape[0]))
+    steps, pairs = [], []
+    for method in ("PLanN", "PLanR"):
+        r = solve(A, None, 2., 2.4, method, mlan=500)
+        steps.append(r.info["slice_results"][0].steps)
+        pairs.append(r.eigenvalues)
+    np.testing.assert_allclose(*pairs, rtol=0., atol=1e-12)
+    assert steps[1] <= steps[0] + 20 < 300
+
+
 @needs_cpp
 @pytest.mark.parametrize("index", [np.int32, np.int64])
 def test_compiled_filter(index):
