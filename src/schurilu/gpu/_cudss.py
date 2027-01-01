@@ -15,8 +15,8 @@ from schurilu._params import check_nB
 
 from ._csr import full_precision
 from ._direct import (
-    EMPTY, Columns, DirectSolver, csr_tensor, current_stream, equilibrate, limited, powers, record,
-    scaled, shifted, torch, torch_device, unwrap,
+    EMPTY, Columns, DirectSolver, _fill, _finite, _half, csr_tensor, current_stream, equilibrate,
+    limited, powers, record, scaled, shifted, torch, torch_device, unwrap,
 )
 
 # cudaDataType_t
@@ -406,6 +406,12 @@ class CuDSSResult(DirectSolver):
         rows, like = self._enter(b)
         self._visit()
         W = self._forward(rows) if rows.numel() else rows
+        if like.scale is not None and not _finite(W):
+            # The substitution can leave the range of the factors although b and g do not.
+            bad = ~torch.isfinite(W).all(dim=1, keepdim=True)
+            lower, other = self._enter(b, room=True)
+            like = like._replace(scale=torch.where(bad, other.scale, like.scale))
+            W = self._forward(torch.where(bad, lower, rows))
         w = Eliminated(self, W, like, current_stream(self.device))
         return w, self._leave(W[:, self.nB:].clone(), like)
 
@@ -431,6 +437,11 @@ class CuDSSResult(DirectSolver):
             return self._leave(W, like)
         with full_precision(self.device):
             x = self._leave(self._back(W, Y), like)
+            if like.scale is not None and not _finite(x):
+                room = torch.full_like(like.scale, _half(self._torch_dtype))
+                W, Y = (scaled(v, room, -1).to(self._torch_dtype) for v in (W, Y))
+                scale = torch.where(like.scale == EMPTY, 0, like.scale) + room
+                x = _fill(x, self._leave(self._back(W, Y), like._replace(scale=scale)))
         if like.scale is not None:
             x[self.nB:] = y if like.array else torch.as_tensor(y)  # the scale can round it
         return x

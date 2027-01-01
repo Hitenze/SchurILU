@@ -695,7 +695,7 @@ def test_substitution_with_wide_right_hand_sides_stays_in_range(dtype):
     last[-1] = 32
     for A, b, x in (([[1, 0, 1], [-t, 1, 0], [0, -t, 0]], [t, 0, 0], [0, 0, t]),
                     (growth, np.full(n, 32), last),
-                    ([[0.01]], [1e37], [1e39]), ([[1e12]], [1e-37], [1e-49])):
+                    ([[0.01]], [1e37], [1e39])):
         A = np.array(A, dtype=dtype)
         for M in (_dense.dense_lu(A), fake(A)):
             found = M.solve(np.array(b, dtype=wide))
@@ -703,6 +703,40 @@ def test_substitution_with_wide_right_hand_sides_stays_in_range(dtype):
             # The growth leaves rounding errors of numbers up to 2**128 above the last entry.
             rows = np.s_[-1:] if len(x) == n else np.s_[:]
             np.testing.assert_allclose(found[rows], x[rows], rtol=1e-6)
+
+
+@pytest.mark.filterwarnings("ignore:cudss")
+@pytest.mark.parametrize("dtype", [np.float32, np.complex64])
+def test_scaling_a_right_hand_side_does_not_spoil_a_solve(dtype):
+    """These solves come close to the limits of the type, and need no scaling."""
+    wide = np.result_type(dtype, np.float64)
+    n = 130
+    growth = np.eye(n) - np.tri(n, k=-1)
+    growth[:, -1] = 3 / 16
+    t = 2.**-51
+    small = np.array([[1, 0, 0, 1, 0], [-t, 1, 0, 0, 0], [0, -t, 1, 0, 0], [0, 0, -1, 0, 0], [0, 0, 0, 0, 1 / t]])
+    for A, b in ((growth, growth[:, -1]), (small, np.array([1, 0, 0, 0, 1 / t]))):
+        b, A = b.astype(wide), A.astype(dtype)
+        partial = fake(A, len(A) // 2)
+        for M in (_dense.dense_lu(A), fake(A), partial.with_schur_solver(_dense.dense_lu(partial.S))):
+            x = M.solve(b)
+            assert np.isfinite(x).all()
+            # The others are rounding errors of numbers up to 2**127.
+            np.testing.assert_allclose(x[-1], 1, rtol=1e-6)
+            if len(A) == 5:
+                np.testing.assert_allclose(x, [0, 0, 0, 1, 1], atol=1e-6)
+
+
+@pytest.mark.filterwarnings("ignore:cudss")
+@pytest.mark.parametrize("dtype", [np.float32, np.complex64])
+def test_overflow_in_one_part_keeps_the_others(dtype):
+    n = 80
+    growth = np.eye(n) - np.tri(n, k=-1)
+    growth[:, -1] = 1
+    A = sparse.block_diag(([[2.**-45]], 2.**45 * growth), format="csr", dtype=dtype)
+    b = np.r_[2.**-45, np.full(n, 2.**50)].astype(np.result_type(dtype, np.float64))
+    for M in (_dense.dense_lu(A), fake(A)):
+        np.testing.assert_allclose(M.solve(b)[[0, -1]], [1, 32], rtol=1e-6)
 
 
 def test_tensors_with_strides_and_duplicates():

@@ -163,16 +163,40 @@ class Columns(NamedTuple):
 EMPTY = -2**20  # the exponent of a row of zeros, which any scale fits
 
 
-def _row_scale(rows):
+def _row_scale(rows, dtype, room):
     """Exponents that bring the largest entry in each row to about 1.
 
-    Rows in the range of the factors need this too, as the substitution can leave that range.
+    They are zero where this entry is a normal number in dtype, as in superlu. With room, all rows
+    are scaled, to half of the range of dtype above their largest entry.
     """
     if not rows.numel():
         return None
     parts = torch.view_as_real(rows.resolve_conj()).flatten(1) if rows.is_complex() else rows
     largest = parts.abs().amax(dim=1, keepdim=True)
-    return torch.where(largest == 0, EMPTY, torch.frexp(largest)[1])
+    limits = torch.finfo(dtype)
+    exponent = torch.frexp(largest)[1]
+    if room:
+        exponent = torch.where(torch.isfinite(largest), exponent + _half(dtype), 0)
+    else:
+        fits = (largest <= limits.max) & (largest >= limits.tiny)
+        exponent = torch.where(fits, 0, exponent)
+    return torch.where(largest == 0, EMPTY, exponent)
+
+
+def _half(dtype):
+    """Half of the largest exponent of dtype."""
+    return int(np.frexp(torch.finfo(dtype).max)[1]) // 2
+
+
+def _finite(x) -> bool:
+    return bool((torch.isfinite(x) if isinstance(x, torch.Tensor) else np.isfinite(x)).all())
+
+
+def _fill(x, other):
+    """x with the entries of other where it is not finite."""
+    if isinstance(x, torch.Tensor):
+        return torch.where(torch.isfinite(x), x, other)
+    return np.where(np.isfinite(x), x, other)
 
 
 def limited(exponent, dtype):
@@ -271,7 +295,7 @@ class DirectSolver:
         raise NotImplementedError
 
     def _enter(self, b, n: Optional[int] = None,
-               like: Optional[Columns] = None) -> Tuple[torch.Tensor, Columns]:
+               like: Optional[Columns] = None, room: bool = False) -> Tuple[torch.Tensor, Columns]:
         """The columns of b as the rows of a tensor, and what _leave needs to undo it.
 
         A b in a wider type can be out of range for the factors, so its columns are scaled.
@@ -301,7 +325,7 @@ class DirectSolver:
             rows = torch.cat((rows.real, rows.imag))
         scale = None
         if torch.finfo(b.dtype).max > torch.finfo(self._torch_dtype).max:
-            scale = _row_scale(rows)
+            scale = _row_scale(rows, self._torch_dtype, room)
         if like is not None:
             if tuple(b.shape[1:]) != like.tail or split != like.split:
                 raise ValueError("y must have the columns and the kind (real or complex) of b")
@@ -330,7 +354,12 @@ class DirectSolver:
             return self._leave(rows.clone(), like)
         self._visit()
         with full_precision(self.device):
-            return self._leave(self._solve(rows), like)
+            x = self._leave(self._solve(rows), like)
+            if like.scale is not None and not _finite(x):
+                # The substitution can leave the range of the factors although b and x do not.
+                rows, like = self._enter(b, room=True)
+                x = _fill(x, self._leave(self._solve(rows), like))
+        return x
 
     def __call__(self, b) -> Any:
         return self.solve(b)
