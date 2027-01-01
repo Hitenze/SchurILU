@@ -82,13 +82,15 @@ def _agree(comm, error, stage, value=None):
     if not failures:
         raise _agreed(ValueError("different collective stages across ranks"))
     # Name the first cause instead of the ranks that it was passed to.
-    rank, where, name, text = min(failures)[1:]
+    agreed, rank, where, name, text = min(failures)
     kind = {"ValueError": ValueError, "TypeError": TypeError,
             "OverflowError": OverflowError, "IndexError": IndexError,
             "FloatingPointError": FloatingPointError, "MemoryError": MemoryError,
             "LinAlgError": np.linalg.LinAlgError, "ImportError": ImportError,
             "NotImplementedError": NotImplementedError}.get(name, RuntimeError)
-    raise _agreed(kind(f"{where} failed on rank {rank} ({name}): {text}")) from error
+    # An inner check has named the step and the rank already.
+    message = text if agreed else f"{where} failed on rank {rank} ({name}): {text}"
+    raise _agreed(kind(message)) from error
 
 
 def attempted(comm, func, *args, **kwargs):

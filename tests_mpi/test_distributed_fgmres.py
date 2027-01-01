@@ -671,6 +671,30 @@ def test_block_method_keeps_the_products_of_one_process():
     assert info and np.linalg.norm(b - S @ x) <= np.linalg.norm(b)
 
 
+def test_errors_of_the_block_method_on_one_process():
+    """One column gets the checks and the error messages of the distributed solver."""
+    A, b = one_process(np.eye(2)), np.ones(2)
+    for error, match, options in (
+            (ValueError, "must be real", {"tol": 1 + 1j}),
+            (TypeError, "callback must be callable", {"callback": 3, "maxiter": 0}),
+            (ValueError, r"shape \(2, 2\)", {"M": SimpleNamespace(shape=(3, 3), solve=np.copy)})):
+        with pytest.raises(error, match=match):
+            si.fgmres(A, b, method="block", **options)
+
+
+@pytest.mark.parametrize("solver", ["pcg", "fgmres"])
+def test_error_in_a_preconditioner_is_named_once(solver):
+    rows = RowLayout.from_global_size(6)
+    op = RowOperator(rows, np.copy)
+
+    def M(v):
+        raise KeyError("missing")
+
+    with pytest.raises(RuntimeError) as error:
+        getattr(si, solver)(op, np.ones(rows.nloc), M=M)
+    assert str(error.value) == f"{solver.upper()} preconditioner failed on rank 0 (KeyError): 'missing'"
+
+
 @pytest.mark.parametrize("solver", ["pcg", "fgmres"])
 def test_options_that_one_process_cannot_read(solver):
     rows = RowLayout.from_local_size(2)

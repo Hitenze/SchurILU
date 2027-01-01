@@ -65,7 +65,7 @@ def fgmres(A, b, x0, M, tol, maxiter, restart, atol, callback, *, complex_work, 
     rows.require_same(signature, "FGMRES options")
     if rows.max(int(M is not None and not own_action(M))):
         # M can raise on one rank while the others communicate in it, and A comes next.
-        data[7] = partial(v.checked, "preconditioner", data[7])
+        data[7] = partial(v.checked, "FGMRES preconditioner", data[7])
     with _backend.use_backend(signature[-2]):
         info = _shared.fgmres(v, op, *data, scaled=_iteration_operator)
     X, scalar = data[1], data[4]
