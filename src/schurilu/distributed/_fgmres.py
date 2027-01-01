@@ -25,8 +25,8 @@ def _prepare(v, A, op, b, x0, M, tol, maxiter, restart, atol, callback, complex_
     b, x0, preconditioner = _local_inputs(v, A, op, b, x0, M)
     columns_only("distributed FGMRES", 1 if b.ndim == 1 else b.shape[1], method,
                  block_size=block_size, deflation=deflation)
-    kinds = [v.dtype_of(x) for x in (op, M, x0) if getattr(x, "dtype", None) is not None]
-    complex_work = complex_work or any(kind.kind == "c" for kind in kinds)
+    kinds = [np.dtype(kind), *(v.dtype_of(x) for x in (op, x0) if getattr(x, "dtype", None) is not None)]
+    complex_work = complex_work or any(k.kind == "c" for k in kinds)
     dtype = np.result_type(v.dtype_of(b), np.complex128 if complex_work else np.float32)
     if x0 is not None:
         dtype = np.result_type(dtype, v.dtype_of(x0))
@@ -47,9 +47,9 @@ def fgmres(A, b, x0, M, tol, maxiter, restart, atol, callback, *, complex_work, 
            deflation, backend):
     op = as_row_operator(A)
     rows = op.layout
-    v = rows.checked("FGMRES inputs", _vectors, op)
+    v, kind = _vectors("FGMRES inputs", op, M)
     data, signature = rows.checked(
-        "FGMRES inputs", _prepare, v, A, op, b, x0, M, tol, maxiter, restart, atol, callback,
+        "FGMRES inputs", _prepare, v, kind, A, op, b, x0, M, tol, maxiter, restart, atol, callback,
         complex_work, method, block_size, deflation, backend)
     rows.require_same(signature, "FGMRES options")
     if rows.max(int(M is not None and not own_action(M))):

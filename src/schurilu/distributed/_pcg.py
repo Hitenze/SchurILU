@@ -19,6 +19,7 @@ from schurilu.krylov._vectors import (
 )
 
 from ._block_pcg import BlockCG, _Breakdown
+from ._layout import _gathered
 from ._operator import RowOperator, as_row_operator
 
 
@@ -73,10 +74,20 @@ def _preconditioner_signature(rows, M):
             getattr(M, "_local_rows", None) is not None)
 
 
-def _vectors(op):
-    """Operations on the vectors that A maps: NumPy arrays, or tensors on the device of A."""
-    torch = torch_module(op)
-    return Vectors(op.layout) if torch is None else TorchVectors(op.layout, torch, op.device)
+def _vectors(stage, op, M):
+    """Operations on the vectors that A maps: NumPy arrays, or tensors on the device of A.
+
+    Also the dtype of M. Local solvers can have different ones, and all ranks work in the same.
+    """
+    def prepare():
+        torch = torch_module(op)
+        v = Vectors(op.layout) if torch is None else TorchVectors(op.layout, torch, op.device)
+        # NumPy reads dtype None as double precision, and so does the serial solver.
+        given = hasattr(M, "dtype") and (M.dtype is not None or v.device is None)
+        return v, v.dtype_of(M).str if given else "?"
+
+    v, kinds = _gathered(op.layout.comm, stage, prepare)
+    return v, np.result_type(*kinds)
 
 
 def _local_inputs(v, A, op, b, x0, M):
@@ -116,7 +127,7 @@ def _supported(dtype, name):
         raise TypeError(f"unsupported distributed {name} dtype {dtype}")
 
 
-def _prepare(v, A, op, b, x0, M, tol, maxiter, atol, callback, method, block_size, backend,
+def _prepare(v, kind, A, op, b, x0, M, tol, maxiter, atol, callback, method, block_size, backend,
              observe):
     _require_hermitian(A, op.dtype, "PCG requires a Hermitian positive definite operator")
     for fn in (callback, observe):
@@ -124,9 +135,7 @@ def _prepare(v, A, op, b, x0, M, tol, maxiter, atol, callback, method, block_siz
             raise TypeError("callback must be callable")
     maxiter = iteration_limit(maxiter, "maxiter", 0)
     b, x0, preconditioner = _local_inputs(v, A, op, b, x0, M)
-    # NumPy reads dtype None as double precision, and so does the serial solver.
-    kinds = [v.dtype_of(x) for x in (b, op, M, x0) if hasattr(x, "dtype")
-             and (x.dtype is not None or v.device is None)]
+    kinds = [kind, *(v.dtype_of(x) for x in (b, op, x0) if hasattr(x, "dtype"))]
     if M is not None:
         _require_hermitian(M, v.dtype_of(M) if hasattr(M, "dtype") else op.dtype,
                            "PCG requires a Hermitian positive definite preconditioner")
@@ -151,9 +160,9 @@ def _pcg(A, b, x0=None, M=None, tol=1e-6, maxiter=1000, atol=None, callback=None
          method="auto", block_size=None, backend=None, comm=None, _observe=None):
     op = as_row_operator(A, comm=comm)
     rows = op.layout
-    v = rows.checked("PCG inputs", _vectors, op)
+    v, kind = _vectors("PCG inputs", op, M)
     data, width, signature = rows.checked(
-        "PCG inputs", _prepare, v, A, op, b, x0, M, tol, maxiter, atol, callback, method,
+        "PCG inputs", _prepare, v, kind, A, op, b, x0, M, tol, maxiter, atol, callback, method,
         block_size, backend, _observe)
     rows.require_same(signature, "PCG options")
     with _backend.use_backend(signature[-2]):
