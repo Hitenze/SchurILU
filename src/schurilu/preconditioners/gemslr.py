@@ -86,6 +86,17 @@ class _SchurError:
         return op if runtime is None else ("parallel", runtime, op)
 
 
+def _nnz(solver) -> int:
+    """Entries of a solver, or of the factors that a prepared plan holds."""
+    for M in (solver, getattr(solver, "factor", None)):
+        nnz: Any = getattr(M, "nnz", None)
+        if nnz is not None:
+            return nnz
+    from ._storage import factor_nnz
+
+    return factor_nnz(solver)
+
+
 @native_solve
 class GeMSLR:
     """Multilevel ILU with low-rank Schur complement corrections.
@@ -507,13 +518,7 @@ class GeMSLR:
     @property
     def nnz_ilu(self) -> int:
         """Entries in the factors of the interior blocks and the last level."""
-        total = 0
-        for solver in self._solvers:
-            if getattr(solver, "backend", None) == "parallel" and hasattr(solver, "factor"):
-                solver = solver.factor
-            if solver is not None:
-                total += solver.nnz
-        return total
+        return sum(_nnz(solver) for solver in self._solvers if solver is not None)
 
     @property
     def nnz_lowrank(self) -> int:

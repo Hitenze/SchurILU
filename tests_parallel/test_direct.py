@@ -863,6 +863,26 @@ def test_storage_of_prepared_factors():
     assert M.factor.nnz == M.factor.nnz_ilu + M.factor.nnz_lowrank
     assert "nnz_ilu" in repr(M.factor)
 
+    def two_level(B):
+        P = sip.ilut(B, nB=1)
+        return P.with_schur_solver(sip.ilut(P.factor.S))
+
+    class Diagonal:
+        backend = "parallel"
+
+        def __init__(self, B):
+            self.factor = B.diagonal()
+            self.nnz = len(self.factor)
+
+        def solve(self, b):
+            return b / self.factor
+
+    small = np.array([[2.0, -1], [-1, 2]])
+    M = sip.GeMSLR(small, [0, 1], [0, 2], last_method=two_level)
+    assert M.factor.nnz_ilu == factor_nnz(M) == 4
+    M = si.GeMSLR(np.diag([2.0, 4]), [0, 1], [0, 2], last_method=Diagonal, backend="python")
+    assert M.nnz_ilu == M.nnz == 2
+
 
 def test_eliminate_and_back_substitute_belong_together():
     A = matrix(20)
