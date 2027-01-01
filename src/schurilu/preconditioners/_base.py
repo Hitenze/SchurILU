@@ -229,10 +229,9 @@ def _zero_block_pivots(A, rows, cols):
                             A.indices, A.indptr), shape=A.shape)
         largest = np.maximum(sizes[rows].max(axis=1).toarray().ravel(),
                              sizes[:, cols].max(axis=0).toarray().ravel())
-        if not largest.any():
-            largest[:] = 1
-        largest[largest == 0] = largest.mean()
-        return np.ldexp(_ZERO_ROW_PIVOT * largest, shift)
+        pivots = np.ldexp(_ZERO_ROW_PIVOT * largest, shift)
+    pivots[largest == 0] = _ZERO_ROW_PIVOT
+    return pivots
 
 
 def _warn_unstable_solve(result, name: str) -> None:

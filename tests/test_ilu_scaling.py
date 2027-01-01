@@ -505,6 +505,14 @@ def test_armsc_of_an_empty_matrix(name):
 
 @pytest.mark.filterwarnings("ignore:.*zero or tiny pivot")
 @pytest.mark.parametrize("name", BACKENDS)
+def test_isolated_zero_block_does_not_depend_on_other_entries(name):
+    for a in (1., 4., 1e10):
+        M = GeMSLR(np.diag([a, 0.]), p=[0, 1], lev_ptr=[0, 1, 2], rank_k=0, backend=name)
+        np.testing.assert_allclose(1 / M.levels[-1]["ilu_C"].D, .03, rtol=1e-15)
+
+
+@pytest.mark.filterwarnings("ignore:.*zero or tiny pivot")
+@pytest.mark.parametrize("name", BACKENDS)
 def test_armsc_zero_block_with_couplings_far_above_the_median(name):
     A = _saddle_point(12, 30, 1.)
     d = np.repeat([1e-6, 1e3], [144, 30])
