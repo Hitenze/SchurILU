@@ -262,6 +262,39 @@ class Passed(sip.SpMV):
 
 
 @pytest.mark.parametrize("backend", ["cpp", "python"])
+@pytest.mark.parametrize("method", ["pseudo", "block"])
+@pytest.mark.parametrize("columns", [None, 2])
+def test_derived_product_for_single_precision_only(columns, method, backend):
+    lu = sp.linalg.splu(sp.csc_matrix(matrix(), dtype=np.float32))
+
+    class Inverse(sip.SpMV):
+        def __call__(self, x):
+            return lu.solve(x)
+
+    A = Inverse(matrix().astype(np.float32))
+    rhs = np.ones(N if columns is None else (N, columns), np.float32)
+    for solve in (si.pcg, si.fgmres):
+        x, info = solve(A, rhs, tol=1e-4, method=method, backend=backend)
+        assert not np.any(info)
+        np.testing.assert_allclose(x, matrix() @ rhs, rtol=1e-3, atol=1e-3)
+
+
+@pytest.mark.parametrize("name", TENSORS)
+def test_matmul_of_a_derived_class_on_tensors(name):
+    class Product(sip.SpMV):
+        tensors, device = True, torch.device("cpu")
+
+        def __matmul__(self, x):
+            assert x.ndim == 1
+            return d.to(x.dtype) * x
+
+    d = torch.arange(1., N + 1, dtype=torch.float64)
+    A = sp.diags(d.numpy()).tocsr()
+    got = CALLS[name](Product(A), None, torch.from_numpy(b))
+    np.testing.assert_allclose(got, CALLS[name](A, None, b), rtol=1e-7, atol=1e-12)
+
+
+@pytest.mark.parametrize("backend", ["cpp", "python"])
 @pytest.mark.parametrize("columns", [1, 2])
 def test_residual_of_a_derived_product_is_in_double_precision(columns, backend):
     """Large entries cancel in A @ x, which has no correct digit in single precision."""

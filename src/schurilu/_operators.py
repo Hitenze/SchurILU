@@ -120,9 +120,8 @@ def action(op, inverse=True):
         return solve
     if hasattr(op, "matvec"):
         return op.matvec
-    if (isinstance(op, _ParallelPlan) and not has_own_solve(op) and has_own_solve(op, ("__matmul__",))
-            and callable(getattr(type(op), "__matmul__", None))):
-        return partial(matmul, op)    # op @ x was replaced, and op(x) was not
+    if _only_matmul(op):
+        return partial(matmul, op)
     if callable(op):
         return op
     if hasattr(op, "__matmul__"):
@@ -146,9 +145,15 @@ def takes_blocks(op, inverse=True) -> bool:
     return belongs(op, "accepts_blocks", name) or not _own(declared.__module__)
 
 
+def _only_matmul(op):
+    """Whether op @ x of a product for several threads was replaced, and op(x) was not."""
+    return (isinstance(op, _ParallelPlan) and not has_own_solve(op) and has_own_solve(op, ("__matmul__",))
+            and callable(getattr(type(op), "__matmul__", None)))
+
+
 def _acting(op, inverse):
     """Name of the method that action(op, inverse) uses."""
-    names = ["solve"]*inverse + ["matvec", "__call__", "__matmul__"]
+    names = ["solve"]*inverse + ["matvec", "__call__"]*(not _only_matmul(op)) + ["__matmul__"]
     return next((name for name in names if getattr(op, name, None) is not None), "__call__")
 
 
