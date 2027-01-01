@@ -73,6 +73,17 @@ def test_fixed_factors(name, factor, modified):
 
 
 @pytest.mark.parametrize("name", BACKENDS)
+@pytest.mark.parametrize("first", [lambda x: x, si.ilu0(np.eye(1)), si.ilu0(np.eye(1)).solve])
+def test_new_schur_solver(name, first):
+    T = si.ilu0(np.eye(2), nB=1, backend=name).with_schur_solver(first)
+    np.testing.assert_array_equal(T.solve(np.ones(2)), [1, 1])
+    for solver, factor in ((lambda x: 2 * x, 2), (si.ilu0(np.eye(1) / 4), 4), (si.ilu0(np.eye(1) / 8).solve, 8)):
+        T.schur_solver = solver
+        np.testing.assert_array_equal(T.solve(np.ones(2)), [1, factor])
+        np.testing.assert_array_equal(T.solve(np.ones((2, 2))), [[1, 1], [factor, factor]])
+
+
+@pytest.mark.parametrize("name", BACKENDS)
 def test_invalid_schur_solvers(name):
     with si.use_backend(name):
         f = si.ilu0(np.eye(4), nB=2)

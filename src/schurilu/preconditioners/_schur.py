@@ -29,7 +29,7 @@ class TwoLevel:
         if _solves_by(owner, solver):
             solver = owner
         self.factors = factors
-        self.schur_solver = solver
+        self.schur_solver = self._owner = solver
         action(solver)    # raises if it cannot be applied
         self.n = factors.n
         m = self.n - factors.nB
@@ -44,7 +44,7 @@ class TwoLevel:
     def _inner(self):
         """The Schur solver. A given method G.solve stays the same if G.solve is replaced later."""
         owner, given = self.schur_solver, self._solver
-        return owner if owner is given or _solves_by(owner, given) else given
+        return owner if owner is not self._owner or _solves_by(owner, given) else given
 
     def _native(self, dtype):
         f = self.factors
