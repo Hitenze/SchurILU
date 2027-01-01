@@ -7,8 +7,8 @@ Run from the repository root with the package installed:
 Each case directory holds raw little-endian arrays (.i64, .f64, .f32) and a
 meta.txt with the parameters. Only real types are stored. Factorizations and
 orderings use only IEEE arithmetic and integer logic; the Krylov fixtures
-also depend on the platform's hypot (Givens rotations), so they may need
-regenerating on another C library.
+also depend on the platform's hypot (Givens rotations), so the tests compare
+them with a tolerance.
 """
 
 from __future__ import annotations

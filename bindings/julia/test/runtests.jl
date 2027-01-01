@@ -1,5 +1,6 @@
-# SchurILU.jl reproduces the Python package bit for bit: the fixtures in
-# bindings/fixtures come from its C++ backend (bindings/fixtures/generate.py).
+# SchurILU.jl reproduces the Python package bit for bit, Krylov solves up to
+# rounding: the fixtures in bindings/fixtures come from its C++ backend
+# (bindings/fixtures/generate.py).
 
 using SchurILU
 using SchurILU: live_callbacks
@@ -44,6 +45,13 @@ end
 
 bits(x::AbstractArray{T}) where {T} = reinterpret(Unsigned === T ? T : (sizeof(T) == 8 ? UInt64 : UInt32), x)
 same(a, b) = length(a) == length(b) && bits(collect(a)) == bits(collect(b))
+
+"""
+Equal up to rounding, relative to the largest entry. The iterations use the C
+library's hypot, whose last bit differs between platforms.
+"""
+close_to(a, b, eps) = length(a) == length(b) &&
+    maximum(abs, a .- b; init = 0.0) <= 1e3 * eps * maximum(abs, b; init = 0.0)
 
 """Same stored pattern, in the same order, and the same values bit for bit."""
 function same_matrix(ours::SparseMatrixCSC, theirs::SparseMatrixCSC)
@@ -170,8 +178,8 @@ end
         end
         @test eltype(x) == T
         @test info == int(c, "info")
-        @test same(x, values(c, "x", T))
-        @test same(history, values(c, "history", Float64))
+        @test close_to(x, values(c, "x", T), eps(T))
+        @test close_to(history, values(c, "history", Float64), eps(T))
     end
 
     @testset "orderings $name" for name in ["ordering_grid", "ordering_random"]
