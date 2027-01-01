@@ -11,7 +11,7 @@ from schurilu._operators import (
 from schurilu.utils._helpers import _canonical_csr
 
 from ._common import (
-    Tolerance, block_guess, parallel_inputs, scaled_vector, tolerances, true_residual,
+    Tolerance, block_guess, parallel_inputs, precise, scaled_vector, tolerances, true_residual,
     working_dtype,
 )
 
@@ -256,7 +256,7 @@ def _residual(A, n, dtype):
 
     def residual(B, X):
         with np.errstate(over="ignore", invalid="ignore"):
-            return B.astype(wide) - apply(X)
+            return B.astype(wide) - precise(A, apply, X.dtype)(X.astype(wide))
 
     return residual
 
@@ -288,7 +288,8 @@ def _wide_action(A, n, dtype, wide):
                                         takes_blocks(A, inverse=False)))
 
     def narrow(apply):
-        return lambda x, *width: apply(x.astype(dtype), *width).astype(wide, copy=False)
+        apply = precise(A, apply, dtype)
+        return lambda x, *width: apply(x, *width).astype(wide, copy=False)
 
     return ("callback", *(apply and narrow(apply) for apply in descriptor[1:]))
 
@@ -391,12 +392,17 @@ def _factor(G, cut):
     return C, p, rank, solve_triangular(C[:, :rank], np.eye(rank), check_finite=False)
 
 
-def _basis(T, scale, psolve, *, norms=_norms, product=_product, once=lambda f, *args: f(*args)):
+def _local(func, *args, default=None):
+    return func(*args)
+
+
+def _basis(T, scale, psolve, *, norms=_norms, product=_product, once=_local, attempt=_local):
     """Factor T = Q C with Q^H Z = I and Z = M^-1 Q, without columns that are roundoff.
 
     Pivoted Cholesky QR in the M^-1 inner product. Columns left over by one pass are
     orthogonalized again and enter the next pass with a new M^-1 product. For distributed
-    rows, norms and product sum over all ranks and once factors on one of them.
+    rows, norms and product sum over all ranks, once factors on one of them and attempt
+    goes on with a default if local work fails.
     """
     dtype = T.dtype
     eps = np.finfo(dtype).eps
@@ -406,7 +412,11 @@ def _basis(T, scale, psolve, *, norms=_norms, product=_product, once=lambda f, *
     Q = np.empty((len(T), 0), dtype=dtype)
     Z = Q
     C = np.empty((0, T.shape[1]), dtype=np.result_type(dtype, np.float64))
-    V = T[:, rest]
+
+    def pick(B, columns):
+        return attempt(lambda: B[:, columns], default=B[:, :len(columns)])
+
+    V = pick(T, rest)
     while rest.size:
         Y = psolve(V)
         G = product(V, Y)
@@ -414,8 +424,8 @@ def _basis(T, scale, psolve, *, norms=_norms, product=_product, once=lambda f, *
         d = G.diagonal().real
         if not np.isfinite(d).all() or (d <= 0).any():
             if len(C) and np.isfinite(d).all():
-                keep = d > 0
-                rest, V, Y, G, d = rest[keep], V[:, keep], Y[:, keep], G[keep][:, keep], d[keep]
+                keep = np.flatnonzero(d > 0)
+                rest, V, Y, G, d = rest[keep], pick(V, keep), pick(Y, keep), G[keep][:, keep], d[keep]
                 if not rest.size:
                     break
             else:
@@ -424,21 +434,24 @@ def _basis(T, scale, psolve, *, norms=_norms, product=_product, once=lambda f, *
         R, p, rank, inverse = once(_factor, G / size / size[:, None], np.sqrt(eps))
         lead, trail = p[:rank], p[rank:]
         inverse = inverse / size[lead, None]
-        q = V[:, lead] @ inverse.astype(dtype)
-        z = Y[:, lead] @ inverse.astype(dtype)
+        q, z = (attempt(lambda: B[:, lead] @ inverse.astype(dtype), default=B[:, :rank])
+                for B in (V, Y))
         row = np.zeros((rank, C.shape[1]), dtype=C.dtype)
         row[:, rest[p]] = R * size[p]
-        Q, Z, C = np.hstack([Q, q]), np.hstack([Z, z]), np.vstack([C, row])
+        Q, Z = (attempt(np.hstack, [B, b], default=T[:, :len(C) + rank])
+                for B, b in ((Q, q), (Z, z)))
+        C = np.vstack([C, row])
         rest = rest[trail]
         if not rest.size:
             break
-        V = V[:, trail] - q @ row[:, rest].astype(dtype)
+        V = attempt(lambda: V[:, trail] - q @ row[:, rest].astype(dtype),
+                    default=V[:, :len(trail)])
         for _ in range(2):
             c = product(Z, V)
-            V = V - Q @ c.astype(dtype)
+            V = attempt(lambda: V - Q @ c.astype(dtype), default=V)
             C[:, rest] += c
-        keep = norms(V) > noise[rest]
-        rest, V = rest[keep], V[:, keep]
+        keep = np.flatnonzero(norms(V) > noise[rest])
+        rest, V = rest[keep], pick(V, keep)
     return Q, Z, C
 
 

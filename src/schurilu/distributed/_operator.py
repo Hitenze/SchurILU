@@ -6,7 +6,9 @@ from typing import Any, Callable, Optional
 
 import numpy as np
 
-from ._layout import RowLayout, _checked, _checked_same, _comm
+from schurilu._operators import belongs, own_method, takes_blocks
+
+from ._layout import RowLayout, _checked_same, _comm, _gathered
 
 
 def _numeric(x, n, ndim):
@@ -83,6 +85,10 @@ class RowOperator:
     With a `device` all vectors are torch tensors on it instead of arrays.
     """
 
+    # Subclasses with exchanges that depend on their parameters set this, so
+    # that a product of different operators on different ranks raises.
+    _key: bytes = b""
+
     def __init__(self, layout: RowLayout, matvec: Callable, *,
                  matmat: Optional[Callable] = None, rmatvec: Optional[Callable] = None,
                  rmatmat: Optional[Callable] = None, column_layout: Optional[RowLayout] = None,
@@ -116,6 +122,8 @@ class RowOperator:
         self._rmv, self._rmm = rmatvec, rmatmat
         # Sparse or dense local rows, when they are the whole product.
         self._local_rows: Any = None
+        # Whether the products use stored numbers on all ranks, in the precision of the vector.
+        self._stored = False
 
     def _input(self, x, src, ndim, reverse=False, convert=True):
         """Validate local rows of x and convert them to the dtype of the product."""
@@ -123,13 +131,13 @@ class RowOperator:
             if self.device is None:
                 a = _numeric(x, src.nloc, ndim)
                 dtype = np.result_type(a.dtype, self.dtype) if convert else a.dtype
-                return np.asarray(a, dtype), (reverse, a.shape[1:], dtype.str)
+                return np.asarray(a, dtype), (reverse, a.shape[1:], dtype.str, self._key)
             import torch
             a = _tensor_rows(x, src.nloc, ndim, self.device)
             if convert:
                 own = torch.from_numpy(np.empty(0, self.dtype)).dtype
                 a = a.to(torch.promote_types(a.dtype, own))
-            return a, (reverse, tuple(a.shape[1:]), str(a.dtype))
+            return a, (reverse, tuple(a.shape[1:]), str(a.dtype), self._key)
 
         return _checked_same(src.comm, "operator input", prepare)
 
@@ -180,9 +188,14 @@ class RowOperator:
         """Adjoint, collectively constructed with swapped layouts."""
         if self._rmv is None:
             raise NotImplementedError("this operator has no adjoint callback")
-        return RowOperator(self.column_layout, self._rmv, matmat=self._rmm, rmatvec=self._mv,
-                           rmatmat=self._mm, column_layout=self.layout, dtype=self.dtype,
-                           device=self.device)
+        H: Any = RowOperator(self.column_layout, self._rmv, matmat=self._rmm, rmatvec=self._mv,
+                             rmatmat=self._mm, column_layout=self.layout, dtype=self.dtype,
+                             device=self.device)
+        H._stored = self._stored_everywhere()
+        H._key = self._key
+        if hasattr(self, "is_symmetric"):
+            H.is_symmetric = self.is_symmetric
+        return H
 
     @property
     def T(self) -> RowOperator:
@@ -201,9 +214,15 @@ class RowOperator:
                 return fn(self.layout.checked("conjugate", lambda: x.conj().resolve_conj())).conj()
             return product
 
-        return RowOperator(self.column_layout, conjugate(self._rmv), matmat=conjugate(self._rmm),
-                           rmatvec=conjugate(self._mv), rmatmat=conjugate(self._mm),
-                           column_layout=self.layout, dtype=self.dtype, device=self.device)
+        T = RowOperator(self.column_layout, conjugate(self._rmv), matmat=conjugate(self._rmm),
+                        rmatvec=conjugate(self._mv), rmatmat=conjugate(self._mm),
+                        column_layout=self.layout, dtype=self.dtype, device=self.device)
+        T._stored = self._stored_everywhere()
+        return T
+
+    def _stored_everywhere(self):
+        own = self._stored or self._local_rows is not None
+        return bool(self.layout.sum(int(own)) == self.layout.size)
 
     def _with_rows(self, matrix: Any) -> RowOperator:
         """An operator of the same kind for other explicit local rows."""
@@ -269,15 +288,30 @@ def as_row_operator(A: Any, *, comm: Any = None) -> RowOperator:
         mm = getattr(A, "matmat", None)
         if mv is None:
             mv = getattr(A, "__matmul__", None)
-            if mm is None:
+            if mm is None and takes_blocks(A, inverse=False):
                 mm = mv
-        return np.dtype(A.dtype), mv, mm
+        elif mm is not None and not belongs(A, "matmat", "matvec"):
+            mm = None
+        rmv = rmm = None
+        if isinstance(A, RowOperator) and (A._rmv is not None or not own_method(A.rmatvec)):
+            rmv = A.rmatvec
+            rmm = A.rmatmat if belongs(A, "rmatmat", "rmatvec") else None
+        # The solvers do not use the adjoint, so a replaced one can stay where it is.
+        own = all(f is None or own_method(f) and getattr(f, "__self__", None) is A for f in (mv, mm))
+        flags = {name: getattr(A, name) for name in ("is_symmetric", "is_hermitian")
+                 if isinstance(A, RowOperator) and hasattr(A, name)}
+        return (np.dtype(A.dtype), mv, mm, rmv, rmm, flags), own
 
     group = layout.comm if isinstance(layout, RowLayout) else _comm(comm)
-    dt, mv, mm = _checked(group, "square operator", validate)
+    (dt, mv, mm, rmv, rmm, flags), own = _gathered(group, "square operator", validate)
     assert isinstance(layout, RowLayout)
     layout.require_same((layout.counts, dt.str, isinstance(A, RowOperator),
                          getattr(A, "_local_rows", None) is not None), "square operator")
-    if isinstance(A, RowOperator):
+    if not isinstance(A, RowOperator):
+        return RowOperator(layout, mv, matmat=mm, dtype=dt)
+    if all(own):
         return A
-    return RowOperator(layout, mv, matmat=mm, dtype=dt)
+    # A product of the user can raise on one rank only.
+    op: Any = RowOperator(layout, mv, matmat=mm, rmatvec=rmv, rmatmat=rmm, dtype=dt, device=A.device)
+    vars(op).update(flags)
+    return op

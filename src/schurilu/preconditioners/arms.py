@@ -12,9 +12,10 @@ from scipy.sparse import csr_matrix, spmatrix
 from scipy.sparse.linalg import LinearOperator
 
 from schurilu import backend as _backend
-from schurilu._operators import apply_native, csr
+from schurilu._operators import apply_native, csr, described, native_solve
 from schurilu._params import check_int, check_real
 from schurilu.preconditioners._base import (
+    _on_gpu,
     _magnitudes, _reciprocal, _replacement_pivot, _row_mean_abs, _subtract_scaled, _vanishing,
     _warn_replaced_pivots,
 )
@@ -139,6 +140,10 @@ def _pilu(B, F, E, C, droptol, lfil, scaled, dtype):
     Brows = _rows_of(B)
     Frows = _rows_of(F)
 
+    def row_size(left, right):
+        # Scaled rows have size about one; other rows need the mean of |a_ij|.
+        return 1 if scaled else _row_mean_abs(np.concatenate([left, right]))
+
     for i in range(nB):
         bc, bv = Brows[i]
         if not np.any(bv != 0):
@@ -199,9 +204,7 @@ def _pilu(B, F, E, C, droptol, lfil, scaled, dtype):
         U_c.append(ucols)
         U_v.append(uvals.copy())
         if _vanishing(t, limits):
-            # Scaled rows have size about one; other rows need the mean of |a_ij|.
-            unit = 1 if scaled else _row_mean_abs(np.concatenate([bv, fv]))
-            t = _replacement_pivot(t, limits.dtype.type(0.0001 + drop1) * unit, limits)
+            t = _replacement_pivot(t, limits.dtype.type(0.0001 + drop1) * row_size(bv, fv), limits)
             replaced.append(i)
         piv[i] = t
         dinv[i] = _reciprocal(t)
@@ -281,7 +284,8 @@ def _pilu(B, F, E, C, droptol, lfil, scaled, dtype):
             tnorm = float(np.cumsum(a)[-1])
         if tnorm == 0.0:
             scols = np.array([i], dtype=np.int64)
-            svals = np.ones(1, dtype=dtype)
+            svals = np.full(1, row_size(ev, cv), dtype=dtype)
+            replaced.append(nB + i)
         else:
             tmax = float(a.max())
             tabs = drop4 * (tmax / tnorm) * tmax / a.size
@@ -403,6 +407,7 @@ def _ilut_last(S, drop5, drop6, fil5, fil6, pivot, permtol, dtype):
     return L, piv, dinv, U, colperm, npiv, (len(replaced), replaced[0] if replaced else -1)
 
 
+@native_solve
 class _TriFactors:
 
     def __init__(self, L, piv, dinv, U):
@@ -506,6 +511,7 @@ def _coupling(A, x):
     return result
 
 
+@native_solve
 class ARMSResult:
 
     def __init__(self, n, levels, last, dtype, params, last_solver):
@@ -574,12 +580,12 @@ class ARMSResult:
                 return op
             return ("scaled_order", level.p, level.q, level.D1, level.D2, op)
 
-        op = self.last._fac._native(dtype)
+        op = described(self.last._fac, dtype)
         if self.last.colperm is not None:
             op = ("permute", None, self.last.colperm, op)
         op = scaled(self.last, op)
         for level in reversed(self.levels):
-            op = scaled(level, ("arms", level.nB, level._fac._native(dtype),
+            op = scaled(level, ("arms", level.nB, described(level._fac, dtype),
                                 csr(level.E, dtype), csr(level.F, dtype), op))
         return op
 
@@ -671,6 +677,13 @@ def arms(
     """Build a multilevel ARMS preconditioner using ITSOL or armsC ordering."""
     if not isinstance(variant, str) or variant not in ("itsol", "armsc"):
         raise ValueError(f"variant must be 'itsol' or 'armsc', got {variant!r}")
+    if _on_gpu(A, backend):
+        from schurilu import parallel
+
+        if variant == "armsc":
+            options["check_stability"] = check_stability
+        return parallel.arms(A, nlev, droptol=droptol, lfil=lfil, variant=variant,
+                             check_finite=check_finite, **options)  # type: ignore[return-value]
     if variant == "itsol":
         A = _canonical_csr(A, options.get("dtype"), check_finite)
         dtype = get_dtype(A, options.get("dtype"))

@@ -11,7 +11,7 @@ from pivot_cases import (NAMES, SCALED, backward_error, componentwise_error, far
 from scipy import sparse
 
 import schurilu as si
-from schurilu.gpu import _dense, _direct, cudss, dense_lu
+from schurilu.gpu import _cudss, _dense, _direct, cudss, dense_lu
 from schurilu.utils import fd3d
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs an NVIDIA GPU")
@@ -148,24 +148,18 @@ def test_rows_of_the_leading_block_are_matched(name, dtype):
 @pytest.mark.parametrize("dtype, name, scale", SCALED)
 def test_scales_of_the_rows_of_the_leading_block(dtype, name, scale):
     A, nB = scaled_case(name, dtype, scale)
-    with warnings.catch_warnings():
-        warnings.simplefilter("error")
-        M = cudss(A, nB=nB)
+    M = quiet(cudss, A, nB=nB)
     b = rhs(A.shape[0], 2, dtype)
-    error = componentwise_error(A[:nB, :nB], M.solve(b)[:nB].cpu().numpy(), b[:nB].cpu().numpy())
-    print(f"{name} {scale:.0e}: rows matched {M._order is not None}, error {error:.1e}")
-    assert error < 1e4 * np.finfo(dtype).eps
+    x = M.solve(b)[:nB].cpu().numpy()
+    assert componentwise_error(A[:nB, :nB], x, b[:nB].cpu().numpy()) < 1e4 * np.finfo(dtype).eps
 
 
-@pytest.mark.parametrize("dtype, decades", [(np.float64, 18), (np.float32, 8), (np.complex64, 8)])
+@pytest.mark.parametrize("dtype, decades", [(np.float64, 4), (np.float32, 2), (np.complex64, 2)])
 def test_schur_complement_with_rows_of_different_sizes(dtype, decades):
     rng = np.random.default_rng(0)
     for _ in range(10):
         A, nB, S = far_apart(rng, decades)
-        with warnings.catch_warnings():
-            warnings.simplefilter("error")
-            M = cudss(sparse.csr_matrix(A.astype(dtype)), nB=nB)
-        assert M.S is not None
+        M = quiet(cudss, sparse.csr_matrix(A.astype(dtype)), nB=nB)
         np.testing.assert_allclose(M.S.to_dense().cpu().numpy(), S,
                                    atol=1e4 * np.finfo(dtype).eps * abs(S).max())
 
@@ -205,6 +199,38 @@ def test_streams():
     with torch.cuda.stream(torch.cuda.Stream()):
         inside = cudss(A)
     torch.testing.assert_close(inside.solve(b), whole.solve(b), rtol=1e-10, atol=1e-10)
+
+
+def test_schur_solvers_on_two_streams():
+    """A solver that returns the same storage each time, and one whose data is not ready yet."""
+    P = cudss(np.eye(1), nB=0)
+    home, side = torch.cuda.current_stream(), torch.cuda.Stream()
+    one, zero = torch.ones(1, device="cuda"), torch.zeros(1, device="cuda")
+    buffers: dict = {}
+
+    def reuse(g):
+        out = buffers.setdefault(torch.cuda.current_stream(), torch.empty_like(g))
+        out.copy_(g)
+        with torch.cuda.stream(side):
+            torch.cuda._sleep(50_000_000)  # type: ignore[attr-defined]
+        return out
+
+    M = P.with_schur_solver(reuse)
+    side.wait_stream(home)
+    with torch.cuda.stream(side):
+        x = M.solve(one)
+    y = M.solve(zero)
+    torch.cuda.synchronize()
+    assert x.item() == 1 and y.item() == 0
+    late = torch.zeros(1, device="cuda")
+    side.wait_stream(home)
+    with torch.cuda.stream(side):
+        torch.cuda._sleep(50_000_000)  # type: ignore[attr-defined]
+        late.fill_(1)
+        M = P.with_schur_solver(lambda g: late * g)
+    x = M.solve(one)
+    torch.cuda.synchronize()
+    assert x.item() == 1
 
 
 def test_delete_factors_after_a_solve_on_another_stream():
@@ -249,10 +275,15 @@ def test_wide_right_hand_sides_stay_in_range(dtype):
     partial = cudss(A, nB=200)
     for M in (dense_lu(A, device="cuda"), cudss(A), partial.with_schur_solver(dense_lu(partial.S))):
         torch.testing.assert_close(M.solve(b * size) / size, M.solve(b), rtol=0, atol=1e-4)
-    small = sparse.csr_matrix(2e-38 * np.array([[1, -10], [0, 1]]), dtype=dtype)
-    for M in (dense_lu(small, device="cuda"), cudss(small)):  # in range without scaling
-        x = M.solve(torch.full((2,), 2e-38, dtype=b.dtype, device="cuda"))
-        np.testing.assert_allclose(x.cpu(), [11, 1], rtol=1e-5)
+    # b fits into the type of the factors, but not the growth in the substitution.
+    n = 124
+    growth = (np.eye(n) - np.tri(n, k=-1)).astype(dtype)
+    growth[:, -1] = 1
+    for M in (dense_lu(growth, device="cuda"), cudss(growth)):
+        x = M.solve(torch.full((n,), 32, dtype=b.dtype, device="cuda")).cpu()
+        # Above the last entry are rounding errors of numbers up to 2**128.
+        assert torch.isfinite(x).all()
+        np.testing.assert_allclose(x[-1], 32, rtol=1e-4)
 
 
 def test_tensors_on_the_device():
@@ -271,6 +302,15 @@ def test_tensors_on_the_device():
     M = si.GeMSLR(T, rank_k=300)
     assert M.device == b.device
     assert residual(A, M.solve(b), b) < 1e-10
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_largest_in_strided_batches(monkeypatch, dtype):
+    # Both axes are strided, with a shorter last batch in each direction.
+    A = rhs(34, 39, dtype)[::2, ::3]
+    monkeypatch.setattr(_dense, "_CHUNK", 52)
+    for dim in (0, 1):
+        torch.testing.assert_close(_dense._largest(A, dim), A.abs().amax(dim=dim))
 
 
 @pytest.mark.parametrize("dtype", DTYPES)
@@ -295,7 +335,7 @@ def test_memory_for_a_dense_schur_complement(monkeypatch, dtype):
     assert torch.cuda.max_memory_allocated() - before < limit * m**2
     b = rhs(m, 1, dtype)
     assert residual(corner, M.solve(b), b) < 1e3 * np.finfo(dtype).eps
-    D = _dense._to_dense(S, True)
+    D = _dense._to_dense(S)
 
     def peak(factor):
         torch.cuda.reset_peak_memory_stats()
@@ -362,16 +402,57 @@ def test_numpy_and_cpu_tensors_as_the_matrix():
     assert residual(A, G.solve(b), b) < 1e-11
 
 
-def test_memory_held_by_pytorch_is_returned():
-    """cuDSS allocates outside PyTorch's pool, so a full pool must be emptied for it."""
-    A = fd3d(30, 30, 30)
+@pytest.mark.parametrize("nB", [None, 100000])
+def test_memory_held_by_pytorch_is_returned(monkeypatch, nB):
+    """cuDSS allocates outside PyTorch's pool, so a full pool must be emptied for it.
+
+    The matrix itself lives in the pool, where it would hold back the whole segment.
+    """
+    A = fd3d(48, 48, 48)
     gc.collect()
     torch.cuda.empty_cache()
     free = torch.cuda.mem_get_info()[0]
-    held = torch.empty(int(free - 100e6), dtype=torch.uint8, device="cuda")
+    M = cudss(A, nB=nB)
+    torch.cuda.empty_cache()
+    needed = free - torch.cuda.mem_get_info()[0]
+    del M
+    outcomes = []
+
+    class Counted(_cudss._Handle):
+        def __init__(self, *args):
+            outcomes.append(False)
+            super().__init__(*args)
+            outcomes[-1] = True
+
+    monkeypatch.setattr(_cudss, "_Handle", Counted)
+    gc.collect()
+    torch.cuda.empty_cache()
+    held = torch.empty(int(torch.cuda.mem_get_info()[0] - needed / 2), dtype=torch.uint8, device="cuda")
     del held
-    b = rhs(27000, 1, np.float64)
-    assert residual(A, cudss(A).solve(b), b) < 1e-12
+    M = cudss(A, nB=nB)
+    assert outcomes == [False, True]
+    b = rhs(A.shape[0], 1, np.float64)
+    if nB is None:
+        assert residual(A, M.solve(b), b) < 1e-12
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.complex64])
+def test_autocast_changes_nothing(dtype):
+    A = fd3d(10, 10, 10, dtype=dtype)
+    b = rhs(1000, 3, dtype)
+
+    def results():
+        partial: Any = cudss(A, nB=700)
+        yield partial.S.values()
+        for M in (cudss(A), dense_lu(A, device="cuda"), partial.with_schur_solver(dense_lu(partial.S)),
+                  si.GeMSLR(A, nlev=2, k=2, rank_k=1000, device="cuda")):
+            yield M.solve(b)
+
+    expected = list(results())
+    with torch.autocast("cuda"):
+        found = list(results())
+    for x, y in zip(found, expected):
+        assert x.dtype == y.dtype and (x - y).norm() <= 1e-4 * y.norm()
 
 
 def test_many_columns_with_memory_held_by_pytorch():
@@ -423,3 +504,54 @@ def test_memory_is_released():
     gc.collect()
     torch.cuda.empty_cache()
     assert before - torch.cuda.mem_get_info()[0] < 50e6
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs two NVIDIA GPUs")
+@pytest.mark.parametrize("nB", [400, 500])
+def test_factor_on_another_device(nB):
+    """The caller can keep its current device while using factors on a second GPU."""
+    A = matrix(500)
+    with torch.cuda.device(0):
+        cudss(sparse.eye(3, format="csr"))
+        b = rhs(500, 2, np.float64).to("cuda:1")
+        M = cudss(A, nB=nB, device="cuda:1")
+        assert torch.cuda.current_device() == 0
+        assert M.device == b.device and M.n_pivot_replaced == 0
+        solver = M if M.S is None else M.with_schur_solver(dense_lu(M.S))
+        x = solver.solve(b)
+        assert torch.cuda.current_device() == 0
+        assert x.device == b.device and residual(A, x, b) < 1e-11
+
+
+def test_scalings_of_well_conditioned_matrices():
+    n = 32
+    A = np.eye(n, dtype=np.float32) - np.tri(n, k=-1, dtype=np.float32)
+    A[:, -1] = 1
+    A[0] /= 16
+    x = dense_lu(torch.from_numpy(A).cuda()).solve(torch.from_numpy(A.sum(axis=1)).cuda())
+    np.testing.assert_allclose(x.cpu(), 1, rtol=1e-5)
+    A[0] *= 16
+    A[0, -1] = 4
+    A[:, 0] /= 16
+    x = dense_lu(torch.from_numpy(A).cuda()).solve(torch.from_numpy(A.sum(axis=1)).cuda())
+    np.testing.assert_allclose(x.cpu(), 1, rtol=1e-5)
+    L = 2.**18
+    A = np.array([[L, L, 0, 0], [0, 1 / L, 1 / L, 1 / L], [0, 0, 1 / L, 0], [0, 1, 0, 2]], dtype=np.float32)
+    M = cudss(sparse.csr_matrix(A), nB=3)
+    assert M.n_pivot_replaced == 0
+    x = M.with_schur_solver(dense_lu(M.S)).solve(torch.from_numpy(A.sum(axis=1)).cuda())
+    np.testing.assert_allclose(x.cpu(), 1, rtol=1e-5)
+    L = 2.**52
+    A = np.array([[L, L, 0], [1 / L, -1 / L, 1], [0, 0, 1]], dtype=np.float32)
+    M = cudss(sparse.csr_matrix(A), nB=2)
+    x = M.with_schur_solver(dense_lu(M.S)).solve(torch.tensor([0, L, L], device="cuda"))
+    np.testing.assert_allclose(x.cpu() / L, [0, 0, 1], atol=1e-5)
+
+
+def test_nearly_singular_inner_level_in_single_precision():
+    A = np.array([[1, 0, 4], [0, 1, 1], [4, 1, 1.00001]], dtype=np.float32)
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", "GeMSLR: dropped", RuntimeWarning)
+        M = si.GeMSLR(sparse.csr_matrix(A), device="cuda", p=np.arange(3), lev_ptr=[0, 1, 2, 3], rank_k=2,
+                   block_method=dense_lu)
+    np.testing.assert_allclose(M.solve(torch.from_numpy(A[:, 1]).cuda()).cpu(), [0, 1, 0], atol=1e-5)

@@ -50,18 +50,66 @@ SuperLU with SuperLU's own column ordering turned off
 ```text
 p ← reorder(A, ordering), or perm if given
 B ← A(p, p)                         # duplicates summed, explicit zeros removed
-if droptol is 0 or None:  lu ← splu(B)                         # complete LU
-else:                     lu ← spilu(B, drop_tol, fill_factor)  # incomplete LU
-solve(b):  y ← lu.solve(b(p));  x(p) ← y
+if droptol is 0 or None:  lu ← splu(R B)                       # complete LU, R scales the rows
+else:                     lu ← spilu(B, drop_tol, fill_factor)  # incomplete LU, R = I
+solve(b):  y ← lu.solve(R b(p));  x(p) ← y
 ```
 
-SuperLU factors $P_r B = L U$, where $P_r$ is a row permutation from
+SuperLU factors $P_r R B = L U$, where $P_r$ is a row permutation from
 partial pivoting. `diag_pivot_thresh` is, in SciPy's words, the
 threshold used for a diagonal entry to be an acceptable pivot. In the
 incomplete case, `drop_tol` is the drop tolerance and `fill_factor` an
 upper bound on the fill ratio. SuperLU options that `superlu` does not
 pass (such as SciPy's `drop_rule` and the expert `options`) keep SciPy's
 defaults.
+
+### Row scaling
+
+Partial pivoting compares the entries of a column, which come from
+different rows. If the rows have very different units, it picks rows by
+their units and the solution loses accuracy. Before a complete LU,
+`superlu` therefore multiplies each row by the power of two that brings its
+largest entry into $[0.5, 1)$, if the smallest of these row maxima is below
+$0.1$ times the largest, as in SuperLU's expert driver `dgssvx`. The scaled
+rows still differ by a factor of up to 2, so the diagonal entry stays the
+pivot if it is at least half of the largest candidate
+(`diag_pivot_thresh=0.5`, unless you pass your own).
+
+The rows stay as they are, and the factors are those of `splu`, if
+
+- the row maxima are within a factor of 10 of each other,
+- each diagonal entry is the largest in its column, as in many
+  discretized diffusion problems: the pivots are good without scaling, and
+  scaled rows would bring more fill, or
+- an entry would underflow.
+
+If the columns have different units, the largest entries of the rows are in
+the large columns, and scaling the rows can also move pivots off the diagonal
+and bring more fill. Pass `scale=False` if the units of the rows are
+comparable.
+
+```python
+import numpy as np
+import schurilu as si
+from schurilu.utils import fd3d
+
+rng = np.random.default_rng(0)
+x, d = rng.standard_normal(900), 10.0 ** rng.uniform(-4, 4, 900)
+A = fd3d(30, 30).multiply(d[:, None]).tocsr()     # each row in its own unit
+for scale in (True, False):
+    M = si.superlu(A, droptol=0, scale=scale)
+    r = np.abs(A @ x - A @ M.solve(A @ x)) / (abs(A) @ np.abs(x))
+    print(f"scale={scale!s:6} fill={si.factor_nnz(M) / A.nnz:3.0f}  accurate={r.max() < 1e-14}")
+```
+
+<!-- output -->
+```text
+scale=True   fill=  5  accurate=True
+scale=False  fill= 15  accurate=False
+```
+
+Incomplete LU does not scale the rows. If their units differ much, scale $A$
+and $b$ first: SuperLU can otherwise find the matrix singular.
 
 Before factoring, `superlu` rejects matrices that are singular by
 structure: an empty row or column, or a zero diagonal together with
@@ -186,7 +234,8 @@ with `superlu` in place of SciPy's `splu`, with the same 29 iterations.
 | `fill_factor` | `20.0` | Upper bound on the fill ratio, passed to `spilu`; at least 1. SciPy's own default is 10. Not used for complete LU. |
 | `ordering` | `"nd"` | Symmetric ordering: `"nd"` (or `"nested_dissection"`), `"amd"`, `"rcm"` or `"natural"`. |
 | `perm` | `None` | Explicit new-to-old permutation; overrides `ordering`. |
-| `diag_pivot_thresh` | `None` | SuperLU's threshold for accepting the diagonal as pivot; `None` keeps SciPy's default. |
+| `diag_pivot_thresh` | `None` | SuperLU's threshold for accepting the diagonal as pivot; `None` keeps SciPy's default, or uses 0.5 if the rows are scaled. |
+| `scale` | `True` | Scale the rows before the complete LU if their sizes differ much; see [row scaling](#row-scaling). Not used for incomplete LU. |
 | `check_finite` | `True` | Check `A` for NaN and Inf; see [skipping the checks](/guide/backends/#skipping-the-checks). |
 
 `float32`, `float64`, `complex64` and `complex128` matrices keep their

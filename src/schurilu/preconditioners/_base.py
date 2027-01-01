@@ -6,11 +6,11 @@ from typing import Any, Optional, Tuple
 import numpy as np
 import numpy.typing as npt
 from scipy import sparse
-from scipy.sparse import csr_matrix, diags, identity
+from scipy.sparse import csr_matrix, diags
 from scipy.sparse.linalg import LinearOperator
 
 from schurilu import backend as _backend
-from schurilu._operators import csr, solve_columns, vector, vectors
+from schurilu._operators import csr, native_solve, solve_columns, vector, vectors
 from schurilu.utils._helpers import _canonical_csr, _check_finite, get_dtype
 
 from ._schur import TwoLevel
@@ -33,6 +33,15 @@ def _factor_input(A, dtype, *, double_work=False,
         if check_finite:
             _check_finite(A.data, work)
     return A, dtype
+
+
+def _on_gpu(A, backend=None) -> bool:
+    """Whether A is a matrix on a GPU, whose vectors are tensors."""
+    if getattr(A, "tensors", False) is not True:
+        return False
+    if backend is not None:
+        raise TypeError("backend= selects CPU kernels; remove it for a matrix on a GPU")
+    return True
 
 
 def _magnitudes(entries):
@@ -174,7 +183,7 @@ def _resize_pivot(pivot, magnitude, size):
 def _vanishing(pivot, limits):
     """Whether a pivot is zero or so small that its reciprocal exceeds limits.max.
 
-    The factorizations with their own pivot rules (iluc, ilutp, arms) replace only these.
+    ilutp and arms replace only these. iluc also tests for rounding errors.
     """
     return abs(pivot) <= pivot.real.dtype.type(1) / pivot.real.dtype.type(limits.max)
 
@@ -195,34 +204,113 @@ def _warn_replaced_pivots(count: int, first: int, name: str) -> None:
         )
 
 
-def _factor_block(method, block, values, **options):
-    """ILU of a block of a matrix with the given values.
-
-    An all-zero block has no size of its own, so its pivots follow the size of these values.
-    """
+def _factor_block(method, block, zero_block_pivots, **options):
+    """ILU of a block of a matrix. If the block is zero, its pivots are zero_block_pivots()."""
     n = block.shape[0]
     if n == 0 or block.data.any():
         return method(block, **options)
     # Not below the smallest pivot that the method keeps.
-    size = max(_TypicalSize(values).times(_ZERO_ROW_PIVOT), np.finfo(block.dtype).tiny)
-    M = method(identity(n, dtype=block.dtype, format="csr") * block.dtype.type(size), **options)
+    pivots, tiny = zero_block_pivots(), np.finfo(block.dtype).tiny
+    pivots = np.where(np.abs(pivots) < tiny, tiny, pivots).astype(block.dtype)
+    M = method(diags(pivots).tocsr(), **options)
     M.n_pivot_replaced, M.first_pivot_replaced = n, 0
     _warn_replaced_pivots(n, 0, method.__name__)
     return M
 
 
-def _warn_unstable_solve(result, name: str) -> None:
-    """Warn when finite factors still overflow in the triangular solves (pivot growth).
+_ZERO_BLOCK_PIVOT = 0.02
+# One term this far above the median of its sum: the rest of the sum is lost to rounding.
+_DOMINANT_TERM = 1e6
+# A diagonal entry so far below the size of its row and column says nothing about the pivot.
+_SMALL_DIAGONAL = 1e-5
 
-    The right-hand side has the size of the pivots, so that the scaling of A cancels.
-    """
+
+def _row_maxima(A):
+    return A.max(axis=1).toarray().ravel()
+
+
+def _schur_diagonal(A, ids, eliminated):
+    """Diagonal of -E D^-1 F in the rows ids, with the diagonal D of A in the rows eliminated.
+    Zero where there is no usable estimate."""
+    d = A.diagonal()[eliminated]
+    used = d != 0
+    if not used.any():
+        return np.zeros(len(ids), dtype=A.dtype)
+    eliminated, d = eliminated[used], d[used]
+    size = _magnitudes(d)
+    root = np.sqrt(size)
+    left = (A[ids][:, eliminated] @ diags(1 / root)).tocsr()
+    right = (diags(size / d / root) @ A[eliminated][:, ids]).T.tocsr()
+    terms = csr_matrix(left.multiply(right))
+    terms.eliminate_zeros()
+    count = np.diff(terms.indptr)
+    sizes = _magnitudes(terms.data)
+    total = np.asarray(csr_matrix((sizes, terms.indices, terms.indptr),
+                                  shape=terms.shape).sum(axis=1)).ravel()
+    estimate = -np.asarray(terms.sum(axis=1)).ravel()
+    estimate = np.where(_magnitudes(estimate) > _ZERO_ROW_PIVOT * total, estimate, total)
+    order = np.lexsort((sizes, np.repeat(np.arange(len(ids)), count)))
+    some = np.flatnonzero(count)
+    median = sizes[order[terms.indptr[some] + (count[some] - 1) // 2]]
+    largest = sizes[order[terms.indptr[some + 1] - 1]]
+    estimate[some[~(largest <= _DOMINANT_TERM * median)]] = 0
+    # The size of a row of E D^-1 F times that of a column, with E and F balanced.
+    left, right = (csr_matrix((_magnitudes(X.data), X.indices, X.indptr), shape=X.shape)
+                   for X in (left, right))
+    balance = np.sqrt(_row_maxima(right.T) / _row_maxima(left.T))
+    balance[~((balance > 0) & np.isfinite(balance))] = 1
+    bound = _row_maxima(left @ diags(balance)) * _row_maxima(right @ diags(1 / balance))
+    usable = np.isfinite(total) & (_magnitudes(estimate) >= _SMALL_DIAGONAL * bound)
+    return np.where(usable, estimate, 0)
+
+
+def _zero_block_pivots(A, rows, cols, eliminated=None):
+    """The pivots of an all-zero block of A, relative to the largest entry of A in the row and the
+    column of each pivot. Neither tiny entries there nor huge entries elsewhere change them.
+    With the rows eliminated before the block, an estimate of the diagonal of its Schur complement
+    comes first: it follows any scaling of the rows and columns of A."""
+    data = A.data.astype(np.complex128 if A.dtype.kind == "c" else np.float64)
+    parts = data.view(np.float64)
+    # Scaled by a power of two, the moduli do not overflow.
+    shift = int(np.frexp(np.max(np.abs(parts), initial=0))[1])
+    with np.errstate(under="ignore"):
+        sizes = csr_matrix((_magnitudes(np.ldexp(parts, -shift).view(data.dtype)),
+                            A.indices, A.indptr), shape=A.shape)
+        largest = np.maximum(_row_maxima(sizes[rows]), _row_maxima(sizes[:, cols].T))
+        pivots = np.ldexp(_ZERO_BLOCK_PIVOT * largest, shift)
+    pivots[largest == 0] = _ZERO_BLOCK_PIVOT
+    if eliminated is None or not len(eliminated):
+        return pivots
+    scaled = csr_matrix((np.ldexp(parts, -shift).view(data.dtype), A.indices, A.indptr),
+                        shape=A.shape)
+    with np.errstate(all="ignore"):
+        estimate = _schur_diagonal(scaled, rows, eliminated)
+        estimate = np.ldexp(estimate.view(np.float64), shift).view(data.dtype)
+        size = _magnitudes(estimate)
+    usable = (size > 0) & (size <= np.finfo(A.dtype).max)
+    return np.where(usable, estimate, pivots)
+
+
+def _warn_unstable_solve(result, name: str) -> None:
+    """Warn when finite factors still overflow in the triangular solves (pivot growth)."""
+    if result._overflows():
+        warnings.warn(
+            f"{name}: the factors are finite but the triangular solves overflow "
+            "(unstable factorization: pivot growth)",
+            RuntimeWarning,
+            stacklevel=3,
+        )
+
+
+def _overflows(result) -> bool:
+    """Solve for a right-hand side of the size of the pivots, so that the scaling of A cancels."""
     n = result.nB
     if n == 0:
-        return
+        return False
     D = result._diagonal()
     if not (np.isfinite(D).all() and np.isfinite(result.L.data).all()
             and np.isfinite(result.U.data).all()):
-        return
+        return False
     dtype = result.dtype
     precision = np.finfo(dtype)
 
@@ -247,17 +335,9 @@ def _warn_unstable_solve(result, name: str) -> None:
             # No common scale leaves room for sums of large pivots and keeps
             # the small ones normal. Probe the two groups separately.
             small = pivots < np.ldexp(precision.tiny, shift)
-            bad = (unstable(np.where(small, 0, pivots), shift)
-                   or unstable(np.where(small, pivots, 0), 0))
-        else:
-            bad = unstable(pivots, shift)
-    if bad:
-        warnings.warn(
-            f"{name}: the factors are finite but the triangular solves overflow "
-            "(unstable factorization: pivot growth)",
-            RuntimeWarning,
-            stacklevel=3,
-        )
+            return (unstable(np.where(small, 0, pivots), shift)
+                    or unstable(np.where(small, pivots, 0), 0))
+        return unstable(pivots, shift)
 
 
 _INT32_MAX = np.iinfo(np.int32).max
@@ -293,10 +373,12 @@ def _result_from_arrays(arrays, n: int, nB: int, dtype, *, backend="cpp") -> "IL
     return result
 
 
+@native_solve
 class ILUResult:
     """Unit lower L, reciprocal pivots D, strict upper U and optional Schur blocks."""
 
     _nonfinite_message = "ILU factors contain NaN or Inf"
+    _overflows = _overflows
 
     def __init__(
         self,

@@ -1,7 +1,7 @@
 """What the direct solvers share: devices, matrix input and right-hand sides."""
 from __future__ import annotations
 
-import warnings
+from types import MethodType
 from typing import Any, NamedTuple, Optional, Tuple
 
 import numpy as np
@@ -9,44 +9,18 @@ from scipy.sparse import csr_matrix
 
 from schurilu.utils._helpers import _NONFINITE, _check_finite, ensure_csr
 
-try:
-    import torch
-except ModuleNotFoundError as exc:
-    if exc.name != "torch":
-        raise
-    raise ImportError("Install schurilu[gpu] to use the GPU solvers") from exc
-
-with warnings.catch_warnings():
-    # PyTorch warns once per process that CSR tensors are in beta.
-    warnings.simplefilter("ignore")
-    torch.zeros(0, 0, device="cpu").to_sparse_csr()
+from ._csr import DTYPES, full_precision, ldexp, torch
+from ._csr import torch_device as _any_device
 
 _CHUNK = 2**20  # entries that are checked at once
 
-DTYPES = {
-    torch.float32: np.dtype(np.float32),
-    torch.float64: np.dtype(np.float64),
-    torch.complex64: np.dtype(np.complex64),
-    torch.complex128: np.dtype(np.complex128),
-}
-
 
 def torch_device(device) -> torch.device:
-    """The device with its index, after checking that it can be used."""
+    """The device with its index, after a check that it can be used. An Apple GPU has no direct solver."""
     d = torch.device(device)
-    if d.type == "cpu":
-        return d
-    if d.type != "cuda":
+    if d.type not in ("cpu", "cuda"):
         raise ValueError(f"device must be 'cpu' or 'cuda', got {str(d)!r}")
-    if torch.version.cuda is None:
-        raise RuntimeError(f"device='cuda' needs a CUDA build of PyTorch, but torch "
-                           f"{torch.__version__} has no CUDA support")
-    if not torch.cuda.is_available():
-        raise RuntimeError("device='cuda': PyTorch finds no usable NVIDIA GPU")
-    index = torch.cuda.current_device() if d.index is None else d.index
-    if index >= torch.cuda.device_count():
-        raise ValueError(f"device {str(d)!r} does not exist, {torch.cuda.device_count()} GPU(s) found")
-    return torch.device("cuda", index)
+    return _any_device(d)
 
 
 def unwrap(A, device) -> Tuple[Any, Any]:
@@ -73,6 +47,7 @@ def _increasing(ptr, col) -> bool:
 
 def _all_finite(values) -> bool:
     """torch.isfinite takes up to twice the memory of a tensor, so look at parts of it."""
+    values = values.detach()  # torch refuses a complex view of the entries of a CSR tensor
     finite = torch.ones((), dtype=torch.bool, device=values.device)
     width = max(1, values.numel() // max(1, len(values)))
     for part in values.split(max(1, _CHUNK // width)):
@@ -142,7 +117,9 @@ def csr_tensor(A, device, check_finite=True, copy=True) -> torch.Tensor:
             A = A.astype(dtype)
         if check_finite:
             _check_finite(A.data, dtype)
-    ptr, col, val = (torch.from_numpy(np.array(v)).to(device) for v in (A.indptr, A.indices, A.data))
+    # Where long double has 64 bits it equals float64, but PyTorch does not take it.
+    ptr, col, val = (torch.from_numpy(v.astype(v.dtype.str)).to(device)
+                     for v in (A.indptr, A.indices, A.data))
     return torch.sparse_csr_tensor(ptr, col, val, size=A.shape, device=device,
                                    check_invariants=False)
 
@@ -154,6 +131,9 @@ class HostStream:
 
     def synchronize(self) -> None:
         pass
+
+    def __reduce__(self) -> str:
+        return "_host_stream"  # there is only one, also for copies of a solver
 
 
 _host_stream = HostStream()
@@ -180,31 +160,94 @@ class Columns(NamedTuple):
     tail: tuple
     dtype: torch.dtype
     split: bool  # real and imaginary parts are separate rows
-    scale: Any  # powers of two taken out of each row
+    scale: Any  # exponents of the powers of two taken out of each row
 
 
-def _row_scale(rows, dtype):
-    """Exponents in two halves that bring the largest entry in each row to about 1.
+EMPTY = -2**20  # the exponent of a row of zeros, which any scale fits
 
-    They are zero where this entry is a normal number in dtype, as in superlu.
+
+def _row_scale(rows, dtype, room):
+    """Exponents that bring the largest entry in each row to about 1.
+
+    They are zero where this entry is a normal number in dtype, as in superlu. With room, all rows
+    are scaled, to half of the range of dtype above their largest entry.
     """
     if not rows.numel():
         return None
     parts = torch.view_as_real(rows.resolve_conj()).flatten(1) if rows.is_complex() else rows
     largest = parts.abs().amax(dim=1, keepdim=True)
     limits = torch.finfo(dtype)
-    fits = (largest <= limits.max) & (largest >= limits.tiny)
-    exponent = torch.where(fits, 0, torch.frexp(largest)[1])
-    # One factor 2**exponent could overflow for subnormal entries.
+    exponent = torch.frexp(largest)[1]
+    if room:
+        exponent = torch.where(torch.isfinite(largest), exponent + _half(dtype), 0)
+    else:
+        fits = (largest <= limits.max) & (largest >= limits.tiny)
+        exponent = torch.where(fits, 0, exponent)
+    return torch.where(largest == 0, EMPTY, exponent)
+
+
+def _half(dtype):
+    """Half of the largest exponent of dtype."""
+    return int(np.frexp(torch.finfo(dtype).max)[1]) // 2
+
+
+def _finite(x) -> bool:
+    return bool((torch.isfinite(x) if isinstance(x, torch.Tensor) else np.isfinite(x)).all())
+
+
+def _fill(x, other):
+    """x with the entries of other where it is not finite."""
+    if isinstance(x, torch.Tensor):
+        return torch.where(torch.isfinite(x), x, other)
+    return np.where(np.isfinite(x), x, other)
+
+
+def limited(exponent, dtype):
+    """The nearest exponent for which 2**exponent and 2**-exponent are normal numbers."""
+    top = int(np.frexp(torch.finfo(dtype).max)[1]) - 2
+    return exponent.clamp(-top, top)
+
+
+def powers(exponent, dtype):
+    """2**exponent in a real type."""
+    return ldexp(torch.ones_like(exponent, dtype=dtype), exponent)
+
+
+def shifted(x, exponent, dtype):
+    """x * 2**exponent, where 2**exponent alone could overflow."""
     half = torch.div(exponent, 2, rounding_mode="floor")
-    return half, exponent - half
+    return x * powers(half, dtype) * powers(exponent - half, dtype)
 
 
-def _scaled(rows, scale, sign):
+def scaled(rows, scale, sign):
     """Scale in double precision, where the powers of two are exact."""
-    for exponent in scale:
-        rows = rows * torch.ldexp(torch.ones_like(exponent, dtype=torch.float64), sign * exponent)
-    return rows
+    return shifted(rows, torch.where(scale == EMPTY, 0, sign * scale), torch.float64)
+
+
+def equilibrate(rows, cols, val, shape, steps=10):
+    """Exponents r and c for which the rows and columns of 2**(r_i + c_j) a_ij have maxima near 1.
+
+    This is Ruiz's iteration on the exponents of the entries, which cannot overflow.
+    """
+    size = torch.view_as_real(val).abs().amax(-1) if val.is_complex() else val.abs()
+    keep = size > 0
+    rows, cols = rows[keep], cols[keep]
+    exponent = torch.frexp(size[keep])[1].to(torch.float32)
+    r, c = (torch.zeros(n, dtype=torch.float32, device=val.device) for n in shape)
+    for _ in range(steps):
+        now = exponent + r[rows] + c[cols]
+        for x, index in ((r, rows), (c, cols)):
+            largest = torch.full_like(x, -torch.inf).scatter_reduce(0, index, now, "amax")
+            x -= torch.where(largest > -torch.inf, largest / 2, 0)
+    return tuple(limited(x.round().to(torch.int32), size.dtype) for x in (r, c))
+
+
+def returns_new_memory(solve) -> bool:
+    """Whether solve is a method of our own solvers, which also order the streams themselves."""
+    if type(solve) is not MethodType or solve.__func__ is not DirectSolver.solve:
+        return False
+    solver = solve.__self__
+    return type(solver).__module__.startswith("schurilu.gpu.") and "_solve" not in vars(solver)
 
 
 class DirectSolver:
@@ -235,22 +278,25 @@ class DirectSolver:
             stream.wait_stream(self._home)
             record(stream, *self._tensors())
 
-    def _at_home(self, solve, B: torch.Tensor) -> Any:
-        """Apply a user's solver on the stream of the setup.
+    def _at_home(self, solve, B: torch.Tensor, home=None) -> Any:
+        """Apply a user's solver on its home stream, by default that of the setup.
 
         The memory that it holds is unknown. PyTorch can reuse that memory as soon as the solver
-        is deleted, which is safe only for work on this stream.
+        is deleted, and the solver can return the same storage again, which is safe only for work
+        on this stream. So solve must return a copy of what the solver returns.
         """
+        home = self._home if home is None else home
         stream = current_stream(self.device)
-        if stream == self._home:
-            return solve(B)
-        self._home.wait_stream(stream)
+        if stream == home:
+            with full_precision(self.device):
+                return solve(B)
+        home.wait_stream(stream)
         try:
-            with torch.cuda.stream(self._home):
+            with torch.cuda.stream(home), full_precision(self.device):
                 X = solve(B)
         finally:
-            stream.wait_stream(self._home)
-            record(self._home, B)
+            stream.wait_stream(home)
+            record(home, B)
         if isinstance(X, torch.Tensor):
             record(stream, X)
         return X
@@ -260,11 +306,11 @@ class DirectSolver:
         raise NotImplementedError
 
     def _enter(self, b, n: Optional[int] = None,
-               like: Optional[Columns] = None) -> Tuple[torch.Tensor, Columns]:
+               like: Optional[Columns] = None, room: bool = False) -> Tuple[torch.Tensor, Columns]:
         """The columns of b as the rows of a tensor, and what _leave needs to undo it.
 
         A b in a wider type can be out of range for the factors, so its columns are scaled.
-        With like, b must have the columns of an earlier one and is scaled as that was.
+        With like, b must have the columns of an earlier one, and one scale must fit both.
         """
         n = self.n if n is None else n
         array = not isinstance(b, torch.Tensor)
@@ -289,21 +335,24 @@ class DirectSolver:
         if split:
             rows = torch.cat((rows.real, rows.imag))
         scale = None
+        if torch.finfo(b.dtype).max > torch.finfo(self._torch_dtype).max:
+            scale = _row_scale(rows, self._torch_dtype, room)
         if like is not None:
             if tuple(b.shape[1:]) != like.tail or split != like.split:
                 raise ValueError("y must have the columns and the kind (real or complex) of b")
-            scale = like.scale
-        elif torch.finfo(b.dtype).max > torch.finfo(self._torch_dtype).max:
-            scale = _row_scale(rows, self._torch_dtype)
+            if like.scale is not None:
+                scale = like.scale if scale is None else torch.maximum(scale, like.scale)
+            elif scale is not None:
+                scale = scale.clamp(min=0)
         if scale is not None:
-            rows = _scaled(rows, scale, -1)
+            rows = scaled(rows, scale, -1)
         # cuDSS reads the memory, which a lazy conjugate or negative view does not describe.
         rows = rows.to(self._torch_dtype).resolve_conj().resolve_neg().contiguous()
         return rows, Columns(array, tuple(b.shape[1:]), dtype, split, scale)
 
     def _leave(self, X: torch.Tensor, like: Columns) -> Any:
         if like.scale is not None:
-            X = _scaled(X, like.scale, 1)
+            X = scaled(X, like.scale, 1)
         if like.split:
             re, im = X.chunk(2)
             X = torch.complex(re, im)
@@ -315,7 +364,13 @@ class DirectSolver:
         if not rows.numel():
             return self._leave(rows.clone(), like)
         self._visit()
-        return self._leave(self._solve(rows), like)
+        with full_precision(self.device):
+            x = self._leave(self._solve(rows), like)
+            if like.scale is not None and not _finite(x):
+                # The substitution can leave the range of the factors although b and x do not.
+                rows, like = self._enter(b, room=True)
+                x = _fill(x, self._leave(self._solve(rows), like))
+        return x
 
     def __call__(self, b) -> Any:
         return self.solve(b)

@@ -52,7 +52,12 @@ cluster, load the installed one before you install mpi4py.
 
 The [parallel interface](https://github.com/Hitenze/SchurILU/blob/main/docs/usage.md#parallel-cpu-preconditioners),
 `import schurilu.parallel as sip`, uses PyTorch's CPU threads for sparse
-products, Krylov solvers, ILU, FSAI, ARMS and GeMSLR. The
+products, Krylov solvers, ILU, FSAI, ARMS and GeMSLR. With a CUDA build of
+PyTorch, `sip.SpMV(A, device="cuda")` puts a matrix on an
+[NVIDIA GPU](https://github.com/Hitenze/SchurILU/blob/main/docs/usage.md#matrices-on-an-nvidia-gpu)
+for products, FSAI(0), ILU(0) and triangular solves. On a Mac, `device="mps"`
+does so on the [Apple GPU](https://github.com/Hitenze/SchurILU/blob/main/docs/usage.md#matrices-on-an-apple-gpu)
+in single precision, where PCG and FGMRES can iterate as well. The
 [distributed interface](https://github.com/Hitenze/SchurILU/blob/main/docs/distributed.md),
 `from schurilu import distributed as dist`, spreads the rows of a matrix over
 MPI processes. The base install keeps its NumPy and SciPy dependencies.
@@ -120,12 +125,19 @@ With sparse LU it converges in **29 iterations**, before the first restart.
 | [Crout ILU and ILUT with column pivoting](https://github.com/Hitenze/SchurILU/blob/main/docs/usage.md#ilut-crout-ilu-and-ilutp) | `iluc`, `ilutp` |
 | [Multilevel preconditioners](https://github.com/Hitenze/SchurILU/blob/main/docs/usage.md#arms) | `arms`, [`GeMSLR`](https://github.com/Hitenze/SchurILU/blob/main/docs/usage.md#gemslr-and-graph-partitioning) |
 | [Sparse approximate inverse and SuperLU](https://github.com/Hitenze/SchurILU/blob/main/docs/usage.md#fsai0-and-superlu) | `fsai0`, `superlu` |
+| [Preconditioners over MPI rows](https://github.com/Hitenze/SchurILU/blob/main/docs/distributed-preconditioners.md) | `distributed.block_jacobi`, `distributed.ras`, `distributed.schur` |
 | [Krylov methods](https://github.com/Hitenze/SchurILU/blob/main/docs/usage.md#solvers-and-right-hand-sides), one or [several right-hand sides](https://github.com/Hitenze/SchurILU/blob/main/docs/usage.md#several-right-hand-sides) | `fgmres`, `fgmrez`, `pcg`, `solve`, `planczos`, `arnoldi` |
+| [Single precision preconditioners](https://github.com/Hitenze/SchurILU/blob/main/docs/usage.md#preconditioners-in-single-precision) in double precision solvers | `mixed` |
 | [Smallest or largest eigenpairs](https://github.com/Hitenze/SchurILU/blob/main/docs/extreme.md) of a symmetric or Hermitian operator or pencil | `eigen.extreme`, `eigen.trlan` |
+| [Eigenpairs closest to a shift](https://github.com/Hitenze/SchurILU/blob/main/docs/near.md) of a symmetric or Hermitian matrix or pencil | `eigen.near` |
 | [Selected eigenpairs](https://github.com/Hitenze/SchurILU/blob/main/docs/eigs.md) of a general matrix or operator | `eigen.eigs` |
+| [All eigenpairs in an interval](https://github.com/Hitenze/SchurILU/blob/main/docs/evsl.md) of a symmetric or Hermitian operator or pencil | `eigen.evsl` |
 | [Spectral bounds, density and eigenvalue counts](https://github.com/Hitenze/SchurILU/blob/main/docs/spectrum.md) | `eigen.spectrum_bounds`, `eigen.spectral_density`, `eigen.eigenvalue_count` |
+| [Kernel matrices](https://github.com/Hitenze/SchurILU/blob/main/docs/kernels.md) of point sets, without storing them | `kernels.matrix`, `kernels.CustomKernel` |
+| [Preconditioners for kernel matrices](https://github.com/Hitenze/SchurILU/blob/main/docs/kernel-preconditioners.md) | `kernels.nystrom`, `kernels.fsai`, `kernels.afn` |
+| [H² and HSS compression](https://github.com/Hitenze/SchurILU/blob/main/docs/kernel-hierarchies.md) of kernel matrices | `kernels.h2`, `kernels.hss` |
 | [Lanczos quadrature](https://github.com/Hitenze/SchurILU/blob/main/docs/lanczos.md) and [selected PCG iterates](https://github.com/Hitenze/SchurILU/blob/main/docs/pcg-snapshots.md) | `lanczos_tridiagonal`, `pcg_snapshots` |
-| [Matrices and vectors spread over MPI processes](https://github.com/Hitenze/SchurILU/blob/main/docs/distributed.md) | `distributed.matrix`, `distributed.RowLayout`, `distributed.RowOperator`, `distributed.pcg` |
+| [Matrices and vectors spread over MPI processes](https://github.com/Hitenze/SchurILU/blob/main/docs/distributed.md), with [FGMRES](https://github.com/Hitenze/SchurILU/blob/main/docs/distributed-fgmres.md) and [PCG](https://github.com/Hitenze/SchurILU/blob/main/docs/distributed-pcg.md) | `distributed.matrix`, `distributed.RowLayout`, `distributed.RowOperator`, `fgmres`, `pcg` |
 | [Reordering](https://github.com/Hitenze/SchurILU/blob/main/docs/usage.md#reordering-utilities) | `ddpq`, `rcm`, `amd`, `nested_dissection`, `permute` |
 
 ## Examples and tests

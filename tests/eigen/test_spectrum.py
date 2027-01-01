@@ -169,7 +169,7 @@ def test_inexact_mass_solves(hermitian):
             eigen.slice_spectrum(d, 101., 112., 4)
         count = eigen.eigenvalue_count(A, M, 101., 104., bounds=bounds, **solve(8))
         assert abs(count - np.count_nonzero((w >= 101) & (w <= 104))) < 6
-    with pytest.warns(RuntimeWarning, match="error of bsolve"):
+    with pytest.warns(RuntimeWarning, match="errors of the solves with M"):
         eigen.eigenvalue_count(A, M, 101., 104., method="lanczos", nvec=2, hermitian=hermitian,
                                bsolve=lambda x: 1.003*exact.solve(x))
     with pytest.raises(ValueError, match="bsolve does not apply"):
@@ -345,7 +345,7 @@ def test_zero_eigenvalues_of_a_graph_laplacian():
 @pytest.mark.parametrize("method", ["lanczos", "kpm"])
 def test_wrong_square_root_of_the_inverse_mass(method, complex_):
     A, M, w = pencil(100, 100., complex_)
-    L = la.cholesky(M, lower=True)
+    L = np.linalg.cholesky(M)
 
     def density(W):
         return eigen.spectral_density(A, M, method=method, bsqrt=W, hermitian=complex_)
@@ -388,7 +388,7 @@ def test_ill_conditioned_mass(complex_, operator):
     A, M, w = pencil(cond=1e8, complex_=complex_)
     options = dict(hermitian=complex_, msteps=60, nvec=100, sigma=1.)
     if operator:
-        C = la.cholesky(M, lower=True)
+        C = np.linalg.cholesky(M)
         options.update(bsolve=lambda x: la.cho_solve((C, True), x),
                        bsqrt=lambda x: la.solve_triangular(C, x, lower=True, trans="C"))
         A, M = aslinearoperator(A), aslinearoperator(M)
@@ -403,7 +403,7 @@ def test_ill_conditioned_mass(complex_, operator):
 @pytest.mark.parametrize("complex_", [False, True])
 def test_kpm_error_does_not_grow_with_the_mass_condition(complex_):
     X, M, _ = pencil(n=200, cond=1e8, complex_=complex_)
-    C, Q = la.cholesky(M, lower=True), la.eigh(X)[1]
+    C, Q = np.linalg.cholesky(M), la.eigh(X)[1]
     A = ((C @ Q)*np.linspace(0., 1., 200)) @ (C @ Q).conj().T
     d = eigen.spectral_density((A + A.conj().T)/2, M, method="kpm", hermitian=complex_)
     assert d.count_stderr(.2, .6) < 2
@@ -583,6 +583,51 @@ def test_callback_for_an_indefinite_mass(hermitian):
 
 
 @pytest.mark.parametrize("hermitian", [False, True])
+def test_callback_for_a_mass_with_few_small_entries(hermitian):
+    # Rounding errors of the largest mass exceed the smallest one.
+    for seed in range(8):
+        rng = np.random.default_rng(seed)
+        m = np.full(200, 1e15)
+        m[rng.choice(200, 5, replace=False)] = 1.
+        w = rng.random(200)
+        ends = eigen.spectrum_bounds(sp.diags(w*m), sp.diags(m), bsolve=lambda x: (x.T/m).T,
+                                     hermitian=hermitian)
+        assert ends[0] <= w.min() and ends[1] >= w.max()
+
+
+@pytest.mark.parametrize("hermitian", [False, True])
+def test_callback_for_masses_of_both_signs_and_very_different_sizes(hermitian):
+    for size, unit in ((1e6, 1.), (1e9, 1.), (1e12, 1.), (1e9, 1e-250), (1e9, 1e250)):
+        for seed in range(4):
+            rng = np.random.default_rng(seed)
+            m, i = np.full(80, size), rng.permutation(80)[:6]
+            m[i] = .01    # these hide the negative one in most random vectors
+            m[i[0]] = -1.
+            m *= unit
+            A, M = sp.diags(rng.random(80)*m), sp.diags(m)
+            options = dict(bsolve=lambda x: (x.T/m).T, hermitian=hermitian)
+            with pytest.raises(ValueError, match="positive definite"):
+                eigen.spectrum_bounds(A, M, **options)
+            with pytest.raises(ValueError, match="positive definite"):
+                eigen.eigenvalue_count(A, M, .3, .5, **options)
+
+
+@pytest.mark.parametrize("hermitian", [False, True])
+def test_callback_with_the_errors_of_an_ill_conditioned_factorization(hermitian):
+    # Solves with M = L L^T of condition 1e10 have errors far above the unit roundoff.
+    for seed in range(4):
+        rng = np.random.default_rng(seed)
+        Q, w = np.linalg.qr(rng.standard_normal((120, 120)))[0], rng.random(120)
+        L = Q * np.sqrt(np.geomspace(1e-10, 1., 120))
+        M, A = L @ L.T, (L * w) @ L.T
+        M, A = .5*(M + M.T), .5*(A + A.T)
+        factor = la.cho_factor(M)
+        lo, hi = eigen.spectrum_bounds(A, M, bsolve=lambda x: la.cho_solve(factor, x),
+                                       hermitian=hermitian)
+        assert lo <= w.min() + 1e-5 and hi >= w.max() - 1e-5 and hi - lo < 1.1
+
+
+@pytest.mark.parametrize("hermitian", [False, True])
 def test_operators_are_checked(hermitian):
     A, M, _ = pencil(complex_=hermitian)
     name = "Hermitian" if hermitian else "symmetric"
@@ -629,3 +674,27 @@ def test_invalid_options():
         eigen.slice_spectrum(d, 2., 0., 4)
     with pytest.raises(TypeError):
         eigen.slice_spectrum(d, 0., 2., 2.5)
+
+
+@pytest.mark.parametrize("call", [
+    lambda A: eigen.spectrum_bounds(A.matvec, n=30),
+    lambda A: eigen.spectrum_bounds(A),
+    lambda A: eigen.trlan(A.matvec, 30, 2).eigenvalues,
+    lambda A: eigen.extreme(A, 2).eigenvalues,
+    lambda A: eigen.near(A, 2, 3.2, hermitian=True,
+                         solve_shift=lambda z, b: (b.T / (A.d - z)).T).eigenvalues,
+], ids=["product", "bounds", "trlan", "extreme", "near"])
+def test_operator_with_an_attribute_called_layout(call):
+    """Only the rows of a distributed matrix count as a layout."""
+    class Operator:
+        shape, dtype, d = (30, 30), np.dtype(float), np.arange(1., 31.)
+
+        def matvec(self, x):
+            return (self.d * x.T).T
+
+        __matmul__ = matvec
+
+    A = Operator()
+    want = call(A)
+    A.layout = "C"
+    np.testing.assert_array_equal(call(A), want)

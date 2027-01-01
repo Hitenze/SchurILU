@@ -15,11 +15,13 @@ from ._common import (
     block_rhs,
     iteration_limit,
     iteration_matrix,
+    on_apple_gpu,
     operators,
     run_solver,
     true_residual,
     use_block,
 )
+from ._vectors import layout_of, require_serial, torch_module
 
 
 def _rotation(a, b):
@@ -87,6 +89,12 @@ def fgmres(
     vectors at once if they are a LinearOperator with matmat or have a true attribute
     ``accepts_blocks``.
 
+    A can also be a RowOperator of schurilu.distributed, with the local rows of b, or a matrix
+    on a PyTorch device, with b as a tensor there. x is a tensor if A takes tensors. These run
+    "pseudo", also for "auto". Of them only a RowOperator of a single process on NumPy arrays
+    has "block". In "pseudo" a column that does not converge returns its best iterate, and
+    stops early if its residual has grown by 1/eps.
+
     Parameters that matter only for k >= 2:
 
     method : {"auto", "pseudo", "block"}
@@ -104,6 +112,12 @@ def fgmres(
     A block cycle stores up to 2 * restart * block_size vectors. Blocks narrowed by deflation
     run longer cycles in them. M may change between steps. info is 0 for a column whose
     recomputed residual meets its tolerance, otherwise the number of iterations used.
+
+    On an Apple GPU, A is a matrix from ``sip.SpMV(A, device="mps")``. Then b, x0 and x are
+    float32 tensors of shape (n,) there, M is a preconditioner there or None, and all vectors
+    stay on the GPU. With b in double precision on the CPU and ``M=si.mixed(M)`` for such an M,
+    the iterations run on the GPU and x has the accuracy of double precision. This is for one
+    right-hand side at a time and can take more iterations than a solve on the CPU.
     """
     return _fgmres(A, b, x0, M, tol, maxiter, restart, atol, callback,
                    complex_work=False, method=method, block_size=block_size, deflation=deflation,
@@ -112,6 +126,34 @@ def fgmres(
 
 def _fgmres(A, b, x0, M, tol, maxiter, restart, atol, callback, *, complex_work, method,
             block_size, deflation, backend):
+    solvers: Any = None
+    rows = layout_of(A)
+    # Several processes have no block method yet, a single one can use that of the serial solver.
+    if (rows is not None and rows.size == 1 and getattr(A, "device", None) is None and np.ndim(b) == 2
+            and np.shape(b)[1] > 1 and (method == "block" or block_size is not None or deflation is not None)):
+        from schurilu.distributed._fgmres import serial_operator
+
+        complex_work = complex_work or any(getattr(op, "dtype", None) is not None
+                                           and np.dtype(op.dtype).kind == "c" for op in (A, M))
+        A = serial_operator(A)
+    elif rows is not None:
+        from schurilu.distributed import _fgmres as solvers
+    elif on_apple_gpu(A):    # before the tensors of other devices, whose sums take double precision
+        from schurilu.gpu._krylov import single
+
+        restart = iteration_limit(restart, "restart", 1)
+        if complex_work:
+            raise TypeError("fgmrez works in complex double precision, which an Apple GPU does not "
+                            "have; use fgmres")
+        return single(A, b, x0, M, tol, atol, maxiter, restart, callback, backend, method=method,
+                      block_size=block_size, deflation=deflation)
+    elif torch_module(A, b) is not None:
+        from . import _tensors as solvers
+    if solvers is not None:
+        return solvers.fgmres(A, b, x0, M, tol, maxiter, restart, atol, callback,
+                              complex_work=complex_work, method=method, block_size=block_size,
+                              deflation=deflation, backend=backend)
+    require_serial("but A is not a RowOperator", A=A, M=M)
     restart = iteration_limit(restart, "restart", 1)
     maxiter = iteration_limit(maxiter, "maxiter", 0)
     b = block_rhs(b)

@@ -100,7 +100,7 @@ for l = 1, …, t − 1:  L(l) U(l) ← ILU of B(l)
 L(t) U(t) ← ILU of the last separator A(t)
 for l = t − 1, …, 1
     run Arnoldi on v ↦ v − Ŝ(l) M(l+1)⁻¹ v      # rank_k Schur vectors
-    drop Schur directions whose eigenvalue is within √ε of 1
+    drop Schur directions whose eigenvalue is within √ε (l > 1: 0.01) of 1
     Z(l) ← Schur vectors;  G(l) ← (I − H(l))⁻¹
 ```
 
@@ -136,7 +136,10 @@ SchurILU's details:
   the separator size.
 - **Safeguards.** Directions whose eigenvalue lies within $\sqrt{\varepsilon}$
   (times the largest eigenvalue modulus, if that exceeds one) of 1 are
-  removed with a warning, since $I - H_l$ would be nearly singular. If
+  removed with a warning, since $I - H_l$ would be nearly singular. Inside
+  ($l > 1$) the limit is 0.01, without a warning, and the level above gets one
+  more direction for each one removed: an inner Schur complement can be nearly
+  singular although $A$ is not. If
   $I - H_l$ is singular anyway, that level gets no correction.
 - **Precision.** A nonempty correction is computed in at least double
   precision, and the preconditioner then reports that type. Complex

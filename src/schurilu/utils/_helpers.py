@@ -32,8 +32,12 @@ def ensure_csr(A: Union[spmatrix, npt.ArrayLike], finite: bool = False) -> csr_m
 def _canonical_csr(A, dtype=None, check_finite=False) -> csr_matrix:
     """Canonical CSR storage; with check_finite, raise on NaN or Inf in A or after narrowing."""
     if not sparse.issparse(A):
+        if hasattr(A, "_local_rows"):
+            raise TypeError("A is distributed over MPI ranks. Precondition it with "
+                            "schurilu.distributed.ras(A, method), for example method=schurilu.ilut")
         if getattr(A, "tensors", False) is True:
-            raise TypeError(f"expected a matrix on the CPU, got one on {A.device}")
+            raise TypeError(f"expected a matrix on the CPU, got one on {A.device}. Factor the CPU "
+                            "matrix and move the solve with schurilu.parallel.prepare(M, device=...)")
         matrix = csr_matrix(A)
         if check_finite:
             _check_finite(matrix.data)
@@ -42,6 +46,8 @@ def _canonical_csr(A, dtype=None, check_finite=False) -> csr_matrix:
     if A.format in ("csr", "csc") and A.ndim == 2:
         # Some SciPy versions leave the cached ordering flags stale after setdiag.
         matrix = type(A)((A.data, A.indices, A.indptr), shape=A.shape, copy=False)
+        if len(A.data) > A.indptr[-1]:
+            A = matrix  # without the unused storage
         if matrix.has_canonical_format:
             if check_finite:
                 _check_finite(A.data)

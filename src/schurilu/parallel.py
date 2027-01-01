@@ -1,4 +1,4 @@
-"""CPU sparse operators using PyTorch's intra-op threads."""
+"""Sparse operators on PyTorch's CPU threads, and matrices on a GPU."""
 
 from __future__ import annotations
 
@@ -7,7 +7,8 @@ import copy
 import functools
 import sys
 from pathlib import Path
-from typing import Any, Sequence, Union, overload
+from types import MethodType
+from typing import TYPE_CHECKING, Any, Sequence, Union, overload
 
 import numpy as np
 import numpy.typing as npt
@@ -16,8 +17,12 @@ from scipy.sparse.linalg import LinearOperator
 
 import schurilu as si
 from schurilu import backend as _backend
-from schurilu._operators import _ParallelPlan, checked, csr, permutation
+from schurilu._operators import (
+    _ParallelPlan, action, checked, csr, has_own_solve, native_solve, own_action, own_method,
+    permutation, takes_blocks,
+)
 from schurilu._params import check_int, check_nB
+from schurilu.preconditioners._base import _on_gpu, _warn_replaced_pivots, _warn_unstable_solve
 from schurilu.utils._helpers import _canonical_csr, ensure_csr, get_dtype
 
 if not _backend.compiled_available():
@@ -30,9 +35,12 @@ except ModuleNotFoundError as exc:
         raise
     raise ImportError("Install schurilu[parallel] to use the parallel backend") from exc
 
+if TYPE_CHECKING:
+    from schurilu.gpu import GpuMatrix
+
 __all__ = ["GeMSLR", "Prepared", "SpMV", "arms", "fsai0", "ilu0", "iluk", "ilut", "prepare"]
 
-_Matrix = Union[spmatrix, npt.ArrayLike, torch.Tensor]
+_Matrix = Union[spmatrix, npt.ArrayLike, torch.Tensor, "GpuMatrix"]
 _DType = Union[npt.DTypeLike, torch.dtype, None]
 
 _library = {"darwin": "libtorch_cpu.dylib", "win32": "torch_cpu.dll"}.get(sys.platform, "libtorch_cpu.so")
@@ -247,14 +255,51 @@ class _Plan(_ParallelPlan):
         return torch.from_numpy(x) if isinstance(b, torch.Tensor) else x
 
     def to_linear_operator(self) -> LinearOperator:
-        return LinearOperator(self.shape, matvec=self, matmat=self, dtype=self.dtype)
+        # If op(x) was replaced in a derived class, it comes before the solve or matvec of this package.
+        apply: Any = action(self) if own_method(MethodType(type(self).__call__, self)) else self
+        if has_own_solve(self) and own_action(self):
+            return LinearOperator(self.shape, matvec=apply, matmat=apply, dtype=self.dtype)
+
+        def column(x):    # a method of the user can return the same storage again
+            return np.array(apply(np.array(x).reshape(-1)))
+
+        def block(X):
+            return np.array(apply(np.array(X, order="C")))
+
+        return LinearOperator(self.shape, matvec=column, matmat=block if takes_blocks(self) else None,
+                              dtype=self.dtype)
 
 
+@_no_backend
+def _matrix_device(A, *, device=None) -> torch.device:
+    """Where SpMV(A, device=device) puts the matrix."""
+    return torch.device(device if device is not None else A.device if _on_gpu(A) else "cpu")
+
+
+@native_solve
 class SpMV(_Plan):
-    """Reusable CSR matrix product, including rectangular matrices."""
+    """Reusable CSR matrix product, including rectangular matrices.
+
+    With device="cuda" or "mps" the matrix goes to the GPU, and the result is a GpuMatrix. Its
+    products and the preconditioners built from it take and return tensors on that device.
+    An Apple GPU ("mps") takes only float32.
+    """
+
+    def __new__(cls, A: Any = None, /, *args: Any, device: Any = None, **options: Any) -> Any:
+        # A derived class can take other arguments, which only its own __init__ knows.
+        A = options.pop("A", A)
+        if cls is SpMV and _matrix_device(A, *args, device=device, **options).type != "cpu":
+            from schurilu.gpu import GpuMatrix
+
+            return GpuMatrix(A, device=A.device if device is None else device)
+        return super().__new__(cls)
 
     @_no_backend
-    def __init__(self, A: _Matrix) -> None:
+    def __init__(self, A: _Matrix, *, device: Any = None) -> None:
+        if _matrix_device(A, device=device).type != "cpu":
+            raise TypeError(f"{type(self).__name__} runs on the CPU; use SpMV itself for a matrix on a GPU")
+        if _on_gpu(A):
+            A = getattr(A, "_matrix")
         matrix = ensure_csr(_array(A, matrix=True), finite=True)
         if matrix.ndim != 2:
             raise ValueError("expected a 2-D matrix")
@@ -277,6 +322,7 @@ class SpMV(_Plan):
     __matmul__ = __call__
 
 
+@native_solve
 class Prepared(_Plan):
     """Reusable solve plan for the factors.
 
@@ -290,7 +336,16 @@ class Prepared(_Plan):
     def __init__(self, factor, *, ordering="wavefront", p=None, widths=(), readonly=True):
         if not hasattr(factor, "_native"):
             raise TypeError("expected SchurILU factors with a native solve")
-        self.factor = factor
+        if not has_own_solve(factor):
+            raise TypeError(f"a method of {type(factor).__name__} was replaced, and a plan would not call it")
+        if not isinstance(readonly, (bool, np.bool_)):
+            raise TypeError("readonly must be True or False")
+        self.readonly = bool(readonly)
+        self.factor = own = factor
+        if isinstance(factor, si.ILUResult):
+            # with_schur_solver and a copy on a GPU start from _own, so later changes to factor do
+            # not reach them either.
+            self._own = own = factor if readonly else _copy_ilu(factor)
         self.n = factor.n
         self.dtype = np.dtype(factor.dtype)
         if isinstance(factor, si.ARMSResult):
@@ -300,16 +355,14 @@ class Prepared(_Plan):
         self.p = np.arange(self.n, dtype=np.int64) if p is None else permutation(p, self.n)
         self.p.flags.writeable = False
         self.setup_widths = tuple(widths)
-        desc = factor._native(self.dtype)
+        desc = own._native(self.dtype)
         if p is not None:
             desc = ("permute", self.p, self.p, desc)
-        if not isinstance(readonly, (bool, np.bool_)):
-            raise TypeError("readonly must be True or False")
-        self.readonly = bool(readonly)
-        self._op = _unwrap(desc) if self.readonly else _snapshot(desc)
+        in_place = self.readonly or own is not factor
+        self._op = _unwrap(desc) if in_place else _snapshot(desc)
         super().__init__((self.n, self.n), self.dtype)
-        if self.readonly:  # not before the plan exists, which can fail
-            _freeze(self._op, factor)
+        if in_place:  # not before the plan exists, which can fail
+            _freeze(self._op, own)
 
     def _descriptor(self, dtype):
         return self._op if dtype == self.dtype else _snapshot(self._op, dtype)
@@ -334,22 +387,17 @@ class Prepared(_Plan):
     __call__ = solve
 
 
-class _PreparedILU(Prepared):
-    def __init__(self, factor, *, readonly=True, **options):
-        if isinstance(readonly, (bool, np.bool_)) and not readonly:
-            # Plan from a private copy, which with_schur_solver reuses, so later
-            # changes to factor reach neither.
-            own = copy.copy(factor)
-            for name in ("L", "D", "U", "E", "F", "perm"):  # perm: ILUTP
-                value = getattr(own, name, None)
-                if value is not None:
-                    setattr(own, name, value.copy())
-            super().__init__(own, readonly=True, **options)
-            self.factor, self.readonly, self._own = factor, False, own
-        else:
-            super().__init__(factor, readonly=readonly, **options)
-            self._own = factor
+def _copy_ilu(factor):
+    own = copy.copy(factor)
+    for name in ("L", "D", "U", "E", "F", "perm"):  # perm: ILUTP
+        value = getattr(own, name, None)
+        if value is not None:
+            setattr(own, name, value.copy())
+    return own
 
+
+@native_solve
+class _PreparedILU(Prepared):
     def with_schur_solver(self, solver, *, p=None, q=None) -> Prepared:
         rows = self.p if p is None else permutation(p, self.n)[self.p]
         cols = rows if q is None else permutation(q, self.n, "q")[self.p]
@@ -357,10 +405,19 @@ class _PreparedILU(Prepared):
 
 
 @_no_backend
-def prepare(factor, *, readonly: bool = True) -> Prepared:
+def prepare(factor, *, readonly: bool = True, device: Any = None) -> Prepared:
+    """A solve plan for the CPU threads, or a copy of the factors on a GPU: "cuda" or "mps"."""
+    if device is not None and torch.device(device).type != "cpu":
+        return _to_gpu(factor, device)
     if isinstance(factor, si.ILUResult):
         return _PreparedILU(factor, readonly=readonly)
     return Prepared(factor, readonly=readonly)
+
+
+def _to_gpu(factor, device) -> Any:
+    from schurilu.gpu import _prepare
+
+    return _prepare.prepare(factor, device)
 
 
 _NATIVE_DTYPES = tuple(np.dtype(t) for t in (np.float32, np.float64, np.complex64, np.complex128))
@@ -379,7 +436,21 @@ def _permute(A, p):
     return B
 
 
-def _ilu(method, A, nB, ordering, leaf_size, readonly, check_finite, **options):
+def _ilu0_on_gpu(A, nB, ordering, leaf_size, check_finite, check_stability, modified, dtype) -> Any:
+    from schurilu.gpu import _ilu0
+
+    M = _ilu0.ilu0(A, nB, modified, _dtype(dtype), ordering=ordering, leaf_size=leaf_size,
+                   check_finite=check_finite)
+    _warn_replaced_pivots(M.n_pivot_replaced, M.first_pivot_replaced, "ilu0")
+    if check_stability:
+        _warn_unstable_solve(M, "ilu0")
+    return M
+
+
+def _ilu(method, A, nB, ordering, leaf_size, readonly, check_finite, **options) -> Any:
+    if _on_gpu(A):
+        M = _ilu(method, A._matrix, nB, ordering, leaf_size, True, check_finite, **options)
+        return _to_gpu(M, A.device)
     A = _array(A, matrix=True)
     dtype = options["dtype"] = get_dtype(A, _dtype(options.get("dtype")))
     # Sum duplicates in double precision, as the serial functions do. The factorization
@@ -415,8 +486,11 @@ def _ilu(method, A, nB, ordering, leaf_size, readonly, check_finite, **options):
 def ilu0(A: _Matrix, nB: int | None = None, modified: bool = False, dtype: _DType = None,
          *, ordering: str = "wavefront", leaf_size: int = 64, readonly: bool = True,
          check_finite: bool = True, check_stability: bool = True) -> _PreparedILU:
-    return _ilu(si.ilu0, A, nB, ordering, leaf_size, readonly, check_finite, modified=modified,
-                dtype=dtype, check_stability=check_stability)
+    if _on_gpu(A):
+        return _ilu0_on_gpu(A, nB, ordering, leaf_size, check_finite, check_stability,
+                            modified, dtype)
+    return _ilu(si.ilu0, A, nB, ordering, leaf_size, readonly, check_finite,
+                modified=modified, dtype=dtype, check_stability=check_stability)
 
 
 @_no_backend
@@ -444,6 +518,9 @@ def ilut(A: _Matrix, droptol: float | Sequence[float] = 1e-2, lfil: int | Sequen
 @_no_backend
 def fsai0(A: _Matrix, *, repair: bool = False, readonly: bool = True,
           check_finite: bool = True) -> Prepared:
+    if _on_gpu(A):
+        M: Any = si.fsai0(A, repair=repair, check_finite=check_finite)
+        return M
     factor = _Setup().build(si.fsai0, _array(A, matrix=True), repair=repair,
                             check_finite=check_finite)
     return Prepared(factor, readonly=readonly)
@@ -452,6 +529,8 @@ def fsai0(A: _Matrix, *, repair: bool = False, readonly: bool = True,
 @_no_backend
 def arms(A: _Matrix, nlev: int | None = None, *, readonly: bool = True,
          **options: Any) -> Prepared:
+    if _on_gpu(A):
+        return _to_gpu(arms(getattr(A, "_matrix"), nlev, **options), getattr(A, "device"))
     if "dtype" in options:
         options["dtype"] = _dtype(options["dtype"])
     setup = _Setup()

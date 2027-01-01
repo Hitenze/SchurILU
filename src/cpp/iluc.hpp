@@ -47,6 +47,10 @@ template <class T> class IlucEstimator {
     }
 };
 
+// Rounding error of a pivot in units of eps times the sum of the magnitudes of its terms.
+constexpr double iluc_rounding = 16;
+
+// `largest` belongs to the dtype of the stored factors, which can be single.
 template <class T, class I>
 Factor<T> iluc(idx_t n, const I *Ap, const I *Aj, const T *Aa, double droptol,
                idx_t lfil, int drop, real_t<T> largest) {
@@ -85,6 +89,10 @@ Factor<T> iluc(idx_t n, const I *Ap, const I *Aj, const T *Aa, double droptol,
     std::vector<KeepEntry<T>> ukeep, lkeep;
     TypicalSize<T> typical(Aa, nnz);
     const R smallest = R(1) / largest;  // smaller pivots have no finite reciprocal
+    // eps times the sum of the magnitudes of the terms of each pivot bounds its rounding error.
+    const R eps = std::numeric_limits<R>::epsilon();
+    std::vector<R> terms(n);
+    for (idx_t i = 0; i < n; ++i) terms[i] = absval(D[i] * eps);
 
     for (idx_t k = 0; k < n; ++k) {
         const idx_t rs = idx_t(Ap[k]), re = idx_t(Ap[k + 1]);
@@ -150,7 +158,9 @@ Factor<T> iluc(idx_t n, const I *Ap, const I *Aj, const T *Aa, double droptol,
         }
 
         T pivot = D[k];
-        if (absval(pivot) <= smallest) {
+        // Below this a pivot has no correct digits and can stand for an exact zero.
+        const R size_k = absval(pivot), rounding = R(iluc_rounding) * terms[k];
+        if (size_k <= smallest || size_k < rounding) {
             auto sum = [&](bool beyond, R scale) {
                 R upper = 0, lower = 0;
                 for (idx_t p = rs; p < re; ++p)
@@ -180,7 +190,8 @@ Factor<T> iluc(idx_t n, const I *Ap, const I *Aj, const T *Aa, double droptol,
                 size = factor * (total / R(count)) / scale;
             else if (pivot == T(0))
                 size = typical.times(zero_row_pivot);
-            pivot = replacement_pivot(pivot, size, largest);
+            // Positive, because the phase of a rounding error is random.
+            pivot = replacement_pivot(T(size_k), std::max(size, rounding), largest);
             F.note_pivot(true, k);
         }
         D[k] = reciprocal(pivot);
@@ -228,8 +239,11 @@ Factor<T> iluc(idx_t n, const I *Ap, const I *Aj, const T *Aa, double droptol,
             const T mult = scalar_mul(wl[e.col], dk);
             Lt.push(e.col, mult);
             while (col != ukeep.end() && col->col < e.col) ++col;
-            if (col != ukeep.end() && col->col == e.col)
-                D[e.col] -= scalar_mul(mult, wu[e.col]);
+            if (col != ukeep.end() && col->col == e.col) {
+                const T term = scalar_mul(mult, wu[e.col]);
+                D[e.col] -= term;
+                terms[e.col] += absval(term * eps);
+            }
         }
 
         for (const auto &e : ukeep) U.push(e.col, wu[e.col]);

@@ -15,7 +15,7 @@ algorithm, literature and examples.
 | [ILU(0), MILU(0)](/methods/ilu0/) | Square | None: pattern of $A$ | None; tiny pivots replaced |
 | [ILU(k)](/methods/iluk/) | Square | Level of fill `lfil` | None; tiny pivots replaced |
 | [ILUT](/methods/ilut/) | Square | `droptol`, `lfil` per row of $L$ and $U$ | None; tiny pivots replaced |
-| [Crout ILU](/methods/iluc/) | Square | `droptol` with six drop rules, `lfil` per column of $L$ and row of $U$ | None; zero pivots replaced |
+| [Crout ILU](/methods/iluc/) | Square | `droptol` with six drop rules, `lfil` per column of $L$ and row of $U$ | None; tiny pivots replaced |
 | [ILUTP](/methods/ilutp/) | Square, zero diagonal allowed | `droptol`, `lfil`, separate for $L$ and $U$ | Column pivoting (`permtol`, `mband`) |
 | [Partial ILU, `TwoLevel`](/methods/partial-ilu/) | Square, 2 × 2 block form | Per block `(B, E/F, S)`, plus your Schur solver | As the underlying ILU |
 | [ARMS](/methods/arms/) | Square | Per level and block; ITSOL or armsC variant | ddPQ ordering on each level; ILUTP or SuperLU on the last |

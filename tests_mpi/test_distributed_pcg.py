@@ -9,8 +9,11 @@ pytest.importorskip("mpi4py")
 from mpi4py import MPI
 
 from schurilu.distributed import RowLayout, RowOperator, pcg, pcg_snapshots
-from schurilu.distributed._pcg import _pcg, _true_residual
+from schurilu.distributed._pcg import _pcg
 from schurilu.krylov import pcg as serial_pcg
+from schurilu.krylov._shared import true_residual
+from schurilu.krylov._vectors import Vectors
+from schurilu.utils import fd3d
 
 COMM = MPI.COMM_WORLD
 
@@ -172,6 +175,50 @@ def test_preconditioner_with_a_product_uses_solve():
     X, info = pcg(op, b, M=M, tol=1.e-10, method="pseudo", maxiter=1)
     np.testing.assert_array_equal(info, 0)
     np.testing.assert_allclose(op @ X, b, atol=1.e-11)
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64, np.complex128])
+def test_preconditioner_that_is_not_symmetric(dtype):
+    """It is rejected if it says so. Otherwise convergence still means a small residual."""
+    class Triangle:
+        is_symmetric = is_hermitian = False
+
+        def __init__(self, T):
+            self.T = T
+
+        def solve(self, x):
+            return np.linalg.solve(self.T, x) if len(x) else x
+
+        __call__ = solve
+
+    n = 24
+    rows = RowLayout.from_global_size(n)
+    A = (2.05 * np.eye(n) - np.eye(n, k=1) - np.eye(n, k=-1)).astype(dtype)
+    op = RowOperator.from_local_matrix(rows, rows.local(A))
+    rng = np.random.default_rng(4)
+    B = rng.standard_normal((n, 3)).astype(dtype)
+    single = np.finfo(dtype).eps > 1e-8
+    solved = 0
+    for weight in (.3, 1., 3., 30.):
+        T = np.tril(rows.local(A)[:, rows.start:rows.start + rows.nloc])
+        T += weight * np.tril(np.random.default_rng(rows.rank).random(T.shape), -1).astype(dtype)
+        M = Triangle(T)
+        for method in ("pseudo", "block"):
+            for P in (M, M.solve, M.__call__):
+                with pytest.raises(ValueError, match="Hermitian positive definite precond"):
+                    pcg(op, rows.local(B), M=P, method=method)
+            for tol in (1e-2, 1e-5 if single else 1e-10):
+                history = []
+                X, info = pcg(op, rows.local(B), M=lambda x: M.solve(x), method=method,
+                              tol=tol, maxiter=60, callback=history.append)
+                full = rows.allgather(X)
+                assert np.isfinite(full).all()
+                residual = np.linalg.norm(A.astype(complex) @ full - B, axis=0)
+                good = info == 0
+                assert np.all(residual[good] <= 1.001 * tol * np.linalg.norm(B, axis=0)[good])
+                np.testing.assert_allclose(history[-1][good], residual[good], rtol=1e-3)
+                solved += good.sum()
+    assert solved
 
 
 def test_callback_cannot_change_expected_shape_in_place():
@@ -343,7 +390,7 @@ def test_last_iterate_is_checked():
 def test_residual_beyond_the_range_of_the_dtype():
     rows = RowLayout.from_global_size(3)
     B = np.column_stack([np.full(rows.nloc, 1e308), np.ones(rows.nloc)])
-    R, power = _true_residual(RowOperator(rows, np.copy), B, -B)
+    R, power = true_residual(Vectors(rows), RowOperator(rows, np.copy), B, -B)
     np.testing.assert_array_equal(np.ldexp(R, power - 1), B)
 
 
@@ -359,3 +406,14 @@ def test_integer_rows_on_one_rank(wrap):
     X, info = pcg(op, B, tol=1e-10)
     np.testing.assert_array_equal(info, 0)
     np.testing.assert_allclose(op @ X, B, atol=1e-9)
+
+
+def test_preconditioner_with_dtype_none():
+    # NumPy and the serial solver read None as double precision.
+    A = fd3d(6, 6, 6).astype(np.float32)
+    rows = RowLayout.from_global_size(A.shape[0])
+    op = RowOperator.from_local_matrix(rows, A[rows.rows])
+    b = rows.random(1).astype(np.float32)
+    x, info = pcg(op, b, M=SimpleNamespace(dtype=None, solve=lambda v: v/6), tol=1e-10)
+    assert info == 0 and x.dtype == np.float64
+    assert rows.norm(b - op @ x) <= 1.01e-10*rows.norm(b)

@@ -1,4 +1,5 @@
 import warnings
+from fractions import Fraction
 
 import numpy as np
 import pytest
@@ -384,3 +385,245 @@ def test_fsai_rejects_singular_neumann_laplacian():
     D = sparse.diags(np.where(np.arange(900) % 2, 1., 3.))
     with pytest.raises(np.linalg.LinAlgError, match="positive definite"):
         fsai0(D @ A @ D)
+
+
+def _laplacian(rows, cols, weights, n):
+    """Diagonal and off-diagonal magnitudes of a graph Laplacian. The diagonal holds rounded sums."""
+    W = sparse.coo_matrix((weights, (rows, cols)), shape=(n, n))
+    W = (W + W.T).tocsr()
+    diag = np.array([np.cumsum(W.data[a:b])[-1] for a, b in zip(W.indptr, W.indptr[1:])])
+    return diag, W
+
+
+def _fsai_accepts(diag, W):
+    try:
+        fsai0(sparse.csr_matrix(sparse.diags(diag) - W))
+    except np.linalg.LinAlgError as exc:
+        assert "positive definite" in str(exc)
+        return False
+    return True
+
+
+@pytest.mark.parametrize("leaves, weight", [(20, .7), (64, .13), (90, .7), (150, 1 / 3)])
+def test_fsai_rejects_a_laplacian_with_a_rounded_diagonal(leaves, weight):
+    weights = np.full(leaves, weight)
+    diag, W = _laplacian(np.zeros(leaves, int), np.arange(1, leaves + 1), weights, leaves + 1)
+    for center in (diag[0], weights.sum(), np.nextafter(diag[0], np.inf)):
+        diag[0] = center
+        assert not _fsai_accepts(diag, W)
+
+
+def test_fsai_dominance_is_exact():
+    from schurilu.preconditioners.fsai import _dominance
+
+    off = sparse.csr_matrix(np.array([[0, 1, 2.**-60, 2.**-60], [.1, 0, .2, .3], [0, 0, 0, 0], [2.**990, 0, 0, 1e-300]]))
+    gap = _dominance(np.array([1, .6, 3, 2.**990]), off)
+    tenths = Fraction(.6) - Fraction(.1) - Fraction(.2) - Fraction(.3)
+    np.testing.assert_array_equal(gap, [-2.**-59, float(tenths), 3, -1e-300])
+
+
+@pytest.mark.parametrize("spread", [1, 3])
+def test_fsai_accepts_a_grounded_laplacian_with_a_rounded_diagonal(monkeypatch, spread):
+    """Rows that miss dominance by rounding need no further check if a strict row makes up for it."""
+    from schurilu.preconditioners import fsai
+
+    n = 4000
+    rng = np.random.default_rng(0)
+    rows = np.r_[np.arange(n - 1), np.arange(n - 60)]
+    cols = np.r_[np.arange(1, n), np.arange(60, n)]
+    diag, W = _laplacian(rows, cols, 10.**rng.uniform(-spread, spread, len(rows)), n)
+    gap = fsai._dominance(diag, W)
+    assert (gap < 0).any()
+    assert not _fsai_accepts(diag, W)
+    held = diag.copy()
+    held[7] *= 2
+    with monkeypatch.context() as patch:
+        patch.setattr(fsai, "_curvature_test", None)
+        assert _fsai_accepts(held, W)
+    # The strict row holds one component only.
+    assert not _fsai_accepts(np.r_[held, diag], sparse.block_diag([W, W], format="csr"))
+
+
+def test_fsai_shortfall_far_from_the_strict_row():
+    """Weak links to the strict row do not make up for rows that miss dominance by rounding."""
+    n = 300
+    weights = np.full(n - 1, .1)
+    weights[0] = 1e-16
+    diag, W = _laplacian(np.arange(n - 1), np.arange(1, n), weights, n)
+    diag[5:] = np.nextafter(diag[5:], 0)
+    diag[0] = 1
+    A = sparse.csr_matrix(sparse.diags(diag) - W)
+    assert np.ones(n - 1) @ (A[1:, 1:] @ np.ones(n - 1)) < 0
+    assert not _fsai_accepts(diag, W)
+
+
+def _is_dominant(diag, off, exact=True):
+    from schurilu.preconditioners import fsai
+
+    off = off.astype(np.float64)
+    return fsai._is_dominant(diag, off, np.asarray(off.sum(axis=1)).ravel(), exact=exact)
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.complex64, np.complex128])
+def test_fsai_dominance_in_other_types(monkeypatch, dtype):
+    """A large grid held along one side needs no further check. A grid held nowhere is singular."""
+    from schurilu.preconditioners import fsai
+
+    monkeypatch.setattr(fsai, "_curvature_test", None)
+    monkeypatch.setattr(fsai, "eigvalsh", None)
+    m = 200
+    rng = np.random.default_rng(0)
+    nodes = np.arange(m * m).reshape(m, m)
+    rows = np.r_[nodes[:-1].ravel(), nodes[:, :-1].ravel()]
+    cols = np.r_[nodes[1:].ravel(), nodes[:, 1:].ravel()]
+    weights = -10.**rng.uniform(-1, 1, len(rows))
+    if np.dtype(dtype).kind == "c":
+        weights = weights * np.exp(2j * np.pi * rng.random(len(rows)))
+    W = sparse.coo_matrix((weights.astype(dtype), (rows, cols)), shape=(m * m, m * m)).tocsr()
+    W = W + W.conj().T
+    diag = np.asarray(abs(W).sum(axis=1), dtype=np.zeros(1, dtype).real.dtype).ravel()
+    off = abs(W.astype(np.result_type(dtype, np.float64)))
+    exact = np.dtype(dtype).kind != "c"
+    assert not _is_dominant(diag, off, exact)
+    diag[nodes[0]] += 1
+    assert (fsai._dominance(diag, off) < 0).any()
+    fsai0(sparse.csr_matrix(W + sparse.diags(diag), dtype=dtype))
+
+
+def test_fsai_dominance_needs_a_strict_row_in_each_component():
+    path = sparse.diags([np.ones(99), np.ones(99)], [-1, 1], format="csr")
+    diag = np.asarray(path.sum(axis=1)).ravel()
+    held = diag.copy()
+    held[40] += 1
+    assert _is_dominant(held, path)
+    assert not _is_dominant(diag, path)
+    assert not _is_dominant(np.r_[held, diag], sparse.block_diag([path, path], format="csr"))
+
+
+@pytest.mark.parametrize("dtype", [np.complex64, np.complex128])
+def test_fsai_counts_the_rounding_of_complex_magnitudes(dtype):
+    """Each row of this star is dominant in terms of rounded magnitudes, but the star is indefinite."""
+    real = np.zeros(1, dtype).real.dtype
+    leaves, weak = 16, 1e-3 * np.finfo(dtype).eps
+    units = np.exp(2j * np.pi * np.random.default_rng(0).random(4000)).astype(dtype)
+    squares = [Fraction(float(z.real))**2 + Fraction(float(z.imag))**2 for z in units]
+    rounded = np.hypot(units.real, units.imag)
+    a = max(range(len(units)), key=lambda i: squares[i] - Fraction(float(rounded[i]))**2)
+    n = leaves + 2
+    A = np.zeros((n, n), dtype)
+    A[0, 1:-1] = units[a]
+    A[-2, -1] = weak
+    A += A.conj().T
+    A[np.arange(n), np.arange(n)] = np.r_[leaves * rounded[a], np.full(leaves, rounded[a]), 1]
+    A[-2, -2] = np.nextafter(rounded[a], real.type(2))
+    with pytest.raises(np.linalg.LinAlgError, match="positive definite"):
+        fsai0(sparse.csr_matrix(A))
+
+
+def test_fsai_single_precision_grid_held_at_one_point(monkeypatch):
+    """Rounded sums settle a large single precision matrix, but not one that is held nowhere."""
+    from schurilu.preconditioners import fsai
+
+    curvature_test = fsai._curvature_test
+    calls = []
+    monkeypatch.setattr(fsai, "_curvature_test", lambda *args: calls.append(1) or curvature_test(*args))
+    m = 60
+    nodes = np.arange(m * m).reshape(m, m)
+    rows = np.r_[nodes[:-1].ravel(), nodes[:, :-1].ravel()]
+    cols = np.r_[nodes[1:].ravel(), nodes[:, 1:].ravel()]
+
+    def grid(weak):
+        weights = np.repeat([1, weak], m * (m - 1)).astype(np.float32)
+        W = sparse.coo_matrix((weights, (rows, cols)), shape=(m * m, m * m)).tocsr()
+        W = W + W.T
+        return np.asarray(W.sum(axis=1)).ravel(), W
+
+    assert not _fsai_accepts(*grid(1))
+    assert calls.pop() and not calls
+    diag, W = grid(1e-6)
+    diag[m * m // 2] += 1
+    assert not _is_dominant(diag, W)
+    assert _fsai_accepts(diag, W) and not calls
+    # Double precision still goes through the slow test.
+    _fsai_accepts(diag.astype(np.float64), W.astype(np.float64))
+    assert calls
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64, np.complex64, np.complex128])
+def test_fsai_ordinary_matrices_need_no_exact_sums(monkeypatch, dtype):
+    from schurilu.preconditioners import fsai
+    from schurilu.utils import fd3d
+
+    for name in ("_dominance", "_is_tree_definite", "_curvature_test", "eigvalsh"):
+        monkeypatch.setattr(fsai, name, None)
+    for A in (fd3d(20, 20, 20), fd3d(5000), fd3d(30, 30, shift=-1.), sparse.eye(100, format="csr")):
+        fsai0(A.astype(dtype))
+
+
+def test_fsai_two_rows_held_by_one_rounding():
+    """A sum of one entry has no rounding, and neither has the size of a real entry."""
+    eps = np.finfo(np.float64).eps
+    for A in ([[1, -1], [-1, 1 + eps]], [[1 + 3 * eps, -1], [-1, 1 + 3 * eps]]):
+        fsai0(np.array(A))
+        fsai0(np.array(A, dtype=np.complex128))
+
+
+def test_fsai_edge_in_one_direction():
+    eps = np.finfo(np.float64).eps
+    A = np.array([[1, -4 * eps, 0, 0], [0, 1, -1, 0], [0, -1, 2 - eps, -1], [0, 0, -1, 1]])
+    assert np.array([0, 1, 1, 1]) @ A @ np.array([0, 1, 1, 1]) < 0
+    with pytest.raises(np.linalg.LinAlgError, match="positive definite"):
+        fsai0(A)
+    # Every row is strictly dominant here.
+    A = np.array([[1 + 5 * eps, -1, 0, 0], [-1, 1 + 5 * eps, 0, 0],
+                  [-60 * eps, 0, 1 + 68 * eps, -1], [0, 0, -1, 1 + 5 * eps]])
+    assert np.linalg.eigvalsh((A + A.T) / 2)[0] < 1e-15
+    with pytest.raises(np.linalg.LinAlgError, match="positive definite"):
+        fsai0(A)
+
+
+def test_fsai_small_matrices_need_no_iteration(monkeypatch):
+    """The gaps of this ring are below the rounding of its sums, but it is far from singular."""
+    from schurilu.preconditioners import fsai
+
+    monkeypatch.setattr(fsai, "_curvature_test", None)
+    i = np.arange(65)
+    weights = 2.**np.random.default_rng(0).integers(-30, 1, 65)
+    W = sparse.csr_matrix((weights, (i, (i + 1) % 65)), shape=(65, 65))
+    W = W + W.T
+    diag = np.nextafter(np.asarray(W.sum(axis=1)).ravel(), np.inf)
+    fsai0(sparse.csr_matrix(W + sparse.diags(diag)))
+    assert not _fsai_accepts(diag - 1e-9, W)
+
+
+@pytest.mark.parametrize("n", [65, 255])
+@pytest.mark.parametrize("dtype", [np.float32, np.complex64])
+def test_fsai_singular_star_in_single_precision(n, dtype):
+    """The center holds the exact sum of the leaves, which single precision rounds."""
+    w = np.full(n - 1, 2.**-24)
+    w[1:3] = 1, 2.**-23
+    A = np.diag(np.r_[w.sum(), w])
+    A[0, 1:] = A[1:, 0] = -w
+    S = A.astype(dtype)
+    assert np.array_equal(S, A) and not (A @ np.ones(n)).any()
+    with pytest.raises(np.linalg.LinAlgError, match="positive definite"):
+        fsai0(S)
+    S[0, 0] = 1.001
+    fsai0(S)
+
+
+@pytest.mark.parametrize("exponent", [-900, -620, -540, 0, 520, 900])
+def test_fsai_dominance_in_any_units(exponent):
+    """The product of two entries can leave the range of the numbers."""
+    unit, eps = 2.**exponent, np.finfo(np.float64).eps
+    off = sparse.csr_matrix(unit * np.array([[0, 1], [1, 0]]))
+    assert not _is_dominant(unit * np.array([1 + 3 * eps, 1 - 3 * eps]), off)
+    assert _is_dominant(unit * np.array([1 + 3 * eps, 1 - eps]), off)
+
+
+def test_fsai_rejects_an_indefinite_matrix_of_tiny_entries():
+    A = np.array([[3.171738428707714e-189, -3.1717384287077113e-189],
+                  [-3.1717384287077113e-189, 3.1717384287077085e-189]])
+    assert Fraction(A[0, 0]) * Fraction(A[1, 1]) < Fraction(A[0, 1])**2
+    with pytest.raises(np.linalg.LinAlgError, match="positive definite"):
+        fsai0(A)

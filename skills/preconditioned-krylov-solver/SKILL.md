@@ -68,6 +68,7 @@ sides, pass `b` as one `(n, k)` array.
 8. Report setup, solve and total time. Setup includes reordering and factorization. List
    the training time of a learned method separately.
 9. On a GPU, synchronize before you read the clock, for example with
-   `torch.cuda.synchronize()`. SchurILU itself runs on the CPU.
+   `torch.cuda.synchronize()` or `torch.mps.synchronize()`. SchurILU runs on the CPU unless
+   the matrix was put on a GPU with `sip.SpMV(A, device="cuda")` or `device="mps"`.
 10. Use several kinds of matrices, not only model problems, and report failures.
 11. Report the parameters, iterations, seeds, hardware and versions.

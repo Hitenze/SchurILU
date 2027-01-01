@@ -7,7 +7,8 @@ import numpy as np
 
 from ._cudss import cudss
 from ._dense import dense_lu
-from ._direct import DTYPES, DirectSolver, csr_tensor, torch
+from ._csr import full_precision
+from ._direct import DTYPES, DirectSolver, csr_tensor, returns_new_memory, torch
 
 # A dense factor of this order takes 128 MB in double precision.
 DENSE_LIMIT = 4096
@@ -84,7 +85,8 @@ class Hierarchy(DirectSolver):
         if not X.numel():
             return X
         solver = level["solver"]
-        if isinstance(solver, DirectSolver):
+        # A solve that the user has replaced can return the same storage again.
+        if returns_new_memory(solver.solve) and solver.dtype == self.dtype:
             return solver.solve(X.T).T
 
         def solve(B):
@@ -94,7 +96,7 @@ class Hierarchy(DirectSolver):
                                 f"{tuple(X.T.shape)} on {self.device}")
             if Y.is_complex() and not X.is_complex():
                 raise TypeError("a solver of a GeMSLR block returned complex values for real ones")
-            return Y.to(self._torch_dtype, copy=True).T
+            return Y.detach().to(self._torch_dtype, copy=True).T
 
         # A user's solver can overwrite its input and return the same storage again.
         return self._at_home(solve, X.T.clone())
@@ -134,9 +136,10 @@ class Hierarchy(DirectSolver):
         def apply(x):
             X = torch.from_numpy(np.array(x)).to(self.device, self._torch_dtype)
             X = X.reshape(len(x), -1).T
-            Y = self.solve_from(index + 1, X)
-            W = self._factor_solve(level, self._times(level["F"], Y))
-            R = X - self._times(level["C"], Y) + self._times(level["E"], W)
+            with full_precision(self.device):
+                Y = self.solve_from(index + 1, X)
+                W = self._factor_solve(level, self._times(level["F"], Y))
+                R = X - self._times(level["C"], Y) + self._times(level["E"], W)
             return R.T.reshape(x.shape).cpu().numpy().astype(x.dtype, copy=False)
 
         return apply

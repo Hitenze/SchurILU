@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import pickle
+import threading
 from dataclasses import dataclass
 from itertools import accumulate
+from math import prod, sqrt
 from typing import Any, Callable, Optional, Sequence, Tuple, TypeVar, cast
 
 import numpy as np
@@ -35,6 +37,26 @@ def _comm(comm):
     return comm
 
 
+class _Nested(threading.local):
+    """How many checked steps of each communicator this process is inside of.
+
+    Also the number of checks so far, which tells whether a function communicates.
+    """
+
+    def __init__(self):
+        self.levels: dict[int, int] = {}
+        self.checks = 0
+
+
+_nested = _Nested()
+
+
+def _agreed(error: Any):
+    """Mark an exception that every rank raises. No frame of its traceback may hold it."""
+    error._agreed = True
+    return error
+
+
 def _agree(comm, error, stage, value=None):
     """Raise a failure of any rank everywhere, or return the values of all ranks."""
     # Exchange strings, never arbitrary exception objects. A rank can fail
@@ -45,43 +67,76 @@ def _agree(comm, error, stage, value=None):
             text = str(error)
         except Exception:
             text = "no readable message"
-        failure = type(error).__name__, text
-    status = stage, failure, value if error is None else None
-    statuses = comm.allgather(status) if comm.size > 1 else [status]
-    for rank, (where, reason, _) in enumerate(statuses):
-        if reason is not None:
-            name, text = reason
-            kind = {"ValueError": ValueError, "TypeError": TypeError,
-                    "OverflowError": OverflowError, "IndexError": IndexError,
-                    "FloatingPointError": FloatingPointError, "MemoryError": MemoryError,
-                    "LinAlgError": np.linalg.LinAlgError, "ImportError": ImportError,
-                    "NotImplementedError": NotImplementedError}.get(name, RuntimeError)
-            raise kind(f"{where} failed on rank {rank} ({name}): {text}") from error
-    if any(s[0] != stage for s in statuses):
-        raise ValueError("different collective stages across ranks")
-    return [s[2] for s in statuses]
+        failure = type(error).__name__, text, "_agreed" in (vars(error) or ())
+    _nested.checks += 1
+    level = _nested.levels.get(comm.py2f(), 0)
+    status = stage, level, failure, value if error is None else None
+    while True:
+        statuses: Any = comm.allgather(status) if comm.size > 1 else [status]
+        for s in statuses:
+            if s[0] != stage or s[1] != level or s[2] is not None:
+                break
+        else:
+            return [s[3] for s in statuses]
+        # A rank that leaves a user's function early meets the others in a check inside of it.
+        # They raise there and come back to this step, so wait for them.
+        if all(s[1] <= level for s in statuses):
+            break
+    failures: Any = [(s[2][2], rank, s[0], *s[2][:2]) for rank, s in enumerate(statuses) if s[2]]
+    if not failures:
+        raise _agreed(ValueError("different collective stages across ranks"))
+    # Name the first cause instead of the ranks that it was passed to.
+    agreed, rank, where, name, text = min(failures)
+    kind = {"ValueError": ValueError, "TypeError": TypeError,
+            "OverflowError": OverflowError, "IndexError": IndexError,
+            "FloatingPointError": FloatingPointError, "MemoryError": MemoryError,
+            "LinAlgError": np.linalg.LinAlgError, "ImportError": ImportError,
+            "NotImplementedError": NotImplementedError}.get(name, RuntimeError)
+    # An inner check has named the step and the rank already.
+    message = text if agreed else f"{where} failed on rank {rank} ({name}): {text}"
+    raise _agreed(kind(message)) from error
+
+
+def attempted(comm, func, *args, **kwargs):
+    """Return func() and None, or None and its exception.
+
+    `_agree` then knows that peers can still be in a check inside of func.
+    """
+    key = comm.py2f()
+    level = _nested.levels.get(key, 0)
+    _nested.levels[key] = level + 1
+    try:
+        return func(*args, **kwargs), None
+    except Exception as exc:
+        return None, exc
+    finally:
+        _nested.levels[key] = level
 
 
 def _checked(comm, stage: str, func: Callable[..., _T], *args, **kwargs) -> _T:
-    result = None
-    error = None
+    result, error = attempted(comm, func, *args, **kwargs)
     try:
-        result = func(*args, **kwargs)
-    except Exception as exc:
-        error = exc
-    _agree(comm, error, stage)
+        _agree(comm, error, stage)
+    finally:
+        del error    # its traceback refers to this frame
     return cast(_T, result)
+
+
+def _gathered(comm, stage, func, *args):
+    """Like `_checked` for a function that also returns plain data. Return its result and
+    the data of all ranks."""
+    result, error = attempted(comm, func, *args)
+    try:
+        return result and result[0], _agree(comm, error, stage, result and result[1])
+    finally:
+        del error
 
 
 def _checked_same(comm, stage, func, *args):
     """Like `_checked` for a function that also returns plain metadata, which
     must agree across ranks. One exchange serves both checks."""
-    result = metadata = error = None
-    try:
-        result, metadata = func(*args)
-    except Exception as exc:
-        error = exc
-    if any(v != metadata for v in _agree(comm, error, stage, metadata)):
+    result, metadata = _gathered(comm, stage, func, *args)
+    if any(m != metadata[comm.rank] for m in metadata):
         raise ValueError(f"{stage} metadata must be the same on all ranks")
     return result
 
@@ -118,6 +173,10 @@ def _same(comm, value: Any, name: str):
 
 
 def _buffer(x: Any, n: Optional[int] = None) -> np.ndarray:
+    # A function computes the array here, where a failure is raised on all ranks. An array can
+    # be callable too, such as np.poly1d.
+    if callable(x) and not hasattr(x, "__array__"):
+        x = x()
     a = np.asarray(x)
     if n is not None and (a.ndim not in (1, 2) or a.shape[0] != n):
         raise ValueError(f"expected a ({n},) vector or ({n}, k) block, got {a.shape}")
@@ -251,17 +310,12 @@ class RowLayout:
             a = _buffer(x, self.nloc)
             tail = a.shape[1:]
             out = np.empty((self.n,) + tail, a.dtype) if root is None or self.rank == root else None
-            return a, out, (root, tail, a.dtype.str)
+            # Different layouts can share a communicator and a global size.
+            # Exchange one count per rank to keep metadata linear in group size.
+            metadata = root, tail, a.dtype.str
+            return (a, out, metadata), (self.nloc, metadata)
 
-        a: Any = None
-        out = metadata = error = None
-        try:
-            a, out, metadata = prepare()
-        except Exception as exc:
-            error = exc
-        # Different layouts can share a communicator and a global size.
-        # Exchange one count per rank to keep metadata linear in group size.
-        reports = _agree(self.comm, error, "gather rows", (self.nloc, metadata))
+        (a, out, metadata), reports = _gathered(self.comm, "gather rows", prepare)
         # A rank can hold another partition without a change of its own size.
         # Then only some ranks see a difference, so agree on the outcome.
         same = all(report == (n, metadata) for n, report in zip(self.counts, reports))
@@ -270,7 +324,7 @@ class RowLayout:
         if root is None:
             self._allgather_rows(a, out)
         elif self.n and all(a.shape[1:]):
-            with row_type(int(np.prod(a.shape[1:])), a.itemsize) as kind:
+            with row_type(prod(a.shape[1:]), a.itemsize) as kind:
                 rows = None if out is None else [out, (self.counts, self.offsets[:-1]), kind]
                 self.comm.Gatherv([a, self.nloc, kind], rows, root=root)
         return out
@@ -297,7 +351,7 @@ class RowLayout:
 
         out = self.checked("scatter allocation", prepare)
         if self.n and all(tail):
-            with row_type(int(np.prod(tail)), out.itemsize) as kind:
+            with row_type(prod(tail), out.itemsize) as kind:
                 rows = None if a is None else [a, (self.counts, self.offsets[:-1]), kind]
                 self.comm.Scatterv(rows, [out, self.nloc, kind], root=root)
         return out
@@ -308,22 +362,32 @@ class RowLayout:
         # behind identical result shapes. Check both in the same exchange.
         self.require_same((a.shape, a.dtype.str, operand_shapes), name)
         dtype = a.dtype
-        if name == "max":
-            if dtype.kind == "c":
-                raise TypeError("max requires real inputs")
-            if dtype.kind == "b":
+        if name == "max" and dtype.kind == "c":
+            raise TypeError("max requires real inputs")
+
+        # The caller can go on to another collective. A rank that ran out of memory after
+        # this one would leave the others waiting there, so nothing is allocated then.
+        def buffers(a):
+            marks = None
+            if name != "max":
+                a = np.asarray(np.sum(a, axis=()))    # in the dtype of np.sum
+            elif dtype.kind == "b":
                 a = a.astype(np.uint8)
             elif dtype.kind == "f":
                 # MPI leaves the maximum with a NaN undefined.
                 nan = np.isnan(a)
                 a = np.stack([np.where(nan, -np.inf, a).astype(dtype), nan])
-        else:
-            a = np.asarray(np.sum(a, axis=()))    # in the dtype of np.sum
-        out = self.checked("reduction allocation", np.empty_like, a)
+                marks = np.empty(nan.shape, bool), np.zeros((), dtype), np.array(np.nan, dtype)
+            return a, np.empty_like(a), marks
+        a, out, marks = self.checked("reduction allocation", buffers, a)
         self.comm.Allreduce(a, out, op=op)
-        if name == "max" and dtype.kind == "f":
-            out = np.where(out[1] > 0, np.nan, out[0])
-        out = out.astype(dtype if name == "max" else out.dtype, copy=False)
+        if marks is not None:
+            nan, zero, value = marks
+            np.greater(out[1, ...], zero, out=nan)
+            out = out[0, ...]
+            np.copyto(out, value, where=nan)
+        elif name == "max":
+            out = out.view(dtype)
         return out[()] if out.ndim == 0 else out
 
     def sum(self, x: Any) -> Any:
@@ -359,22 +423,30 @@ class RowLayout:
             imag = a.imag.astype(np.float64, copy=False) if a.dtype.kind == "c" else None
             if not np.isfinite(a).all():
                 raise ValueError("norm argument must be finite")
-            return real, imag
-
-        real, imag = self.checked("norm argument", components)
-        axis = 0 if columns else None
-        top = np.max(np.abs(real), axis=axis, initial=0.)
-        if imag is not None:
-            top = np.maximum(top, np.max(np.abs(imag), axis=axis, initial=0.))
-        scale = self._reduce(top, _mpi().MAX, "max", real.shape[1:])
-        safe = np.where(scale > 0, scale, 1.)
-        # Tiny components can round to zero on just one rank. Each nonzero
-        # norm already has a scaled component of magnitude one globally.
-        with np.errstate(all="ignore"):
-            q = np.sum(np.square(real / safe), axis=axis)
+            top = np.max(np.abs(real), axis=axis, initial=0.)
             if imag is not None:
-                q += np.sum(np.square(imag / safe), axis=axis)
-        return scale * np.sqrt(self.sum(q))
+                top = np.maximum(top, np.max(np.abs(imag), axis=axis, initial=0.))
+            return real, imag, top
+
+        def squares():
+            # Tiny components can round to zero on just one rank. Each nonzero
+            # norm already has a scaled component of magnitude one globally.
+            safe = np.where(scale > 0, scale, 1.)
+            with np.errstate(all="ignore"):
+                q = np.sum(np.square(real / safe), axis=axis)
+                if imag is not None:
+                    q += np.sum(np.square(imag / safe), axis=axis)
+            return q
+
+        axis = 0 if columns else None
+        real, imag, top = self.checked("norm argument", components)
+        scale = self._reduce(top, _mpi().MAX, "max", real.shape[1:])
+        q = self.sum(squares)
+        if not columns:
+            return scale * sqrt(q)
+        np.sqrt(q, out=q)
+        q *= scale
+        return q
 
     def norm(self, x: Any) -> float:
         """Scaled Euclidean vector norm, or Frobenius norm for a block."""

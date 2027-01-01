@@ -13,7 +13,7 @@ from scipy.sparse.linalg import LinearOperator
 from schurilu import backend as _backend
 from schurilu._arith import _axpy, _dot, _mul
 from schurilu._operators import (
-    apply_native, checked, csr, native, permutation, solve_columns, vectors,
+    apply_native, checked, csr, native, native_solve, permutation, solve_columns, vectors,
 )
 from schurilu._params import (
     check_droptols,
@@ -23,7 +23,8 @@ from schurilu._params import (
     check_real,
 )
 from schurilu.krylov import arnoldi
-from schurilu.preconditioners._base import _factor_block
+from schurilu.preconditioners._base import _factor_block, _zero_block_pivots
+from schurilu.preconditioners._schur import TwoLevel
 from schurilu.preconditioners.iluk import iluk
 from schurilu.preconditioners.ilut import ilut
 from schurilu.reordering import multilevel_partition
@@ -47,16 +48,22 @@ def _check_partition(p, lev_ptr, n):
     return p, lev_ptr
 
 
-def _drop_unit_eigenvalues(V, H, tol):
-    """Remove the Schur directions of H whose eigenvalue lies within tol of 1."""
+_INNER_UNIT_TOL = 1e-2
+
+
+def _drop_unit_eigenvalues(V, H, tol, smallest=0.):
+    """Remove the Schur directions of H whose eigenvalue lies within tol of 1.
+
+    tol is relative to the largest eigenvalue. The distance kept is at least smallest.
+    """
     m = len(H)
     if m == 0:
         return V, H, 0
     values = np.linalg.eigvals(H)
     scale = max(1.0, float(np.max(np.abs(values))))
-    if not np.any(np.abs(1 - values) <= tol * scale):
+    cutoff = max(tol * scale, smallest)
+    if not np.any(np.abs(1 - values) <= cutoff):
         return V, H, 0
-    cutoff = tol * scale
     if np.iscomplexobj(H):
         T, Q, keep = schur(H, output="complex", sort=lambda z: abs(1 - z) > cutoff)
     else:
@@ -65,6 +72,7 @@ def _drop_unit_eigenvalues(V, H, tol):
     return V @ Q[:, :keep], T[:keep, :keep], m - keep
 
 
+@native_solve
 class _SchurError:
 
     def __init__(self, parent, index):
@@ -85,6 +93,21 @@ class _SchurError:
         return op if runtime is None else ("parallel", runtime, op)
 
 
+def _nnz(solver) -> int:
+    """Entries of a solver, or of the factors that it holds. ILU factors count without pivots."""
+    if isinstance(solver, TwoLevel):
+        return _nnz(solver.factors) - solver.factors.S.nnz + _nnz(solver.schur_solver)
+    nnz: Any = getattr(solver, "nnz", None)
+    if nnz is not None:
+        return nnz
+    if getattr(solver, "factor", None) is not None:  # a prepared plan
+        return _nnz(solver.factor)
+    from ._storage import factor_nnz
+
+    return factor_nnz(solver)
+
+
+@native_solve
 class GeMSLR:
     """Multilevel ILU with low-rank Schur complement corrections.
 
@@ -223,11 +246,17 @@ class GeMSLR:
             if not block.shape[0]:
                 return None
             return self._factor_with(method, block, levi, last)
+
+        def pivots():
+            start = self.lev_ptr[levi]
+            ids = self.p[start:start + block.shape[0]]
+            return _zero_block_pivots(self.A_orig, ids, ids, self.p[:start])
+
         if self.ilu_type == "iluk":
-            return _factor_block(iluk, block, self.A_orig.data, lfil=self.level_k,
+            return _factor_block(iluk, block, pivots, lfil=self.level_k,
                                  backend=self.backend, check_finite=self.check_finite,
                                  check_stability=self.check_stability)
-        return _factor_block(ilut, block, self.A_orig.data, droptol=self.droptol, lfil=self.lfil,
+        return _factor_block(ilut, block, pivots, droptol=self.droptol, lfil=self.lfil,
                              backend=self.backend, check_finite=self.check_finite,
                              check_stability=self.check_stability)
 
@@ -301,28 +330,32 @@ class GeMSLR:
             for level in self.levels:
                 self._hierarchy.add(level)
 
+        dropped = 0
         for levi in range(nlev - 2, -1, -1):
-            self._build_low_rank(levi)
+            dropped = self._build_low_rank(levi, self.rank_k + dropped if self.rank_k else 0)
             if self._hierarchy is not None:
                 level = self.levels[levi]
                 self._hierarchy.correct_with(levi, level["Z"], level["G"])
 
-    def _build_low_rank(self, levi: int) -> None:
+    def _build_low_rank(self, levi: int, rank_k: int) -> int:
+        """Return the number of directions left to the level above."""
         level = self.levels[levi]
         nC = level["nC"]
 
-        if nC == 0 or self.rank_k == 0:
+        if nC == 0 or rank_k == 0:
             level["Z"] = np.zeros((nC, 0))
             level["G"] = np.zeros((0, 0))
-            return
+            return 0
 
-        rank_k = min(self.rank_k, nC)
+        rank_k = min(rank_k, nC)
 
         schur_error: Any = (_SchurError(self, levi) if self._hierarchy is None
                             else self._hierarchy.schur_error(levi))
         work_dtype = np.result_type(self.dtype, np.float64)
-        solve_dtype = work_dtype if self.device is None else self.dtype
-        self._unit_tol = float(np.sqrt(np.finfo(solve_dtype).eps))
+        unit_tol = float(np.sqrt(np.finfo(np.float64).eps))
+        if self.device is not None and self.dtype != work_dtype:
+            # The device solves in single precision, where sqrt(eps) would drop useful directions.
+            unit_tol = 10 * float(np.finfo(self.dtype).eps)
         if rank_k == nC and self.arnoldi_maxiter >= nC:
             m = nC
             V = np.eye(nC, dtype=work_dtype)
@@ -357,21 +390,24 @@ class GeMSLR:
         if m == 0:
             level["Z"] = np.zeros((nC, 0))
             level["G"] = np.zeros((0, 0))
-            return
+            return 0
 
-        V, H, dropped = _drop_unit_eigenvalues(V, H, self._unit_tol)
+        # An inner Schur complement can be nearly singular although A is not. Solves with it would
+        # blow up, so the level above handles these directions.
+        V, H, dropped = _drop_unit_eigenvalues(V, H, unit_tol, _INNER_UNIT_TOL if levi else 0.)
         if dropped:
-            warnings.warn(
-                f"GeMSLR: dropped {dropped} low-rank direction(s) with eigenvalue "
-                "within sqrt(eps) of 1 (near-singular Schur complement)",
-                RuntimeWarning,
-                stacklevel=2,
-            )
+            if not levi:
+                warnings.warn(
+                    f"GeMSLR: dropped {dropped} low-rank direction(s) with eigenvalue "
+                    f"within {unit_tol:.0e} of 1 (near-singular Schur complement)",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
             m = len(H)
             if m == 0:
                 level["Z"] = np.zeros((nC, 0))
                 level["G"] = np.zeros((0, 0))
-                return
+                return dropped
 
         try:
             G = inv(np.eye(m) - H)
@@ -386,6 +422,7 @@ class GeMSLR:
 
         level["Z"] = V
         level["G"] = G
+        return dropped
 
     def _native_level(self, index, dtype, error=False):
         level = self.levels[index]
@@ -498,13 +535,7 @@ class GeMSLR:
     @property
     def nnz_ilu(self) -> int:
         """Entries in the factors of the interior blocks and the last level."""
-        total = 0
-        for solver in self._solvers:
-            if getattr(solver, "backend", None) == "parallel" and hasattr(solver, "factor"):
-                solver = solver.factor
-            if solver is not None:
-                total += solver.nnz
-        return total
+        return sum(_nnz(solver) for solver in self._solvers if solver is not None)
 
     @property
     def nnz_lowrank(self) -> int:

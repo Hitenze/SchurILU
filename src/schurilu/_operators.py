@@ -1,6 +1,10 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from contextvars import ContextVar
+from functools import partial
+from operator import matmul
+from types import MethodType
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 from scipy.sparse import csr_matrix, issparse
@@ -13,6 +17,10 @@ from schurilu.utils._helpers import _canonical_csr
 
 if TYPE_CHECKING:
     from schurilu._core import _Executor
+
+
+# Whether native() describes factors with backend="python" too, instead of calling them.
+describe_python: ContextVar[bool] = ContextVar("describe_python", default=False)
 
 
 class _ParallelPlan:
@@ -95,8 +103,10 @@ def action(op, inverse=True):
             return superlu_solve(op, dtype, x)
 
         return solve
-    if hasattr(op, "matvec"):
+    if getattr(op, "matvec", None) is not None:
         return op.matvec
+    if _only_matmul(op):
+        return partial(matmul, op)
     if callable(op):
         return op
     if hasattr(op, "__matmul__"):
@@ -109,8 +119,71 @@ def takes_blocks(op, inverse=True) -> bool:
     if _uses_matvec(op, inverse):
         # LinearOperator(..., matmat=None) and the default _matmat loop over matvec.
         own = type(op)._matmat is not LinearOperator._matmat
+        # Neither counts if a derived class replaced the product.
+        own = own and belongs(op, "_matmat", "_matvec") and belongs(op, "matmat", "matvec")
         return own and getattr(op, "_CustomLinearOperator__matmat_impl", op) is not None
-    return bool(getattr(op, "accepts_blocks", False))
+    if not getattr(op, "accepts_blocks", False):
+        return False
+    name = _acting(op, inverse)
+    if name == "matvec" and callable(getattr(op, "matmat", None)) and not belongs(op, "matmat", name):
+        return False
+    # A user's class also speaks for the classes derived from it, and so does this package.
+    declared = next((c for c in type(op).__mro__ if "accepts_blocks" in vars(c)), type(op))
+    return (belongs(op, "accepts_blocks", name) or not _own(declared.__module__)
+            or own_action(op, inverse, blocks=True))
+
+
+def block_product(op) -> Any:
+    """The matmat of op, or None if it has none that goes with its product."""
+    block = getattr(op, "matmat", None)
+    if isinstance(op, LinearOperator):
+        return block if takes_blocks(op, inverse=False) else None
+    return block if block is None or belongs(op, "matmat", _acting(op, False)) else None
+
+
+def _only_matmul(op):
+    """Whether op @ x of a product for several threads was replaced, and op(x) was not."""
+    return (isinstance(op, _ParallelPlan) and not has_own_solve(op) and has_own_solve(op, ("__matmul__",))
+            and callable(getattr(type(op), "__matmul__", None)))
+
+
+def _acting(op, inverse):
+    """Name of the method that action(op, inverse) uses."""
+    names = ["solve"]*inverse + ["matvec", "__call__"]*(not _only_matmul(op)) + ["__matmul__"]
+    return next((name for name in names if getattr(op, name, None) is not None), "__call__")
+
+
+def belongs(op, name, method) -> bool:
+    """Whether an attribute, such as matmat or accepts_blocks, goes with a method of op.
+
+    It does not if a derived class replaced the method only. As in SciPy, nothing looks for
+    methods that were replaced in the object.
+    """
+    for cls in type(op).__mro__:
+        if name in vars(cls):
+            return True
+        if method in vars(cls):
+            return not hasattr(type(op), name)
+    return True
+
+
+def _own(module):
+    return str(module).startswith("schurilu.")
+
+
+def own_method(method) -> bool:
+    """Whether this package defines a bound method, and not a derived class."""
+    # functools.wraps copies the module of a method to the function that replaces it.
+    return type(method) is MethodType and _own(getattr(method.__func__, "__globals__", {}).get("__name__"))
+
+
+def own_action(op, inverse=True, blocks=False) -> bool:
+    """Whether op, or a bound method passed as op, acts by a method of this package.
+
+    With blocks, by one that takes several columns too. As in SciPy, matvec does not.
+    """
+    method: Any = op if isinstance(op, MethodType) else getattr(op, _acting(op, inverse), None)
+    return own_method(method) and not (blocks and method.__name__ in ("matvec", "rmatvec"))
 
 
 def _uses_matvec(op, inverse):
@@ -118,11 +191,11 @@ def _uses_matvec(op, inverse):
     return isinstance(op, LinearOperator) and not (inverse and hasattr(op, "solve"))
 
 
-def checked(op, n, dtype, inverse=True, *, owned=False):
+def checked(op, n, dtype, inverse=True, *, owned=False, finite=True):
     """The action of op on a vector or, if takes_blocks(op, inverse), also on an (n, k) array.
 
     A user operator may overwrite its input. It gets a copy unless the caller passes arrays
-    that it does not use again (owned).
+    that it does not use again (owned). With finite, a result with NaN or Inf raises ValueError.
     """
     apply = action(op, inverse)
     apply_block = apply
@@ -147,7 +220,7 @@ def checked(op, n, dtype, inverse=True, *, owned=False):
             # A callback can change the shape of its scratch argument.
             shape = x.shape
             y = product_array(apply_block(x), shape, f"{what} output")
-        if not np.isfinite(y).all():
+        if finite and not np.isfinite(y).all():
             raise ValueError(f"{what} returned NaN or Inf")
         if np.iscomplexobj(y) and np.dtype(dtype).kind != "c":
             raise TypeError(f"{what} returned complex values in a real solve; use fgmrez")
@@ -159,9 +232,9 @@ def checked(op, n, dtype, inverse=True, *, owned=False):
     return call
 
 
-def on_columns(op, n, dtype, inverse=True):
+def on_columns(op, n, dtype, inverse=True, finite=True):
     """The action of a user operator on the columns of an array, in one call if it can."""
-    apply = checked(op, n, dtype, inverse)
+    apply = checked(op, n, dtype, inverse, finite=finite)
     blocks = takes_blocks(op, inverse)
 
     def call(X):
@@ -191,20 +264,71 @@ def check_shape(op, n):
         raise ValueError(f"operator must have shape ({n}, {n})")
 
 
+# The methods that a solve can go through, and those of each class of this package.
+_SOLVE = ("solve", "__call__", "_native", "_native_level", "_apply", "_solve", "_solve_level",
+          "_correct", "_forward", "_backward", "_diagonal", "_solve_compiled", "_compiled_factors",
+          "_check_b", "lsolve", "usolve", "_descriptor", "__matmul__")
+
+
+def native_solve(cls):
+    """Decorate a class with _native, so that has_own_solve can tell when a method was replaced."""
+    setattr(cls, "_own_solve", {name: vars(cls)[name] for name in _SOLVE if name in vars(cls)})
+    return cls
+
+
+def has_own_solve(op, ignore=()) -> bool:
+    """Whether op solves with the methods of this package.
+
+    They can be replaced in a derived class, on the object or in the class itself, also by the
+    method of another object. The descriptor of op would leave all of these out.
+    """
+    own: dict[str, Any] = {}
+    for cls in reversed(type(op).__mro__):
+        own.update(vars(cls).get("_own_solve", {}))
+    for name, function in own.items():
+        method = getattr(op, name, None)
+        if name not in ignore and (getattr(method, "__self__", None) is not op
+                                   or getattr(method, "__func__", None) is not function):
+            return False
+    return bool(own)
+
+
+def described(op, dtype, ignore=()):
+    """The descriptor of a part of a factor."""
+    if not has_own_solve(op, ignore):
+        raise TypeError(f"a method of {type(op).__name__} was replaced, which the compiled solve cannot call")
+    return op._native(dtype)
+
+
 def native(op, n, dtype, inverse=True, *, compact=False):
     if op is None and inverse:
         return ("identity",)
     check_shape(op, n)
     if np.iscomplexobj(op) and np.dtype(dtype).kind != "c":
         raise TypeError("complex operator in a real solve; use fgmrez")
-    if inverse and getattr(op, "backend", None) in ("cpp", "parallel") and hasattr(op, "_native"):
-        return op._native(dtype)
-    if issparse(op):
+    if inverse and hasattr(op, "_native"):
+        kind = getattr(op, "backend", None)
+        kinds = ("cpp", "parallel", "python") if describe_python.get() else ("cpp", "parallel")
+        if kind in kinds and has_own_solve(op):
+            return op._native(dtype)
+    matrix = not (inverse and hasattr(op, "solve"))    # action(op) prefers solve
+    if matrix and issparse(op):
         return ("csr", csr(op, dtype, compact=compact))
-    if isinstance(op, np.ndarray) and op.ndim == 2:
+    if matrix and isinstance(op, np.ndarray) and op.ndim == 2:
         return ("dense", np.ascontiguousarray(op, dtype=dtype).ravel())
     # Compiled code passes a new array to every call.
     return python_action(checked(op, n, dtype, inverse, owned=True), takes_blocks(op, inverse))
+
+
+def unwrap_product(A):
+    """The matrix and the executor of a schurilu.parallel product, or (A, None) for another A.
+
+    A product that the user has replaced stays a Python operator.
+    """
+    if (isinstance(A, _ParallelPlan) and A._matrix is not None and has_own_solve(A)
+            and not hasattr(A, "matvec")):
+        return A._matrix, A._executor
+    return A, None
 
 
 def python_action(apply, blocks=False):

@@ -1,5 +1,6 @@
 """True block CG and independent confirmations on distributed rows."""
 
+import faulthandler
 from types import SimpleNamespace
 
 import numpy as np
@@ -8,7 +9,7 @@ import pytest
 pytest.importorskip("mpi4py")
 from mpi4py import MPI
 
-from schurilu.distributed import RowLayout, RowOperator, pcg
+from schurilu.distributed import RowLayout, RowOperator, _block_pcg, _pcg as _drivers, pcg
 from schurilu.distributed._pcg import _pcg
 from schurilu.krylov import pcg as serial_pcg
 
@@ -334,3 +335,111 @@ def test_residuals_that_are_only_rounding(dtype):
         R = B - matrix.astype(complex) @ rows.allgather(X)
         limits = 1e3*np.finfo(dtype).eps*np.linalg.norm(B, axis=0)
         assert np.all(np.linalg.norm(R, axis=0) <= limits)
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64, np.complex128])
+@pytest.mark.parametrize("n, k", [(12, 2), (15, 6), (60, 5)])
+def test_inconsistent_columns_of_a_singular_system(n, k, dtype):
+    # Constant vectors span the null space. The first columns have no solution.
+    rows = RowLayout.from_global_size(n)
+    A = 2*np.eye(n) - np.eye(n, k=1) - np.eye(n, k=-1)
+    A[0, 0] = A[-1, -1] = 1.
+    op = RowOperator.from_local_matrix(rows, rows.local(A.astype(dtype)))
+    tol = 1e-3 if dtype == np.float32 else 1e-6
+    for seed in range(8):
+        B = np.random.default_rng(seed).normal(size=(n, k))
+        B -= B.mean(axis=0)
+        bad = 1 + seed % (k-1)
+        B[:, :bad] += 1.
+        B = B.astype(dtype)
+        X, info = pcg(op, rows.local(B), tol=tol, maxiter=5*n + 50)
+        assert info[:bad].all() and not info[bad:].any()
+        R = B - A @ rows.allgather(X)
+        limits = 1.02*tol*np.linalg.norm(B, axis=0)
+        assert np.all(np.linalg.norm(R, axis=0)[bad:] <= limits[bad:])
+
+
+def test_definite_system_with_a_wide_range_stays_in_one_block():
+    n = 100
+    rows = RowLayout.from_global_size(n)
+    rng = np.random.default_rng(0)
+    d = 10.**rng.uniform(-6., 6., n)
+    A, B = spd(n, 1e3, float, 3)
+    op = RowOperator.from_local_matrix(rows, rows.local(A*d*d[:, None]))
+    diagonal = (np.diag(A)*d*d)[rows.rows]
+    history = []
+    X, info = pcg(op, rows.local(B), M=lambda v: (v.T/diagonal).T, tol=1e-3, maxiter=n,
+                  callback=history.append)
+    np.testing.assert_array_equal(info, 0)
+    assert len(history) <= 60    # separate recurrences take more than n
+
+
+class FailingNumpy:
+    """NumPy whose functions run out of memory at a given count, unless they make no array."""
+    no_array = "copyto", "count_nonzero", "result_type"
+
+    def __init__(self, module=np):
+        self.module, self.calls, self.limit = module, 0, 0
+
+    def __getattr__(self, name):
+        value = getattr(self.module, name)
+        if name == "linalg":
+            return SimpleNamespace(LinAlgError=value.LinAlgError, norm=self.counted(value.norm))
+        if isinstance(value, type) or not callable(value) or name in self.no_array:
+            return value
+        return self.counted(value)
+
+    def counted(self, func):
+        def call(*args, **kwargs):
+            if kwargs.get("out") is None:
+                self.calls += 1
+                if self.calls == self.limit:
+                    raise MemoryError("no room")
+            return func(*args, **kwargs)
+        return call
+
+
+@pytest.mark.parametrize("singular", [False, True])
+def test_failure_of_any_small_array(singular, monkeypatch):
+    """The arrays of one number per column count too. The other ranks must not wait."""
+    n, k = 15, 3
+    rows = RowLayout.from_global_size(n)
+    A = 2*np.eye(n) - np.eye(n, k=1) - np.eye(n, k=-1)
+    B = np.random.default_rng(1).normal(size=(n, k))
+    if singular:    # the first column leaves the block
+        A[0, 0] = A[-1, -1] = 1.
+        B -= B.mean(axis=0)
+        B[:, 0] += 1.
+    op, b = RowOperator.from_local_matrix(rows, rows.local(A)), rows.local(B)
+    expected = pcg(op, b, maxiter=40)
+    arrays = FailingNumpy()
+    for module in (_block_pcg, _drivers):
+        monkeypatch.setattr(module, "np", arrays)
+
+    def run(limit):
+        arrays.calls, arrays.limit = 0, limit if rows.rank == rows.size-1 else 0
+        return pcg(op, b, maxiter=40)
+    X, info = run(0)
+    np.testing.assert_array_equal(info, expected[1])
+    np.testing.assert_array_equal(X, expected[0])
+    total = rows.comm.allgather(arrays.calls)[-1]
+    assert total > 20
+    faulthandler.dump_traceback_later(120, exit=True)    # if the ranks wait for each other
+    for limit in range(1, total+1):
+        with pytest.raises(MemoryError, match="no room"):
+            run(limit)
+        rows.comm.Barrier()
+    faulthandler.cancel_dump_traceback_later()
+
+
+def test_callback_gets_the_residual_of_a_column_that_is_done():
+    """A cannot solve the first column. The second one leaves the block with a smaller residual."""
+    A = np.diag([1., 0., 1., 1.]).astype(np.float32)
+    B = np.array([[1., 0.], [2., 0.], [0., 1.], [0., 1.]], np.float32)
+    rows = RowLayout.from_global_size(4)
+    norms = []
+    X, info = pcg(RowOperator.from_local_matrix(rows, A[rows.rows]), B[rows.rows], tol=1e-9, maxiter=3,
+                     callback=lambda x: norms.append(x))
+    assert info[0] and not info[1]
+    exact = rows.column_norms(B[rows.rows] - A[rows.rows] @ rows.allgather(X).astype(float))
+    np.testing.assert_allclose(norms[-1], exact, atol=1e-9 * np.sqrt(2))

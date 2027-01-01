@@ -15,8 +15,10 @@ from scipy.sparse import csr_matrix
 from schurilu import backend as _backend
 from schurilu._params import check_nB
 
+from ._csr import full_precision
 from ._direct import (
-    Columns, DirectSolver, csr_tensor, current_stream, record, torch, torch_device, unwrap,
+    EMPTY, Columns, DirectSolver, _fill, _finite, _half, csr_tensor, current_stream, equilibrate,
+    limited, powers, record, returns_new_memory, scaled, shifted, torch, torch_device, unwrap,
 )
 
 # cudaDataType_t
@@ -202,14 +204,41 @@ class _Handle:
         return csr_tensor(S, self.device, False, copy=False)
 
 
-def _factor(lib, A, schur=None, wide=False) -> _Handle:
-    """Build a handle. If the card is full, return PyTorch's cached memory and try once more."""
+def _return_memory(*matrices, fixed=()) -> None:
+    """Give the memory that PyTorch caches back to the card, for cuDSS, which allocates there.
+
+    A cached segment stays if a tensor lives in it, so the CSR tensors go to the host meanwhile.
+    They must not share their memory with a tensor of the user. The tensors in fixed stay.
+    """
+    stores = {}
+    fixed = {part.untyped_storage()._cdata for part in fixed}
+    for A in matrices:
+        for part in (A.crow_indices(), A.col_indices(), A.values()):
+            store = part.untyped_storage()
+            if store.resizable() and store._cdata not in fixed:
+                stores[store._cdata] = store
+    copies = [(store, store.clone() if store.device.type == "cpu" else store.cpu())
+              for store in stores.values()]
+    for store, _ in copies:
+        store.resize_(0)
+    if torch.cuda.is_initialized():
+        torch.cuda.empty_cache()
+    for store, copy in copies:
+        store.resize_(copy.nbytes())
+        store.copy_(copy)
+
+
+def _factor(lib, A, schur=None, wide=False, others=(), kept=None) -> _Handle:
+    """Build a handle. If the card is full, return PyTorch's cached memory and try once more.
+
+    others holds further matrices of the caller on the card. kept is an earlier handle, whose arrays
+    must not move: cuDSS has their addresses.
+    """
     try:
         return _Handle(lib, A, schur, wide)
     except torch.cuda.OutOfMemoryError:
         pass
-    if A.device.type == "cuda":
-        torch.cuda.empty_cache()
+    _return_memory(A, *others, fixed=() if kept is None else kept._arrays)
     return _Handle(lib, A, schur, wide)
 
 
@@ -218,24 +247,17 @@ def _destroy(device, stream, created):
         stream.synchronize()
         while created:
             destroy, *args = created.pop()
-            destroy(*args)
+            try:
+                destroy(*args)
+            except Exception:  # after an error cuDSS can refuse this, but the rest must go
+                pass
 
 
-def _powers(A, rows, n):
-    """Powers of two that bring the largest entry in each row (or column) to about 1."""
-    size = A.abs()
-    largest = torch.zeros(n, dtype=size.dtype, device=A.device).scatter_reduce(0, rows, size, "amax")
-    # The clamp keeps the powers finite when all entries of a row are subnormal.
-    shift = -torch.frexp(largest)[1]
-    shift = shift.clamp(max=int(np.frexp(torch.finfo(largest.dtype).max)[1]) - 1)
-    return torch.where(largest > 0, torch.ldexp(torch.ones_like(largest), shift), 1)
+def _match_rows(A, nB):
+    """Exponents of scales and an order of the rows of the leading block B, for a large diagonal.
 
-
-def _match_rows(A, nB) -> Optional[Tuple[Optional[torch.Tensor], Tuple[torch.Tensor, ...]]]:
-    """An order of the leading nB rows with the largest product on the diagonal of B, and scales.
-
-    The scales of the rows and columns of B bring this diagonal to about 1 and the other entries to
-    about 1 at most. The order is None if B has the largest product already. The result is None if
+    This is MC64's matching as in SuperLU_DIST: the product of the diagonal is the largest possible.
+    The scaled entries are about 1 on the diagonal and at most about 1 elsewhere. Return None if
     every order leaves a zero on the diagonal, or without the compiled kernels.
     """
     if _backend._core is None:
@@ -243,41 +265,16 @@ def _match_rows(A, nB) -> Optional[Tuple[Optional[torch.Tensor], Tuple[torch.Ten
     end = int(A.crow_indices()[nB])
     ptr, col, val = (v.cpu().numpy() for v in (
         A.crow_indices()[:nB + 1], A.col_indices()[:end], A.values()[:end]))
-    val = abs(val.astype(np.result_type(val.dtype, np.float64)))
-    B = csr_matrix((val, col, ptr), shape=(nB, A.shape[0]))[:, :nB]
+    size = np.abs(val.astype(np.result_type(val.dtype, np.float64)))
+    B = csr_matrix((size, col, ptr), shape=(nB, A.shape[0]))[:, :nB]
     rows, u, v = _backend._core.match_rows(B.indptr, B.indices, B.data, nB)
     if len(rows) == 0:
         return None
-    order: Optional[torch.Tensor] = None
-    old, new = B.diagonal(), B[rows].diagonal()
-    if old.all() and np.log(old).sum() >= np.log(new).sum() - 1e-8 * nB:
-        rows = np.arange(nB)
-    else:
-        order = torch.from_numpy(np.concatenate((rows, np.arange(nB, A.shape[0]))))
-    # Powers of two. A factor can move from the rows to the columns, so center both in the range.
-    u, v = u[rows] / np.log(2), v / np.log(2)
-    middle = (np.median(u) - np.median(v)) / 2
-    real = torch.finfo(A.dtype)
-    limit = int(np.frexp(real.max)[1]) - 2
-    scales = (np.ldexp(1.0, np.clip(np.rint(e), -limit, limit).astype(np.int32))
-              for e in (u - middle, v + middle))
-    dtype = torch.float32 if real.bits == 32 else torch.float64
-    try:
-        return (order if order is None else order.to(A.device),
-                tuple(torch.from_numpy(e).to(A.device, dtype) for e in scales))
-    except RuntimeError:  # no memory
-        return None
-
-
-def _is_better(second: float, first: Optional[float], tolerance: float) -> bool:
-    """Whether to keep the factors of the matched rows, from the errors of two trial solves.
-
-    They stay if they are accurate and no worse, or if they halve the error.
-    """
-    if first is None:
-        return second <= tolerance
-    rounding = 10 * tolerance**2  # tolerance is the square root of the machine precision
-    return second < 0.5 * first or second <= min(tolerance, max(2 * first, rounding))
+    rest = A.shape[0] - nB
+    order = np.concatenate((rows, np.arange(nB, A.shape[0])))
+    r, c = (torch.from_numpy(np.append(np.rint(e / np.log(2)), np.zeros(rest)).astype(np.int32))
+            for e in (u[rows], v))
+    return tuple(x.to(A.device) for x in (r, c, torch.from_numpy(order)))
 
 
 def _permute_rows(A, order):
@@ -297,6 +294,7 @@ class Eliminated(NamedTuple):
     owner: Any
     rows: torch.Tensor
     like: Columns
+    stream: Any  # where rows was computed
 
 
 class CuDSSResult(DirectSolver):
@@ -313,104 +311,43 @@ class CuDSSResult(DirectSolver):
         self._order: Optional[torch.Tensor] = None
         if nB == 0:
             self.S = A if self.n else None
+            self._home.synchronize()  # the user can read S on another stream
             return
-        tolerance = torch.finfo(self._torch_dtype).eps ** 0.5
-        self._factor(A)
-        error = self._trial_error(A) if check_stability else 0.0
-        if nB < self.n and (self.n_pivot_replaced or not error <= tolerance):
-            # In Schur mode cuDSS pivots only within diagonal blocks and cannot match rows itself.
-            matching = _match_rows(A, nB)
-            if matching is not None:
-                order, scales = matching
-                first = self._compared_error(A, scales[1])
-                self._factor_matched(A, order, scales)
-                second = self._compared_error(A, scales[1])
-                if second is not None and _is_better(second, first, tolerance):
-                    error = second
-                else:
-                    self._release()
-                    self._order = None
-                    self._factor(A)
-                    error = error if first is None else first
-                if not check_stability:
-                    error = 0.0
+        if nB == self.n:
+            self._handle = _factor(lib, A)
+            self.n_pivot_replaced = self._handle.perturbed
+            error = self._trial(A) if check_stability else 0.
+        else:
+            error = self._factor_block(A, check_stability)
         if self.n_pivot_replaced:
             warnings.warn(f"cudss: replaced {self.n_pivot_replaced} zero or tiny pivot(s)",
                           RuntimeWarning, stacklevel=3)
-        if not error <= tolerance:
+        if not error <= torch.finfo(self._torch_dtype).eps ** 0.5:
             warnings.warn(f"cudss: the factors are inaccurate, a trial solve has relative "
                           f"backward error {error:.1e}", RuntimeWarning, stacklevel=3)
 
-    def _factor_matched(self, A, order, scales):
-        """Factor again with matched rows. No factors are left if this fails."""
-        self._release()
-        self._order = order
-        try:
-            self._factor(A if order is None else _permute_rows(A, order), scales)
-        except RuntimeError:  # the new order can have more fill than the card can hold
-            self._release()
+    def _trial(self, A) -> float:
+        with full_precision(self.device):
+            return self._trial_error(A)
 
-    def _compared_error(self, A, columns) -> Optional[float]:
-        """The trial error in the units of the matching, None without factors or memory for it."""
-        if self._handle is None:
-            return None
-        try:
-            return self._trial_error(A, columns)
-        except RuntimeError:
-            return None
-
-    def _factor(self, A, scales=None):
-        lib = self._lib
-        if self.nB == self.n:
-            self._handle = handle = _factor(lib, A)
-        else:
-            scaled = self._equilibrate(A, scales)
-            schur = np.arange(self.n) >= self.nB
-            self._handle = handle = _factor(lib, scaled, schur)
-            if handle.schur_shape()[1] > _INT32_MAX and handle._index == torch.int32:
-                handle.release()
-                self._handle = handle = _factor(lib, scaled, schur, wide=True)
-            self.S = handle.schur_complement()
-        self.n_pivot_replaced = handle.perturbed
-
-    def _release(self):
-        """Free the factors on the card before the next factorization."""
-        if self._handle is not None:
-            self._handle.release()
-        self._handle = self.S = self._scales = None
-
-    def _trial_error(self, A, columns=None) -> float:
+    def _trial_error(self, A) -> float:
         """Componentwise backward error of one solve, and of S if there is one.
 
         For random b and y, x = [inv(B) (b_B - F y); y] satisfies A x = [b_B; S y + b_C - g].
-        With the column scales of B as columns, b and y follow the sizes of the rows and columns.
-        Otherwise good factors can have a large error when these sizes are far apart.
         """
         n, nB = self.n, self.nB
         rng = np.random.default_rng(0)
-        size = float(A.values().abs().max()) if A.values().numel() else 1.0
-        size = 1.0 if size == 0 else size
+        size = A.values().abs()
+        magnitudes = torch.sparse_csr_tensor(A.crow_indices(), A.col_indices(), size, size=A.shape,
+                                             device=self.device, check_invariants=False)
+        # b follows the sizes of the rows, and y those of the columns of [F; C] in these rows. An
+        # equation or unknown in small units would hide the errors in all others.
+        row, col = self._exponents(A, size)
+        # Keep b and x near the middle of the range.
+        shift = torch.round((row.max().clamp(min=0) + row.min().clamp(max=0)) / 2)
         b, y = (torch.from_numpy(rng.uniform(0.5, 1.5, m)).to(self.device, self._torch_dtype)
-                for m in (n, n - nB))
-        magnitudes = torch.sparse_csr_tensor(A.crow_indices(), A.col_indices(), A.values().abs(),
-                                             size=A.shape, device=self.device,
-                                             check_invariants=False)
-        if columns is not None:
-            rows = magnitudes @ torch.cat((columns, columns.new_zeros(n - nB)))
-            rows = torch.repeat_interleave(rows, A.crow_indices().diff())
-            ratio = torch.where(rows > 0, magnitudes.values() / rows, 0)
-            largest, entry = (torch.zeros(n, dtype=ratio.dtype, device=self.device).scatter_reduce(
-                0, A.col_indices().to(torch.int64), v, "amax")[nB:]
-                for v in (ratio, magnitudes.values()))
-            # Rows without entries in B's columns do not limit y, so keep A y in range as well.
-            limit = torch.finfo(ratio.dtype).max / (64 * n)
-            y = y * torch.minimum(1 / torch.where(largest > 0, largest, 1), limit / entry.clamp(min=1))
-            rows = magnitudes @ torch.cat((columns, y.abs()))
-            b = b * torch.where(rows > 0, rows, 1)
-        elif size > 1:
-            y = y / size  # keep A x in range
-        else:
-            b = b * size
+                * powers(limited(e.to(torch.int32), size.dtype), size.dtype)
+                for m, e in ((n, row - shift), (n - nB, -shift - col[nB:])))
         if self.S is None:
             x = self.solve(b)
             target, scale = b, b.abs()
@@ -427,22 +364,87 @@ class CuDSSResult(DirectSolver):
         error = float(((A @ x - target).abs() / scale).max())
         return error if error == error else float("inf")
 
-    def _equilibrate(self, A, scales=None):
-        # cuDSS replaces pivots below an absolute threshold. Without matching it does not scale A,
-        # so scale B. S does not depend on the scaling of the rows and columns of B.
-        ptr, col, val = A.crow_indices(), A.col_indices(), A.values()
-        n, nB = self.n, self.nB
-        row = torch.repeat_interleave(torch.arange(n, device=A.device), ptr.diff())
-        col = col.to(torch.int64)
-        if scales is None:
-            leading = (row < nB) & (col < nB)
-            r = _powers(val * leading, row, n)
-            c = _powers(val * r[row] * leading, col, n)
-        else:
-            r, c = (torch.cat((s, s.new_ones(n - nB))) for s in scales)
-        self._scales = r[:nB], c[:nB]
-        return torch.sparse_csr_tensor(ptr, A.col_indices(), val * r[row] * c[col], size=A.shape,
-                                       device=self.device, check_invariants=False)
+    def _exponents(self, A, size):
+        """Those of the largest entry in each row, and in each column of A scaled by its rows."""
+        rows, cols = self._positions(A)
+        exponent = torch.where(size > 0, torch.frexp(size)[1], -torch.inf)
+        lowest = torch.full((self.n,), -torch.inf, device=self.device)
+        row = lowest.scatter_reduce(0, rows, exponent, "amax")
+        col = lowest.scatter_reduce(0, cols, exponent - row[rows], "amax")
+        return tuple(torch.where(e > -torch.inf, e, 0) for e in (row, col))
+
+    def _positions(self, A):
+        """The row and the column of each entry."""
+        rows = torch.arange(self.n, device=A.device)
+        return torch.repeat_interleave(rows, A.crow_indices().diff()), A.col_indices().to(torch.int64)
+
+    def _factor_block(self, A, check):
+        """Factor B with scaled rows and columns, and once more with other pivots if that fails.
+
+        In Schur mode cuDSS pivots only within diagonal blocks, and replaces pivots below an absolute
+        threshold. S depends neither on the order of the rows of B nor on the scales.
+        """
+        rows, cols = self._positions(A)
+        inside = (rows < self.nB) & (cols < self.nB)
+        r, c = equilibrate(rows, cols, A.values() * inside, A.shape)
+        error = self._factor_scaled(A, r, c, None, check)
+        if not self.n_pivot_replaced and error <= torch.finfo(self._torch_dtype).eps ** 0.5:
+            return error
+        try:
+            matching = _match_rows(A, self.nB)
+        except RuntimeError:  # no memory on the card
+            return error
+        if matching is None:
+            return error
+        r, c, order = matching
+        handle = self._handle
+        assert handle is not None
+        first = handle, self.S, self._scales, self._order, self.n_pivot_replaced
+        try:
+            other = self._factor_scaled(A, r, c, order, check)
+            better = (self.n_pivot_replaced, other) < (first[-1], error)
+        except RuntimeError:
+            better = False
+        if better:
+            handle.release()
+            return other
+        if self._handle is not None and self._handle is not handle:
+            self._handle.release()
+        self._handle, self.S, self._scales, self._order, self.n_pivot_replaced = first
+        return error
+
+    def _factor_scaled(self, A, r, c, order, check) -> float:
+        """Factor 2**(r_i + c_j) b_ij, with the rows in the given order. Return the trial error."""
+        B = A if order is None else _permute_rows(A, order)
+        scales, B = self._scale(B, r, c)
+        schur = np.arange(self.n) >= self.nB
+        handle = _factor(self._lib, B, schur, others=(A,), kept=self._handle)
+        if handle.schur_shape()[1] > _INT32_MAX and handle._index == torch.int32:
+            handle.release()
+            handle = _factor(self._lib, B, schur, wide=True, others=(A,), kept=self._handle)
+        self._handle, self._scales, self._order = handle, scales, order
+        self.n_pivot_replaced = handle.perturbed
+        self.S = handle.schur_complement()
+        return self._trial(A) if check else 0.
+
+    def _scale(self, A, r, c):
+        """The scales of the rows and columns of B from their exponents, and the scaled matrix."""
+        nB, val = self.nB, A.values()
+        rows, cols = self._positions(A)
+        kind = val.abs().dtype
+        # Move a common factor between r and c if the scaled F or E would get much larger entries.
+        size = torch.where(val != 0, torch.frexp(val.abs())[1], -torch.inf)
+        f, e = (float(torch.where(block, size + x, 0).clamp(min=0).max()) if len(val) else 0.
+                for block, x in (((rows < nB) & (cols >= nB), r[rows]),
+                                 ((rows >= nB) & (cols < nB), c[cols])))
+        shift = round((f - e) / 2)
+        r, c = (limited(x + d, kind) for x, d in ((r, -shift), (c, shift)))
+        r[nB:] = c[nB:] = 0
+        change = r[rows] + c[cols]
+        scales = powers(r[:nB], kind), powers(c[:nB], kind)
+        return scales, torch.sparse_csr_tensor(
+            A.crow_indices(), A.col_indices(), shifted(val, change, kind), size=A.shape,
+            device=self.device, check_invariants=False)
 
     @property
     def nnz(self) -> int:
@@ -451,8 +453,7 @@ class CuDSSResult(DirectSolver):
         return factors + (0 if self.S is None else self.S.values().numel())
 
     def _tensors(self):
-        scales = () if self._scales is None else self._scales
-        return scales if self._order is None else (*scales, self._order)
+        return tuple(v for v in (*(self._scales or ()), self._order) if v is not None)
 
     def _solve(self, B):
         if self._handle is not None and self.nB == self.n:
@@ -498,7 +499,14 @@ class CuDSSResult(DirectSolver):
         rows, like = self._enter(b)
         self._visit()
         W = self._forward(rows) if rows.numel() else rows
-        return Eliminated(self, W, like), self._leave(W[:, self.nB:].clone(), like)
+        if like.scale is not None and not _finite(W):
+            # The substitution can leave the range of the factors although b and g do not.
+            bad = ~torch.isfinite(W).all(dim=1, keepdim=True)
+            lower, other = self._enter(b, room=True)
+            like = like._replace(scale=torch.where(bad, other.scale, like.scale))
+            W = self._forward(torch.where(bad, lower, rows))
+        w = Eliminated(self, W, like, current_stream(self.device))
+        return w, self._leave(W[:, self.nB:].clone(), like)
 
     def back_substitute(self, w, y) -> Any:
         """Return [inv(B) (b_B - F y); y] for the w from eliminate(b)."""
@@ -506,9 +514,30 @@ class CuDSSResult(DirectSolver):
         if not isinstance(w, Eliminated) or w.owner is not self:
             raise ValueError("w must come from eliminate of the same factorization")
         W, like = w.rows, w.like
-        Y, _ = self._enter(y, self.n - self.nB, like)
+        stream = current_stream(self.device)
+        if stream != w.stream:
+            stream.wait_stream(w.stream)
+            record(stream, W, *(() if like.scale is None else (like.scale,)))
+        Y, joint = self._enter(y, self.n - self.nB, like)
+        if joint.scale is not None:
+            # W and Y need one scale, and the larger one hides nothing that would count.
+            old = torch.zeros_like(joint.scale) if like.scale is None else like.scale
+            change = torch.where(old == EMPTY, 0, joint.scale - old)
+            W = scaled(W, change, -1).to(self._torch_dtype)
+        like = like._replace(scale=joint.scale)
         self._visit()
-        return self._leave(self._back(W, Y) if W.numel() else W, like)
+        if not W.numel():
+            return self._leave(W, like)
+        with full_precision(self.device):
+            x = self._leave(self._back(W, Y), like)
+            if like.scale is not None and not _finite(x):
+                room = torch.full_like(like.scale, _half(self._torch_dtype))
+                W, Y = (scaled(v, room, -1).to(self._torch_dtype) for v in (W, Y))
+                scale = torch.where(like.scale == EMPTY, 0, like.scale) + room
+                x = _fill(x, self._leave(self._back(W, Y), like._replace(scale=scale)))
+        if like.scale is not None:
+            x[self.nB:] = y  # the scale can round it
+        return x
 
     def with_schur_solver(self, solver) -> "TwoLevelSolver":
         """Combine the factors with a solver for S."""
@@ -535,6 +564,8 @@ class TwoLevelSolver:
         self.n, self.shape = factors.n, factors.shape
         self.dtype, self.device = factors.dtype, factors.device
         self._apply = getattr(solver, "solve", solver)
+        self._own = returns_new_memory(self._apply)
+        self._home = current_stream(self.device)
 
     @property
     def nnz(self) -> int:
@@ -546,7 +577,12 @@ class TwoLevelSolver:
 
     def solve(self, b) -> Any:
         w, g = self.factors.eliminate(b)
-        return self.factors.back_substitute(w, self.factors._at_home(self._apply, g))
+        y = self._apply(g) if self._own else self.factors._at_home(self._interface, g, self._home)
+        return self.factors.back_substitute(w, y)
+
+    def _interface(self, g):
+        y = self._apply(g)
+        return y.detach().clone() if isinstance(y, torch.Tensor) else y
 
     __call__ = solve
 
@@ -556,12 +592,10 @@ def cudss(A, nB: Optional[int] = None, *, device=None, check_finite: bool = True
     """Factor a sparse matrix exactly on an NVIDIA GPU with cuDSS.
 
     With nB < n, only the leading block B of [B F; E C] is factored, and the result holds
-    S = C - E inv(B) F. If cuDSS replaces pivots of B or the factors are inaccurate, the rows of B
-    are reordered for a large diagonal, B is scaled to match, and factored again. If that is no
-    better, it is factored in the given order once more. S stays in the units of A.
-
-    The device defaults to that of a tensor or a GPU matrix, and to "cuda" otherwise. With
-    check_stability, one trial solve checks the accuracy and warns.
+    S = C - E inv(B) F. If cuDSS replaces pivots of B or the factors are inaccurate, the
+    rows of B are reordered and scaled for a large diagonal, and B is factored again. The device
+    defaults to that of a tensor or a GPU matrix, and to "cuda" otherwise. With check_stability, a
+    trial solve checks the accuracy and warns.
     """
     A, device = unwrap(A, device)
     device = torch_device("cuda" if device is None else device)

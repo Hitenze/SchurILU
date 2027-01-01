@@ -129,7 +129,8 @@ matrix and differ from [ILUT's](/methods/ilut/) row-norm threshold:
 - an entry of row $i$ of the Schur complement $S$ is dropped when it is at
   most $\tau_5\, m_i^2 / (\lVert s_i \rVert_1\, k_i)$, where $m_i$ is the
   largest magnitude in the row and $k_i$ its number of entries. An
-  all-zero row becomes a unit diagonal entry;
+  all-zero row gets a diagonal entry: 1, or with `scale=False` the mean
+  magnitude of the row before the elimination;
 - in the last level, an entry of $U$ is dropped when it is at most
   $\tau_7$ times the mean magnitude of the row (with pivoting) or
   $\tau_7 |u_{ii}|$ (without).
@@ -144,6 +145,8 @@ A pivot that is zero, or so small that its reciprocal overflows, is replaced
 by $(10^{-4} + \tau_7)$ times the row's mean magnitude in the last level. In
 $B$ the new pivot is $10^{-4} + \tau_2$ when the rows are scaled, and
 $(10^{-4} + \tau_2)$ times the row's mean magnitude with `scale=False`.
+If a row of a Schur complement is zero, it gets the diagonal entry 1 when the
+rows are scaled, and otherwise its mean magnitude before the elimination.
 `arms` warns about replaced pivots, and `M.n_pivot_replaced` counts them over
 all levels.
 

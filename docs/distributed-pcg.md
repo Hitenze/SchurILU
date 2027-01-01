@@ -95,20 +95,28 @@ columns are done. The block then restarts from the true residuals. For
 independent PCG only the affected recurrence restarts. If the matrix or the
 preconditioner is not positive definite on the block, the remaining columns
 switch to independent recurrences with the remaining budget. This isolates
-failing columns.
+failing columns. If the matrix is singular and a column is outside its range, the
+residual of this column grows until rounding errors would spoil the others. The
+column then leaves the block and iterates alone after the others are done, with
+further calls of the callback.
 
 ## Preconditioners and execution
 
 A preconditioner should apply its approximate inverse via `solve` and can
 declare `accepts_blocks=True` to process several columns at once. Supply a
 fixed positive definite Hermitian preconditioner. A
-rank-local function can apply, for example, a block Jacobi preconditioner.
+rank-local function can apply, for example, a block Jacobi preconditioner,
+and [`dist.block_jacobi`](distributed-preconditioners.md) builds one from a
+SchurILU factorization.
 Preconditioners with global coupling must perform the required exchanges
 and use the same layout as the operator. A preconditioner declaring a
 `shape` must be square, with the global dimension for a distributed
 `layout` or the local dimension for a rank-local preconditioner.
 
-The collective iteration uses NumPy and mpi4py. The optional `backend`
+If the operator takes tensors on a PyTorch device, so do `pcg` and `M`, and
+`"auto"` and `"pseudo"` both run independent recurrences there. `"block"`,
+`pcg_snapshots` and `lanczos_tridiagonal` need an operator on NumPy arrays and
+raise `NotImplementedError` for one on a device. The optional `backend`
 argument selects the usual SchurILU backend context for local operations.
 All ranks must agree on options, including callback presence and whether
 a preconditioner supports blocks. Exceptions in local callbacks propagate

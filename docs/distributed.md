@@ -89,6 +89,14 @@ Processes times threads should not exceed the number of cores.
 `dist.device(comm)` gives each process one of the visible CUDA devices of its
 machine in turn, for example `"cuda:1"`. Start one process per GPU.
 
+```python
+A = dist.matrix(sip.SpMV(A_local, device=dist.device(comm)), comm)
+```
+
+The products then take and return torch tensors on this device. Rows for other
+processes pass through host memory. If your MPI library is built with CUDA
+support, `dist.matrix(..., comm, gpu_aware=True)` hands them to MPI directly.
+
 ## Ownership
 
 Use `RowLayout.from_local_size(len(local_points), comm)` when each rank
@@ -162,7 +170,15 @@ for example for a `KeyError` or your own exception class. The message names
 the original type. On the ranks that failed `__cause__` is their own
 original exception.
 
-Inside communicating callbacks, perform checks **before** the next exchange
+Your matrix, preconditioner or callback may raise on one process while the
+others are in a product or reduction of this package. All of them then raise.
+
+With MPI calls of your own, perform checks **before** the next exchange
 and complete outstanding sends and receives. A Python error check cannot
 recover from a crashed process, a rank skipping a collective, or a callback
 that has already left peers blocked in MPI.
+
+The solvers agree on every failure in work on vectors and matrices, such as
+running out of memory. To end the whole program also when one process fails
+elsewhere, start it with `mpiexec -n 4 python -m mpi4py script.py`. Otherwise
+the other processes wait for the failed one.

@@ -14,13 +14,14 @@ import scipy.sparse as sp
 from scipy.sparse.linalg import LinearOperator
 
 from schurilu._operator_checks import real_product
-from schurilu._operators import takes_blocks
+from schurilu._operators import block_product, takes_blocks
 from schurilu.eigen._evsl._dos import bounds_or_point
 from schurilu.eigen._evsl._mass import (PROBE_TOL, apply_series, check_probe, factor_probe,
                                         interpolate_power, positive_bounds)
 from schurilu.eigen._evsl._ops import Pencil, _factor_spd
 from schurilu.eigen._hermitian import complex_output
 from schurilu.eigen._params import as_symmetric_csr, check_int, check_operator_metadata
+from schurilu.krylov._vectors import require_serial
 
 Operand = Union[sp.spmatrix, np.ndarray, LinearOperator, Callable[[np.ndarray], np.ndarray]]
 
@@ -60,13 +61,12 @@ def as_operator(X: Any, n: Optional[int], name: str) -> Any:
         if n is not None and X.shape[0] != n:
             raise ValueError(f"{name} has shape {X.shape}, expected ({n}, {n})")
         return X
-    if getattr(X, "layout", None) is not None:
-        raise TypeError(f"{name} is distributed, use a serial operator")
+    require_serial("use a serial operator", **{name: X})
     check_operator_metadata(X, name)
     if hasattr(X, "shape") and not isinstance(X, LinearOperator):
         mv = getattr(X, "matvec", getattr(X, "__matmul__", None))
         if callable(mv):
-            X = LinearOperator(X.shape, matvec=mv, matmat=getattr(X, "matmat", None),
+            X = LinearOperator(X.shape, matvec=mv, matmat=block_product(X),
                                dtype=np.float64)
     if isinstance(X, LinearOperator):
         if len(X.shape) != 2 or X.shape[0] != X.shape[1]:
@@ -223,5 +223,5 @@ class OperatorPencil(Pencil):
                     self._inv_sqrt = factor_probe(self.B, self._lu)
                 if self._inv_sqrt is None:
                     check_probe(p.err)
-                    self._inv_sqrt = p
+                    self._inv_sqrt, self.rough_sqrt = p, p.err > PROBE_TOL
         return self._inv_sqrt
