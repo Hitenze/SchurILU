@@ -190,8 +190,8 @@ def _cutoff(K, W, values, rtol):
     if negative <= 100*m*eps * abs(values[-1]):
         cutoff = max(cutoff, negative)
     elif negative > cutoff:
-        raise ValueError("landmark covariance is indefinite. For compressed kernels, "
-                         "use the original signal operator or specify landmark jitter")
+        raise ValueError("landmark covariance is indefinite, "
+                         "specify landmark jitter")
     return cutoff, max(error, negative)
 
 
@@ -205,6 +205,9 @@ class Nystrom(_Preconditioner):
 
     def __init__(self, K: Any, rank: Optional[int] = None, *, landmarks=None, seed: int = 0,
                  jitter: float = 0., rtol: Optional[float] = None):
+        if getattr(K, "storage", None) in ("h2", "hss"):
+            # Its derivatives are compressed on their own and do not fit its entries.
+            K = K.source
         layout = self.layout = getattr(K, "layout", None)
         ids, self.jitter, self.rtol = _checked(layout, "Nyström options", _selection,
                                                 K, rank, landmarks, seed, jitter, rtol)

@@ -73,9 +73,8 @@ condition number too, without a warning.
 ## Preconditioners
 
 Build Nyström, FSAI and AFN [preconditioners](kernel-preconditioners.md) from `K`,
-which is also available as `H.source`, and use them with `H`. Without its noise
-the compressed matrix can have small negative eigenvalues, and
-`kernels.nystrom(H)` then asks for a `jitter`.
+which is also available as `H.source`, and use them with `H`. `kernels.nystrom(H)` is
+the same as `kernels.nystrom(H.source)`.
 
 ## MPI
 
