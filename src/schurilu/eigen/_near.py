@@ -548,9 +548,8 @@ def _near(solver, options, v0):
                    and np.max(solver.weights) < 1e3 * np.min(solver.weights)
                    and max(np.max(solver.own), abs(sigma)) < 1e3 * width)
     # From far away the inverse values differ little and need more digits.
-    far = abs(sigma) * mass > size
     space.tol = min(INVERSE_TOL, max(4 * np.finfo(float).eps, 1e-5 * reach),
-                    max(1e-14, INVERSE_TOL * size / (abs(sigma) * mass)) if far else INVERSE_TOL)
+                    max(1e-14, INVERSE_TOL * 10 * reach))
 
     def measure():
         nonlocal products
