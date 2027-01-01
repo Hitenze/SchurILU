@@ -97,7 +97,7 @@ class Sides:
 
 
 def quotient_errors(pencil: Pencil, lam: np.ndarray, X: np.ndarray) -> np.ndarray:
-    """Rounding errors of the Rayleigh quotients of ``X``, large if ``B`` is ill-conditioned there."""
+    """Rounding errors of the quotients of ``X``, large if ``B`` is ill-conditioned there."""
     if not all(sp.issparse(C) or isinstance(C, np.ndarray) for C in (pencil.A, pencil.B)):
         return np.zeros(len(lam))
     Y = np.abs(X)

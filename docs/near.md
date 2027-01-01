@@ -81,8 +81,8 @@ Every returned pair satisfies `‖A x − λ M x‖ ≤ tol`. Without `tol` the 
 eigenvalues close to zero or to `sigma` it is `1e-12 ‖|A| |x|‖` if that is larger,
 where `|A|` and `|x|` hold absolute values. It stays below `1e-5` times the width of
 the spectrum, unless rounding errors are larger. For sparse and dense matrices the
-residuals are computed in twice the precision, and each entry divided by the size of its
-row must stay below `1e-4` as well. Pairs above a limit are left out with a warning,
+residuals are computed in twice the precision where rounding errors matter, and each
+entry divided by the size of its row must stay below `1e-4` as well. Pairs above a limit are left out with a warning,
 and `info["converged"]` is false.
 
 `m` is the number of Lanczos steps between restarts, with `k <= m < n`. At most
