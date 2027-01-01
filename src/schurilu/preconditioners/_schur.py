@@ -38,7 +38,9 @@ class TwoLevel:
     def _native(self, dtype):
         f = self.factors
         inner = native(self.schur_solver, self.n - f.nB, dtype)
-        block = ("schur", described(f, dtype, ("solve", "__call__")), csr(f.E, dtype), csr(f.F, dtype), inner)
+        # A two-level solve does not go through the complete solves of the factors.
+        ignore = ("solve", "__call__", "_solve_compiled", "_compiled_factors")
+        block = ("schur", described(f, dtype, ignore), csr(f.E, dtype), csr(f.F, dtype), inner)
         return ("permute", self.p, self.q, block) if self.q is not None else block
 
     def solve(self, b: npt.ArrayLike) -> npt.NDArray[Any]:

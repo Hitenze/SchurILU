@@ -32,6 +32,7 @@ from schurilu._operator_checks import real_product
 from schurilu.eigen._params import (
     ROUNDING_FACTOR, check_int, check_nonneg, check_tol, extreme_limits, rounding_limits)
 from schurilu.eigen.linalg._orth import cgs2_column
+from schurilu.krylov._vectors import require_serial
 
 __all__ = ["TRLanResult", "trlan", "VectorSpace", "SequentialSpace"]
 
@@ -196,6 +197,9 @@ def trlan(matvec: Callable[[np.ndarray], np.ndarray], n: int, nev: int, *,
     numbers from ``rng``) says where the vectors live; ``matvec``, ``v0`` and
     the returned eigenvectors then hold this process's rows only.
     """
+    # A space that takes its norms in this process cannot hold distributed rows.
+    if space is None or getattr(type(space), "norm", None) is SequentialSpace.norm:
+        require_serial("pass a space with its rows", matvec=matvec)
     if not isinstance(check_multiplicity, (bool, np.bool_)):
         raise TypeError("check_multiplicity must be a boolean")
     if which not in ("SA", "LA"):

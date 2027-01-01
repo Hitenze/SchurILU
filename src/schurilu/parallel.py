@@ -7,6 +7,7 @@ import copy
 import functools
 import sys
 from pathlib import Path
+from types import MethodType
 from typing import TYPE_CHECKING, Any, Sequence, Union, overload
 
 import numpy as np
@@ -17,7 +18,8 @@ from scipy.sparse.linalg import LinearOperator
 import schurilu as si
 from schurilu import backend as _backend
 from schurilu._operators import (
-    _ParallelPlan, checked, csr, has_own_solve, native_solve, permutation,
+    _ParallelPlan, action, checked, csr, has_own_solve, native_solve, own_action, own_method,
+    permutation, takes_blocks,
 )
 from schurilu._params import check_int, check_nB
 from schurilu.preconditioners._base import _on_gpu, _warn_replaced_pivots, _warn_unstable_solve
@@ -253,7 +255,19 @@ class _Plan(_ParallelPlan):
         return torch.from_numpy(x) if isinstance(b, torch.Tensor) else x
 
     def to_linear_operator(self) -> LinearOperator:
-        return LinearOperator(self.shape, matvec=self, matmat=self, dtype=self.dtype)
+        # If op(x) was replaced in a derived class, it comes before the solve or matvec of this package.
+        apply: Any = action(self) if own_method(MethodType(type(self).__call__, self)) else self
+        if has_own_solve(self) and own_action(self):
+            return LinearOperator(self.shape, matvec=apply, matmat=apply, dtype=self.dtype)
+
+        def column(x):    # a method of the user can return the same storage again
+            return np.array(apply(np.array(x).reshape(-1)))
+
+        def block(X):
+            return np.array(apply(np.array(X, order="C")))
+
+        return LinearOperator(self.shape, matvec=column, matmat=block if takes_blocks(self) else None,
+                              dtype=self.dtype)
 
 
 @_no_backend
@@ -271,8 +285,9 @@ class SpMV(_Plan):
     An Apple GPU ("mps") takes only float32.
     """
 
-    def __new__(cls, A: Any = None, *args: Any, device: Any = None, **options: Any) -> Any:
+    def __new__(cls, A: Any = None, /, *args: Any, device: Any = None, **options: Any) -> Any:
         # A derived class can take other arguments, which only its own __init__ knows.
+        A = options.pop("A", A)
         if cls is SpMV and _matrix_device(A, *args, device=device, **options).type != "cpu":
             from schurilu.gpu import GpuMatrix
 
@@ -323,7 +338,14 @@ class Prepared(_Plan):
             raise TypeError("expected SchurILU factors with a native solve")
         if not has_own_solve(factor):
             raise TypeError(f"a method of {type(factor).__name__} was replaced, and a plan would not call it")
-        self.factor = factor
+        if not isinstance(readonly, (bool, np.bool_)):
+            raise TypeError("readonly must be True or False")
+        self.readonly = bool(readonly)
+        self.factor = own = factor
+        if isinstance(factor, si.ILUResult):
+            # with_schur_solver and a copy on a GPU start from _own, so later changes to factor do
+            # not reach them either.
+            self._own = own = factor if readonly else _copy_ilu(factor)
         self.n = factor.n
         self.dtype = np.dtype(factor.dtype)
         if isinstance(factor, si.ARMSResult):
@@ -333,16 +355,14 @@ class Prepared(_Plan):
         self.p = np.arange(self.n, dtype=np.int64) if p is None else permutation(p, self.n)
         self.p.flags.writeable = False
         self.setup_widths = tuple(widths)
-        desc = factor._native(self.dtype)
+        desc = own._native(self.dtype)
         if p is not None:
             desc = ("permute", self.p, self.p, desc)
-        if not isinstance(readonly, (bool, np.bool_)):
-            raise TypeError("readonly must be True or False")
-        self.readonly = bool(readonly)
-        self._op = _unwrap(desc) if self.readonly else _snapshot(desc)
+        in_place = self.readonly or own is not factor
+        self._op = _unwrap(desc) if in_place else _snapshot(desc)
         super().__init__((self.n, self.n), self.dtype)
-        if self.readonly:  # not before the plan exists, which can fail
-            _freeze(self._op, factor)
+        if in_place:  # not before the plan exists, which can fail
+            _freeze(self._op, own)
 
     def _descriptor(self, dtype):
         return self._op if dtype == self.dtype else _snapshot(self._op, dtype)
@@ -367,23 +387,17 @@ class Prepared(_Plan):
     __call__ = solve
 
 
+def _copy_ilu(factor):
+    own = copy.copy(factor)
+    for name in ("L", "D", "U", "E", "F", "perm"):  # perm: ILUTP
+        value = getattr(own, name, None)
+        if value is not None:
+            setattr(own, name, value.copy())
+    return own
+
+
 @native_solve
 class _PreparedILU(Prepared):
-    def __init__(self, factor, *, readonly=True, **options):
-        if isinstance(readonly, (bool, np.bool_)) and not readonly:
-            # Plan from a private copy, which with_schur_solver reuses, so later
-            # changes to factor reach neither.
-            own = copy.copy(factor)
-            for name in ("L", "D", "U", "E", "F", "perm"):  # perm: ILUTP
-                value = getattr(own, name, None)
-                if value is not None:
-                    setattr(own, name, value.copy())
-            super().__init__(own, readonly=True, **options)
-            self.factor, self.readonly, self._own = factor, False, own
-        else:
-            super().__init__(factor, readonly=readonly, **options)
-            self._own = factor
-
     def with_schur_solver(self, solver, *, p=None, q=None) -> Prepared:
         rows = self.p if p is None else permutation(p, self.n)[self.p]
         cols = rows if q is None else permutation(q, self.n, "q")[self.p]

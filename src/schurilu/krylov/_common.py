@@ -8,7 +8,7 @@ from scipy.sparse.linalg import LinearOperator
 
 from schurilu import backend as _backend
 from schurilu._operators import (
-    _ParallelPlan, checked, native, python_action, scale_power2, takes_blocks, unwrap_product, vector,
+    _ParallelPlan, checked, native, own_action, python_action, scale_power2, takes_blocks, unwrap_product, vector,
     vectors,
 )
 from schurilu._params import check_int
@@ -291,7 +291,7 @@ def native_matrix(A, n, dtype, compact=False):
     if dtype != wide or shift:
         if matvec[0] == "callback":
             apply = checked(A, n, wide, inverse=False, owned=True)
-            verify = python_action(lambda v: apply(v.astype(dtype)), takes_blocks(A, inverse=False))
+            verify = python_action(precise(A, apply, dtype), takes_blocks(A, inverse=False))
         else:
             verify = native(A, n, wide, inverse=False, compact=compact)
     return matvec, verify, shift
@@ -442,10 +442,30 @@ def _finish(runs, report):
     return results
 
 
+def precise(A, apply, dtype):
+    """The product of A with a vector in double precision, for a residual.
+
+    A function gets its usual dtype, because it may not expect another one. So does a product
+    of several threads that the user has replaced, if it raises in double precision. An
+    error that has another reason comes again.
+    """
+    if isinstance(A, np.ndarray) or issparse(A) or isinstance(A, _ParallelPlan) and own_action(A, False):
+        return apply
+
+    def call(v, *width):
+        if isinstance(A, _ParallelPlan):
+            try:
+                return apply(v.copy(order="K"), *width)
+            except Exception:
+                pass
+        return apply(v.astype(dtype, copy=False), *width)
+
+    return call
+
+
 def true_residual(A, b, x):
     wide = np.result_type(x.dtype, np.float64)
-    v = x.astype(wide, copy=False) if isinstance(A, np.ndarray) or issparse(A) else x
-    product = checked(A, len(b), wide, inverse=False)(v)
+    product = precise(A, checked(A, len(b), wide, inverse=False), x.dtype)(x.astype(wide, copy=False))
     b = b.astype(wide, copy=False)
     with np.errstate(over="ignore"):
         r = b - product

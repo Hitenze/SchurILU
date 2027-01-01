@@ -285,6 +285,7 @@ def _pilu(B, F, E, C, droptol, lfil, scaled, dtype):
         if tnorm == 0.0:
             scols = np.array([i], dtype=np.int64)
             svals = np.full(1, row_size(ev, cv), dtype=dtype)
+            replaced.append(nB + i)
         else:
             tmax = float(a.max())
             tabs = drop4 * (tmax / tnorm) * tmax / a.size

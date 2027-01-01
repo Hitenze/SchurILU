@@ -460,12 +460,16 @@ Rules `2`, `3` and `4` tighten rule `0` where the inverse factors are large.
 for ILU(0) and ILU(k), or the leading block's drop tolerance for ILUT.
 In an all-zero row the pivot becomes `0.03 * mean`, where `mean` is the mean
 magnitude of all stored entries of `A`, or 1 if they are all zero, and `mean`
-replaces `row_max`. `GeMSLR` and `arms(variant="armsc")` factor blocks and
-take the mean over the block. If the block is zero, they use the median magnitude of
-the nonzero entries of the whole matrix instead, which a few huge entries do not
-change. A nonpositive or nonfinite replacement size defaults to one before applying the
-floor. Nonzero pivots retain their sign or complex phase. Exact zeros receive a
-positive real value.
+replaces `row_max`. `GeMSLR` and `arms(variant="armsc")` factor blocks and take
+the mean over the block. If the block is zero, each pivot becomes `0.02` times
+the largest magnitude in its row and column of `A`. In `GeMSLR` it is the
+diagonal of `-E D^-1 F` instead, where `D` is the diagonal of the levels above,
+unless that is zero or far smaller than the rest of its row and column, or one
+term is over `1e6` times the median of its sum. In `arms` it is the diagonal of
+the Schur complement before dropping, unless that is zero up to rounding
+errors. A nonpositive or nonfinite replacement size defaults to one before
+applying the floor. Nonzero pivots retain their sign or complex phase. Exact
+zeros receive a positive real value.
 
 Modified ILU(0) raises tiny pivots only to the floor to preserve near-zero
 row sums. These routines warn once per factorization with replacements.
@@ -473,18 +477,18 @@ Check `M.n_pivot_replaced` and `M.first_pivot_replaced` (zero-based, `-1` if
 none).
 
 Crout ILU, ILUTP and ARMS replace a pivot if it is zero or so small that its
-reciprocal overflows. Crout ILU also replaces two kinds of small pivots. One is
-below `16 * eps` times the sum of the magnitudes of the terms it was computed
-from, so that it can be the rounding error of a zero. The other is so small that
-elimination with it would bury the entries of a later row and of a later column
-of `A` under rounding errors. Other small pivots stay, also in badly scaled
-matrices. The new magnitude is `1e-4 + t` times the mean
-magnitude of the entries of the row (Crout ILU: of the entries right of and
-below the pivot, or `0.03` times the mean of the other entries of the row and
-column if these are all zero). An all-zero row of ILUTP gets the same pivot as
-in ILUT. In the leading blocks of ARMS it is `1e-4 + t` itself when
-`scale=True`, since scaled rows have size about one. These methods count and
-warn in the same way. For ARMS the counts cover all levels.
+reciprocal overflows. Crout ILU also replaces a pivot below `16 * 2.2e-16`
+times the sum of the magnitudes of the terms it was computed from, because it
+can be the rounding error of a zero. Other small pivots stay, also in badly
+scaled matrices. The new magnitude is `1e-4 + t` times the mean magnitude of
+the entries of the row (Crout ILU: of the entries right of and below the pivot,
+or `0.03` times the mean of the other entries of the row and column if these
+are all zero). Crout ILU makes the new pivot positive. An all-zero row of ILUTP
+gets the same pivot as in ILUT. In the leading blocks of ARMS it is `1e-4 + t`
+itself when `scale=True`, since scaled rows have size about one. If a row of a
+Schur complement of ARMS is zero, its diagonal entry becomes the mean magnitude
+of the row before the elimination, or 1 with `scale=True`. These methods count
+and warn in the same way. For ARMS the counts cover all levels.
 
 ### Schur complements and ILUResult
 
@@ -579,7 +583,8 @@ eliminating explicit zeros, or 50 for the empty matrix. Set
 `last_pivot=False` to use ILUT on the final block in place of ILUTP.
 
 The armsC variant starts with incomplete SuperLU on the final block, tries
-complete LU on failure, and then tries ILUT. It warns on fallback.
+complete LU on failure or if the block is singular up to rounding errors, and
+then tries ILUT. It warns on fallback.
 `droptol_last=0` starts with complete LU. `last="ilut"` uses ILUT directly.
 With `last="ilut"`, `drop_fill=True` makes the setup much cheaper: small fill
 is dropped as it is created and not at the end of each row. On a 20 x 20 x 20
@@ -709,7 +714,8 @@ The solvers also work alone:
   large entries and the full solution loses digits without a warning.
 - `dense_lu(A)` is a dense LU with partial pivoting, on the CPU or the GPU. It scales
   the rows and columns first when their largest entries differ by more than a factor
-  of 10.
+  of 10. A trial solve then checks the factors. If they are inaccurate, it tries other
+  scales and keeps the best factors, with a warning if these are inaccurate too.
 
 A solve can run on any `torch.cuda.Stream`. Call the solvers from one host thread at
 a time, because cuDSS is not thread-safe. If the GPU runs out of memory in a solve
@@ -769,7 +775,9 @@ print(info)
 `spilu`. Use `droptol=0` or `None` for complete LU via `splu`. Both backends
 offer AMD and nested dissection. An explicit `perm` overrides `ordering`.
 Complete LU first scales the rows if their largest entries differ by more than
-a factor of 10, unless each diagonal entry is the largest in its column.
+a factor of 10, unless every diagonal entry is the largest in its column. A trial
+solve then checks the factors. If they are inaccurate, it tries another scaling and
+none, and keeps the best factors. It warns if these are inaccurate too.
 `scale=False` turns this off.
 
 ## Solvers and right-hand sides

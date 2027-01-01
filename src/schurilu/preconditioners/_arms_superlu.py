@@ -18,16 +18,38 @@ def _worker():
 
     S = sparse.load_npz("schur.npz")
     result = superlu(S, droptol=float(sys.argv[1]) or None, check_finite=sys.argv[2] == "1")
-    L, U, rows, cols = export(result)
+    L, U, rows, cols = export(result, S)
     sparse.save_npz("lower.npz", L, compressed=False)
     sparse.save_npz("upper.npz", U, compressed=False)
     np.savez("perm.npz", rows=rows, cols=cols)
 
 
-def export(result):
+def _cancelled(L, U):
+    """The pivots that rounding errors of the products subtracted from them can explain."""
+    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+        terms = abs(L).tocsr().multiply(abs(U).T.tocsr()).tocsr()
+        pivots = abs(U.diagonal())
+        products = np.diff(terms.indptr) - 1
+        bound = np.asarray(terms.sum(axis=1)).ravel() - pivots
+        return pivots < products * np.finfo(U.dtype).eps * bound
+
+
+def _singular(result, A):
+    """Whether a solve gives a solution so large that A must be singular up to rounding errors."""
+    with np.errstate(all="ignore"):
+        size = abs(A)
+        b = size.max(axis=1).toarray().ravel() * np.random.default_rng(0).uniform(1, 2, A.shape[0])
+        x = result.solve(b.astype(A.dtype))
+        return not (size @ abs(x) <= 1e10 * b).all()
+
+
+def export(result, A):
     """L, U and the permutations of rows and columns, with A[rows][:, cols] = L U."""
     lu = result.lu
     L, U = lu.L, lu.U
+    # The trial solve is cheap. The bound then tells rounding errors from exact small pivots.
+    if A.shape[0] and _singular(result, A) and _cancelled(L, U).any():
+        raise RuntimeError("Factor is singular up to rounding errors")
     order = np.argsort(lu.perm_r)
     if result.row_scale is not None:
         d = 1 / result.row_scale[order]

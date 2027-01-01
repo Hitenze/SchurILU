@@ -1,4 +1,5 @@
 import sys
+import warnings
 from fractions import Fraction
 
 import numpy as np
@@ -163,6 +164,136 @@ def test_scaled_rows_keep_diagonal_pivots():
     M = schurilu.superlu(sp.diags(10.**rng.uniform(-4, 4, 900)) @ A, droptol=0)
     assert M.row_scale is not None
     assert M.nnz == schurilu.superlu(A, droptol=0).nnz
+
+
+def check_ones(A, M):
+    np.testing.assert_allclose(M.solve(A @ np.ones(A.shape[0])), 1, rtol=1e4 * np.finfo(A.dtype).eps)
+
+
+@pytest.mark.parametrize("dtype,n", [(np.float32, 22), (np.complex64, 22), (np.float64, 50), (np.complex128, 50)])
+def test_small_pivots_do_not_spoil_the_factors(dtype, n):
+    """A pivot of half the largest entry lets U grow by 2.5 in each step here."""
+    A = np.eye(n) - 1.5 * np.tri(n, k=-1)
+    A[:, -1] = 1
+    A[-1] *= 16
+    A = sp.csr_matrix(A, dtype=dtype)
+    check_ones(A, schurilu.superlu(A, droptol=0, ordering="natural"))
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64, np.complex64, np.complex128])
+def test_unscaled_rows_give_a_better_pivot(dtype):
+    big = 2. / np.finfo(dtype).eps
+    A = sp.csr_matrix(np.array([[2 / big, 1, 0], [1, 0, big], [0, 1, big]], dtype=dtype))
+    M = schurilu.superlu(A, droptol=0, ordering="natural")
+    np.testing.assert_allclose(A @ M.solve(np.array([1, 2, 2], dtype=dtype)), [1, 2, 2], rtol=1e-5)
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64, np.complex64, np.complex128])
+def test_scaled_rows_if_the_diagonal_does_not_stay_the_largest(dtype):
+    """Each diagonal entry is the largest in its column, but not after the first step."""
+    big = 2. / np.finfo(dtype).eps
+    A = sp.csr_matrix(np.array([[1, .75, 0], [.5, 1, 0], [0, .875, big]], dtype=dtype))
+    M = schurilu.superlu(A, droptol=0, ordering="natural")
+    assert M.row_scale is not None
+    np.testing.assert_allclose(M.solve(np.array([1.75, 1.5, big], dtype=dtype)), 1, rtol=1e-5)
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64, np.complex64, np.complex128])
+def test_unscaled_rows_when_their_pivots_are_better(dtype):
+    """The units of the columns hide a good pivot from the scaled rows."""
+    eps = np.finfo(dtype).eps
+    big = 2.**np.round(-np.log2(eps) + 4)
+    A = sp.csr_matrix(np.array([[1, big, 0], [1, 1, 0], [0, 0, 1]], dtype=dtype))
+    M = schurilu.superlu(A, droptol=0, ordering="natural")
+    np.testing.assert_allclose(M.solve(np.array([1 + big, 2, 1], dtype=dtype)), 1, rtol=1e-5)
+    At = sp.csr_matrix(A.T)
+    M = schurilu.superlu(At, droptol=0, ordering="natural")
+    np.testing.assert_allclose(M.solve(np.array([2, 1 + big, 1], dtype=dtype)), 1, rtol=1e-5)
+
+
+@pytest.mark.parametrize("dtype,n", [(np.float32, 29), (np.float64, 58)])
+def test_scaled_rows_come_first(dtype, n):
+    """The elimination of the unscaled rows meets a zero pivot, although the matrix is well conditioned."""
+    A = np.eye(n) - np.tri(n, k=-1)
+    A[:, -2:] = 1
+    A[-1, -2] = A[-2, -1] = 0
+    A[0, -1] = 64
+    A = sp.csr_matrix(A, dtype=dtype)
+    check_ones(A, schurilu.superlu(A, droptol=0, ordering="natural"))
+
+
+def test_scaled_rows_keep_their_digits():
+    """Rows and columns in units from 1e-6 to 1e6, as accurate as the factors of the scaled rows."""
+    for seed in range(20):
+        rng = np.random.default_rng(seed)
+        A = sp.random(30, 30, density=4 / 30, random_state=rng).toarray() + np.diag(rng.uniform(1, 2, 30))
+        r, c = np.exp(rng.uniform(-15, 15, (2, 30)))
+        A = r[:, None] * A * c
+        b = A @ rng.standard_normal(30)
+        x = schurilu.superlu(sp.csr_matrix(A), droptol=0, ordering="natural").solve(b)
+        assert np.max(np.abs(A @ x - b) / (np.abs(A) @ np.abs(x) + np.abs(b))) < 1e-13
+
+
+def test_inaccurate_factors_warn():
+    n = 32
+    A = np.eye(n, dtype=np.float32) - np.tri(n, k=-1, dtype=np.float32)
+    A[:, -1] = 1
+    A[-1] /= 32
+    with pytest.warns(RuntimeWarning, match="inaccurate"):
+        schurilu.superlu(sp.csr_matrix(A), droptol=0, ordering="natural")
+
+
+@pytest.mark.parametrize("n", [64, 256])
+def test_pivots_of_an_unscaled_matrix_do_not_fill(n):
+    """Most diagonal entries are the largest of their columns, but not the first one."""
+    A = 2 * np.eye(n)
+    A[1:, 0] = A[-1] = A[2, 1] = 1
+    A[-1, 0] = A[-1, -1] = 64
+    A[1, -1] = 16
+    A = sp.csr_matrix(A)
+    M = schurilu.superlu(A, droptol=0, ordering="natural")
+    assert M.nnz < 6 * n
+    check_ones(A, M)
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64, np.complex64, np.complex128])
+def test_singular_matrices_with_uneven_rows(dtype):
+    for A in ([[5, 3, 0], [105, 63, 256], [0, 0, 512]], [[1, 0, 1], [0, 1, 1], [155, 8, 163]]):
+        for units in (1, 2.**20):
+            with pytest.raises(RuntimeError, match="singular"):
+                schurilu.superlu(sp.csr_matrix(np.array(A, dtype=dtype) * units), droptol=0, ordering="natural")
+    # Nearly singular, which is no reason to reject it.
+    A = np.array([[1, 1, 0], [1, 1, 1], [2, 0, 4 / np.finfo(dtype).eps]], dtype=dtype)
+    M = schurilu.superlu(sp.csr_matrix(A), droptol=0, ordering="natural")
+    np.testing.assert_array_equal(M.solve(A[:, 1]), [0, 1, 0])
+    eps = np.finfo(dtype).eps
+    A = sp.csr_matrix(np.array([[1, 1], [64, 64 * (1 + 4 * eps)]], dtype=dtype))
+    np.testing.assert_array_equal(schurilu.superlu(A, droptol=0).solve(A @ np.array([1, 0], dtype=dtype)), [1, 0])
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+@pytest.mark.parametrize("decades", [1, 4, 12])
+def test_uneven_rows_give_no_warning(dtype, decades):
+    T = sp.diags([-1, 2, -1], [-1, 0, 1], shape=(20, 20))
+    I = sp.eye(20)
+    wind = sp.diags([-1, 1], [-1, 0], shape=(20, 20))
+    rows = sp.diags(10**np.random.default_rng(0).uniform(-decades, decades, 400))
+    for A in (sp.kron(T, I) + sp.kron(I, T), sp.kron(T, I) + sp.kron(I, T + wind)):
+        A = sp.csr_matrix(rows @ A, dtype=dtype)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            M = schurilu.superlu(A, droptol=0)
+        x = M.solve(A.astype(float) @ np.ones(400))
+        np.testing.assert_allclose(x, 1, rtol=1e4 * np.finfo(dtype).eps)
+
+
+def test_right_hand_sides_of_python_numbers():
+    M = schurilu.superlu(sp.diags([1., 64., 1.]), droptol=0)
+    for b in ([1, 2**70, 3], [Fraction(1, 2), Fraction(3), 1], [1, 2j, 2**70]):
+        x = np.array([complex(v) for v in b]) / [1, 64, 1]
+        np.testing.assert_array_equal(M.solve(np.array(b, dtype=object)), x)
+    b = np.array([np.complex64(2 + 3j), np.float32(64), np.complex64(1j)], dtype=object)
+    np.testing.assert_array_equal(M.solve(b), [2 + 3j, 1, 1j])
 
 
 @pytest.mark.parametrize("dtype,units", [

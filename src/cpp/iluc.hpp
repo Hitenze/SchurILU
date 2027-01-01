@@ -50,6 +50,7 @@ template <class T> class IlucEstimator {
 // Rounding error of a pivot in units of eps times the sum of the magnitudes of its terms.
 constexpr double iluc_rounding = 16;
 
+// `largest` belongs to the dtype of the stored factors, which can be single.
 template <class T, class I>
 Factor<T> iluc(idx_t n, const I *Ap, const I *Aj, const T *Aa, double droptol,
                idx_t lfil, int drop, real_t<T> largest) {
@@ -88,31 +89,10 @@ Factor<T> iluc(idx_t n, const I *Ap, const I *Aj, const T *Aa, double droptol,
     std::vector<KeepEntry<T>> ukeep, lkeep;
     TypicalSize<T> typical(Aa, nnz);
     const R smallest = R(1) / largest;  // smaller pivots have no finite reciprocal
+    // eps times the sum of the magnitudes of the terms of each pivot bounds its rounding error.
     const R eps = std::numeric_limits<R>::epsilon();
-    // All in units of eps: the largest entries of the rows and columns of A, and the sums of the
-    // magnitudes of the terms of each pivot, which bound its rounding error.
-    std::vector<R> row_max(n, R(0)), col_max(n, R(0)), terms(n);
-    for (idx_t i = 0; i < n; ++i) {
-        terms[i] = absval(D[i] * eps);
-        for (idx_t p = idx_t(Ap[i]); p < idx_t(Ap[i + 1]); ++p) {
-            const idx_t j = idx_t(Aj[p]);
-            const R size = absval(Aa[p] * eps);
-            row_max[i] = std::max(row_max[i], size);
-            col_max[j] = std::max(col_max[j], size);
-        }
-    }
-    auto largest_of = [eps](const std::vector<idx_t> &pat, const std::vector<T> &w) {
-        R size = 0;
-        for (idx_t j : pat) size = std::max(size, absval(w[j] * eps));
-        return size;
-    };
-    // Whether elimination with this pivot buries the entries of a later row (or column) of A.
-    auto buries = [eps](const std::vector<idx_t> &pat, const std::vector<T> &w, R pivot, R other,
-                        const std::vector<R> &size) {
-        for (idx_t j : pat)
-            if (absval(w[j] * eps) / pivot * other > size[j]) return true;
-        return false;
-    };
+    std::vector<R> terms(n);
+    for (idx_t i = 0; i < n; ++i) terms[i] = absval(D[i] * eps);
 
     for (idx_t k = 0; k < n; ++k) {
         const idx_t rs = idx_t(Ap[k]), re = idx_t(Ap[k + 1]);
@@ -180,11 +160,7 @@ Factor<T> iluc(idx_t n, const I *Ap, const I *Aj, const T *Aa, double droptol,
         T pivot = D[k];
         // Below this a pivot has no correct digits and can stand for an exact zero.
         const R size_k = absval(pivot), rounding = R(iluc_rounding) * terms[k];
-        bool replace = size_k <= smallest || size_k < rounding;
-        if (!replace && size_k < std::min(row_max[k], col_max[k]))
-            replace = buries(lpat, wl, size_k, largest_of(upat, wu), row_max) &&
-                      buries(upat, wu, size_k, largest_of(lpat, wl), col_max);
-        if (replace) {
+        if (size_k <= smallest || size_k < rounding) {
             auto sum = [&](bool beyond, R scale) {
                 R upper = 0, lower = 0;
                 for (idx_t p = rs; p < re; ++p)
@@ -214,7 +190,8 @@ Factor<T> iluc(idx_t n, const I *Ap, const I *Aj, const T *Aa, double droptol,
                 size = factor * (total / R(count)) / scale;
             else if (pivot == T(0))
                 size = typical.times(zero_row_pivot);
-            pivot = replacement_pivot(pivot, std::max(size, rounding), largest);
+            // Positive, because the phase of a rounding error is random.
+            pivot = replacement_pivot(T(size_k), std::max(size, rounding), largest);
             F.note_pivot(true, k);
         }
         D[k] = reciprocal(pivot);

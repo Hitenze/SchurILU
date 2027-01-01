@@ -15,8 +15,8 @@ from schurilu._params import check_nB
 
 from ._csr import full_precision
 from ._direct import (
-    EMPTY, Columns, DirectSolver, csr_tensor, current_stream, equilibrate, limited, powers, record,
-    scaled, shifted, torch, torch_device, unwrap,
+    EMPTY, Columns, DirectSolver, _fill, _finite, _half, csr_tensor, current_stream, equilibrate,
+    limited, powers, record, returns_new_memory, scaled, shifted, torch, torch_device, unwrap,
 )
 
 # cudaDataType_t
@@ -202,17 +202,18 @@ class _Handle:
         return csr_tensor(S, self.device, False, copy=False)
 
 
-def _return_memory(*matrices) -> None:
+def _return_memory(*matrices, fixed=()) -> None:
     """Give the memory that PyTorch caches back to the card, for cuDSS, which allocates there.
 
     A cached segment stays if a tensor lives in it, so the CSR tensors go to the host meanwhile.
-    They must not share their memory with a tensor of the user.
+    They must not share their memory with a tensor of the user. The tensors in fixed stay.
     """
     stores = {}
+    fixed = {part.untyped_storage()._cdata for part in fixed}
     for A in matrices:
         for part in (A.crow_indices(), A.col_indices(), A.values()):
             store = part.untyped_storage()
-            if store.resizable():
+            if store.resizable() and store._cdata not in fixed:
                 stores[store._cdata] = store
     copies = [(store, store.clone() if store.device.type == "cpu" else store.cpu())
               for store in stores.values()]
@@ -225,16 +226,17 @@ def _return_memory(*matrices) -> None:
         store.copy_(copy)
 
 
-def _factor(lib, A, schur=None, wide=False, others=()) -> _Handle:
+def _factor(lib, A, schur=None, wide=False, others=(), kept=None) -> _Handle:
     """Build a handle. If the card is full, return PyTorch's cached memory and try once more.
 
-    others holds further matrices of the caller on the card.
+    others holds further matrices of the caller on the card. kept is an earlier handle, whose arrays
+    must not move: cuDSS has their addresses.
     """
     try:
         return _Handle(lib, A, schur, wide)
     except torch.cuda.OutOfMemoryError:
         pass
-    _return_memory(A, *others)
+    _return_memory(A, *others, fixed=() if kept is None else kept._arrays)
     return _Handle(lib, A, schur, wide)
 
 
@@ -276,12 +278,8 @@ class CuDSSResult(DirectSolver):
         if nB == self.n:
             self._handle = _factor(lib, A)
         else:
-            balanced = self._equilibrate(A)
-            schur = np.arange(self.n) >= nB
-            self._handle = _factor(lib, balanced, schur, others=(A,))
-            if self._handle.schur_shape()[1] > _INT32_MAX and self._handle._index == torch.int32:
-                self._handle.release()
-                self._handle = _factor(lib, balanced, schur, wide=True, others=(A,))
+            self._factor_block(A)
+            assert self._handle is not None
             self.S = self._handle.schur_complement()
         self.n_pivot_replaced = self._handle.perturbed
         if self.n_pivot_replaced:
@@ -341,17 +339,58 @@ class CuDSSResult(DirectSolver):
         rows = torch.arange(self.n, device=A.device)
         return torch.repeat_interleave(rows, A.crow_indices().diff()), A.col_indices().to(torch.int64)
 
-    def _equilibrate(self, A):
-        # cuDSS replaces pivots below an absolute threshold. Without matching it does not scale A,
-        # so scale B. S does not depend on the scaling of the rows and columns of B.
+    def _factor_block(self, A):
+        """Factor B with scaled rows and columns.
+
+        cuDSS replaces pivots below an absolute threshold, and without matching it does not scale A.
+        If pivots are replaced, try the other scalings and keep the one with the fewest. S does not
+        depend on the scaling.
+        """
+        schur = np.arange(self.n) >= self.nB
+        tried: list = []
+        for first in (None, "rows", "columns"):
+            scales, scaled = self._equilibrate(A, first)
+            if any(all(map(torch.equal, scales, other)) for other in tried):
+                continue
+            tried.append(scales)
+            try:
+                handle = _factor(self._lib, scaled, schur, others=(A,), kept=self._handle)
+                if handle.schur_shape()[1] > _INT32_MAX and handle._index == torch.int32:
+                    handle.release()
+                    handle = _factor(self._lib, scaled, schur, wide=True, others=(A,),
+                                     kept=self._handle)
+            except RuntimeError:
+                if self._handle is None:
+                    raise
+                break
+            if self._handle is None or handle.perturbed < self._handle.perturbed:
+                if self._handle is not None:
+                    self._handle.release()
+                self._handle, self._scales = handle, scales
+            else:
+                handle.release()
+            if not self._handle.perturbed:
+                break
+
+    def _equilibrate(self, A, first):
+        """The scales of the rows and columns of B, and the scaled matrix."""
         n, nB, val = self.n, self.nB, A.values()
         rows, cols = self._positions(A)
-        r, c = equilibrate(rows, cols, val * ((rows < nB) & (cols < nB)), (n, n))
+        r, c = equilibrate(rows, cols, val * ((rows < nB) & (cols < nB)), (n, n), first)
         kind = val.abs().dtype
-        self._scales = powers(r[:nB], kind), powers(c[:nB], kind)
-        return torch.sparse_csr_tensor(A.crow_indices(), A.col_indices(),
-                                       shifted(val, r[rows] + c[cols], kind), size=A.shape,
-                                       device=self.device, check_invariants=False)
+        # Move a common factor between r and c if the scaled F or E would get much larger entries.
+        size = torch.where(val != 0, torch.frexp(val.abs())[1], -torch.inf)
+        f, e = (float(torch.where(block, size + x, 0).clamp(min=0).max()) if len(val) else 0.
+                for block, x in (((rows < nB) & (cols >= nB), r[rows]),
+                                 ((rows >= nB) & (cols < nB), c[cols])))
+        shift = round((f - e) / 2)
+        r, c = (limited(x + d, kind) for x, d in ((r, -shift), (c, shift)))
+        r[nB:] = c[nB:] = 0
+        change = r[rows] + c[cols]
+        scales = powers(r[:nB], kind), powers(c[:nB], kind)
+        return scales, torch.sparse_csr_tensor(
+            A.crow_indices(), A.col_indices(), shifted(val, change, kind), size=A.shape,
+            device=self.device, check_invariants=False)
 
     @property
     def nnz(self) -> int:
@@ -406,6 +445,12 @@ class CuDSSResult(DirectSolver):
         rows, like = self._enter(b)
         self._visit()
         W = self._forward(rows) if rows.numel() else rows
+        if like.scale is not None and not _finite(W):
+            # The substitution can leave the range of the factors although b and g do not.
+            bad = ~torch.isfinite(W).all(dim=1, keepdim=True)
+            lower, other = self._enter(b, room=True)
+            like = like._replace(scale=torch.where(bad, other.scale, like.scale))
+            W = self._forward(torch.where(bad, lower, rows))
         w = Eliminated(self, W, like, current_stream(self.device))
         return w, self._leave(W[:, self.nB:].clone(), like)
 
@@ -431,8 +476,13 @@ class CuDSSResult(DirectSolver):
             return self._leave(W, like)
         with full_precision(self.device):
             x = self._leave(self._back(W, Y), like)
+            if like.scale is not None and not _finite(x):
+                room = torch.full_like(like.scale, _half(self._torch_dtype))
+                W, Y = (scaled(v, room, -1).to(self._torch_dtype) for v in (W, Y))
+                scale = torch.where(like.scale == EMPTY, 0, like.scale) + room
+                x = _fill(x, self._leave(self._back(W, Y), like._replace(scale=scale)))
         if like.scale is not None:
-            x[self.nB:] = y if like.array else torch.as_tensor(y)  # the scale can round it
+            x[self.nB:] = y  # the scale can round it
         return x
 
     def with_schur_solver(self, solver) -> "TwoLevelSolver":
@@ -460,6 +510,8 @@ class TwoLevelSolver:
         self.n, self.shape = factors.n, factors.shape
         self.dtype, self.device = factors.dtype, factors.device
         self._apply = getattr(solver, "solve", solver)
+        self._own = returns_new_memory(self._apply)
+        self._home = current_stream(self.device)
 
     @property
     def nnz(self) -> int:
@@ -471,7 +523,8 @@ class TwoLevelSolver:
 
     def solve(self, b) -> Any:
         w, g = self.factors.eliminate(b)
-        return self.factors.back_substitute(w, self.factors._at_home(self._interface, g))
+        y = self._apply(g) if self._own else self.factors._at_home(self._interface, g, self._home)
+        return self.factors.back_substitute(w, y)
 
     def _interface(self, g):
         y = self._apply(g)

@@ -108,6 +108,8 @@ def _check_row_entries(A, name):
     def split():
         S = _scaled_matrix(X, np.complex128, shift)
         blocks = [S[:, i:j] for i, j in cuts]
+        for block in blocks if issparse(S) else []:
+            block.sum_duplicates()
         return blocks, [Y.conj().T for Y in blocks]
 
     def squares(received):

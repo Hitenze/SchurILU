@@ -22,7 +22,7 @@ print(H.storage_stats()["total_bytes"], K.shape[0]**2 * 8)
 
 | Option | Meaning |
 |---|---|
-| `compression_tol` | Relative error allowed in the sampled blocks, `1e-6` by default |
+| `compression_tol` | Relative error allowed in the sampled blocks, `1e-6` by default. For a `float32` kernel, values below `1e-6` bring nothing |
 | `leaf_size` | Largest number of points in a leaf |
 | `sample_size` | First number of points taken from each distant cluster |
 | `max_rank` | Limit for the ranks. The error can then exceed the tolerance |
@@ -65,17 +65,16 @@ not positive definite to working precision raises a `LinAlgError`. A smaller
 tolerance or a shift helps. `max_bytes` and `max_front_bytes` limit the memory.
 
 `S.solve(B)` factors once and keeps the factors. The compression error grows by up
-to the condition number of `K` in a solve, so `S.solve` also checks a random
-right-hand side against `K` and warns when the residual is far above
-`compression_tol`. PCG with `P` on the original `K` removes this error. The error
-of `P.logdet()` grows with the condition number too, without a warning.
+to the condition number of `K` in a solve. The first `S.solve` checks this on up to
+1024 rows of `K` and warns when the residual is far above `compression_tol`. PCG with
+`P` on the original `K` removes this error. The error of `P.logdet()` grows with the
+condition number too, without a warning.
 
 ## Preconditioners
 
 Build Nyström, FSAI and AFN [preconditioners](kernel-preconditioners.md) from `K`,
-which is also available as `H.source`, and use them with `H`. Without its noise
-the compressed matrix can have small negative eigenvalues, and
-`kernels.nystrom(H)` then asks for a `jitter`.
+which is also available as `H.source`, and use them with `H`. `kernels.nystrom(H)` is
+the same as `kernels.nystrom(H.source)`.
 
 ## MPI
 

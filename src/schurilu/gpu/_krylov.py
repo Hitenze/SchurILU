@@ -7,7 +7,7 @@ the CPU reads the residual norms of several steps at once, since every look wait
 """
 from __future__ import annotations
 
-from math import ceil, log
+from math import ceil, fsum, log
 from typing import Any, NamedTuple, Optional
 
 import numpy as np
@@ -20,6 +20,7 @@ from schurilu.krylov._common import (
 from schurilu.krylov._vectors import columns_only
 from schurilu.mixed import Mixed, _exponents, _times_power2, is_mixed
 from schurilu.preconditioners._base import _on_gpu
+from schurilu.utils._helpers import _canonical_csr
 
 from ._csr import (
     Csr, GpuMatrix, common_dtype, exponents, full_precision, is_gpu_matrix, power2, tensor, torch,
@@ -76,6 +77,7 @@ class _PCG:
     """The search direction is kept across the corrections, which saves many steps."""
 
     drop = _PCG_DROP
+    setbacks = 2.
 
     def __init__(self, A, product, solve, n, restart, device) -> None:
         self.A, self.product, self.solve = A, product, solve
@@ -141,6 +143,7 @@ class _PCG:
 
 class _FGMRES:
     drop = _FGMRES_DROP
+    setbacks = np.inf
 
     def __init__(self, A, product, solve, n, restart, device) -> None:
         self.A, self.solve = A, solve
@@ -229,7 +232,9 @@ def _iterate(cycles, system, x, tolerance, limit, callback):
 
     They fail where float32 is too coarse, for d or for the x that the caller gets, or if the
     residual is not halved in system.patience steps. Then fewer steps than limit are used, so
-    another solver can go on.
+    another solver can go on. Without one, up to cycles.setbacks cycles may make x worse, and x is
+    the best one in the end. If that number has no limit, the cycles go on after the first one until
+    x is as good as float32 can hold it or the steps are used.
     """
     def report(norms, exponent):
         if callback is not None:
@@ -249,8 +254,16 @@ def _iterate(cycles, system, x, tolerance, limit, callback):
         x = system.kept(x)
         r, norm, exponent, _ = system.residual(x)
     best, unit, share = norm, exponent, 1.
+    # After a cycle that makes x worse: the best x, with the norm and exponent of its residual as the
+    # caller gets it.
+    kept: Any = None
+    setbacks = 0
     if not limit:
         return x, 1, 0
+
+    def stop(x, info):
+        return x if kept is None else kept[0], info, used
+
     while True:
         goal = max(share * tolerance(exponent), cycles.drop * norm)
         cycle = cycles.run(r, norm, exponent, goal, limit - used,
@@ -258,7 +271,7 @@ def _iterate(cycles, system, x, tolerance, limit, callback):
         used += cycle.steps
         if cycle.change is None:
             if cycle.failed:
-                return x, None, used
+                return stop(x, None)
             r, norm, exponent, _ = system.residual(x)    # the cycle has overwritten r
             continue
         y = system.add(x, cycle.change, exponent)
@@ -272,8 +285,12 @@ def _iterate(cycles, system, x, tolerance, limit, callback):
         report([after if finite else cycle.norm], power if finite else exponent)
         if final and after <= tolerance(power):
             return y, 0, used
+        if kept is not None and finite:
+            size, place = (after, power) if final else system.returned(y, after, power)
+            if np.ldexp(size, place - kept[2]) < kept[1]:
+                kept = y, size, place
         if exhausted:
-            return y, used if used == limit else None, used
+            return stop(y, used if used == limit else None)
         if reached and used < limit:    # the rounding of x for the caller matters
             share *= .5
             r, after, power, _ = system.residual(y)
@@ -286,24 +303,34 @@ def _iterate(cycles, system, x, tolerance, limit, callback):
             cycles.forget()
         drifted = not finite or true > 2 * cycle.norm and true > .5 * norm
         useless = drifted and not true < norm
+        if (useless and finite and cycle.fresh and not cycle.broken and used < limit
+                and system.patience == np.inf and setbacks < cycles.setbacks):
+            # A first d can be all rounding in the rows with large entries. The next cycles remove
+            # that error, as in the solvers on the CPU.
+            setbacks += 1
+            kept = kept or (x, *system.returned(x, norm, exponent))
+            x, norm, exponent = y, after, power
+            continue
         if not useless:
             x = y
         if cycle.broken:
-            return x, -used, used
+            return stop(x, -used)
         if used == limit:
-            return x, used, used
+            return stop(x, used)
         if useless:
             if cycle.fresh:
-                return x, None, used
+                return stop(x, None)
             r, after, power, _ = system.residual(x)
         norm, exponent = after, power
+        if setbacks and cycles.setbacks == np.inf:
+            continue
         size = np.ldexp(norm, exponent - unit)
         if size < .5 * best:
             best, lost, since = size, 0, used
         elif drifted or cycle.failed:
             lost += 1
         if lost == 2 or used - since > system.patience:
-            return x, None, used
+            return stop(x, None)
 
 
 class _OnCpu:
@@ -413,6 +440,25 @@ def _scaled(x, other=None):
     return x, norm ** .5, shift, float(np.ldexp(rest ** .5, -shift))
 
 
+def _rounding(A, x) -> float:
+    """A bound for the norm of the rounding errors in A.subtract_from(b, x)."""
+    size = Csr(A.ptr, A.col, A.val.abs(), A.shape) @ x.abs()
+    terms = (A.ptr.diff() + 2).to(size.dtype)    # else the product has the default dtype of PyTorch
+    _, norm, exponent, _ = _scaled(size * (terms * (_EPS / 2)) ** 2)
+    return float(np.ldexp(norm, exponent))
+
+
+def _residual_norm(A, b, x, small) -> float:
+    """The norm of b - A x on the CPU for float32 data, with an error of at most small."""
+    A, x = csr_matrix((A.data.astype(np.float64), A.indices, A.indptr), A.shape), x.astype(np.float64)
+    r = b - A @ x
+    error = (np.diff(A.indptr) + 2) * 2.**-53 * (abs(A) @ np.abs(x))
+    for i in np.flatnonzero(error > small / len(b) ** .5):
+        row = slice(A.indptr[i], A.indptr[i + 1])
+        r[i] = fsum((b[i], *-A.data[row] * x[A.indices[row]]))    # these products are exact
+    return float(np.linalg.norm(r))
+
+
 class _Action:
     """M on tensors, times a power of 2 that brings its results near 1."""
 
@@ -449,7 +495,7 @@ class _Action:
                              f"got {tuple(z.shape)}")
         if z.is_complex():
             raise TypeError("preconditioner returned complex values in a real solve")
-        return z.detach().to(torch.float32)
+        return z.detach().to(torch.float32).resolve_neg().contiguous()    # the kernels take no strides
 
 
 def _identity(r):
@@ -496,6 +542,8 @@ def corrected(A, M: Mixed, b, x0, dtype, tol, atol, maxiter, restart, callback):
         state = initial_state(A, b, x0, dtype, tol, atol)
     if state is None or state.lift or state.x.dtype not in (np.float32, np.float64):
         return x0, None, 0
+    if A.format != "csr":    # duplicates are added in double precision, as on the CPU
+        A = _canonical_csr(A, np.float64)
     A = csr_matrix(A)
     if A.dtype.kind not in "fc":
         A = A.astype(np.float64)
@@ -584,11 +632,13 @@ def single(A, b, x0, M, tol, atol, maxiter, restart, callback, backend, **option
         system = _OnGpu(work, b, unit, unit - scale)
         x, info, used = _run(work, solve, system, (x, None), tolerance, restart, maxiter, callback,
                              product)
+        exact = info != 0 or not incomplete and _rounding(work, x[0]) <= 1e-3 * tolerance(unit)
         x = system.rounded(x)
         if not torch.isfinite(x).all():
             raise ValueError("the solution is too large for float32")
-        if info == 0 and incomplete:    # the residual on the GPU leaves out entries of A
-            v, y = (w.cpu().numpy().reshape(n).astype(np.float64) for w in (given.resolve_neg(), x))
-            if not np.linalg.norm(v - product(y)) <= (1 + 1e-6) * max(atol, tol * np.linalg.norm(v)):
+        if not exact:    # the residual on the GPU leaves out entries of A or is all rounding
+            v, y = (w.resolve_neg().cpu().double().numpy().reshape(n) for w in (given, x))
+            wanted = max(atol, tol * np.linalg.norm(v))
+            if not _residual_norm(host, v, y, 1e-3 * wanted) <= 1.001 * wanted:
                 info = None
         return x, max(used, 1) if info is None else info

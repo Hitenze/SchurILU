@@ -1,4 +1,7 @@
 """Strong admissibility, original ordering, derivatives and approximation diagnostics."""
+import copy
+import pickle
+
 import numpy as np
 import pytest
 import scipy
@@ -119,3 +122,88 @@ def test_batches_of_scipy():
         np.testing.assert_allclose(a.rmatvec(b), b @ dense, atol=1e-10)
     b = rng.random((2, 64, 3))
     np.testing.assert_allclose(a.matmat(b), dense @ b, atol=1e-10)
+
+
+@pytest.mark.parametrize("compress", [kernels.h2, kernels.hss])
+def test_a_single_point_away_from_the_others(compress):
+    # It is between the evenly spaced samples of its cluster.
+    places = [[0., 0.], [0., .2], [.55, 0.], [.55, .2], [1., 0.]]
+    X = np.repeat(places, [64, 65, 65, 1, 63], axis=0)
+    K = kernels.matrix(X, length_scale=.3, noise=.1)
+    eye = np.eye(len(X))
+    np.testing.assert_allclose(compress(K) @ eye, K @ eye, atol=1e-6)
+
+
+@pytest.mark.parametrize("compress", [kernels.h2, kernels.hss])
+def test_coincident_points_are_compressed(compress):
+    evaluated = [0]
+
+    def one(X, Y, *, length_scale):
+        evaluated[0] += len(X)*len(Y)
+        return np.ones((len(X), len(Y)))
+    n = 1024
+    K = kernels.matrix(np.zeros((n, 1)), kind=kernels.CustomKernel(one, symmetric=True), noise=.1)
+    H = compress(K, leaf_size=8, sample_size=8)
+    assert evaluated[0] < n*n/2 and H.storage_stats()["total_near_blocks"] <= 128
+    b = np.random.default_rng(0).standard_normal(n)
+    np.testing.assert_allclose(H @ b, b.sum() + .1*b)
+
+
+@pytest.mark.parametrize("compress", [kernels.h2, kernels.hss])
+def test_few_rows_take_few_products(compress, monkeypatch):
+    K = kernels.matrix(np.linspace(0., 1., 300)[:, None], length_scale=.03, noise=.05)
+    H = compress(K, leaf_size=16)
+    D = H.derivative("amplitude")
+    whole, columns = H @ np.eye(300), []
+    product = type(H._rep).product
+
+    def count(self, B, *args):
+        columns.append(B.shape[1])
+        return product(self, B, *args)
+    monkeypatch.setattr(type(H._rep), "product", count)
+    np.testing.assert_allclose(H.block([7, 2, 7], slice(None)), whole[[7, 2, 7]], atol=1e-14)
+    assert sum(columns) == 2
+    np.testing.assert_allclose(D.block(3, slice(None)), D.block(slice(None), 3).T, atol=1e-14)
+
+
+@pytest.mark.parametrize("compress", [kernels.h2, kernels.hss])
+@pytest.mark.parametrize("duplicate", [copy.deepcopy, lambda H: pickle.loads(pickle.dumps(H))])
+def test_copies_keep_the_points_read_only(compress, duplicate):
+    H = duplicate(compress(kernels.matrix([[0.], [1.]])))
+    with pytest.raises(ValueError, match="read-only"):
+        H.X[1] = 0.
+    assert H.X is H.source.X
+
+
+@pytest.mark.parametrize("compress", [kernels.h2, kernels.hss])
+def test_kernel_function_with_a_state(compress):
+    gain = [1.]
+    kind = kernels.CustomKernel(lambda X, Y, *, length_scale: gain[0]*(X @ Y.T), True)
+    K = kernels.matrix([[1.]], kind=kind)
+    H, C = compress(K), K.cached(max_bytes=8)
+    compress(C)
+    gain[0] = 2.
+    np.testing.assert_array_equal(H.diag(), H @ np.ones(1))
+    with pytest.raises(ValueError, match="cached entries"):
+        compress(C)
+
+
+@pytest.mark.parametrize("compress", [kernels.h2, kernels.hss])
+def test_diagonal_of_torch_products(compress):
+    pytest.importorskip("torch")
+    for x in ([0., .1, 1.1, 2.1], [.1, .4, .1, .2]):
+        K = kernels.matrix([[0.]*4, x], engine="torch", direct=False, length_scale=2e-8)
+        H = compress(K)
+        np.testing.assert_array_equal(H @ np.eye(2), np.eye(2))
+        np.testing.assert_array_equal(H.diag(), [1., 1.])
+
+
+@pytest.mark.parametrize("compress", [kernels.h2, kernels.hss])
+def test_nystrom_gradient_of_a_compressed_kernel(compress):
+    def factor(length):
+        X = .001*np.arange(4.)[:, None]
+        K = kernels.matrix(X, length_scale=length, noise=1e-5)
+        return kernels.nystrom(compress(K, leaf_size=2), landmarks=[1, 2])
+    h = 1e-4
+    slope = (factor(1. + h).logdet() - factor(1. - h).logdet())/(2*h)
+    np.testing.assert_allclose(factor(1.).gradient_trace("length_scale"), slope, rtol=1e-4)

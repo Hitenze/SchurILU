@@ -127,17 +127,12 @@ compensation (its §4) is not implemented.
 
 ### Pivots, patterns and precision
 
-- **Zero and tiny pivots.** A pivot $d_k$ is replaced in four cases, with
-  $\epsilon = 2.2 \cdot 10^{-16}$:
+- **Zero and tiny pivots.** A pivot $d_k$ is replaced in three cases:
   - it is zero;
   - its reciprocal overflows (below about $5.6 \cdot 10^{-309}$ in double and
     $2.9 \cdot 10^{-39}$ in single precision);
-  - $|d_k| < 16\,\epsilon\,(|a_{kk}| + \sum_i |l_{ki} u_{ik}|)$. The pivot can
-    then be the rounding error of a zero;
-  - elimination with it would bury the entries of $A$ in a later row $i$ and
-    in a later column $j$ under rounding errors:
-    $\epsilon\,|w_i| \max|z| / |d_k| > \max_c |a_{ic}|$ and
-    $\epsilon\,|z_j| \max|w| / |d_k| > \max_r |a_{rj}|$.
+  - $|d_k| < 16 \cdot 2.2 \cdot 10^{-16}\,(|a_{kk}| + \sum_i |l_{ki} u_{ik}|)$. The pivot can
+    then be the rounding error of a zero.
 
   Other small pivots stay, also in badly scaled matrices. The new magnitude is
   $(10^{-4} + \tau)$ times the sum of the magnitudes of the original
@@ -145,9 +140,8 @@ compensation (its §4) is not implemented.
   entries in $z$ and $w$ before dropping, and at least that bound on the
   rounding error and the smallest normal number. If those entries are all zero, it is
   $0.03$ times the mean magnitude of the other entries of row and column
-  $k$ of $A$, or of all entries of $A$ if these are zero too and the pivot is exactly zero. A
-  nonzero pivot keeps its sign or complex phase. An exact zero becomes
-  positive. The routine warns, and
+  $k$ of $A$, or of all entries of $A$ if these are zero too and the pivot is exactly zero. The
+  new pivot is positive. The routine warns, and
   replacements are counted in
   `M.n_pivot_replaced` and `M.first_pivot_replaced`.
 - **`symmetrize_pattern=True`** stores an explicit zero at $(j, i)$ for

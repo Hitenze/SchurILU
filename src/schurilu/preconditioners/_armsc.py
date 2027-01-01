@@ -12,7 +12,7 @@ from scipy.sparse import csr_matrix
 from schurilu._operators import csr, described, native, native_solve
 from schurilu._params import check_int, check_real
 from schurilu.preconditioners._arms_superlu import ExportedLU, export
-from schurilu.preconditioners._base import ILUResult, _factor_block
+from schurilu.preconditioners._base import ILUResult, _factor_block, _zero_block_pivots
 from schurilu.preconditioners.arms import ARMSResult, _coupling
 from schurilu.preconditioners.ilut import ilut
 from schurilu.reordering.ddpq import ddpq
@@ -84,7 +84,7 @@ class _ArmsCResult(ARMSResult):
         return x2
 
 
-def _last_level(S, values, last, droptol, lfil, drop_fill, check_finite=True,
+def _last_level(S, zero_block_pivots, last, droptol, lfil, drop_fill, check_finite=True,
                 check_stability=True):
     if last == "superlu":
         if np.iscomplexobj(S.data):
@@ -101,7 +101,7 @@ def _last_level(S, values, last, droptol, lfil, drop_fill, check_finite=True,
                 if not np.iscomplexobj(S.data):
                     if not np.isfinite(result.lu.U.data).all():
                         raise RuntimeError("SuperLU produced non-finite factors")
-                    result = ExportedLU(*export(result))
+                    result = ExportedLU(*export(result, S))
             except RuntimeError as exc:
                 errors.append(str(exc))
                 continue
@@ -117,7 +117,7 @@ def _last_level(S, values, last, droptol, lfil, drop_fill, check_finite=True,
             RuntimeWarning,
             stacklevel=4,
         )
-    result = _factor_block(ilut, S, values, droptol=droptol, lfil=lfil, drop_fill=drop_fill,
+    result = _factor_block(ilut, S, zero_block_pivots, droptol=droptol, lfil=lfil, drop_fill=drop_fill,
                            check_finite=check_finite, check_stability=check_stability)
     if not all(np.isfinite(a).all() for a in (result.L.data, result.U.data, result.D)):
         raise RuntimeError("ARMS last-level ILUT produced non-finite factors")
@@ -193,7 +193,24 @@ def _armsc(
         replaced.append((r.n_pivot_replaced, r.first_pivot_replaced))
         S = r.S.tocsr()
         S.sum_duplicates()
-    factor, solver = _last_level(S, A.data, last, droptol_last, lfil_last, drop_fill,
+
+    def zero_block_pivots():
+        # The diagonal of the Schur complement without dropping in it, if it is not just rounding.
+        rows = cols = np.arange(S.shape[0])
+        diagonal, sizes = np.zeros(len(rows), dtype=dtype), np.zeros(len(rows))
+        with np.errstate(all="ignore"):
+            for lv in reversed(levels):
+                terms = lv.E[rows].multiply(lv.F.tocsc()[:, cols].T.tocsr())
+                diagonal -= np.asarray(terms.sum(axis=1)).ravel()
+                sizes += np.asarray(abs(terms).sum(axis=1)).ravel()
+                rows, cols = lv.p[lv.nB + rows], lv.q[lv.nB + cols]
+            entries = np.asarray(A[rows, cols]).ravel()
+            diagonal += entries
+            sizes += abs(entries)
+            usable = np.isfinite(diagonal) & (abs(diagonal) > 16 * np.finfo(dtype).eps * sizes)
+        return np.where(usable, diagonal, _zero_block_pivots(A, rows, cols))
+
+    factor, solver = _last_level(S, zero_block_pivots, last, droptol_last, lfil_last, drop_fill,
                                  check_finite, check_stability)
     replaced.append((getattr(factor, "n_pivot_replaced", 0),
                      getattr(factor, "first_pivot_replaced", -1)))

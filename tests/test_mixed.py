@@ -140,6 +140,39 @@ def test_dtypes(dtype):
     close(x, M.solve(single), 1e-2 if dtype == np.float16 else 1e-5)
 
 
+BACKENDS = ["python"] + (["cpp"] if si.backend.compiled_available() else [])
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+@pytest.mark.parametrize("where", ["derived class", "class"])
+def test_replaced_solve(where, backend, monkeypatch):
+    """A solve that the user has replaced gets one column at a time, as it does without mixed."""
+    A = fd3d(6, 6, 6)
+    F = si.fsai0(A.astype(np.float32), backend=backend)
+    plain, single = si.fsai0(A, backend=backend), type(F).solve
+
+    def twice(self, b):
+        assert b.shape == (216,)
+        return 2 * single(self, b)
+
+    if where == "derived class":
+        F.__class__ = type("Derived", (type(F),), {"solve": twice})
+    else:
+        monkeypatch.setattr(type(F), "solve", twice)
+    M, B = si.mixed(F), rhs((216, 3))
+    expected = 2 * np.column_stack([single(plain, b) for b in B.T])
+    close(M.solve(B), expected)
+    close(M.solve(B[:, 0]), expected[:, 0])
+    close(M.solve(B[:, 0] + 1j * B[:, 1]), expected[:, 0] + 1j * expected[:, 1])
+    for method in ("pseudo", "block"):
+        X, info = si.pcg(A, B, M=M, tol=1e-10, method=method, backend=backend)
+        assert not info.any()
+        assert (np.linalg.norm(A @ X - B, axis=0) <= 1.01e-10 * np.linalg.norm(B, axis=0)).all()
+    setattr(F, "accepts_blocks", True)
+    with pytest.raises(AssertionError):
+        M.solve(B)
+
+
 def test_double_factors():
     """mixed changes nothing for factors in the precision of b."""
     M = si.ilut(matrix(np.float64))

@@ -1,8 +1,13 @@
+import sys
+import warnings
+
 import numpy as np
 import pytest
 from scipy import sparse
 
-from schurilu import GeMSLR, arms, backend, factor_nnz, fgmres, ilu0, iluc, iluk, ilut, ilutp
+from schurilu import (
+    GeMSLR, arms, backend, factor_nnz, fgmres, ilu0, iluc, iluk, ilut, ilutp, nested_dissection,
+)
 from schurilu.preconditioners._base import _TypicalSize
 from schurilu.utils import fd3d
 
@@ -271,8 +276,25 @@ def test_iluc_replaces_the_rounding_error_of_a_zero_pivot(name, drop):
     for c in np.linspace(1, 2, 11):
         with pytest.warns(RuntimeWarning, match=r"replaced 1 zero or tiny pivot\(s\), first in row 1"):
             M = iluc(c * A, droptol=0, drop=drop, backend=name)
-        np.testing.assert_allclose(np.abs(M.D[1] * c), 1e4, rtol=1e-12)
+        np.testing.assert_allclose(M.D[1] * c, 1e4, rtol=1e-12)
         np.testing.assert_allclose(M.solve(c * A @ x), x, atol=1e-3)
+
+
+def test_iluc_replaces_a_cancelled_pivot_for_long_double_factors():
+    A = np.array([[5., 5, 0], [3, 3, 4], [0, 1, 1]])
+    with pytest.warns(RuntimeWarning, match=r"replaced 1 zero or tiny pivot\(s\), first in row 1"):
+        M = iluc(A, droptol=0, dtype=np.longdouble, backend="python")
+    np.testing.assert_allclose(M.solve(A[:, 2]).astype(float), [0, 0, 1], atol=1e-10)
+
+
+@pytest.mark.parametrize("name", BACKENDS)
+@pytest.mark.parametrize("drop", [0, 1, 2, 3, 4, "matlab"])
+@pytest.mark.parametrize("dtype", [np.float32, np.complex64])
+def test_iluc_keeps_exact_pivots_of_single_precision_matrices(name, drop, dtype):
+    A = np.array([[1, 1], [1, 1 + 2.**-20]], dtype)
+    M = iluc(A, droptol=0, drop=drop, backend=name)
+    assert M.n_pivot_replaced == 0
+    np.testing.assert_array_equal(M.solve(A[:, 1]), [0, 1])
 
 
 @pytest.mark.parametrize("name", BACKENDS)
@@ -305,13 +327,23 @@ def test_iluc_keeps_accurate_pivots_in_badly_scaled_matrices(name, dtype):
         np.testing.assert_allclose(M.solve(A @ (col * y)) / col, y, rtol=1e-12)
 
 
+@pytest.mark.filterwarnings("ignore:.*zero or tiny pivot")
 @pytest.mark.parametrize("name", BACKENDS)
-@pytest.mark.parametrize("A", [[[1e-20, 1], [1, 1]], [[1e-20, 1], [1, 0]], [[1e-10, 1e10], [1e10, 1]]])
-def test_iluc_replaces_pivots_that_bury_the_rest(name, A):
-    A, x = np.array(A, dtype=float), np.array([1., 2.])
-    with pytest.warns(RuntimeWarning, match=r"replaced 1 zero or tiny pivot\(s\), first in row 0"):
-        M = iluc(A, droptol=0, backend=name)
-    np.testing.assert_allclose(M.solve(A @ x), x, rtol=1e-3)
+def test_iluc_sign_of_a_rounding_error(name):
+    # The second pivot is zero, in 11 * A it is a negative rounding error.
+    A = np.array([[3., 3, 0], [2, 2, 1], [0, 1, -99]])
+    x = iluc(A, backend=name).solve(A[:, 1])
+    for c in (3, 7, 11):
+        np.testing.assert_allclose(iluc(c * A, backend=name).solve(c * A[:, 1]), x, rtol=1e-10)
+
+
+@pytest.mark.parametrize("name", BACKENDS)
+def test_iluc_replaced_pivot_is_positive(name):
+    A = np.array([[0., 2, 1, 1], [2, -6, 0, 0], [1, 0, 1, 0], [1, 0, 0, 1]])
+    with pytest.warns(RuntimeWarning, match="replaced 1 zero or tiny pivot"):
+        M = iluc(A, lfil=1, droptol=.4999, backend=name)
+    assert M.D[0] > 0
+    assert fgmres(A, A[:, 1], M=M, restart=1, maxiter=10, tol=1e-8)[1] == 0
 
 
 @pytest.mark.parametrize("name", BACKENDS)
@@ -368,7 +400,8 @@ def test_gemslr_zero_block_does_not_depend_on_units(name, ilu_type, dtype):
             M = GeMSLR(A, **options)
         zero = M.levels[-1]["ilu_C"]
         assert (zero.n_pivot_replaced, zero.first_pivot_replaced) == (30, 0)
-        np.testing.assert_allclose(1 / zero.D, .03, rtol=1e-6)    # the median is 1
+        schur = -(A[144:, :144] @ sparse.diags(1 / A.diagonal()[:144]) @ A[:144, 144:]).diagonal()
+        np.testing.assert_allclose(1 / zero.D, schur, rtol=1e-5)
         assert zero.D.dtype == dtype
         x = M.solve(b)
         for exponent in (-20, 20):
@@ -385,7 +418,7 @@ def test_gemslr_zero_block_does_not_depend_on_units(name, ilu_type, dtype):
     lambda A: arms(A, variant="armsc", last="ilut", tol_ind=.6, droptol=.1, droptol_last=.1),
 ], ids=["gemslr", "armsc"])
 def test_penalties_do_not_set_the_pivots_of_a_zero_block(name, build):
-    """Three huge entries dominate the mean of A, but not its median."""
+    """Three huge entries dominate the mean of A, but are not in the rows of the zero block."""
     A = _saddle_point(12, 30, .1).tolil()
     b = np.random.default_rng(0).standard_normal(174)
     steps = []
@@ -398,6 +431,221 @@ def test_penalties_do_not_set_the_pivots_of_a_zero_block(name, build):
             assert info == 0 and np.linalg.norm(K @ x - b) <= 1.01e-8 * np.linalg.norm(b)
             steps.append(len(residuals))
     assert max(steps) <= min(steps) + 1
+
+
+@pytest.mark.filterwarnings("ignore:.*zero or tiny pivot")
+@pytest.mark.parametrize("name", BACKENDS)
+@pytest.mark.parametrize("build", [
+    lambda A: GeMSLR(A, p=np.arange(174), lev_ptr=[0, 144, 174]),
+    lambda A: arms(A, variant="armsc", last="ilut", tol_ind=.6, droptol=.1, droptol_last=.1),
+], ids=["gemslr", "armsc"])
+def test_huge_entries_in_rows_of_a_zero_block(name, build):
+    """Two huge entries set the pivots of their own rows, not those of the whole block."""
+    b = np.random.default_rng(0).standard_normal(174)
+    for huge in (1e3, 1e6):
+        A = _saddle_point(12, 30, .1)
+        A[145, A[145].indices[0]] = A[A[:, 160].tocoo().row[0], 160] = huge
+        with backend.use_backend(name):
+            x, info = fgmres(A, b, M=build(A), tol=1e-8, restart=60, maxiter=45)
+        assert info == 0
+        assert np.linalg.norm(A @ x - b) <= 1.01e-8 * np.linalg.norm(b)
+
+
+@pytest.mark.filterwarnings("ignore:.*zero or tiny pivot")
+@pytest.mark.parametrize("name", BACKENDS)
+@pytest.mark.parametrize("dtype", [np.float64, np.complex128])
+@pytest.mark.parametrize("seed", range(3))
+def test_gemslr_zero_block_follows_row_and_column_scaling(name, dtype, seed):
+    rng = np.random.default_rng(seed)
+    A = _saddle_point(12, 30, .1).astype(dtype)
+    if dtype is np.complex128:
+        A.data *= np.exp(.3j * rng.standard_normal(A.nnz))
+    rows, columns = 2.**rng.integers(-10, 11, (2, 174))
+    K = sparse.csr_matrix(sparse.diags(rows) @ A @ sparse.diags(columns))
+    options = dict(p=np.arange(174), lev_ptr=[0, 144, 174], rank_k=0, ilu_type="iluk")
+    b = rng.standard_normal(174).astype(dtype)
+    with backend.use_backend(name):
+        x = GeMSLR(A, **options).solve(b)
+        np.testing.assert_allclose(columns * GeMSLR(K, **options).solve(rows * b), x, rtol=1e-12)
+
+
+@pytest.mark.filterwarnings("ignore:.*zero or tiny pivot")
+@pytest.mark.parametrize("name", BACKENDS)
+@pytest.mark.parametrize("seed", [2, 3, 4])
+def test_gemslr_converges_with_badly_scaled_rows_and_columns(name, seed):
+    rng = np.random.default_rng(seed)
+    rows, columns = 10.**rng.uniform(-3, 3, (2, 174))
+    A = sparse.csr_matrix(sparse.diags(rows) @ _saddle_point(12, 30, .1) @ sparse.diags(columns))
+    b = rng.standard_normal(174)
+    with backend.use_backend(name):
+        M = GeMSLR(A, p=np.arange(174), lev_ptr=[0, 144, 174], rank_k=0, ilu_type="iluk")
+        x, info = fgmres(A, b, M=M, tol=1e-8, restart=174, maxiter=60)
+    assert info == 0
+    assert np.linalg.norm(A @ x - b) <= 1.01e-8 * np.linalg.norm(b)
+
+
+@pytest.mark.filterwarnings("ignore:.*zero or tiny pivot")
+@pytest.mark.parametrize("name", BACKENDS)
+@pytest.mark.parametrize("huge", [1e8, 1e12])
+def test_gemslr_zero_block_with_a_dominant_coupling(name, huge):
+    """Its square would be a Schur pivot that hides the rest of its row."""
+    A = _saddle_point(12, 30, .1)
+    for row in (145, 159):
+        column = A[row].indices[0]
+        A[row, column] = A[column, row] = huge
+    b = A @ np.random.default_rng(0).standard_normal(174)
+    with backend.use_backend(name):
+        M = GeMSLR(A, p=np.arange(174), lev_ptr=[0, 144, 174])
+        x, info = fgmres(A, b, M=M, tol=1e-8, restart=100, maxiter=100)
+    assert info == 0
+
+
+@pytest.mark.filterwarnings("ignore:.*zero or tiny pivot")
+@pytest.mark.parametrize("name", BACKENDS)
+@pytest.mark.parametrize("dtype, tol, steps", [(np.float32, 1e-4, 20), (np.float64, 1e-8, 26)])
+@pytest.mark.parametrize("seed", [1, 2])
+def test_gemslr_zero_block_below_a_nearly_singular_inner_level(name, dtype, tol, steps, seed):
+    """The constraints mostly act on the first level, so the second one is nearly singular."""
+    k, n, rng = 40, 144, np.random.default_rng(seed)
+    C = sparse.random(k, n, 4 / n, random_state=rng, format="csr") + sparse.eye(k, n)
+    A = sparse.csr_matrix(sparse.bmat([[fd3d(12, 12), C.T], [C, None]])).astype(dtype)
+    b = (A @ np.ones(n + k)).astype(dtype)
+    with backend.use_backend(name):
+        M = GeMSLR(A, p=np.arange(n + k), lev_ptr=[0, 72, n, n + k])
+        x, info = fgmres(A, b, M=M, tol=tol, restart=60, maxiter=steps)
+    assert info == 0
+
+
+@pytest.mark.filterwarnings("ignore:.*zero or tiny pivot")
+@pytest.mark.parametrize("name", BACKENDS)
+@pytest.mark.parametrize("dtype", [np.float64, np.complex128])
+@pytest.mark.parametrize("small", [1e-20, 1e-8])
+@pytest.mark.parametrize("scale", [1., 1e3])
+def test_gemslr_zero_block_with_a_misleading_diagonal(name, dtype, small, scale):
+    """Without the coupling in the first block, the Schur diagonal looks like -small instead of 1."""
+    A = np.array([[1, 1, 0, 1], [0, 1, 1, 1], [1, small, 0, 0], [0, 1, 0, 0]], dtype=dtype)
+    d = scale**np.array([1, -1, 1, -1])
+    A, b = d[:, None] * A / d, d * np.arange(1., 5.)
+    with backend.use_backend(name):
+        M = GeMSLR(A, p=np.arange(4), lev_ptr=[0, 2, 4])
+        x, info = fgmres(A, b, M=M, tol=1e-8, restart=4, maxiter=8)
+    assert info == 0 and np.linalg.norm(A @ x - b) <= 1.01e-8 * np.linalg.norm(b)
+
+
+@pytest.mark.filterwarnings("ignore:.*zero or tiny pivot")
+@pytest.mark.parametrize("name", BACKENDS)
+def test_zero_block_ignores_tiny_entries(name):
+    n = 60
+    A = np.full((n, n), 1e-16)
+    np.fill_diagonal(A, 1)
+    A[0, -1] = A[-1, 0] = 1
+    A[-1, -1] = 0
+    b, steps = np.arange(1., n + 1), []
+    with backend.use_backend(name):
+        M = GeMSLR(A, p=np.arange(n), lev_ptr=[0, n-1, n], rank_k=0)
+        x, info = fgmres(A, b, M=M, tol=1e-8, restart=4, maxiter=4, callback=steps.append)
+    assert info == 0
+    np.testing.assert_allclose(1 / M.levels[-1]["ilu_C"].D, .02)
+
+
+@pytest.mark.parametrize("name", BACKENDS)
+@pytest.mark.parametrize("dtype", [np.float64, np.complex128])
+def test_armsc_finds_a_singular_last_level(name, dtype):
+    # Dropping leaves the singular Schur complement [[3, 9], [34, 102]].
+    A = np.array([[16, 0, 1], [0, 102, 34], [3, 9, 3]], dtype)
+    b = np.ones(3, dtype)
+    with backend.use_backend(name):
+        with pytest.warns(RuntimeWarning, match="using ILUT there"):
+            M = arms(A, variant="armsc", nlev=1, droptol=.5, tol_ind=.9, droptol_last=0)
+        x, info = fgmres(A, b, M=M, tol=1e-8, restart=3, maxiter=30)
+    assert info == 0
+    np.testing.assert_allclose(A @ x, b, atol=1e-7)
+
+
+@pytest.mark.parametrize("name", BACKENDS)
+@pytest.mark.parametrize("dtype", [np.float64, np.complex128])
+@pytest.mark.parametrize("A", [
+    [[1, 1, 0], [0, 2.**-54, 1], [0, 0, 1]], [[1, 1, 0], [1, 1 + 2.**-50, 1], [0, 0, 1]],
+], ids=["triangular", "exact difference"])
+def test_armsc_keeps_exact_small_pivots_of_the_last_level(name, dtype, A):
+    A = np.array(A, dtype)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        M = arms(A, variant="armsc", nlev=0, droptol_last=0, backend=name)
+    np.testing.assert_allclose(M.solve(A[:, 1]), [0, 1, 0], atol=1e-14)
+
+
+@pytest.mark.parametrize("name", BACKENDS)
+def test_armsc_keeps_the_lu_of_a_last_level_with_growth(name):
+    n = 103
+    A = np.eye(n) - np.tri(n, k=-1)
+    A[:, -2:] = 1
+    A[-1, :-1] = 0
+    q = np.argsort(nested_dissection(A, backend="python"))
+    A = A[q][:, q]
+    M = arms(A, variant="armsc", nlev=0, droptol_last=0, backend=name)
+    np.testing.assert_allclose(A @ M.solve(np.ones(n)), 1, atol=1e-12)
+
+
+@pytest.mark.parametrize("name", BACKENDS)
+@pytest.mark.parametrize("dtype", [np.float64, np.complex128])
+@pytest.mark.parametrize("n", [50, 53])
+def test_armsc_keeps_an_exact_lu_whose_error_bound_is_large(name, dtype, n):
+    B = np.eye(n, dtype=dtype) - np.tri(n, k=-1)
+    B[:, -2:] = B[0, 1] = 1
+    B[-2, -1] = B[1, 1] = 0
+    q = np.r_[1:n, 0]
+    A = B[q][:, q]
+    M = arms(A, variant="armsc", nlev=0, droptol_last=0, backend=name)
+    np.testing.assert_allclose(A @ M.solve(A[:, -2]), A[:, -2], atol=1e-12)
+
+
+@pytest.mark.parametrize("name", BACKENDS)
+def test_armsc_of_an_empty_matrix(name):
+    M = arms(np.empty((0, 0)), variant="armsc", backend=name)
+    assert M.solve(np.empty(0)).shape == (0,)
+
+
+@pytest.mark.filterwarnings("ignore:.*zero or tiny pivot")
+@pytest.mark.parametrize("name", BACKENDS)
+def test_isolated_zero_block_does_not_depend_on_other_entries(name):
+    for a in (1., 4., 1e10):
+        M = GeMSLR(np.diag([a, 0.]), p=[0, 1], lev_ptr=[0, 1, 2], rank_k=0, backend=name)
+        np.testing.assert_allclose(1 / M.levels[-1]["ilu_C"].D, .02, rtol=1e-15)
+
+
+@pytest.mark.filterwarnings("ignore:.*zero or tiny pivot")
+@pytest.mark.parametrize("name", BACKENDS)
+def test_armsc_zero_block_with_couplings_far_above_the_median(name):
+    A = _saddle_point(12, 30, 1.)
+    d = np.repeat([1e-6, 1e3], [144, 30])
+    A = sparse.csr_matrix(sparse.diags(d) @ A @ sparse.diags(d))
+    b, steps = A @ np.random.default_rng(0).standard_normal(174), []
+    with backend.use_backend(name):
+        M = arms(A, variant="armsc", last="ilut", tol_ind=.6, droptol=.1, droptol_last=.1)
+        x, info = fgmres(A, b, M=M, tol=1e-8, restart=60, maxiter=60, callback=steps.append)
+    assert info == 0 and len(steps) <= 35
+
+
+@pytest.mark.filterwarnings("ignore:.*(zero or tiny pivot|SuperLU failed|LU .* inaccurate)")
+@pytest.mark.parametrize("name", BACKENDS)
+@pytest.mark.parametrize("seed", [123, 162])
+def test_armsc_last_level_emptied_by_dropping(name, seed):
+    """A circuit with conductances over 12 decades and controlled sources."""
+    n, rng = 500, np.random.default_rng(seed)
+    i = np.r_[np.arange(n - 1), rng.integers(0, n, 2 * n)]
+    j = np.r_[np.arange(1, n), rng.integers(0, n, 2 * n)]
+    g, k = 10.**rng.uniform(-6, 6, len(i)), n // 5
+    A = sparse.coo_matrix((np.r_[g, g, -g, -g], (np.r_[i, j, i, j], np.r_[i, j, j, i])), (n, n))
+    A = A + sparse.diags(10.**rng.uniform(-6, 0, n))
+    sources = 10.**rng.uniform(-3, 3, k) * rng.choice([-1, 1], k)
+    A = sparse.csr_matrix(A + sparse.coo_matrix((sources, (rng.integers(0, n, k), rng.integers(0, n, k))), (n, n)))
+    b = A @ np.ones(n)
+    with backend.use_backend(name):
+        M = arms(A, variant="armsc")
+        x, info = fgmres(A, b, M=M, tol=1e-8, restart=50, maxiter=70)
+    assert M.last.n_pivot_replaced == M.last.n > 0
+    assert info == 0 and np.linalg.norm(A @ x - b) <= 1.01e-8 * np.linalg.norm(b)
 
 
 @pytest.mark.filterwarnings("ignore:.*zero or tiny pivot")
@@ -419,7 +667,7 @@ def test_armsc_zero_schur_complement_of_any_dtype(name, dtype):
     A = sparse.csr_matrix(np.array([[10, 0, 1], [0, 10, 1], [1, 1, 0]], dtype=dtype))
     with pytest.warns(RuntimeWarning, match="ilut: replaced 1 zero or tiny pivot"):
         M = arms(A, variant="armsc", last="ilut", droptol=.5, tol_ind=.6, backend=name)
-    np.testing.assert_allclose(1 / M.last.D, .03, rtol=1e-7)    # the median of A is 1
+    np.testing.assert_allclose(1 / M.last.D, .02, rtol=1e-7)    # its row and column hold ones
 
 
 @pytest.mark.parametrize("name", BACKENDS)
@@ -444,7 +692,7 @@ def test_iluc_replaced_pivot_near_the_overflow_limit(name, scale):
     np.testing.assert_allclose(1 / M.D[2] / scale, .03 * 2.002 / 4, rtol=1e-12)
     with pytest.warns(RuntimeWarning, match="replaced 1 zero or tiny pivot"):
         M = iluc(B, backend=name)
-    np.testing.assert_allclose(1 / M.D[0] / scale, 1e-4 + 1e-2, rtol=1e-12)
+    np.testing.assert_allclose(abs(1 / M.D[0] / scale), 1e-4 + 1e-2, rtol=1e-12)
 
 
 @pytest.mark.parametrize("name", BACKENDS)
@@ -493,7 +741,8 @@ def test_arms_zero_schur_row_follows_the_units(name, dtype, scale):
     # The first two pivots cancel the last row exactly.
     A = scale * np.array([[8., 0., 1.], [0., 8., 1.], [1., 1., .25]], dtype=dtype)
     options = dict(nlev=1, bsize=1, tol_dd=.5, last_ordering=False, backend=name)
-    M = arms(A.astype(dtype), scale=False, **options)
+    with pytest.warns(RuntimeWarning, match="arms: replaced 1 zero or tiny .* in row 2"):
+        M = arms(A.astype(dtype), scale=False, **options)
     assert [(level.n, level.nB) for level in M.levels] == [(3, 2)]
     np.testing.assert_allclose(M.last.piv, scale * 2.25 / 3, rtol=1e-6)
 
@@ -515,4 +764,65 @@ def test_zero_block_next_to_tiny_entries_with_strict_underflow(name, dtype, smal
     A = np.array([[1, small, 1, 0], [0, 1, 0, 1], [1, 0, 0, 0], [0, 1, 0, 0]], dtype=dtype)
     with np.errstate(under="raise"):
         M = GeMSLR(sparse.csr_matrix(A), lev_ptr=[0, 2, 4], p=np.arange(4), rank_k=0, backend=name)
-    np.testing.assert_allclose(1 / M.levels[-1]["ilu_C"].D, .03, rtol=1e-6)
+    np.testing.assert_allclose(1 / M.levels[-1]["ilu_C"].D, -1, rtol=1e-6)
+
+
+@pytest.mark.filterwarnings("ignore:.*zero or tiny pivot")
+@pytest.mark.parametrize("name", BACKENDS)
+@pytest.mark.parametrize("factor", [
+    ilu0, iluk, ilut, ilutp, iluc, lambda A: GeMSLR(A, p=np.arange(4), lev_ptr=[0, 2, 4], rank_k=0),
+    lambda A: arms(A, variant="armsc", last="ilut"),
+], ids=["ilu0", "iluk", "ilut", "ilutp", "iluc", "gemslr", "armsc"])
+@pytest.mark.parametrize("unused", [1., 2.**30, np.nan])
+def test_zero_row_ignores_unused_storage(name, factor, unused):
+    A = sparse.csr_matrix([[2., 1, 0, 0], [1, 2, 0, 1], [0, 3, 1, 0], [0, 0, 0, 1]])
+    A.data[-1] = unused
+    A.indptr[-1] -= 1
+    with backend.use_backend(name):
+        x = factor(A).solve(np.ones(4))
+        np.testing.assert_array_equal(x, factor(sparse.csr_matrix(A.toarray())).solve(np.ones(4)))
+    assert len(A.data) == A.indptr[-1] + 1
+
+
+@pytest.mark.parametrize("name", BACKENDS)
+@pytest.mark.parametrize("scale", [False, True])
+def test_arms_cancelled_row_with_fill_among_its_multipliers(name, scale):
+    """The fill limit keeps the multiplier of an entry that the row of A does not have."""
+    A = np.array([[4., -2, 0, 0], [0, 1, 1, 0], [4, 0, 2 + 2**-51, 1], [0, 0, 1, 1.25]])
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        M = arms(A, backend=name, droptol=0, nlev=1, bsize=1, scale=scale, tol_dd=0,
+                 lfil=[5, 5, 5, 1, 5, 5, 5])
+    np.testing.assert_allclose(M.solve(A[:, 3]), [0, 0, 0, 1], atol=1e-14)
+
+
+@pytest.mark.parametrize("name", BACKENDS)
+@pytest.mark.parametrize("scale, pivot", [(False, 4.5), (True, 1)])
+def test_arms_warns_about_a_zero_schur_row(name, scale, pivot):
+    with pytest.warns(RuntimeWarning, match="arms: replaced 1 zero or tiny .* in row 1"):
+        M = arms(np.array([[8., 1.], [8., 1.]]), nlev=1, bsize=1, tol_dd=0, scale=scale,
+                 last_ordering=False, droptol=0, backend=name)
+    np.testing.assert_allclose(M.last.piv, pivot)
+
+
+@pytest.mark.parametrize("name", BACKENDS)
+@pytest.mark.parametrize("dtype", [np.float32, np.float64, np.complex64, np.complex128])
+@pytest.mark.parametrize("n, pivot", [(3, 2), (3, 8), (32, 8)])
+def test_arms_keeps_exact_small_schur_entries(name, dtype, n, pivot):
+    # No operation is rounded.
+    A = pivot * np.eye(n, dtype=dtype)
+    A[:-1, -1] = A[-1, :-1] = 1
+    for small in (4, 1, -1):
+        small = small * np.finfo(dtype).eps * 4
+        A[-1, -1] = (n - 1) / pivot + small
+        M = arms(A, nlev=1, bsize=1, tol_dd=0, last_ordering=False, droptol=0, scale=False, backend=name)
+        assert M.levels[0].nB == n - 1 and M.n_pivot_replaced == 0
+        np.testing.assert_array_equal(M.last.piv, A.dtype.type(small))
+
+
+@pytest.mark.parametrize("name", BACKENDS)
+def test_arms_keeps_a_small_schur_entry_next_to_cancelled_ones(name):
+    # Column 2 cancels to rounding, column 3 has entries in units 1e20 times smaller.
+    A = 11 * np.array([[3., 0, 3, 0], [0, 4, 2, 1e-20], [2, 0, 2, 1e-20], [0, 1, 1, 3e-20]])
+    M = arms(A, nlev=1, bsize=1, tol_dd=.5, last_ordering=False, droptol=0, scale=False, backend=name)
+    assert M.levels[0].nB == 2 and M.n_pivot_replaced == 0

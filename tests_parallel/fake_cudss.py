@@ -226,12 +226,14 @@ def execute(handle, phase, config, data, matrix, solution, rhs):
 
     def forward(v):
         w = la.solve_triangular(lu, (data["r"][:, None] * v)[inner][data["order"]], lower=True,
-                                unit_diagonal=True)
-        return np.concatenate((w, v[outer] - data["Ew"] @ w))
+                                unit_diagonal=True, check_finite=False)
+        with np.errstate(over="ignore", invalid="ignore"):
+            return np.concatenate((w, v[outer] - data["Ew"] @ w))
 
     def backward(w):
         out = np.empty_like(w)
-        out[inner] = la.solve_triangular(lu, w[:m] - data["Fw"] @ w[m:])
+        with np.errstate(over="ignore", invalid="ignore"):
+            out[inner] = la.solve_triangular(lu, w[:m] - data["Fw"] @ w[m:], check_finite=False)
         out[outer] = w[m:]
         return data["c"][:, None] * out
 

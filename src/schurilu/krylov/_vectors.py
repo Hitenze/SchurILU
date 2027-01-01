@@ -8,11 +8,13 @@ same numbers and takes the same decisions.
 from __future__ import annotations
 
 import sys
+from functools import partial
 from typing import Any, List, Optional
 
 import numpy as np
+from scipy.sparse.linalg import LinearOperator
 
-from schurilu._operators import action, scale_power2
+from schurilu._operators import action, belongs, own_action, own_method, scale_power2, takes_blocks
 
 from ._block_fgmres import DEFLATION
 from ._common import _scaled_matrix, add_scaled, block_guess, block_rhs, iteration_limit, tolerances
@@ -54,6 +56,45 @@ def layout_of(A) -> Any:
     return rows if module is not None and isinstance(rows, module.RowLayout) else None
 
 
+def rows_within(op) -> Any:
+    """The RowLayout of op, or of a distributed operator that op applies. Otherwise None.
+
+    It can be the owner of a method or inside functools.partial, mixed or the operators of
+    SciPy, also several of them. What a function or an object of the user calls is not known.
+    """
+    left = [op]
+    for _ in range(1000):    # an object can hold itself
+        if not left:
+            break
+        op = left.pop()
+        rows = layout_of(op)
+        if rows is not None:
+            return rows
+        owner = getattr(op, "__self__", None)
+        if isinstance(op, (tuple, list)):
+            left.extend(op)
+        elif isinstance(op, partial):
+            left.append(op.func)
+        elif _wrapper(op):
+            left.extend(vars(op).values())
+        elif owner is not None:
+            if layout_of(owner) is not None or _wrapper(owner):
+                left.append(owner)
+        else:
+            for name in ("solve", "matvec", "matmat"):
+                try:
+                    left.append(getattr(op, name))
+                except Exception:    # not there, or a property that raises
+                    pass
+    return None
+
+
+def _wrapper(op):
+    """Whether op applies what it holds: an operator of SciPy, or mixed."""
+    module = type(op).__module__
+    return isinstance(op, LinearOperator) and module.startswith("scipy.") or module == "schurilu.mixed"
+
+
 def require_serial(advice, **operators):
     """Reject operators with rows on several processes, on all of them before any communicates.
 
@@ -61,7 +102,7 @@ def require_serial(advice, **operators):
     product for the others.
     """
     for name, op in operators.items():
-        rows = layout_of(getattr(op, "__self__", op))
+        rows = rows_within(op)
         if rows is not None and rows.size > 1:
             raise TypeError(f"{name} is distributed over {rows.size} processes, {advice}")
 
@@ -120,11 +161,13 @@ class _Sums:
         """
         if self.rows.comm is None:
             return func(*args)
-        try:
-            return func(*args)
-        except Exception as exc:
-            if self.error is None:
-                self.error = exc
+        from schurilu.distributed._layout import attempted
+
+        value, error = attempted(self.rows.comm, func, *args)
+        if error is None:
+            return value
+        if self.error is None:
+            self.error = error
         return default
 
     def checked(self, stage, func, *args):
@@ -522,14 +565,16 @@ class TorchVectors(_Sums):
                 with self.full_precision():
                     return copies[x.dtype] @ x
             return self._checked(apply, name), True
-        # Matrices and factors of this package take blocks without saying so.
-        own = type(op).__module__.startswith("schurilu.") and (not inverse or hasattr(op, "solve"))
-        apply = action(op, inverse)
-        both = apply
-        if apply == getattr(op, "matvec", None) and callable(getattr(op, "matmat", None)):
+        factor = not inverse or hasattr(op, "solve")
+        apply = both = action(op, inverse)
+        if (apply == getattr(op, "matvec", None) and callable(getattr(op, "matmat", None))
+                and belongs(op, "matmat", "matvec")):
             both = op.matmat
-        # A matmat needs no further sign, but accepts_blocks = False rules blocks out.
-        blocks = own or bool(getattr(op, "accepts_blocks", both is not apply))
+        own = factor and own_action(op, inverse) and (both is apply or own_method(both))
+        # Matrices and factors of this package take blocks without saying so. A matmat needs
+        # no further sign, but accepts_blocks = False rules blocks out.
+        blocks = factor and own_action(op, inverse, blocks=True) or (
+            takes_blocks(op, inverse) if hasattr(op, "accepts_blocks") else both is not apply)
         call = self._checked(lambda x: (apply if x.ndim == 1 else both)(x), name)
         # A function may overwrite its argument or return the same buffer each time. The solvers
         # hand M a copy, because a copy that fails here would keep a rank out of M.
@@ -609,9 +654,9 @@ class TensorOperator:
         """This operator divided by 2**shift, and shift, if entries are near the limits of dtype."""
         A, v, torch = self.matrix, self.v, self.v.torch
         if isinstance(A, torch.Tensor):
-            kind = v.dtype_of(A)
-            if A.layout not in (torch.strided, torch.sparse_csr) or kind.kind not in "fc":
+            if A.layout not in (torch.strided, torch.sparse_csr) or v.dtype_of(A).kind not in "fc":
                 return self, 0
+            kind = v.dtype_of(A)
             dense = A.layout == torch.strided
             values = (A if dense else A.values()).detach().reshape(-1, 1)
             shift = limit_shift(int(v.powers(values)[0]), self.shape[0], dtype)

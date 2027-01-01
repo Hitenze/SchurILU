@@ -35,7 +35,9 @@ class Interactions:
                     size = len(X)*len(Y)*8
                     basis.reserve(size)
                     self.nbytes += size
-                    if basis.eval.symmetric and s < t:
+                    if diagonal and t == s:
+                        block = basis.eval(X)
+                    elif basis.eval.symmetric and s < t:
                         block = basis.eval(Y, X).T
                     else:
                         block = basis.eval(X, Y)
@@ -46,13 +48,17 @@ class Interactions:
                     self.blocks[t, s] = block
         self.team.checked("hierarchy interaction blocks", evaluate)
 
-    def apply(self, data, transpose):
+    def apply(self, data, transpose, shift=0.):
+        """``shift`` is added to the diagonal of the leaves, symmetric ones only."""
         if not transpose:
             remote = self.route.pull(data)
 
             def forward():
                 out = {t:np.zeros_like(data[t]) for t in self.links}
                 for (t, s), block in self.blocks.items():
+                    if shift and t == s:
+                        block = block.copy()
+                        block.flat[::len(block)+1] += shift
                     out[t] += block @ remote[s]
                 return out
             return self.team.checked("interaction product", forward)
@@ -145,7 +151,7 @@ class Representation:
                 for t, value in incoming.items():
                     fields[t] += value
 
-    def product(self, B, transpose=False):
+    def product(self, B, transpose=False, shift=0.):
         team = self.team
         sent, received = team.sent, team.received
         X = self.tree.perm.pull(B)
@@ -153,7 +159,7 @@ class Representation:
         coeff = self._upward(leaves)
         reverse = transpose and not self.symmetric
         fields = self.far.apply(coeff, reverse)
-        result = self.near.apply(leaves, reverse)
+        result = self.near.apply(leaves, reverse, shift)
         self._downward(fields, result)
 
         def ordered():

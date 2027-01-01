@@ -57,6 +57,14 @@ def ill_conditioned(n=12, ratio=1e6):
     return sparse.csr_matrix(D.T @ sparse.diags(k) @ D)
 
 
+def canceling():
+    """A and x with A x = [1, 1, 1, 1, 1], where the first row has the terms 2**54, 2**26 and 1."""
+    s, t = 2.**27, 2.**13
+    A = np.diag([0, 1 / t, 1, 1 / t, 1 / s])
+    A[0] = [s, t, 1, -t, -s]
+    return sparse.csr_matrix(A), np.array([s, t, 1, t, s])
+
+
 @both
 @pytest.mark.parametrize("tol", [1e-3, 1e-8, 1e-12])
 def test_double_results(solver, tol):
@@ -80,6 +88,19 @@ def test_duplicate_entries(solver):
     b, M = rhs(216), si.mixed(METHODS[solver](matrix(A)))
     x, info = getattr(si, solver)(sparse.csr_matrix(parts, shape=A.shape), b, M=M, tol=1e-10)
     assert info == 0 and error(A, x, b) <= 1.001e-10
+
+
+@both
+@pytest.mark.parametrize("values,total", [
+    (np.array([True, True]), 2), (np.array([100, 100], np.int8), 200),
+    (np.array([2**24, 1, -2**24, 1], np.float32), 2)])
+def test_duplicates_in_a_narrow_type(solver, values, total):
+    """They are added in double precision, as on the CPU."""
+    zeros = np.zeros(len(values), int)
+    A = sparse.coo_matrix((values, (zeros, zeros)), shape=(1, 1))
+    M = si.mixed(METHODS[solver](matrix(sparse.eye(1, format="csr"))))
+    x, info = getattr(si, solver)(A, np.ones(1), M=M, tol=1e-6)
+    assert info == 0 and abs(total * x[0] - 1) <= 1e-6
 
 
 @both
@@ -337,7 +358,7 @@ def test_solver_on_the_cpu_goes_on(monkeypatch):
 class Script:
     """Cycles with given norms and changes, for A = 1 and vectors of one entry."""
 
-    drop, patience = .1, 1000
+    drop, patience, setbacks = .1, 1000., 2.
 
     def __init__(self, b, *cycles, fresh=True, rounding=0.):
         self.b, self.cycles, self.fresh, self.rounding = b, list(cycles), fresh, rounding
@@ -521,6 +542,95 @@ def test_replaced_solve(solver):
         calls.clear()
         y, info = solve(G, tensor(b), M=M, tol=1e-4)
         assert info == 0 and calls and error(A, array(y), b) <= 1.001e-4
+
+
+@both
+def test_strided_result_of_the_preconditioner(solver):
+    A = grid(8)
+    G, b, F = matrix(A), tensor(rhs(512)), METHODS[solver](matrix(A))
+    results = []
+    for M in (F.solve, lambda r: F.solve(torch.stack((r, r + 1), 1))[:, 0]):
+        norms: list = []
+        x, info = getattr(si, solver)(G, b, M=M, tol=1e-4, callback=norms.append)
+        assert info == 0 and error(A, array(x), array(b)) <= 1.001e-4
+        results.append(len(norms))
+    assert abs(results[0] - results[1]) <= 1
+
+
+@pytest.mark.parametrize("seed", [1, 2, 3])
+@pytest.mark.parametrize("method", [si.ilut, si.ilu0])
+def test_rows_in_different_units(seed, method):
+    """The first cycle makes the residual larger, and the next ones remove its error."""
+    units = sparse.diags(10. ** np.random.default_rng(seed).uniform(-3, 3, 729))
+    A, b = sparse.csr_matrix(units @ grid(9)).astype(np.float32), np.ones(729, np.float32)
+    M = sip.prepare(method(A), device="mps")
+    for tol in (.1, .02):
+        x, info = si.fgmres(matrix(A), tensor(b), M=M, tol=tol)
+        assert info == 0 and error(A.astype(np.float64), array(x), b) <= 1.001 * tol
+
+
+@pytest.mark.parametrize("ratio", [1e6, 1e7])
+def test_best_x_of_rows_in_different_units(ratio):
+    """FGMRES goes on after cycles that make x worse, to about the best x that float32 can hold."""
+    d = np.where(np.random.default_rng(0).permutation(1728) < 864, ratio, 1.)
+    A = (sparse.diags(d) @ grid(12)).tocsr().astype(np.float32).astype(np.float64)
+    G, b = matrix(A), rhs(1728).astype(np.float32)
+    best = splu(A.tocsc()).solve(b.astype(np.float64)).astype(np.float32)
+    norms: list = []
+    x, info = si.fgmres(G, tensor(b), M=si.ilu0(G), callback=norms.append)
+    assert 0 < info == len(norms) < 200
+    assert error(A, array(x), b) < 2 * error(A, best.astype(np.float64), b) < 1
+
+
+@both
+@pytest.mark.parametrize("start", [None, np.ones(5)])
+def test_cancellation_within_a_row(solver, start):
+    """The products of the first row are so large that its residual on the GPU is all rounding."""
+    t = 2.**-25
+    A = np.diag([0, t, t, t, t])
+    A[0] = [2.**25, 1, t, -1, -2.**25]
+    b = t * np.array([0., 1, 1, 1, 1])
+    x, info = getattr(si, solver)(matrix(sparse.csr_matrix(A)), tensor(b), tol=1e-6,
+                                  x0=None if start is None else tensor(start))
+    assert info != 0 or error(A, array(x), b) <= 1.001e-6
+
+
+@both
+def test_cancellation_beyond_double_precision(solver):
+    """A product in double precision also loses the middle term of the first row, which is the residual."""
+    A, x = canceling()
+    _, info = getattr(si, solver)(matrix(A), tensor([0, 1, 1, 1, 1]), x0=tensor(x), tol=1e-6)
+    assert info != 0    # float32 cannot hold the solution
+
+
+@both
+def test_exact_solution_with_cancellation(solver):
+    """It is accepted, although a product in double precision misses it."""
+    t = 2.**-27
+    A = np.array([[2.**27, t, -2.**27], [0, t, 0], [0, 0, t]])
+    x, info = getattr(si, solver)(matrix(sparse.csr_matrix(A)), tensor([t, t, t]), x0=tensor([1, 1, 1]),
+                                  tol=1e-6)
+    assert info == 0 and array(x).tolist() == [1, 1, 1]
+
+
+@both
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.int16])
+def test_final_check_for_narrow_types(solver, dtype):
+    """NumPy has no bfloat16. A tolerance below the rounding of the GPU asks for the check."""
+    b = torch.ones(3, dtype=dtype, device="mps")
+    x, info = getattr(si, solver)(matrix(sparse.eye(3, format="csr")), b, x0=tensor(np.ones(3)), tol=1e-12)
+    assert info == 0 and array(x).tolist() == [1, 1, 1]
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.float64])
+def test_default_dtype_of_pytorch(dtype):
+    """It must not decide the precision of a check."""
+    before = torch.get_default_dtype()
+    torch.set_default_dtype(dtype)
+    try:
+        test_cancellation_within_a_row("fgmres", np.ones(5))
+    finally:
+        torch.set_default_dtype(before)
 
 
 @both

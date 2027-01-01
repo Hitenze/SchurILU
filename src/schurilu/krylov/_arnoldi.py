@@ -10,7 +10,7 @@ from scipy.sparse import issparse
 
 from schurilu import backend as _backend
 from schurilu._arith import _axpy, _div_real, _dot, _length
-from schurilu._operators import action, native, python_action
+from schurilu._operators import action, has_own_solve, native, python_action
 from schurilu._params import check_int, check_real
 from schurilu.krylov._common import Operator, scaled_vector
 from schurilu.krylov._vectors import require_serial
@@ -113,8 +113,9 @@ def _project(values, n, rank):
 
 
 def _arnoldi_action(op, n, dtype):
-    if isinstance(op, np.ndarray) or issparse(op) or hasattr(op, "_native"):
-        return native(op, n, dtype)
+    matrix = isinstance(op, np.ndarray) or issparse(op)
+    if matrix or hasattr(op, "_native") and has_own_solve(op):
+        return native(op, n, dtype, inverse=not matrix)
     matvec = action(op, inverse=False)
 
     def apply(x):

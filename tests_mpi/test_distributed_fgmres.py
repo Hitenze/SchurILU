@@ -622,6 +622,104 @@ def test_block_method_on_one_process(dtype):
         np.testing.assert_allclose(X, Y, atol=1e-6 * abs(Y).max())
 
 
+def one_process(A):
+    return RowOperator.from_local_matrix(RowLayout.from_global_size(len(A), MPI.COMM_SELF), A)
+
+
+@pytest.mark.parametrize("backend", ["cpp", "python"])
+@pytest.mark.parametrize("columns", [None, 2])
+def test_block_method_uses_products_of_a_factor(columns, backend):
+    """A Nystrom factor has both products and solves."""
+    rows = RowLayout.from_global_size(6, MPI.COMM_SELF)
+    K = si.kernels.matrix(rows.random(1, 2), noise=1., layout=rows)
+    P = si.kernels.nystrom(K, rank=3)
+    b = rows.random(2, columns)
+    x, info = si.fgmres(P, b, tol=1e-10, method="block", backend=backend)
+    assert not np.any(info)
+    np.testing.assert_allclose(P @ x, b, rtol=1e-8)
+
+
+@pytest.mark.parametrize("backend", ["cpp", "python"])
+@pytest.mark.parametrize("wrap", [one_process, lambda A: dist.matrix(A, MPI.COMM_SELF)])
+def test_block_method_checks_residuals_in_double_precision(wrap, backend):
+    n = 60
+    A = np.diag(np.full(n, 3.3)) - np.eye(n, k=1) - np.eye(n, k=-1)
+    B = np.eye(n, 2, dtype=np.float32)
+    X, info = si.fgmres(wrap(A.astype(np.float32)), B, tol=1e-10, maxiter=40, method="block", backend=backend)
+    true = np.linalg.norm(B - A.astype(np.float32).astype(float) @ X, axis=0)
+    assert info.all() and (true > 1e-10).all()    # out of reach in single precision
+
+
+def test_block_method_keeps_the_products_of_one_process():
+    widths = []
+
+    def product(x):
+        widths.append(np.shape(x)[1:])
+        return 2 * x
+
+    rows = RowLayout.from_global_size(8, MPI.COMM_SELF)
+    A = RowOperator(rows, product, matmat=product)
+    X, info = si.fgmres(A, np.eye(8), method="block", maxiter=2)
+    assert not info.any() and X.tolist() == (.5 * np.eye(8)).tolist()
+    assert widths and set(widths) == {(8,)}
+    # The dtype of M as a type, and one column of a singular system.
+    M = SimpleNamespace(dtype=complex, solve=lambda x: 1j * x)
+    X, info = si.fgmres(A, np.eye(8)[:, :2], M=M, method="block")
+    np.testing.assert_allclose(X, .5 * np.eye(8)[:, :2])
+    S, b = np.array([[1., 2.], [2., 4.]]), np.array([2., 1.])
+    x, info = si.fgmres(one_process(S), b, maxiter=4, method="block")
+    assert info and np.linalg.norm(b - S @ x) <= np.linalg.norm(b)
+
+
+def test_errors_of_the_block_method_on_one_process():
+    """One column gets the checks and the error messages of the distributed solver."""
+    A, b = one_process(np.eye(2)), np.ones(2)
+    for error, match, options in (
+            (ValueError, "must be real", {"tol": 1 + 1j}),
+            (TypeError, "callback must be callable", {"callback": 3, "maxiter": 0}),
+            (ValueError, r"shape \(2, 2\)", {"M": SimpleNamespace(shape=(3, 3), solve=np.copy)})):
+        with pytest.raises(error, match=match):
+            si.fgmres(A, b, method="block", **options)
+
+
+@pytest.mark.parametrize("solver", ["pcg", "fgmres"])
+def test_error_in_a_preconditioner_is_named_once(solver):
+    rows = RowLayout.from_global_size(6)
+    op = RowOperator(rows, np.copy)
+
+    def M(v):
+        raise KeyError("missing")
+
+    with pytest.raises(RuntimeError) as error:
+        getattr(si, solver)(op, np.ones(rows.nloc), M=M)
+    assert str(error.value) == f"{solver.upper()} preconditioner failed on rank 0 (KeyError): 'missing'"
+
+
+@pytest.mark.parametrize("solver", ["pcg", "fgmres"])
+def test_options_that_one_process_cannot_read(solver):
+    rows = RowLayout.from_local_size(2)
+    A = RowOperator(rows, np.copy)
+    method = np.array(["auto", "block"]) if rows.rank == rows.size - 1 else "auto"
+    with pytest.raises(ValueError):
+        getattr(si, solver)(A, np.ones((2, 2)), method=method)
+    assert rows.sum(1) == rows.size
+
+
+@pytest.mark.parametrize("solver", ["pcg", "fgmres"])
+def test_local_preconditioners_of_different_types(solver):
+    """All processes work in the largest precision of any of them."""
+    rows = RowLayout.from_local_size(2)
+    A = RowOperator(rows, np.copy, dtype=np.float32)
+    kinds = [np.copy, SimpleNamespace(dtype=None, solve=np.copy),
+             SimpleNamespace(dtype=np.complex64, solve=np.copy), None]
+    for last in kinds[1:3]:
+        M = last if rows.rank == rows.size - 1 else np.copy
+        x, info = getattr(si, solver)(A, np.ones(2, np.float32), M=M)
+        assert info == 0
+        np.testing.assert_allclose(x, 1, rtol=1e-6)
+        assert len(set(rows.comm.allgather(x.dtype.str))) == 1
+
+
 def test_preconditioners_get_blocks():
     A = convection()
     n = A.shape[0]
@@ -714,6 +812,73 @@ def test_reductions_per_step(monkeypatch):
             counts.append(len(calls))
     assert counts[0] == counts[1] and counts[2] == counts[3]
     assert 20 <= counts[2] - counts[0] <= 30
+
+
+@pytest.mark.parametrize("method", ["pseudo", "block"])
+def test_products_of_the_user(method):
+    """Methods of a derived class, and an @ that takes one vector."""
+    if MPI.COMM_WORLD.size > 1 and method == "block":
+        pytest.skip("needs one process")
+    rows = RowLayout.from_local_size(2)
+    d = np.array([2., 3.])
+
+    class Derived(RowOperator):
+        def matvec(self, x):
+            return d * x
+
+        def matmat(self, X):
+            return d[:, None] * X
+
+    op = RowOperator.from_local_matrix(rows, np.eye(rows.n)[rows.rows])
+    op.__class__ = Derived
+
+    class Product:
+        layout, shape, dtype = rows, (rows.n, rows.n), float
+
+        def __matmul__(self, x):
+            return d * x
+
+    for A in (op, Product()):
+        x, info = si.fgmres(A, np.ones((2, 2)), method=method)
+        assert not info.any()
+        np.testing.assert_allclose(x, [[1 / 2] * 2, [1 / 3] * 2], rtol=1e-12)
+
+
+def test_residual_with_a_replaced_adjoint():
+    """The residual still uses the stored rows, in double precision."""
+    rows = RowLayout.from_local_size(2)
+    S = np.array([[1048577, -1048576], [-1048576, 1048577]], np.float32)
+    A = np.kron(np.eye(rows.size, dtype=np.float32), S)
+    op = RowOperator.from_local_matrix(rows, A[rows.rows])
+
+    class Derived(RowOperator):
+        def rmatvec(self, x):
+            return super().rmatvec(x)
+
+    op.__class__ = Derived
+    b = np.full(2, 1.375, np.float32)
+    for solver in (pcg, si.fgmres):
+        x = solver(op, b, np.full(2, 1.33, np.float32), tol=1e-5, maxiter=4)[0]
+        assert np.linalg.norm(b - S.astype(float) @ x) <= 1e-4 * np.linalg.norm(b)
+
+
+def test_checks_per_application_of_a_preconditioner():
+    """A function that works on local rows needs none. One that communicates is checked."""
+    from schurilu.distributed._layout import _nested
+    A = convection()
+    rows = RowLayout.from_global_size(A.shape[0])
+    op = dist.matrix(A[rows.rows], layout=rows)
+    inner = dist.matrix(A[rows.rows], layout=rows)
+    op @ rows.random(3, 8)    # the first product allocates its buffers
+    counts = {}
+    for name, M in (("none", None), ("local", lambda x: x / 3), ("shared", lambda x: inner @ x)):
+        for steps in (5, 15):
+            before = _nested.checks
+            si.fgmres(op, rows.random(3, 8), M=M, tol=0, restart=30, maxiter=steps)
+            counts[name, steps] = _nested.checks - before
+    added = {name: counts[name, 15] - counts[name, 5] for name in ("none", "local", "shared")}
+    assert added["none"] == added["local"]
+    assert added["shared"] >= added["none"] + 10 * 8
 
 
 def test_decisions_do_not_depend_on_the_processor(monkeypatch):

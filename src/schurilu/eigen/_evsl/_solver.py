@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import time
 import warnings
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import scipy.sparse as sp
@@ -27,7 +27,8 @@ from schurilu.eigen._evsl._filter import ChebFilter, find_pol
 from schurilu.eigen._evsl._operators import as_operator
 from schurilu.eigen._evsl._ops import EPS, Pencil, column_norms, norm_estimate, random_bunit
 from schurilu.eigen._evsl._solvers import (Sides, SliceSolve, block_size, complete_slice,
-                                          lanczos_nr, lanczos_tr, project, subspace_iteration)
+                                           lanczos_nr, lanczos_tr, project, quotient_errors,
+                                           subspace_iteration)
 from schurilu.eigen._params import (check_int, check_interval, check_positive,
                                     component_maximum)
 from schurilu.eigen._result import EigResult, SliceResult
@@ -171,7 +172,9 @@ def solve_slice(pencil: Pencil, method: str, sa: float, sb: float, first: bool, 
     m = opts["mlan"]
     m = min(max(opts["basis"][0] * k, opts["basis"][1]) if m is None else m, n)
     strict = max(1e-9, 10. * pencil.solve_error if pencil.rounding else 0.) * size
-    sides = Sides((*ends, fa, fb), strict)
+    # Rounding errors of the residual, seen through the inverse of the mass matrix.
+    sides = Sides((*ends, fa, fb), strict,
+                  max(1e-9, 30. * np.sqrt(pencil.solve_error * EPS)) * size, 1e3 * EPS * size)
     limit = None if method == "PLanN" else opts["limit"]
     its = limit or opts.get("max_its", 0)
     out: SliceSolve
@@ -235,6 +238,24 @@ def merge_slices(A: Any, bmul: Callable[[np.ndarray], np.ndarray], lams: List[np
     return np.concatenate(out_l), np.hstack(out_x)
 
 
+def _independent(A: Any, bmul: Callable[[np.ndarray], np.ndarray], Y: np.ndarray, tol: float,
+                 a: float, b: float, error: float) -> np.ndarray:
+    """Which normalized columns of ``Y`` are eigenvectors to ``tol`` with eigenvalues in [a, b]."""
+    AY, BY = A @ Y, bmul(Y)
+    mu = np.einsum("ij,ij->j", Y.conj(), AY).real
+    res = column_norms(AY - BY * mu)
+    slack = np.minimum(res, 1e-3 * (b - a)) + error
+    return (res < tol) & (mu >= a - slack) & (mu <= b + slack)
+
+
+def _not_converged(records: Sequence[SliceResult], lam: np.ndarray, slack: Any) -> None:
+    """Mark the slices that eigenvalues ``lam`` belong to, up to ``slack``."""
+    for rec in records:
+        lo, hi = rec.interval
+        if np.any((lam >= lo - slack) & (lam <= hi + slack)):
+            rec.converged = False
+
+
 def _quotient_errors(pencil: Pencil, X: np.ndarray, size: float, seed: int) -> np.ndarray:
     """Rounding errors of the Rayleigh quotients of ``X``, for vectors with ``x^H B x = 1``.
 
@@ -291,27 +312,24 @@ def original_pairs(A: Any, M: Any, lam: np.ndarray, X: np.ndarray, dscale: Optio
         if M is None:
             # With M the errors grow with its condition number.
             near &= away <= .03 * slack
-        for x in np.clip(lam[~near & (away < error) & (error > 1e-8 * size)], a, b):
-            # The eigenvalue could be inside.
-            for rec in records:
-                if rec.interval[0] <= x <= rec.interval[1]:
-                    rec.converged = False
+        # These could be inside.
+        _not_converged(records, np.clip(lam[~near & (away < error) & (error > 1e-8 * size)], a, b),
+                       0.)
         lam, X, res, fuzz = lam[near], X[:, near], res[near], fuzz[near]
     ok = res < tol
-    for rec in records:
-        lo, hi = rec.interval
-        if np.any((lam[~ok] >= lo - slack - fuzz[~ok]) & (lam[~ok] <= hi + slack + fuzz[~ok])):
-            rec.converged = False
+    _not_converged(records, lam[~ok], slack + fuzz[~ok])
     return lam[ok], X[:, ok], res[ok]
 
 
-def orthonormalize(A: Any, M: Any, lam: np.ndarray, X: np.ndarray, res: np.ndarray, tol: float
-                   ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+def orthonormalize(A: Any, M: Any, lam: np.ndarray, X: np.ndarray, res: np.ndarray, tol: float,
+                   records: Sequence[SliceResult] = (), a: float = -np.inf, b: float = np.inf,
+                   error: float = 0.) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     """A Rayleigh-Ritz step on the pairs of all slices.
 
     Vectors of two slices are orthogonal only up to their residuals over the
     distance of the eigenvalues. The step is kept if all pairs pass the test again,
-    or if two slices found the same pair and a large ``tol`` hid that.
+    or if two slices found the same pair and a large ``tol`` hid that. A slice whose
+    pair fails the test then has not converged. ``error`` is the rounding error of ``lam``.
     """
     if lam.size < 2:
         return lam, X, res
@@ -321,15 +339,25 @@ def orthonormalize(A: Any, M: Any, lam: np.ndarray, X: np.ndarray, res: np.ndarr
         return lam, X, res
     w, U = np.linalg.eigh(0.5 * (G + G.conj().T))
     keep = w > 0.25
+    copies = not np.all(keep)
+    rest = ~keep & (w > 1e-10)
+    if np.any(rest):
+        # Two slices can also find two vectors of one eigenspace that are almost parallel.
+        keep[rest] = _independent(A, lambda Y: Y if M is None else M @ Y,
+                                  (X @ U[:, rest]) / np.sqrt(w[rest]), tol, a, b, error)
     Y = (X @ U[:, keep]) / np.sqrt(w[keep])
     MY = Y if M is None else M @ Y
     mu, Z, _ = project(A @ Y, Y, MY, np.eye(Y.shape[1]))
     Y = Y @ Z
     # Of the returned vectors, not A Y times Z.
     new = column_norms(A @ Y - (Y if M is None else M @ Y) * mu)
-    if np.all(keep) and not np.all(new < tol):
-        return lam, X, res
     ok = new < tol
+    # Of two vectors that were almost parallel, one can belong to an eigenvalue outside.
+    moved = np.minimum(new, 1e-3 * (b - a)) + error
+    ok &= (mu >= min(a, np.min(lam)) - moved) & (mu <= max(b, np.max(lam)) + moved)
+    if not copies and not np.all(ok):
+        return lam, X, res
+    _not_converged(records, np.clip(mu[new >= tol], a, b), 0.)
     return mu[ok], Y[:, ok], new[ok]
 
 
@@ -525,12 +553,17 @@ def evsl(A: Any, M: Any = None, a: float = 0.0, b: float = 1.0, method: str = "P
         lam, X = merge_slices(_Counted(pencil.A, pencil), pencil.bmul,
                               [r.eigenvalues for r in records], vecs, size)
         fuzz = _quotient_errors(pencil, X, size, seed)
-        inside = (lam >= a - slack - fuzz) & (lam <= b + slack + fuzz)
+        own = quotient_errors(pencil, lam, X)
+        # The quotients are computed again from A and M, and decide.
+        wide = slack + np.maximum(fuzz, 10. * own)
+        fuzz = np.where((fuzz > 0.) & (own > 0.), np.minimum(fuzz, own), np.maximum(fuzz, own))
+        inside = (lam >= a - wide) & (lam <= b + wide)
         A = _Counted(A, pencil)
         lam, X, res = original_pairs(A, M, lam[inside], X[:, inside], dscale, limit, records,
                                      size, a, b, fuzz[inside])
         if nslices > 1:
-            lam, X, res = orthonormalize(A, M, lam, X, res, limit)
+            lam, X, res = orthonormalize(A, M, lam, X, res, limit, records, a, b,
+                                         10. * float(np.max(own[inside], initial=0.)))
         for rec in records:
             if not rec.converged:
                 warnings.warn("eigen.evsl: slice [{!r}, {!r}] stopped before convergence, "

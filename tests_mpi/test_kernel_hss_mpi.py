@@ -9,6 +9,13 @@ pytest.importorskip("mpi4py")
 from schurilu import distributed as dist, kernels
 
 
+def test_rank_limit_as_a_numpy_integer_on_one_process():
+    r = dist.RowLayout.from_local_size(1)
+    K = kernels.matrix([[float(r.rank)]], noise=.1, layout=r)
+    H = kernels.hss(K, max_rank=np.int64(1) if r.rank else 1)
+    np.testing.assert_allclose(H @ np.ones(1), K @ np.ones(1))
+
+
 @pytest.mark.parametrize("n,d", [(2, 2), (257, 1), (129, 3)])
 def test_distributed_sibling_actions(n, d):
     r = dist.RowLayout.from_global_size(n)
@@ -105,7 +112,7 @@ def test_block_columns_in_any_order(compress, monkeypatch):
     X = np.random.default_rng(5).random((150, 2))
     H = compress(kernels.matrix(X[r.rows], layout=r, noise=.3), leaf_size=16)
     rng = np.random.default_rng(r.rank)
-    i, j = rng.integers(0, 150, 7), np.append(rng.permutation(150), [3, 3])[r.rank:]
+    i, j = rng.permutation(150), np.append(rng.permutation(150), [3, 3])[r.rank:]
     products = []
     apply = H._apply_nested
     monkeypatch.setattr(H, "_apply_nested", lambda *a, **k: products.append(1) or apply(*a, **k))

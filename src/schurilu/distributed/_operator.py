@@ -6,7 +6,9 @@ from typing import Any, Callable, Optional
 
 import numpy as np
 
-from ._layout import RowLayout, _checked, _checked_same, _comm
+from schurilu._operators import belongs, own_method, takes_blocks
+
+from ._layout import RowLayout, _checked_same, _comm, _gathered
 
 
 def _numeric(x, n, ndim):
@@ -286,15 +288,30 @@ def as_row_operator(A: Any, *, comm: Any = None) -> RowOperator:
         mm = getattr(A, "matmat", None)
         if mv is None:
             mv = getattr(A, "__matmul__", None)
-            if mm is None:
+            if mm is None and takes_blocks(A, inverse=False):
                 mm = mv
-        return np.dtype(A.dtype), mv, mm
+        elif mm is not None and not belongs(A, "matmat", "matvec"):
+            mm = None
+        rmv = rmm = None
+        if isinstance(A, RowOperator) and (A._rmv is not None or not own_method(A.rmatvec)):
+            rmv = A.rmatvec
+            rmm = A.rmatmat if belongs(A, "rmatmat", "rmatvec") else None
+        # The solvers do not use the adjoint, so a replaced one can stay where it is.
+        own = all(f is None or own_method(f) and getattr(f, "__self__", None) is A for f in (mv, mm))
+        flags = {name: getattr(A, name) for name in ("is_symmetric", "is_hermitian")
+                 if isinstance(A, RowOperator) and hasattr(A, name)}
+        return (np.dtype(A.dtype), mv, mm, rmv, rmm, flags), own
 
     group = layout.comm if isinstance(layout, RowLayout) else _comm(comm)
-    dt, mv, mm = _checked(group, "square operator", validate)
+    (dt, mv, mm, rmv, rmm, flags), own = _gathered(group, "square operator", validate)
     assert isinstance(layout, RowLayout)
     layout.require_same((layout.counts, dt.str, isinstance(A, RowOperator),
                          getattr(A, "_local_rows", None) is not None), "square operator")
-    if isinstance(A, RowOperator):
+    if not isinstance(A, RowOperator):
+        return RowOperator(layout, mv, matmat=mm, dtype=dt)
+    if all(own):
         return A
-    return RowOperator(layout, mv, matmat=mm, dtype=dt)
+    # A product of the user can raise on one rank only.
+    op: Any = RowOperator(layout, mv, matmat=mm, rmatvec=rmv, rmatmat=rmm, dtype=dt, device=A.device)
+    vars(op).update(flags)
+    return op

@@ -33,20 +33,16 @@ np.testing.assert_allclose(r.eigenvalues, 2. - 2.*np.cos(np.arange(3)*np.pi/n), 
 ```
 
 If `A - sigma M` is singular up to rounding errors, `near` adds two rounding
-errors of each row to its diagonal before the factorization. The returned pairs
-are still tested with `A` itself. `info["shift_solver"]["moved_by"]` reports how
-far this moves the eigenvalues in the search. Next to very stiff parts that can
-exceed the gaps between the closest eigenvalues, also when `A - sigma M` is not
-singular. `near` then computes up to 31 more pairs to find out which ones are the
-closest, and corrects the result by two steps with `A` if it has changed the
-diagonal. When the stiffness differs by `1e7` or more this can take up to 3 times
-the solves, and up to 12 times from `1e13` on. If the order stays open within the
-rounding errors of `A`, `info["converged"]` is false. That also happens for a
-shift whose distance from the spectrum is more than about `1e10` times the width of the
-spectrum, because all eigenvalues are then at the same distance up to rounding
-errors, and for masses that differ by more than about `1e290`. Farther than about `1e7` times the width the search needs more digits and up to
-10 times the solves. For the ends of the spectrum use
-[`eigen.extreme`](extreme.md) instead of a far shift.
+errors of each row to its diagonal before the factorization. Eigenvalues and
+residuals come from `A` itself. `info["shift_solver"]["moved_by"]` reports how far this
+moves the eigenvalues in the search.
+
+Rounding errors can leave open which eigenvalues are the closest, next to parts
+that are more than about `1e7` times stiffer or for a shift far outside the
+spectrum. `near` then computes up to 31 more pairs to decide, which takes more
+solves. If the order stays open, `info["converged"]` is false and the status is
+`"order_open"`. For the ends of the spectrum use [`eigen.extreme`](extreme.md)
+instead of a far shift.
 
 ## Functions and your own solver
 
@@ -81,25 +77,22 @@ right-hand sides are complex.
 ## Accuracy and cost
 
 Every returned pair satisfies `‖A x − λ M x‖ ≤ tol`. Without `tol` the limit is
-`1e-8 |λ| ‖M x‖`. For eigenvalues close to zero it is `1e-12` times the larger
-of `‖|A| |x|‖` and `|sigma| ‖|M| |x|‖`, where `|A|`, `|M|` and `|x|` hold
-absolute values. A few huge entries of `A` do not loosen this limit for
-eigenvectors that are small there. When more than half of the rows are huge, they
-do, because the rounding errors in these rows can be as large. For sparse and dense
-matrices a second test therefore divides each entry of the residual by the size of its
-row, and the result must stay below `1e-4`. From a stiffness of about `1e12` on it
-also leaves out pairs that are right to a few digits. The distance
-`|λ - sigma|` or the width of the spectrum replaces `|λ|` where it is smaller, down to
-`1e-12 |λ|`, and the second limit stays below `1e-6` times that width, or ten rounding
-errors if they are larger. The width is estimated with one random vector. Pairs above a
-limit are left out with a warning, and `info["converged"]` is false.
+`1e-8 ‖M x‖` times `|λ|` or the distance `|λ − sigma|`, whichever is smaller.
+For eigenvalues close to zero or to `sigma` it is `1e-12 ‖|A| |x|‖` if that is
+larger, where `|A|` and `|x|` hold absolute values. It stays below `1e-5` times
+the width of the spectrum, unless rounding errors are larger. For sparse and
+dense matrices each entry divided by the size of its row must stay below `1e-4`
+as well. If this fails, and for the result if the rows differ much in size,
+residuals are computed in twice the precision. Pairs above a limit are left out
+with a warning, and `info["converged"]` is false.
 
 `m` is the number of Lanczos steps between restarts, with `k <= m < n`. At most
 `maxiter * m` solves are used, not counting the corrections of your own solver
 and a few that test the factorization.
 A second search with a new random vector looks for further copies of a repeated
 eigenvalue and for closer eigenvalues that the first one missed.
-`check_multiplicity=False` skips it and saves up to half of the solves.
+`check_multiplicity=False` skips it and saves up to half of the solves, except when
+`v0` is an eigenvector already.
 
 | `info` entry | Meaning |
 |---|---|

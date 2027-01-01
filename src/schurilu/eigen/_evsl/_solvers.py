@@ -28,6 +28,7 @@ from typing import Any, Optional, Tuple
 
 import numpy as np
 import scipy.linalg as sla
+import scipy.sparse as sp
 
 from schurilu._operators import scale_power2
 from schurilu.eigen._evsl._dos import BoundsError
@@ -77,14 +78,31 @@ class Sides:
 
     points: Tuple[float, ...] = ()
     strict: float = 0.
+    least: float = 0.
+    slack: float = 0.
 
-    def settled(self, pencil: Pencil, lam: np.ndarray, R: np.ndarray) -> np.ndarray:
+    def settled(self, pencil: Pencil, lam: np.ndarray, R: np.ndarray, own: np.ndarray
+                ) -> np.ndarray:
         """Whether the residuals ``R`` exclude an eigenvalue on the other side."""
         if not self.points or not lam.size:
             return np.ones(lam.size, dtype=bool)
         away = np.min(np.abs(np.subtract.outer(self.points, lam)), axis=0)
         error = _error_bounds(pencil, R)
-        return (away > error) | (error < self.strict)
+        # A value outside is dropped. Of an ill-conditioned mass matrix only what its vector
+        # feels then counts.
+        (a, b), slack = self.points[:2], self.slack + 10. * own
+        outside = (own > 0.) & ((lam < a - slack) | (lam > b + slack))
+        strict = np.where(outside, np.minimum(self.strict, self.least + 100. * own), self.strict)
+        return (away > error) | (error < strict)
+
+
+def quotient_errors(pencil: Pencil, lam: np.ndarray, X: np.ndarray) -> np.ndarray:
+    """Rounding errors of the quotients of ``X``, large if ``B`` is ill-conditioned there."""
+    if not all(sp.issparse(C) or isinstance(C, np.ndarray) for C in (pencil.A, pencil.B)):
+        return np.zeros(len(lam))
+    Y = np.abs(X)
+    a, b = (np.einsum("ij,ij->j", Y, abs(C) @ Y) for C in (pencil.A, pencil.B))
+    return 8. * EPS * (a + np.abs(lam) * b)
 
 
 def _error_bounds(pencil: Pencil, R: np.ndarray) -> np.ndarray:
@@ -139,9 +157,10 @@ def _rayleigh_ritz(pencil: Pencil, Y: np.ndarray, a: float, b: float, tol: float
     lam, Z, R = project(pencil.A @ Y, Y, BY, H)
     pencil.matvecs += Y.shape[1]
     X, res = Y @ Z, pencil.residual_norms(R)
-    slack = 10 * EPS * max(abs(a), abs(b))
+    own = quotient_errors(pencil, lam, X)
+    slack = 10 * EPS * max(abs(a), abs(b)) + 10 * own
     inside = (lam >= a - slack) & (lam <= b + slack)
-    good = (res < tol) & sides.settled(pencil, lam, R)
+    good = (res < tol) & sides.settled(pencil, lam, R, own)
     ok = inside & good
     return SliceSolve(lam[ok], X[:, ok], res[ok], 0, True, int(inside.sum()), X[:, good])
 
@@ -454,9 +473,10 @@ def subspace_iteration(pencil: Pencil, f: Any, a: float, b: float, *, nev: int, 
         lam, Z, R = project(pencil.A @ X, X, pencil.bmul(X), np.eye(X.shape[1]))
         pencil.matvecs += X.shape[1]
         X, res = X @ Z, pencil.residual_norms(R)
-        slack = 10 * EPS * max(abs(a), abs(b))
+        own = quotient_errors(pencil, lam, X)
+        slack = 10 * EPS * max(abs(a), abs(b)) + 10 * own
         inside = (lam >= a - slack) & (lam <= b + slack)
-        good = (res < tol) & sides.settled(pencil, lam, R)
+        good = (res < tol) & sides.settled(pencil, lam, R, own)
         if np.all(good[inside]) and (inside.any() or it >= min(max_its, 10)):
             if (full_band or inside.sum() >= X.shape[1]) and grown < X.shape[1] < n:
                 # Every vector of the block is inside, so there may be more eigenvalues.

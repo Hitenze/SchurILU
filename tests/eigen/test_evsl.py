@@ -466,14 +466,17 @@ def test_copies_from_two_slices_are_merged():
 
 
 def test_copies_with_a_large_tolerance_are_merged():
-    A = np.diag([1., 1.1, 1.2])
-    u = np.array([1., 1e-3, 0.])/np.sqrt(1. + 1e-6)
-    X = np.c_[np.eye(3)[:, 0], u, np.eye(3)[:, 2]]
-    lam = np.array([1., u @ A @ u, 1.2])
-    lam, X, res = orthonormalize(A, None, lam, X, np.full(3, 1e-4), 1e-3)
-    np.testing.assert_allclose(lam, [1., 1.2], atol=1e-6)
-    np.testing.assert_allclose(X.T @ X, np.eye(2), atol=1e-14)
-    assert np.all(res < 1e-3)
+    A = np.diag([1., 1.1, 1.2, 1.4])
+    for error, count in ((np.array([0., 1e-3, 0., 1e-3]), 2), (np.array([0., 1e-3, 0., 0.]), 3)):
+        # The second error is an eigenvector that no slice returned by itself.
+        u = np.eye(4)[0] + error
+        u /= np.linalg.norm(u)
+        X = np.c_[np.eye(4)[:, 0], u, np.eye(4)[:, 2]]
+        lam = np.array([1., u @ A @ u, 1.2])
+        lam, X, res = orthonormalize(A, None, lam, X, np.full(3, 1e-4), 1e-3)
+        np.testing.assert_allclose(lam, [1., 1.2] if count == 2 else [1., 1.1, 1.2], atol=1e-6)
+        np.testing.assert_allclose(X.T @ X, np.eye(count), atol=1e-13)
+        assert np.all(res < 1e-3)
 
 
 def test_dependent_basis_is_reduced():
@@ -924,3 +927,93 @@ def test_filter_values_in_blocks():
     t = np.random.default_rng(1).uniform(-1, 1, (3, 1000))
     whole = np.cos(np.multiply.outer(np.arccos(t), np.arange(3000))) @ mu
     np.testing.assert_allclose(cheb_eval(mu, t), whole, atol=1e-11)
+
+
+@pytest.mark.parametrize("method", METHODS)
+def test_an_end_on_an_eigenvalue_and_many_seeds(method):
+    # The Ritz value of a slice has larger errors than the quotient of its vector.
+    rng, w = np.random.default_rng(0), np.arange(1., 21.)
+    for cond in (1e10, 1e11, 1e12):
+        L = np.linalg.qr(rng.standard_normal((20, 20)))[0] * np.sqrt(np.geomspace(1./cond, 1., 20))
+        A, M = (L*w) @ L.T, L @ L.T
+        A, M = .5*(A + A.T), .5*(M + M.T)
+        for seed in range(15):
+            r = solve(A, M, 6., 12., method, seed=seed)
+            np.testing.assert_allclose(r.eigenvalues, np.arange(6., 13.), atol=1e-2)
+            # Values outside by more than the rounding errors are not returned.
+            r = solve(A, M, 6.01, 11.99, method, seed=seed)
+            np.testing.assert_allclose(r.eigenvalues, np.arange(7., 12.), atol=1e-2)
+
+
+@pytest.mark.parametrize("method", METHODS)
+def test_an_ill_conditioned_block_does_not_loosen_the_others(method):
+    block = np.array([[1., 1. - 2.**-32], [1. - 2.**-32, 1.]])
+    A = la.block_diag(block, np.diag(np.arange(1., 101.)))
+    M = la.block_diag(block, np.eye(100))
+    for seed in range(12):
+        r = solve(A, M, 48. - 1e-9, 52. + 1e-9, method, tol=.003, seed=seed)
+        np.testing.assert_allclose(r.eigenvalues, np.arange(48., 53.), atol=1e-6)
+
+
+@pytest.mark.parametrize("method", METHODS)
+def test_a_large_eigenvalue_and_an_ill_conditioned_block(method):
+    # Neither makes the other values uncertain.
+    block = np.array([[1., 1. - 2.**-32], [1. - 2.**-32, 1.]])
+    A, M = la.block_diag(0., 3.*block, 1000.), la.block_diag(1., block, 1.)
+    r = solve(A, M, 0., 2.998, method)
+    np.testing.assert_allclose(r.eigenvalues, [0.], atol=1e-12)
+
+
+def test_the_last_step_keeps_to_the_interval():
+    A = np.diag([1., 1.1])
+    u = np.array([1., 1e-3]) / np.sqrt(1. + 1e-6)
+    X = np.c_[[1., 0.], u]
+    lam = np.array([1., u @ A @ u])
+    res = np.linalg.norm(A @ X - X*lam, axis=0)
+    lam, _, _ = orthonormalize(A, None, lam, X, res, 1e-3, a=.95, b=1.09999999)
+    np.testing.assert_allclose(lam, [1.])
+
+
+def test_wide_bounds_and_few_iterations():
+    r = eigen.evsl(np.diag(np.arange(8.)), a=3.5, b=4.5, method="PSI", bounds=(0., 1e14),
+                   max_deg=30, dos_deg=2, dos_nvec=1, max_its=10)
+    np.testing.assert_allclose(r.eigenvalues, [4.])
+
+
+def test_a_pair_lost_in_the_last_step_is_reported():
+    A = np.diag([1., 1.0002, 1.2])
+    u = np.array([1., .3, 0.])/np.sqrt(1.09)
+    records = [eigen.SliceResult((1., 1.1), np.ones(1), np.zeros(1), 1, 1, 1, True),
+               eigen.SliceResult((1.1, 1.3), np.ones(1), np.zeros(1), 1, 1, 1, True)]
+    X = np.c_[u, u]
+    lam, _, _ = orthonormalize(A, None, np.full(2, u @ A @ u), X, np.full(2, 1e-4), 1e-5, records)
+    assert len(lam) == 0 and [r.converged for r in records] == [False, True]
+
+
+@pytest.mark.parametrize("method", METHODS)
+def test_bounds_that_are_far_too_wide(method):
+    for M in (None, sp.identity(3)):
+        for top in (1e8, 1e16, 1e30):
+            r = solve(sp.diags([0., 1., 2.]), M, .5, 1.5, method, bounds=(0., top))
+            np.testing.assert_allclose(r.eigenvalues, [1.])
+
+
+@pytest.mark.parametrize("method", METHODS)
+def test_an_operator_and_an_ill_conditioned_mass(method):
+    d = 2.**-13
+    M = np.array([[1. + d, 1. - d], [1. - d, 1. + d]])
+    for A in (M + 1., aslinearoperator(M + 1.)):
+        r = solve(A, M, 1. - 2.**-43, 1.5, method)
+        np.testing.assert_allclose(r.eigenvalues, [1.])
+
+
+@pytest.mark.parametrize("b", [1.001, 1.001001])
+def test_almost_parallel_vectors_and_an_end_on_an_eigenvalue(b):
+    A = np.diag([1., 1.001])
+    u = np.array([1., .0006])
+    u /= np.linalg.norm(u)
+    X = np.c_[[1., 0.], u]
+    lam = np.diag(X.T @ A @ X)
+    res = np.linalg.norm(A @ X - X*lam, axis=0)
+    lam, _, _ = orthonormalize(A, None, lam, X, res, 2e-6, a=.9, b=b)
+    np.testing.assert_allclose(lam, [1., 1.001])

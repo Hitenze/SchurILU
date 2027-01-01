@@ -8,7 +8,7 @@ import numpy as np
 from ._cudss import cudss
 from ._dense import dense_lu
 from ._csr import full_precision
-from ._direct import DTYPES, DirectSolver, csr_tensor, torch
+from ._direct import DTYPES, DirectSolver, csr_tensor, returns_new_memory, torch
 
 # A dense factor of this order takes 128 MB in double precision.
 DENSE_LIMIT = 4096
@@ -85,7 +85,8 @@ class Hierarchy(DirectSolver):
         if not X.numel():
             return X
         solver = level["solver"]
-        if isinstance(solver, DirectSolver) and solver.dtype == self.dtype:
+        # A solve that the user has replaced can return the same storage again.
+        if returns_new_memory(solver.solve) and solver.dtype == self.dtype:
             return solver.solve(X.T).T
 
         def solve(B):

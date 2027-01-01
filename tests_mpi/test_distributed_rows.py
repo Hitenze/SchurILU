@@ -1,5 +1,7 @@
 """MPI row contracts, including single-rank failure injection."""
 
+import faulthandler
+from functools import partial
 from types import SimpleNamespace
 
 import numpy as np
@@ -307,6 +309,73 @@ def test_maximum_with_nan(dtype):
         out = rows.max(x)
         np.testing.assert_array_equal(out, [np.nan, -1., -np.inf])
         assert out.dtype == dtype and np.isnan(rows.max(x[0]))
+
+
+def test_norm_of_an_array_that_can_be_called():
+    """np.poly1d is an array of its coefficients, and not a function that computes one."""
+    rows = RowLayout.from_local_size(2)
+    want = 5 * np.sqrt(rows.size)
+    np.testing.assert_allclose(rows.norm(np.poly1d([3., 4.])), want)
+    np.testing.assert_allclose(rows.column_norms(np.poly1d([3., 4.]).coeffs[:, None]), [want])
+
+
+def test_any_function_can_compute_an_argument():
+    rows = RowLayout.from_local_size(2)
+    x = np.array([3., 4.])
+    want = 5 * np.sqrt(rows.size)
+    np.testing.assert_allclose(rows.norm(partial(np.array, [3., 4.])), want)
+    np.testing.assert_allclose(rows.norm(x.copy), want)
+    assert rows.sum(x.sum) == 7 * rows.size
+
+    class Table:
+        def __getitem__(self, i):
+            return np.arange(rows.n)
+
+        def __call__(self):
+            return self[0]
+
+    np.testing.assert_array_equal(rows.local(Table()), np.arange(rows.start, rows.stop))
+
+
+def test_exception_with_attributes_of_its_own():
+    """Its look-up can raise anything. The other processes still hear of the failure."""
+    class Failure(Exception):
+        def __getattr__(self, name):
+            return vars(self)[name]
+
+    rows = RowLayout.from_local_size(1)
+    with pytest.raises(RuntimeError, match="Failure.*on purpose"):
+        rows.agree(Failure("on purpose") if RANK == SIZE - 1 else None)
+    with pytest.raises(RuntimeError, match="Failure.*on purpose"):
+        rows.agree(type("Failure", (Exception,), {"__dict__": None})("on purpose")
+                   if RANK == SIZE - 1 else None)
+
+
+@pytest.mark.skipif(SIZE == 1, reason="needs several processes")
+def test_function_for_an_argument_can_communicate():
+    """It can also fail on one process before that."""
+    rows = RowLayout.from_local_size(1)
+    last = RANK == SIZE - 1
+    faulthandler.dump_traceback_later(60, exit=True)    # if the processes wait for each other
+    for collect in (rows.allgather, rows.gather, rows.sum, rows.norm):
+        collect(lambda: np.array([rows.sum(1.)]))
+        with pytest.raises(RuntimeError, match="ZeroDivisionError"):
+            collect(lambda: 1 / 0 if last else np.array([rows.sum(1.)]))
+    faulthandler.cancel_dump_traceback_later()
+
+
+@pytest.mark.parametrize("name", ["matvec", "matmat"])
+def test_replaced_product_keeps_the_adjoint(name):
+    rows = RowLayout.from_local_size(2)
+    A = np.random.default_rng(1).random((rows.n, rows.n))
+    op = RowOperator.from_local_matrix(rows, A[rows.rows])
+    product = getattr(RowOperator, name)
+    op.__class__ = type("Derived", (RowOperator,), {name: lambda self, x: product(self, x)})
+    B = rows.random(2, 3)
+    H = as_row_operator(op).H
+    np.testing.assert_allclose(H @ B, (A.T @ rows.allgather(B))[rows.rows])
+    np.testing.assert_allclose(H @ B[:, 0], (A.T @ rows.allgather(B[:, 0]))[rows.rows])
+    np.testing.assert_allclose(H.H @ B, A[rows.rows] @ rows.allgather(B))
 
 
 def test_equal_metadata_with_other_bytes():

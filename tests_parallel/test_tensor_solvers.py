@@ -370,6 +370,17 @@ def test_autocast_changes_nothing(solver, layout):
     assert seen[-1] and not seen[0]    # a function of the user keeps the setting of the user
 
 
+@pytest.mark.parametrize("name", ["float16", "bfloat16", "complex32", "float32"])
+@pytest.mark.filterwarnings("ignore:ComplexHalf")
+def test_coordinates_of_any_dtype(name):
+    """The solver applies a COO matrix without reading its entries."""
+    if not hasattr(torch, name):
+        pytest.skip(f"no {name}")
+    A = torch.eye(3).to(getattr(torch, name)).to_sparse_coo()
+    x, info = si.fgmrez(A, torch.ones(3))
+    assert info == 0 and x.tolist() == [1, 1, 1]
+
+
 @pytest.mark.parametrize("on_device", [False, True])
 @pytest.mark.parametrize("factor", [np.float32, np.float64, np.complex64])
 @pytest.mark.parametrize("dtype", ["bool", "int8", "int16", "int32", "int64", "float16", "bfloat16", "float32",

@@ -217,8 +217,11 @@ def pcg(v, op, B, X, tol, atol, scalar, limit, solve, blocks, callback, zero_gue
     def fresh(columns):
         """Return the unsolved columns with their true residuals."""
         R, shift = verify_block(v, op, B, X, columns, width)
-        done = goal.met(columns, np.sqrt(v.square_norms(R)), shift)
+        norms = np.sqrt(v.square_norms(R))
+        done = goal.met(columns, norms, shift)
         info[columns[done]] = 0
+        with np.errstate(all="ignore"):
+            report[columns] = np.ldexp(norms, shift)    # for the next callback
         return columns[~done], narrowed(v.pick(R, ~done)), shift[~done]
 
     if width and group is not None:

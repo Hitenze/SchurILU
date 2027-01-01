@@ -8,7 +8,7 @@ from typing import Any, Callable, Optional
 import numpy as np
 import scipy.sparse as sp
 
-from schurilu._operators import action, check_shape, checked, takes_blocks
+from schurilu._operators import action, check_shape, checked, own_action, takes_blocks
 
 from ._operator import _numeric
 
@@ -199,7 +199,7 @@ class Local:
         self.dtype = arrays.dtype(solver if hasattr(solver, "dtype") else matrix)
         self.apply = action(solver)
         check_shape(solver, n)
-        self.blocks = takes_blocks(solver) or type(solver).__module__.startswith("schurilu.")
+        self.blocks = takes_blocks(solver) or own_action(solver, blocks=True)
 
     def _one(self, b, dtype):
         if self.arrays.device is None:

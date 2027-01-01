@@ -430,3 +430,16 @@ def test_failure_of_any_small_array(singular, monkeypatch):
             run(limit)
         rows.comm.Barrier()
     faulthandler.cancel_dump_traceback_later()
+
+
+def test_callback_gets_the_residual_of_a_column_that_is_done():
+    """A cannot solve the first column. The second one leaves the block with a smaller residual."""
+    A = np.diag([1., 0., 1., 1.]).astype(np.float32)
+    B = np.array([[1., 0.], [2., 0.], [0., 1.], [0., 1.]], np.float32)
+    rows = RowLayout.from_global_size(4)
+    norms = []
+    X, info = pcg(RowOperator.from_local_matrix(rows, A[rows.rows]), B[rows.rows], tol=1e-9, maxiter=3,
+                     callback=lambda x: norms.append(x))
+    assert info[0] and not info[1]
+    exact = rows.column_norms(B[rows.rows] - A[rows.rows] @ rows.allgather(X).astype(float))
+    np.testing.assert_allclose(norms[-1], exact, atol=1e-9 * np.sqrt(2))

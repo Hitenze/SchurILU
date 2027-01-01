@@ -6,10 +6,11 @@ from typing import Any, Optional
 
 import numpy as np
 import scipy.sparse as sp
-from scipy.sparse.linalg import LinearOperator, SuperLU
+from scipy.sparse.linalg import SuperLU
 
-from schurilu._operators import action, scale_power2, takes_blocks
+from schurilu._operators import action, block_product, scale_power2, takes_blocks
 from schurilu._params import check_int
+from schurilu.krylov._vectors import layout_of
 from ._params import component_maximum
 
 
@@ -65,7 +66,7 @@ class BlockMap:
         self.size = 0.    # lower bound of the norm
 
         def prepare():
-            layout = getattr(A, "layout", None)
+            layout = layout_of(A)
             dim = space.n
             if layout is not None:
                 if (space.rows is None or not space.rows.compatible(layout)
@@ -102,14 +103,12 @@ class BlockMap:
                 mm = fn if isinstance(A, SuperLU) or getattr(A, "accepts_blocks", False) else None
             else:
                 fn = getattr(A, "matvec", None)
-                mm = getattr(A, "matmat", None)
-                if isinstance(A, LinearOperator) and not takes_blocks(A, inverse=False):
-                    mm = None
+                mm = block_product(A)
                 if fn is None:
                     fn = action(A) if callable(A) else getattr(A, "__matmul__", None)
                     # An implicit @ may implement only the vector action.
                     # Preserve an explicit matmat or an advertised block action.
-                    if mm is None and getattr(A, "accepts_blocks", False):
+                    if mm is None and takes_blocks(A, inverse=False):
                         mm = fn
             if not callable(fn) or (mm is not None and not callable(mm)):
                 raise TypeError(f"{name} needs a callable matrix action")

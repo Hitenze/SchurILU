@@ -155,3 +155,30 @@ def test_failure_inside_a_message_reaches_all_ranks(monkeypatch, name, piece):
                 break
         assert n < 199
         np.testing.assert_equal(result, expected)
+
+
+def test_many_small_arrays_travel_together(monkeypatch):
+    """Hundreds of small arrays need no messages of their own."""
+    def pieces(buffer):
+        raise AssertionError("a message of its own")
+
+    sent = [[np.arange(j % 50) + COMM.rank for j in range(300)] for _ in range(COMM.size)]
+    with monkeypatch.context() as patch:
+        patch.setattr(_messages, "_pieces", pieces)
+        received = _messages.alltoall(COMM, sent)
+    for rank, arrays in enumerate(received):
+        for j, x in enumerate(arrays):
+            np.testing.assert_array_equal(x, np.arange(j % 50) + rank)
+
+
+def test_failure_before_the_messages(monkeypatch):
+    plain = _messages._pieces
+
+    def pieces(buffer):
+        if COMM.rank == COMM.size - 1:
+            raise MemoryError("on purpose")
+        return plain(buffer)
+
+    monkeypatch.setattr(_messages, "_pieces", pieces)
+    with pytest.raises(MemoryError, match="on purpose"):
+        _messages.alltoall(COMM, [np.ones(10000)] * COMM.size)

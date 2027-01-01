@@ -6,7 +6,7 @@ from typing import Any, Optional, Tuple
 import numpy as np
 import numpy.typing as npt
 from scipy import sparse
-from scipy.sparse import csr_matrix, diags, identity
+from scipy.sparse import csr_matrix, diags
 from scipy.sparse.linalg import LinearOperator
 
 from schurilu import backend as _backend
@@ -204,27 +204,91 @@ def _warn_replaced_pivots(count: int, first: int, name: str) -> None:
         )
 
 
-def _factor_block(method, block, values, **options):
-    """ILU of a block of a matrix with the given values.
-
-    An all-zero block has no size of its own, so its pivots follow the size of these values.
-    That is their median, because a few huge entries, such as penalties for boundary
-    conditions, would dominate the mean.
-    """
+def _factor_block(method, block, zero_block_pivots, **options):
+    """ILU of a block of a matrix. If the block is zero, its pivots are zero_block_pivots()."""
     n = block.shape[0]
     if n == 0 or block.data.any():
         return method(block, **options)
-    # The modulus of a complex entry can exceed the largest number, the pivot does not.
-    with np.errstate(under="ignore"):
-        sizes = _magnitudes(values[values != 0] * _ZERO_ROW_PIVOT)
-    middle = sizes.size // 2
-    size = np.partition(sizes, middle)[middle] if sizes.size else _ZERO_ROW_PIVOT
     # Not below the smallest pivot that the method keeps.
-    size = max(size, np.finfo(block.dtype).tiny)
-    M = method(identity(n, dtype=block.dtype, format="csr") * block.dtype.type(size), **options)
+    pivots, tiny = zero_block_pivots(), np.finfo(block.dtype).tiny
+    pivots = np.where(np.abs(pivots) < tiny, tiny, pivots).astype(block.dtype)
+    M = method(diags(pivots).tocsr(), **options)
     M.n_pivot_replaced, M.first_pivot_replaced = n, 0
     _warn_replaced_pivots(n, 0, method.__name__)
     return M
+
+
+_ZERO_BLOCK_PIVOT = 0.02
+# One term this far above the median of its sum: the rest of the sum is lost to rounding.
+_DOMINANT_TERM = 1e6
+# A diagonal entry so far below the size of its row and column says nothing about the pivot.
+_SMALL_DIAGONAL = 1e-5
+
+
+def _row_maxima(A):
+    return A.max(axis=1).toarray().ravel()
+
+
+def _schur_diagonal(A, ids, eliminated):
+    """Diagonal of -E D^-1 F in the rows ids, with the diagonal D of A in the rows eliminated.
+    Zero where there is no usable estimate."""
+    d = A.diagonal()[eliminated]
+    used = d != 0
+    if not used.any():
+        return np.zeros(len(ids), dtype=A.dtype)
+    eliminated, d = eliminated[used], d[used]
+    size = _magnitudes(d)
+    root = np.sqrt(size)
+    left = (A[ids][:, eliminated] @ diags(1 / root)).tocsr()
+    right = (diags(size / d / root) @ A[eliminated][:, ids]).T.tocsr()
+    terms = csr_matrix(left.multiply(right))
+    terms.eliminate_zeros()
+    count = np.diff(terms.indptr)
+    sizes = _magnitudes(terms.data)
+    total = np.asarray(csr_matrix((sizes, terms.indices, terms.indptr),
+                                  shape=terms.shape).sum(axis=1)).ravel()
+    estimate = -np.asarray(terms.sum(axis=1)).ravel()
+    estimate = np.where(_magnitudes(estimate) > _ZERO_ROW_PIVOT * total, estimate, total)
+    order = np.lexsort((sizes, np.repeat(np.arange(len(ids)), count)))
+    some = np.flatnonzero(count)
+    median = sizes[order[terms.indptr[some] + (count[some] - 1) // 2]]
+    largest = sizes[order[terms.indptr[some + 1] - 1]]
+    estimate[some[~(largest <= _DOMINANT_TERM * median)]] = 0
+    # The size of a row of E D^-1 F times that of a column, with E and F balanced.
+    left, right = (csr_matrix((_magnitudes(X.data), X.indices, X.indptr), shape=X.shape)
+                   for X in (left, right))
+    balance = np.sqrt(_row_maxima(right.T) / _row_maxima(left.T))
+    balance[~((balance > 0) & np.isfinite(balance))] = 1
+    bound = _row_maxima(left @ diags(balance)) * _row_maxima(right @ diags(1 / balance))
+    usable = np.isfinite(total) & (_magnitudes(estimate) >= _SMALL_DIAGONAL * bound)
+    return np.where(usable, estimate, 0)
+
+
+def _zero_block_pivots(A, rows, cols, eliminated=None):
+    """The pivots of an all-zero block of A, relative to the largest entry of A in the row and the
+    column of each pivot. Neither tiny entries there nor huge entries elsewhere change them.
+    With the rows eliminated before the block, an estimate of the diagonal of its Schur complement
+    comes first: it follows any scaling of the rows and columns of A."""
+    data = A.data.astype(np.complex128 if A.dtype.kind == "c" else np.float64)
+    parts = data.view(np.float64)
+    # Scaled by a power of two, the moduli do not overflow.
+    shift = int(np.frexp(np.max(np.abs(parts), initial=0))[1])
+    with np.errstate(under="ignore"):
+        sizes = csr_matrix((_magnitudes(np.ldexp(parts, -shift).view(data.dtype)),
+                            A.indices, A.indptr), shape=A.shape)
+        largest = np.maximum(_row_maxima(sizes[rows]), _row_maxima(sizes[:, cols].T))
+        pivots = np.ldexp(_ZERO_BLOCK_PIVOT * largest, shift)
+    pivots[largest == 0] = _ZERO_BLOCK_PIVOT
+    if eliminated is None or not len(eliminated):
+        return pivots
+    scaled = csr_matrix((np.ldexp(parts, -shift).view(data.dtype), A.indices, A.indptr),
+                        shape=A.shape)
+    with np.errstate(all="ignore"):
+        estimate = _schur_diagonal(scaled, rows, eliminated)
+        estimate = np.ldexp(estimate.view(np.float64), shift).view(data.dtype)
+        size = _magnitudes(estimate)
+    usable = (size > 0) & (size <= np.finfo(A.dtype).max)
+    return np.where(usable, estimate, pivots)
 
 
 def _warn_unstable_solve(result, name: str) -> None:

@@ -11,7 +11,7 @@ from schurilu._operators import (
 from schurilu.utils._helpers import _canonical_csr
 
 from ._common import (
-    Tolerance, block_guess, parallel_inputs, scaled_vector, tolerances, true_residual,
+    Tolerance, block_guess, parallel_inputs, precise, scaled_vector, tolerances, true_residual,
     working_dtype,
 )
 
@@ -256,7 +256,7 @@ def _residual(A, n, dtype):
 
     def residual(B, X):
         with np.errstate(over="ignore", invalid="ignore"):
-            return B.astype(wide) - apply(X)
+            return B.astype(wide) - precise(A, apply, X.dtype)(X.astype(wide))
 
     return residual
 
@@ -288,7 +288,8 @@ def _wide_action(A, n, dtype, wide):
                                         takes_blocks(A, inverse=False)))
 
     def narrow(apply):
-        return lambda x, *width: apply(x.astype(dtype), *width).astype(wide, copy=False)
+        apply = precise(A, apply, dtype)
+        return lambda x, *width: apply(x, *width).astype(wide, copy=False)
 
     return ("callback", *(apply and narrow(apply) for apply in descriptor[1:]))
 

@@ -225,7 +225,7 @@ CsrBuilder<T> reduce(const CsrBuilder<Scaled<T>> &A, Level<T> &level, const Opti
     };
 
     FirstFailure zero_b_row;
-    std::vector<unsigned char> replaced(k, 0);
+    std::vector<unsigned char> replaced(n, 0);
     // Scaled rows have size about one; other rows need the mean of |a_ij|.
     auto row_size = [&](idx_t i) {
         if (opt.scale) return R(1);
@@ -321,6 +321,7 @@ CsrBuilder<T> reduce(const CsrBuilder<Scaled<T>> &A, Level<T> &level, const Opti
         if (sum == 0) {
             const R size = row_size(i);
             row.push_back({i - k, T(size), size});
+            replaced[i] = 1;
         } else {
             R threshold = R(drop[4] * (double(peak) / sum) * peak / border.size());
             for (idx_t c : border) {
@@ -343,7 +344,7 @@ CsrBuilder<T> reduce(const CsrBuilder<Scaled<T>> &A, Level<T> &level, const Opti
     if (zero_b_row.failed())
         throw std::invalid_argument("arms: zero row " + std::to_string(zero_b_row.code.load()) +
                                     " in a B block");
-    for (idx_t i = 0; i < k; ++i)
+    for (idx_t i = 0; i < n; ++i)
         if (replaced[i]) f.note_zero(i);
     return schur;
 }
