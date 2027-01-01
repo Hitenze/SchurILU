@@ -135,17 +135,24 @@ class ClusterTree:
 
         def leaf_bounds():
             boxes = np.empty((len(self.levels[-1]), 2, self.X.shape[1]))
+            faces = np.empty(boxes.shape, dtype=np.int64)
             for j, leaf in enumerate(self.levels[-1]):
                 values = scaled[self.slice(leaf)]
                 boxes[j] = values.min(axis=0), values.max(axis=0)
-            return boxes
+                faces[j] = values.argmin(axis=0), values.argmax(axis=0)
+                faces[j] += self.lo[leaf]
+            return boxes, faces
         parts = team.all(team.checked("leaf bounding boxes", leaf_bounds))
 
         def merge():
-            self.boxes[self.leaves:] = np.concatenate(parts)
+            self.boxes[self.leaves:] = np.concatenate([b for b, _ in parts])
+            self.faces = np.zeros(self.boxes.shape, dtype=np.int64)
+            self.faces[self.leaves:] = np.concatenate([f for _, f in parts])
             for t in reversed(range(1, self.leaves)):
                 a, b = self.boxes[2*t], self.boxes[2*t+1]
                 self.boxes[t] = np.minimum(a[0], b[0]), np.maximum(a[1], b[1])
+                c, d = self.faces[2*t], self.faces[2*t+1]
+                self.faces[t] = np.where(a[0] <= b[0], c[0], d[0]), np.where(a[1] >= b[1], c[1], d[1])
         team.checked("bounding boxes", merge)
 
     def slice(self, node):
@@ -160,7 +167,8 @@ class ClusterTree:
         gap = np.maximum(0., np.maximum(a[0]-b[1], b[0]-a[1]))
         diam = max(np.linalg.norm(a[1]-a[0]), np.linalg.norm(b[1]-b[0]))
         dist = np.linalg.norm(gap)
-        return dist > 0. and dist >= eta*diam
+        # Coincident points interact through one number.
+        return not diam or dist > 0. and dist >= eta*diam
 
     def graded(self, t, partners):
         """Split partners until each part is a leaf or lies at least its own diameter from t."""
@@ -171,7 +179,7 @@ class ClusterTree:
             gap = np.maximum(0., np.maximum(box[0]-high, low-box[1]))
             size = np.linalg.norm(high-low, axis=1)
             dist = np.linalg.norm(gap, axis=1)
-            done = (nodes >= self.leaves) | ((dist > 0.) & (dist >= size))
+            done = (nodes >= self.leaves) | (size == 0.) | ((dist > 0.) & (dist >= size))
             parts.append(nodes[done])
             nodes = nodes[~done]
             nodes = np.concatenate((2*nodes, 2*nodes+1))
@@ -180,4 +188,5 @@ class ClusterTree:
     @property
     def nbytes(self):
         return self.perm.nbytes + sum(a.nbytes for a in
-            (self.ids, self.X, self.lo, self.hi, self.owners, self.boxes))
+            (self.ids, self.X, self.lo, self.hi, self.owners, self.boxes, self.faces,
+             self.scales))

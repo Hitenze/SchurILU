@@ -101,13 +101,14 @@ class Evaluator:
         self.axis = local.derivative_axis
         self.symmetric = local.is_symmetric
 
-    def __call__(self, X, Y):
-        if not len(X) or not len(Y):
-            return np.zeros((len(X), len(Y)))
+    def __call__(self, X, Y=None):
+        """Without ``Y`` the points are the same, and the diagonal is exact."""
+        if not len(X) or Y is not None and not len(Y):
+            return np.zeros((len(X), len(X if Y is None else Y)))
         op = KernelOperator(X, Y, **self.options)
         if self.name is not None:
             op = op.derivative(self.name, axis=self.axis)
-        return np.asarray(op.block(slice(None), slice(None)), dtype=float)
+        return np.asarray(op.block(slice(None), slice(None), include_noise=False), dtype=float)
 
 
 class NestedBasis:
@@ -153,8 +154,12 @@ class NestedBasis:
             raise MemoryError("local hierarchy exceeds max_bytes")
         self.nbytes += amount
 
-    def _spread(self, lo, hi, width):
-        """Evenly spaced IDs and up to 32 midpoints of the gaps between them."""
+    def _spread(self, t, width):
+        """Evenly spaced IDs in cluster ``t`` and up to 32 midpoints of the gaps between them.
+
+        With the points on the faces of its box, which single points outside a cloud are.
+        """
+        lo, hi = int(self.tree.lo[t]), int(self.tree.hi[t])
         count = min(hi-lo, width)
         if count == hi-lo:
             return np.arange(lo, hi), np.empty(0, dtype=np.intp)
@@ -162,7 +167,9 @@ class NestedBasis:
         gaps = np.flatnonzero(np.diff(ids) > 1)
         ncheck = min(32, len(gaps))  # at least one unsampled row
         pick = gaps[(2*np.arange(ncheck) + 1)*len(gaps)//(2*ncheck)]
-        return ids, (ids[pick] + ids[pick+1])//2
+        middle = (ids[pick] + ids[pick+1])//2
+        ids = np.union1d(ids, self.tree.faces[t])
+        return ids, np.setdiff1d(middle, ids)
 
     def _samples(self, nodes, width, graded):
         """Fitting and validation points of each node.
@@ -180,8 +187,8 @@ class NestedBasis:
             for t in nodes:
                 partners = self.links.exterior[t]
                 close = tree.graded(t, partners) if self.storage == "hss" and partners else ()
-                parts = [(int(tree.lo[s]), int(tree.hi[s]), width) for s in partners]
-                fine = [(int(tree.lo[s]), int(tree.hi[s]), width) for s in close]
+                parts = [(int(s), width) for s in partners]
+                fine = [(int(s), width) for s in close]
                 sets = [spread(*p) for p in (parts + fine if graded else parts)]
                 fit = np.concatenate([x for x, _ in sets]) if sets else np.empty(0, dtype=np.intp)
                 check = np.concatenate([x for _, x in sets]) if sets else fit
@@ -193,10 +200,7 @@ class NestedBasis:
                     near = np.concatenate([spread(*p)[0] for p in fine])
                     check = np.union1d(check, np.setdiff1d(near, fit))
                 ids[t], checks[t] = fit, check
-                size = max((len(spread(*p)[0]) for p in parts), default=0)
-                if graded:
-                    size = max(size, len(fit))
-                self.max_sample_size = max(self.max_sample_size, size)
+                self.max_sample_size = max(self.max_sample_size, len(fit))
             if not ids:
                 return {}, {}, np.empty(0, dtype=np.intp)
             flat = np.unique(np.concatenate(list(ids.values())+list(checks.values())))
