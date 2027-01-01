@@ -610,9 +610,9 @@ class TensorOperator:
         """This operator divided by 2**shift, and shift, if entries are near the limits of dtype."""
         A, v, torch = self.matrix, self.v, self.v.torch
         if isinstance(A, torch.Tensor):
-            kind = v.dtype_of(A)
-            if A.layout not in (torch.strided, torch.sparse_csr) or kind.kind not in "fc":
+            if A.layout not in (torch.strided, torch.sparse_csr) or v.dtype_of(A).kind not in "fc":
                 return self, 0
+            kind = v.dtype_of(A)
             dense = A.layout == torch.strided
             values = (A if dense else A.values()).detach().reshape(-1, 1)
             shift = limit_shift(int(v.powers(values)[0]), self.shape[0], dtype)
