@@ -1021,7 +1021,7 @@ def test_storage_of_prepared_factors():
 
     small = np.array([[2.0, -1], [-1, 2]])
     M = sip.GeMSLR(small, [0, 1], [0, 2], last_method=two_level)
-    assert M.factor.nnz_ilu == factor_nnz(M) == 4
+    assert M.factor.nnz_ilu == 2 and factor_nnz(M) == 4
     M = si.GeMSLR(np.diag([2.0, 4]), [0, 1], [0, 2], last_method=Diagonal, backend="python")
     assert M.nnz_ilu == M.nnz == 2
 

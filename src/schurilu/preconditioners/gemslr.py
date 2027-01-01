@@ -24,6 +24,7 @@ from schurilu._params import (
 )
 from schurilu.krylov import arnoldi
 from schurilu.preconditioners._base import _factor_block, _zero_block_pivots
+from schurilu.preconditioners._schur import TwoLevel
 from schurilu.preconditioners.iluk import iluk
 from schurilu.preconditioners.ilut import ilut
 from schurilu.reordering import multilevel_partition
@@ -90,11 +91,14 @@ class _SchurError:
 
 
 def _nnz(solver) -> int:
-    """Entries of a solver, or of the factors that a prepared plan holds."""
-    for M in (solver, getattr(solver, "factor", None)):
-        nnz: Any = getattr(M, "nnz", None)
-        if nnz is not None:
-            return nnz
+    """Entries of a solver, or of the factors that it holds. ILU factors count without pivots."""
+    if isinstance(solver, TwoLevel):
+        return _nnz(solver.factors) - solver.factors.S.nnz + _nnz(solver.schur_solver)
+    nnz: Any = getattr(solver, "nnz", None)
+    if nnz is not None:
+        return nnz
+    if getattr(solver, "factor", None) is not None:  # a prepared plan
+        return _nnz(solver.factor)
     from ._storage import factor_nnz
 
     return factor_nnz(solver)

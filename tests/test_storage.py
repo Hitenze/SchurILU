@@ -40,3 +40,31 @@ def test_armsc_last_pivots(last):
     A = fd3d(5)
     M = si.arms(A, variant="armsc", nlev=0, last=last, droptol_last=0)
     assert si.factor_nnz(M) == A.nnz
+
+
+def test_gemslr_counts_a_two_level_solver_like_its_factors():
+    A = fd3d(6, 6)
+    full = dict(droptol=0.0, lfil=36)
+
+    def two_level(B):
+        M = si.ilut(B, nB=30, **full)
+        return M.with_schur_solver(si.ilut(M.S, **full))
+
+    one, two = (si.GeMSLR(A, p=np.arange(36), lev_ptr=[0, 36], last_method=method)
+                for method in (lambda B: si.ilut(B, **full), two_level))
+    assert one.nnz_ilu == two.nnz_ilu == si.factor_nnz(two) - 36
+
+
+def test_gemslr_takes_nnz_of_a_solver_before_its_factor():
+    class Solver:
+        nnz = 2
+
+        def solve(self, b):
+            return b
+
+        @property
+        def factor(self):
+            raise ValueError("unused")
+
+    M = si.GeMSLR(np.eye(2), p=[0, 1], lev_ptr=[0, 2], last_method=lambda B: Solver())
+    assert M.nnz_ilu == 2
