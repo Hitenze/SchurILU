@@ -172,6 +172,38 @@ def test_streams():
     torch.testing.assert_close(inside.solve(b), whole.solve(b), rtol=1e-10, atol=1e-10)
 
 
+def test_schur_solvers_on_two_streams():
+    """A solver that returns the same storage each time, and one whose data is not ready yet."""
+    P = cudss(np.eye(1), nB=0)
+    home, side = torch.cuda.current_stream(), torch.cuda.Stream()
+    one, zero = torch.ones(1, device="cuda"), torch.zeros(1, device="cuda")
+    buffers: dict = {}
+
+    def reuse(g):
+        out = buffers.setdefault(torch.cuda.current_stream(), torch.empty_like(g))
+        out.copy_(g)
+        with torch.cuda.stream(side):
+            torch.cuda._sleep(50_000_000)  # type: ignore[attr-defined]
+        return out
+
+    M = P.with_schur_solver(reuse)
+    side.wait_stream(home)
+    with torch.cuda.stream(side):
+        x = M.solve(one)
+    y = M.solve(zero)
+    torch.cuda.synchronize()
+    assert x.item() == 1 and y.item() == 0
+    late = torch.zeros(1, device="cuda")
+    side.wait_stream(home)
+    with torch.cuda.stream(side):
+        torch.cuda._sleep(50_000_000)  # type: ignore[attr-defined]
+        late.fill_(1)
+        M = P.with_schur_solver(lambda g: late * g)
+    x = M.solve(one)
+    torch.cuda.synchronize()
+    assert x.item() == 1
+
+
 def test_delete_factors_after_a_solve_on_another_stream():
     """Their memory must not be used again before that stream has read them."""
     A = matrix(3000)

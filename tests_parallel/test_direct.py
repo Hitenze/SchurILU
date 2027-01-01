@@ -307,12 +307,12 @@ def test_factors_outlive_a_solve_on_another_stream(cpu_as_gpu, monkeypatch):
     assert {id(M.levels[0]["ilu_B"]._lu), id(M.levels[1]["ilu_C"]._pivots)} <= kept
 
 
-def test_users_solvers_run_on_the_stream_of_the_setup(cpu_as_gpu, monkeypatch):
-    """Their memory is unknown, and safe to reuse only after work on that stream."""
+@pytest.fixture
+def fake_streams(monkeypatch):
+    """The stack of streams, the waits, and the tensors recorded on each stream."""
     log: list = []
-    first, second = Stream(1, log), Stream(2, log)
-    streams = [first]
-    recorded = []
+    streams = [Stream(1, log)]
+    recorded: list = []
 
     @contextlib.contextmanager
     def use(stream):
@@ -326,6 +326,13 @@ def test_users_solvers_run_on_the_stream_of_the_setup(cpu_as_gpu, monkeypatch):
     for module in (_direct, _cudss):
         monkeypatch.setattr(module, "current_stream", lambda device: streams[-1])
         monkeypatch.setattr(module, "record", lambda stream, *v: recorded.append((stream.cuda_stream, v)))
+    return streams, log, recorded
+
+
+def test_users_solvers_run_on_the_stream_of_the_setup(cpu_as_gpu, fake_streams):
+    """Their memory is unknown, and safe to reuse only after work on that stream."""
+    streams, log, recorded = fake_streams
+    first, second = streams[0], Stream(2, log)
     seen = []
 
     class Solver:
@@ -365,6 +372,33 @@ def test_users_solvers_run_on_the_stream_of_the_setup(cpu_as_gpu, monkeypatch):
         streams[:] = [first]
         log.clear()
         recorded.clear()
+
+
+def test_schur_solvers_on_two_streams(fake_streams):
+    streams, log, recorded = fake_streams
+    first, second, third = streams[0], Stream(2, log), Stream(3, log)
+    partial = fake(2 * np.eye(3), 0)
+    b = torch.ones(3, dtype=torch.float64)
+    buffer = torch.empty(3, dtype=torch.float64)
+    streams[:] = [second]  # where the user makes the solver
+    M = partial.with_schur_solver(lambda g: buffer.copy_(g / 2))
+    streams[:] = [third]
+    x = M.solve(b)
+    assert (2, "waits for", 3) in log and (3, "waits for", 2) in log
+    assert (1, "waits for", 3) not in log
+    y = M.solve(0 * b)
+    assert x.tolist() == [0.5] * 3 and y.tolist() == [0] * 3
+    own = partial.with_schur_solver(_dense.dense_lu(partial.S))
+    streams[:] = [first]
+    log.clear()
+    assert own.solve(b).tolist() == [0.5] * 3
+    assert all(waiting != 2 for waiting, _, _ in log)  # its own solvers make no other stream wait
+    solve = own.schur_solver.solve
+    own.schur_solver.solve = lambda g: buffer.copy_(solve(g))  # not ours any more
+    replaced = partial.with_schur_solver(own.schur_solver)
+    x = replaced.solve(b)
+    replaced.solve(0 * b)
+    assert x.tolist() == [0.5] * 3
 
 
 @pytest.mark.parametrize("dtype, size", [(np.float64, 1), (np.float32, 1e200)])

@@ -242,24 +242,25 @@ class DirectSolver:
             stream.wait_stream(self._home)
             record(stream, *self._tensors())
 
-    def _at_home(self, solve, B: torch.Tensor) -> Any:
-        """Apply a user's solver on the stream of the setup.
+    def _at_home(self, solve, B: torch.Tensor, home=None) -> Any:
+        """Apply a user's solver on its home stream, by default that of the setup.
 
         The memory that it holds is unknown. PyTorch can reuse that memory as soon as the solver
         is deleted, and the solver can return the same storage again, which is safe only for work
         on this stream. So solve must return a copy of what the solver returns.
         """
+        home = self._home if home is None else home
         stream = current_stream(self.device)
-        if stream == self._home:
+        if stream == home:
             with full_precision(self.device):
                 return solve(B)
-        self._home.wait_stream(stream)
+        home.wait_stream(stream)
         try:
-            with torch.cuda.stream(self._home), full_precision(self.device):
+            with torch.cuda.stream(home), full_precision(self.device):
                 X = solve(B)
         finally:
-            stream.wait_stream(self._home)
-            record(self._home, B)
+            stream.wait_stream(home)
+            record(home, B)
         if isinstance(X, torch.Tensor):
             record(stream, X)
         return X

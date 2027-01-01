@@ -460,6 +460,9 @@ class TwoLevelSolver:
         self.n, self.shape = factors.n, factors.shape
         self.dtype, self.device = factors.dtype, factors.device
         self._apply = getattr(solver, "solve", solver)
+        # Our own solve returns new memory and orders the streams itself.
+        self._own = getattr(self._apply, "__func__", None) is DirectSolver.solve
+        self._home = current_stream(self.device)
 
     @property
     def nnz(self) -> int:
@@ -471,7 +474,8 @@ class TwoLevelSolver:
 
     def solve(self, b) -> Any:
         w, g = self.factors.eliminate(b)
-        return self.factors.back_substitute(w, self.factors._at_home(self._interface, g))
+        y = self._apply(g) if self._own else self.factors._at_home(self._interface, g, self._home)
+        return self.factors.back_substitute(w, y)
 
     def _interface(self, g):
         y = self._apply(g)
