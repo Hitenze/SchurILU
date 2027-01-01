@@ -15,7 +15,7 @@ from typing import Any, List
 import numpy as np
 
 PIECE = 1 << 30    # bytes in one message, and in the objects of one collective
-SMALL = 1 << 12    # bytes of an object that alltoall copies into a collective
+SMALL = 1 << 12    # mean bytes of the arrays that alltoall copies into a collective
 TAG = 7301
 
 
@@ -71,21 +71,23 @@ def _checked(comm, stage, func):
     return _checked(comm, stage, func)
 
 
-def _transfer(comm, outgoing, received):
-    """Send the frames of each packed object and fill the received ones."""
-    from mpi4py import MPI
-
-    requests = [comm.Irecv([p, len(p), MPI.BYTE], r, TAG)
-                for r, frames in received.items() for f in frames for p in _pieces(f)]
-    requests += [comm.Isend([p, len(p), MPI.BYTE], r, TAG)
-                 for r, packed in outgoing.items() for f in packed.frames for p in _pieces(f)]
-    MPI.Request.Waitall(requests)
+def _messages(frames):
+    """The pieces of the frames for each rank."""
+    return [(r, p) for r, parts in frames.items() for f in parts for p in _pieces(f)]
 
 
 def _complete(comm, headers, outgoing):
-    received = _checked(comm, "message buffers", lambda: {
-        r: [bytearray(n) for n in h[1]] for r, h in enumerate(headers) if h is not None and not h[0]})
-    _transfer(comm, outgoing, received)
+    from mpi4py import MPI
+
+    def buffers():
+        received = {r: [bytearray(n) for n in h[1]]
+                    for r, h in enumerate(headers) if h is not None and not h[0]}
+        return received, _messages(received), _messages({r: x.frames for r, x in outgoing.items()})
+
+    received, incoming, sent = _checked(comm, "message buffers", buffers)
+    requests = [comm.Irecv([p, len(p), MPI.BYTE], r, TAG) for r, p in incoming]
+    requests += [comm.Isend([p, len(p), MPI.BYTE], r, TAG) for r, p in sent]
+    MPI.Request.Waitall(requests)
     frames = {r: h[1] for r, h in enumerate(headers) if h is not None and h[0]}
     frames.update(received)
     return _checked(comm, "message contents", lambda: [
@@ -96,7 +98,8 @@ def alltoall(comm: Any, objects) -> List[Any]:
     """Exchange objects. Large ones are point-to-point messages, so comm should be private."""
     def pack():
         packed = [_Packed(x) for x in objects]
-        return packed, [x.header(min(SMALL, PIECE // comm.size)) for x in packed]
+        limit = PIECE // comm.size
+        return packed, [x.header(min(SMALL * len(x.frames), limit)) for x in packed]
 
     packed, headers = _checked(comm, "message packing", pack)
     outgoing = {r: x for r, x in enumerate(packed) if not headers[r][0]}
