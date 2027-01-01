@@ -24,15 +24,22 @@ def _worker():
     np.savez("perm.npz", rows=rows, cols=cols)
 
 
+def _cancelled(L, U):
+    """The pivots that rounding errors of the products subtracted from them can explain."""
+    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+        terms = abs(L).tocsr().multiply(abs(U).T.tocsr()).tocsr()
+        pivots = abs(U.diagonal())
+        products = np.diff(terms.indptr) - 1
+        bound = np.asarray(terms.sum(axis=1)).ravel() - pivots
+        return pivots < products * np.finfo(U.dtype).eps * bound
+
+
 def export(result):
     """L, U and the permutations of rows and columns, with A[rows][:, cols] = L U."""
     lu = result.lu
     L, U = lu.L, lu.U
-    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
-        pivots, largest = abs(U.diagonal()), abs(U).max(axis=0).toarray().ravel()
-        # The scaled rows of a singular matrix can leave a rounding error instead of a zero pivot.
-        if (pivots < 16 * np.finfo(U.dtype).eps * largest).any():
-            raise RuntimeError("Factor is singular up to rounding errors")
+    if _cancelled(L, U).any():
+        raise RuntimeError("Factor is singular up to rounding errors")
     order = np.argsort(lu.perm_r)
     if result.row_scale is not None:
         d = 1 / result.row_scale[order]

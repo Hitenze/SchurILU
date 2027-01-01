@@ -1,3 +1,5 @@
+import warnings
+
 import numpy as np
 import pytest
 from scipy import sparse
@@ -479,6 +481,25 @@ def test_armsc_finds_a_singular_last_level(name, dtype):
         x, info = fgmres(A, b, M=M, tol=1e-8, restart=3, maxiter=30)
     assert info == 0
     np.testing.assert_allclose(A @ x, b, atol=1e-7)
+
+
+@pytest.mark.parametrize("name", BACKENDS)
+@pytest.mark.parametrize("dtype", [np.float64, np.complex128])
+@pytest.mark.parametrize("A", [
+    [[1, 1, 0], [0, 2.**-54, 1], [0, 0, 1]], [[1, 1, 0], [1, 1 + 2.**-50, 1], [0, 0, 1]],
+], ids=["triangular", "exact difference"])
+def test_armsc_keeps_exact_small_pivots_of_the_last_level(name, dtype, A):
+    A = np.array(A, dtype)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        M = arms(A, variant="armsc", nlev=0, droptol_last=0, backend=name)
+    np.testing.assert_allclose(M.solve(A[:, 1]), [0, 1, 0], atol=1e-14)
+
+
+@pytest.mark.parametrize("name", BACKENDS)
+def test_armsc_of_an_empty_matrix(name):
+    M = arms(np.empty((0, 0)), variant="armsc", backend=name)
+    assert M.solve(np.empty(0)).shape == (0,)
 
 
 @pytest.mark.filterwarnings("ignore:.*zero or tiny pivot")
