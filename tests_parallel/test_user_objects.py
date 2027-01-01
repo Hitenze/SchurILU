@@ -396,6 +396,12 @@ def test_linear_operator_passes_blocks_on(accepts):
     np.testing.assert_allclose(second, 2 * first)
 
 
+@pytest.mark.parametrize("backend", ["cpp", "python"])
+def test_arnoldi_of_a_matrix_with_a_solve(backend):
+    A = replaced(2 * sp.eye(1, format="csr"), "solve", lambda x: x / 2)
+    np.testing.assert_allclose(si.arnoldi(A, 1, 1, backend=backend)[1], [[2.]])
+
+
 def test_class_that_cannot_be_hashed():
     class Meta(type):
         def __eq__(cls, other):

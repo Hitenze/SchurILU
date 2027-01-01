@@ -113,8 +113,9 @@ def _project(values, n, rank):
 
 
 def _arnoldi_action(op, n, dtype):
-    if isinstance(op, np.ndarray) or issparse(op) or hasattr(op, "_native") and has_own_solve(op):
-        return native(op, n, dtype)
+    matrix = isinstance(op, np.ndarray) or issparse(op)
+    if matrix or hasattr(op, "_native") and has_own_solve(op):
+        return native(op, n, dtype, inverse=not matrix)
     matvec = action(op, inverse=False)
 
     def apply(x):
