@@ -249,8 +249,14 @@ def _iterate(cycles, system, x, tolerance, limit, callback):
         x = system.kept(x)
         r, norm, exponent, _ = system.residual(x)
     best, unit, share = norm, exponent, 1.
+    kept: Any = None    # the best x, its norm and exponent, while later ones are worse
+    worse = 0
     if not limit:
         return x, 1, 0
+
+    def stop(x, info):
+        return x if kept is None else kept[0], info, used
+
     while True:
         goal = max(share * tolerance(exponent), cycles.drop * norm)
         cycle = cycles.run(r, norm, exponent, goal, limit - used,
@@ -258,7 +264,7 @@ def _iterate(cycles, system, x, tolerance, limit, callback):
         used += cycle.steps
         if cycle.change is None:
             if cycle.failed:
-                return x, None, used
+                return stop(x, None)
             r, norm, exponent, _ = system.residual(x)    # the cycle has overwritten r
             continue
         y = system.add(x, cycle.change, exponent)
@@ -272,8 +278,10 @@ def _iterate(cycles, system, x, tolerance, limit, callback):
         report([after if finite else cycle.norm], power if finite else exponent)
         if final and after <= tolerance(power):
             return y, 0, used
+        if kept is not None and np.ldexp(after, power - kept[2]) < kept[1]:
+            kept = None
         if exhausted:
-            return y, used if used == limit else None, used
+            return stop(y, used if used == limit else None)
         if reached and used < limit:    # the rounding of x for the caller matters
             share *= .5
             r, after, power, _ = system.residual(y)
@@ -286,15 +294,23 @@ def _iterate(cycles, system, x, tolerance, limit, callback):
             cycles.forget()
         drifted = not finite or true > 2 * cycle.norm and true > .5 * norm
         useless = drifted and not true < norm
+        if (useless and finite and cycle.fresh and not cycle.broken and used < limit
+                and system.patience == np.inf and worse < 2):
+            # A first d can be all rounding in the rows with large entries. The next cycles remove
+            # that error, as in the solvers on the CPU.
+            worse += 1
+            kept = kept or (x, norm, exponent)
+            x, norm, exponent = y, after, power
+            continue
         if not useless:
             x = y
         if cycle.broken:
-            return x, -used, used
+            return stop(x, -used)
         if used == limit:
-            return x, used, used
+            return stop(x, used)
         if useless:
             if cycle.fresh:
-                return x, None, used
+                return stop(x, None)
             r, after, power, _ = system.residual(x)
         norm, exponent = after, power
         size = np.ldexp(norm, exponent - unit)
@@ -303,7 +319,7 @@ def _iterate(cycles, system, x, tolerance, limit, callback):
         elif drifted or cycle.failed:
             lost += 1
         if lost == 2 or used - since > system.patience:
-            return x, None, used
+            return stop(x, None)
 
 
 class _OnCpu:

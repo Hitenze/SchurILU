@@ -523,6 +523,18 @@ def test_replaced_solve(solver):
         assert info == 0 and calls and error(A, array(y), b) <= 1.001e-4
 
 
+@pytest.mark.parametrize("seed", [1, 2, 3])
+@pytest.mark.parametrize("method", [si.ilut, si.ilu0])
+def test_rows_in_different_units(seed, method):
+    """The first cycle makes the residual larger, and the next ones remove its error."""
+    units = sparse.diags(10. ** np.random.default_rng(seed).uniform(-3, 3, 729))
+    A, b = sparse.csr_matrix(units @ grid(9)).astype(np.float32), np.ones(729, np.float32)
+    M = sip.prepare(method(A), device="mps")
+    for tol in (.1, .02):
+        x, info = si.fgmres(matrix(A), tensor(b), M=M, tol=tol)
+        assert info == 0 and error(A.astype(np.float64), array(x), b) <= 1.001 * tol
+
+
 @both
 def test_replaced_product(solver):
     G = matrix(grid(6))
