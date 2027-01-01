@@ -648,16 +648,25 @@ def test_interface_values_of_another_size(dtype):
             np.testing.assert_array_equal(x[12:], y * q)
 
 
+@pytest.mark.filterwarnings("ignore:cudss")  # the stand-in does not match rows
 @pytest.mark.parametrize("dtype", [np.float32, np.complex64])
-def test_right_hand_sides_in_range_are_not_scaled(dtype):
-    """The solution can be as large as the type allows."""
-    A = sparse.csr_matrix(2e-38 * np.array([[1, -10], [0, 1]]), dtype=dtype)
+def test_substitution_with_wide_right_hand_sides_stays_in_range(dtype):
+    """The entries of b fit into the type of the factors, but not those in between, or x."""
     wide = np.result_type(dtype, np.float64)
-    b = np.full(2, 2e-38, dtype=wide)
-    for M in (_dense.dense_lu(A), fake(A)):
-        x = M.solve(b)
-        assert x.dtype == wide
-        np.testing.assert_allclose(x, [11, 1], rtol=1e-6)
+    t = 2.0**-51
+    n = 124
+    growth = np.eye(n) - np.tri(n, k=-1)
+    growth[:, -1] = 1
+    last = np.zeros(n)
+    last[-1] = 32
+    for A, b, x in (([[1, 0, 1], [-t, 1, 0], [0, -t, 0]], [t, 0, 0], [0, 0, t]),
+                    (growth, np.full(n, 32), last),
+                    ([[0.01]], [1e37], [1e39]), ([[1e12]], [1e-37], [1e-49])):
+        A = np.array(A, dtype=dtype)
+        for M in (_dense.dense_lu(A), fake(A)):
+            found = M.solve(np.array(b, dtype=wide))
+            assert found.dtype == wide
+            np.testing.assert_allclose(found, x, rtol=1e-6)
 
 
 def test_tensors_with_strides_and_duplicates():

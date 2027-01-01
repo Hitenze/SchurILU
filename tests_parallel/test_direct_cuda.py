@@ -214,10 +214,13 @@ def test_wide_right_hand_sides_stay_in_range(dtype):
     partial = cudss(A, nB=200)
     for M in (dense_lu(A, device="cuda"), cudss(A), partial.with_schur_solver(dense_lu(partial.S))):
         torch.testing.assert_close(M.solve(b * size) / size, M.solve(b), rtol=0, atol=1e-4)
-    small = sparse.csr_matrix(2e-38 * np.array([[1, -10], [0, 1]]), dtype=dtype)
-    for M in (dense_lu(small, device="cuda"), cudss(small)):  # in range without scaling
-        x = M.solve(torch.full((2,), 2e-38, dtype=b.dtype, device="cuda"))
-        np.testing.assert_allclose(x.cpu(), [11, 1], rtol=1e-5)
+    # b fits into the type of the factors, but not the growth in the substitution.
+    n = 124
+    growth = (np.eye(n) - np.tri(n, k=-1)).astype(dtype)
+    growth[:, -1] = 1
+    for M in (dense_lu(growth, device="cuda"), cudss(growth)):
+        x = M.solve(torch.full((n,), 32, dtype=b.dtype, device="cuda")).cpu()
+        np.testing.assert_allclose(x, np.where(np.arange(n) == n - 1, 32, 0), atol=1e-4)
 
 
 def test_tensors_on_the_device():

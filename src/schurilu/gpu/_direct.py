@@ -162,19 +162,16 @@ class Columns(NamedTuple):
 EMPTY = -2**20  # the exponent of a row of zeros, which any scale fits
 
 
-def _row_scale(rows, dtype):
+def _row_scale(rows):
     """Exponents that bring the largest entry in each row to about 1.
 
-    They are zero where this entry is a normal number in dtype, as in superlu.
+    Rows in the range of the factors need this too, as the substitution can leave that range.
     """
     if not rows.numel():
         return None
     parts = torch.view_as_real(rows.resolve_conj()).flatten(1) if rows.is_complex() else rows
     largest = parts.abs().amax(dim=1, keepdim=True)
-    limits = torch.finfo(dtype)
-    fits = (largest <= limits.max) & (largest >= limits.tiny)
-    exponent = torch.where(fits, 0, torch.frexp(largest)[1])
-    return torch.where(largest == 0, EMPTY, exponent)
+    return torch.where(largest == 0, EMPTY, torch.frexp(largest)[1])
 
 
 def limited(exponent, dtype):
@@ -302,7 +299,7 @@ class DirectSolver:
             rows = torch.cat((rows.real, rows.imag))
         scale = None
         if torch.finfo(b.dtype).max > torch.finfo(self._torch_dtype).max:
-            scale = _row_scale(rows, self._torch_dtype)
+            scale = _row_scale(rows)
         if like is not None:
             if tuple(b.shape[1:]) != like.tail or split != like.split:
                 raise ValueError("y must have the columns and the kind (real or complex) of b")
