@@ -1203,20 +1203,21 @@ def test_gemslr_with_a_users_solver_on_the_device(cpu_as_gpu, dtype):
             si.GeMSLR(A, last_method=Bad, **options)
 
 
+@pytest.mark.parametrize("where", ["solve", "_solve"])
 @pytest.mark.parametrize("derived", [False, True])
-def test_gemslr_with_a_replaced_solve(cpu_as_gpu, derived):
+def test_gemslr_with_a_replaced_solve(cpu_as_gpu, derived, where):
     """The solve that a user gives our solver can return the same storage again."""
     def method(block):
         M = _dense.dense_lu(block)
-        solve, buffer = M.solve, torch.empty(1, 1, dtype=torch.float64)
+        solve, buffer = getattr(M, where), torch.empty(1, 1, dtype=torch.float64)
 
         def cached(b):
             return buffer.copy_(solve(b))
 
         if derived:
-            M.__class__ = type("Derived", (type(M),), {"solve": staticmethod(cached)})
+            M.__class__ = type("Derived", (type(M),), {where: staticmethod(cached)})
         else:
-            setattr(M, "solve", cached)
+            setattr(M, where, cached)
         return M
 
     A = np.array([[2., -1], [0, 2]])

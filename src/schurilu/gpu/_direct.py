@@ -239,6 +239,13 @@ def equilibrate(rows, cols, val, shape, steps=10):
     return tuple(limited(x.round().to(torch.int32), size.dtype) for x in (r, c))
 
 
+def returns_new_memory(solve) -> bool:
+    """Whether solve is a method of our own solvers, which also order the streams themselves."""
+    solver = getattr(solve, "__self__", None)
+    return (getattr(solve, "__func__", None) is DirectSolver.solve
+            and type(solver).__module__.startswith("schurilu.gpu.") and "_solve" not in vars(solver))
+
+
 class DirectSolver:
     """Exact factors on one device, for tensors of shape (n,) or (n, k).
 

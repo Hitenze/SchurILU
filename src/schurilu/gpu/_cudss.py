@@ -16,7 +16,7 @@ from schurilu._params import check_nB
 from ._csr import full_precision
 from ._direct import (
     EMPTY, Columns, DirectSolver, _fill, _finite, _half, csr_tensor, current_stream, equilibrate,
-    limited, powers, record, scaled, shifted, torch, torch_device, unwrap,
+    limited, powers, record, returns_new_memory, scaled, shifted, torch, torch_device, unwrap,
 )
 
 # cudaDataType_t
@@ -471,8 +471,7 @@ class TwoLevelSolver:
         self.n, self.shape = factors.n, factors.shape
         self.dtype, self.device = factors.dtype, factors.device
         self._apply = getattr(solver, "solve", solver)
-        # Our own solve returns new memory and orders the streams itself.
-        self._own = getattr(self._apply, "__func__", None) is DirectSolver.solve
+        self._own = returns_new_memory(self._apply)
         self._home = current_stream(self.device)
 
     @property
