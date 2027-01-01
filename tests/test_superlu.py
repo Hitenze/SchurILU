@@ -221,6 +221,13 @@ def test_arrow_with_one_large_row_does_not_fill():
     check_ones(A, M)
 
 
+def test_right_hand_sides_of_python_numbers():
+    M = schurilu.superlu(sp.diags([1., 64., 1.]), droptol=0)
+    for b in ([1, 2**70, 3], [Fraction(1, 2), Fraction(3), 1], [1, 2j, 2**70]):
+        x = np.array([complex(v) for v in b]) / [1, 64, 1]
+        np.testing.assert_array_equal(M.solve(np.array(b, dtype=object)), x)
+
+
 @pytest.mark.parametrize("dtype,units", [
     (np.float32, [1e20, 1e10, 1e-5, 1e-20]), (np.complex64, [1e20, 1e10, 1e-5, 1e-20]),
     (np.float64, [1e160, 1, 1e-150, 1e-165]), (np.complex128, [1e160, 1, 1e-150, 1e-165])])
