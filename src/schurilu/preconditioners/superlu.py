@@ -176,7 +176,7 @@ def _balance_rows(B):
 
 
 def _trial_errors(lu, C, usual, units, noise):
-    """Componentwise backward errors of two solves, and how far the terms of C @ x exceed b.
+    """Componentwise backward errors of two solves.
 
     One is for a usual solution, the other for the largest in the units of the columns.
     """
@@ -184,10 +184,8 @@ def _trial_errors(lu, C, usual, units, noise):
     with np.errstate(all="ignore"):
         b = np.stack([C @ usual, size @ units * noise], axis=1).astype(C.dtype)
         x = lu.solve(b)
-        terms = size @ np.abs(x)
-        errors = np.max(np.abs(C @ x - b) / (terms + np.abs(b)), axis=0)
-        growth = np.max(terms[:, 1] / np.abs(b[:, 1]))
-    return np.where(errors >= 0, errors, np.inf), growth
+        errors = np.max(np.abs(C @ x - b) / (size @ np.abs(x) + np.abs(b)), axis=0)
+    return np.where(errors >= 0, errors, np.inf)
 
 
 def _factor(B, perm, scale, **opts):
@@ -217,7 +215,7 @@ def _factor(B, perm, scale, **opts):
         entries, r, options = (*scales, opts)[:3]
         C = csc_matrix((entries, B.indices, B.indptr), shape=B.shape)
         lu = lu or splu(C, permc_spec="NATURAL", **options)
-        return (*_trial_errors(lu, C, usual, units, noise), lu, r)
+        return _trial_errors(lu, C, usual, units, noise), lu, r
 
     best = factor(attempts[0](), lu)
     for attempt in attempts[1:]:
@@ -231,12 +229,10 @@ def _factor(B, perm, scale, **opts):
         # The usual solution decides, and the other one if the usual one does not lose.
         if new and new[0].max() < best[0].max() and new[0][0] <= max(limit / 10, best[0][0]):
             best = new
-    errors, growth, lu, r = best
+    errors, lu, r = best
     if eps**.5 < errors[0] < np.inf:  # a trial overflows with entries near the largest number
         warnings.warn(f"superlu: the factors are inaccurate, a trial solve has relative backward "
                       f"error {errors[0]:.1e}", RuntimeWarning, stacklevel=3)
-    elif growth > .01 / eps:
-        warnings.warn("superlu: the matrix is singular to working precision", RuntimeWarning, stacklevel=3)
     return SuperLUResult(lu, perm, dtype, r)
 
 

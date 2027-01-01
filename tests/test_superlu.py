@@ -258,21 +258,33 @@ def test_pivots_of_an_unscaled_matrix_do_not_fill(n):
 
 @pytest.mark.parametrize("dtype", [np.float32, np.float64, np.complex64, np.complex128])
 def test_singular_matrices_with_uneven_rows(dtype):
-    """The last pivot is zero or a rounding error."""
-    for A in ([[3, 9], [34, 102]], [[3, 9, 0], [34, 102, 0], [0, 0, 1]],
-              [[5, 3, 0], [105, 63, 256], [0, 0, 512]]):
+    for A in ([[5, 3, 0], [105, 63, 256], [0, 0, 512]], [[1, 0, 1], [0, 1, 1], [155, 8, 163]]):
         for units in (1, 2.**20):
-            with warnings.catch_warnings(), pytest.raises((RuntimeError, RuntimeWarning), match="singular"):
-                warnings.simplefilter("error")
+            with pytest.raises(RuntimeError, match="singular"):
                 schurilu.superlu(sp.csr_matrix(np.array(A, dtype=dtype) * units), droptol=0, ordering="natural")
     # Nearly singular, which is no reason to reject it.
     A = np.array([[1, 1, 0], [1, 1, 1], [2, 0, 4 / np.finfo(dtype).eps]], dtype=dtype)
-    with pytest.warns(RuntimeWarning, match="singular"):
-        M = schurilu.superlu(sp.csr_matrix(A), droptol=0, ordering="natural")
+    M = schurilu.superlu(sp.csr_matrix(A), droptol=0, ordering="natural")
     np.testing.assert_array_equal(M.solve(A[:, 1]), [0, 1, 0])
     eps = np.finfo(dtype).eps
     A = sp.csr_matrix(np.array([[1, 1], [64, 64 * (1 + 4 * eps)]], dtype=dtype))
     np.testing.assert_array_equal(schurilu.superlu(A, droptol=0).solve(A @ np.array([1, 0], dtype=dtype)), [1, 0])
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+@pytest.mark.parametrize("decades", [1, 4, 12])
+def test_uneven_rows_give_no_warning(dtype, decades):
+    T = sp.diags([-1, 2, -1], [-1, 0, 1], shape=(20, 20))
+    I = sp.eye(20)
+    wind = sp.diags([-1, 1], [-1, 0], shape=(20, 20))
+    rows = sp.diags(10**np.random.default_rng(0).uniform(-decades, decades, 400))
+    for A in (sp.kron(T, I) + sp.kron(I, T), sp.kron(T, I) + sp.kron(I, T + wind)):
+        A = sp.csr_matrix(rows @ A, dtype=dtype)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            M = schurilu.superlu(A, droptol=0)
+        x = M.solve(A.astype(float) @ np.ones(400))
+        np.testing.assert_allclose(x, 1, rtol=1e4 * np.finfo(dtype).eps)
 
 
 def test_right_hand_sides_of_python_numbers():
@@ -415,7 +427,7 @@ def test_substitution_that_leaves_the_range(monkeypatch, dtype, units):
     A[:, -1] = 1
     d = np.where(np.arange(n) % 3 == 2, units, 1)[:, None]
     # Keep the scaled factors, which a trial solve rejects.
-    monkeypatch.setattr(sys.modules[schurilu.superlu.__module__], "_trial_errors", lambda *args: (np.zeros(2), 0))
+    monkeypatch.setattr(sys.modules[schurilu.superlu.__module__], "_trial_errors", lambda *args: np.zeros(2))
     M = schurilu.superlu(sp.csr_matrix(d * A, dtype=dtype), droptol=0, ordering="natural")
     assert (M.row_scale is None) == (units == 1)
     sizes = np.array([32, 0, 2.**-10, 32j if dtype == np.complex64 else 32])
