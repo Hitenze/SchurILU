@@ -446,7 +446,8 @@ def precise(A, apply, dtype):
     """The product of A with a vector in double precision, for a residual.
 
     A function gets its usual dtype, because it may not expect another one. So does a product
-    of several threads that the user has replaced, if it does not take double precision.
+    of several threads that the user has replaced, if it raises in double precision. An
+    error that has another reason comes again.
     """
     if isinstance(A, np.ndarray) or issparse(A) or isinstance(A, _ParallelPlan) and has_own_solve(A):
         return apply
@@ -455,7 +456,7 @@ def precise(A, apply, dtype):
         if isinstance(A, _ParallelPlan):
             try:
                 return apply(v, *width)
-            except TypeError:
+            except Exception:
                 pass
         return apply(v.astype(dtype, copy=False), *width)
 

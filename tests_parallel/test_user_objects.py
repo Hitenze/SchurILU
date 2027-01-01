@@ -266,19 +266,42 @@ class Passed(sip.SpMV):
 @pytest.mark.parametrize("backend", ["cpp", "python"])
 @pytest.mark.parametrize("method", ["pseudo", "block"])
 @pytest.mark.parametrize("columns", [None, 2])
-def test_derived_product_for_single_precision_only(columns, method, backend):
-    lu = sp.linalg.splu(sp.csc_matrix(matrix(), dtype=np.float32))
+@pytest.mark.parametrize("product", ["SciPy", "PyTorch", "check"])
+def test_derived_product_for_single_precision_only(product, columns, method, backend):
+    """SciPy raises TypeError for float64, PyTorch RuntimeError and this check ValueError."""
+    S = matrix().astype(np.float32)
+    lu = sp.linalg.splu(S.tocsc())
+    inverse = np.linalg.inv(S.toarray())
+
+    def check(x):
+        if x.dtype != np.float32:
+            raise ValueError("float32 only")
+        return inverse @ x
+
+    call = {"SciPy": lu.solve, "check": check,
+            "PyTorch": lambda x: (torch.from_numpy(inverse) @ torch.from_numpy(x)).numpy()}[product]
 
     class Inverse(sip.SpMV):
         def __call__(self, x):
-            return lu.solve(x)
+            return call(x)
 
-    A = Inverse(matrix().astype(np.float32))
     rhs = np.ones(N if columns is None else (N, columns), np.float32)
     for solve in (si.pcg, si.fgmres):
-        x, info = solve(A, rhs, tol=1e-4, method=method, backend=backend)
+        x, info = solve(Inverse(S), rhs, tol=1e-4, method=method, backend=backend)
         assert not np.any(info)
         np.testing.assert_allclose(x, matrix() @ rhs, rtol=1e-3, atol=1e-3)
+
+
+@pytest.mark.parametrize("backend", ["cpp", "python"])
+def test_error_of_a_derived_product(backend):
+    class Broken(sip.SpMV):
+        def __call__(self, x):
+            raise ZeroDivisionError("on purpose")
+
+    for solve in (si.pcg, si.fgmres):
+        for dtype in (np.float32, np.float64):
+            with pytest.raises(ZeroDivisionError, match="on purpose"):
+                solve(Broken(matrix().astype(dtype)), np.ones(N, dtype), backend=backend)
 
 
 @pytest.mark.parametrize("name", TENSORS)
