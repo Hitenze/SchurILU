@@ -992,6 +992,27 @@ def test_far_shift_without_digits_for_the_answer():
         assert not r.info["converged"] or np.allclose(r.eigenvalues, [1., 2.])
 
 
+def test_digits_of_a_fine_beam():
+    """Hermite elements. Rounding errors of A x would leave five digits."""
+    n, h = 2000, 1 / 2000
+    K = np.array([[12, 6*h, -12, 6*h], [6*h, 4*h*h, -6*h, 2*h*h],
+                  [-12, -6*h, 12, -6*h], [6*h, 2*h*h, -6*h, 4*h*h]]) / h**3
+    M = np.array([[156, 22*h, 54, -13*h], [22*h, 4*h*h, 13*h, -3*h*h],
+                  [54, 13*h, 156, -22*h], [-13*h, -3*h*h, -22*h, 4*h*h]]) * h / 420
+    dofs = 2 * np.arange(n)[:, None] + np.arange(4)
+    i, j = np.repeat(dofs, 4, axis=1).ravel(), np.tile(dofs, (1, 4)).ravel()
+    K, M = (sp.csr_matrix((np.tile(E.ravel(), n), (i, j)))[2:, 2:] for E in (K, M))
+    r = eigen.near(K, 3, 0., M=M)
+    assert r.info["converged"]
+    np.testing.assert_allclose(r.eigenvalues[0], 1.8751040687119611**4, rtol=1e-7)
+
+
+def test_no_more_than_k_without_convergence():
+    r = near_or_warn(np.diag([1., 2., 2.00000001, 2.00000002]), 1, -3., m=1, maxiter=2,
+                     v0=[1., 0., 0., 0.], check_multiplicity=False)
+    np.testing.assert_allclose(r.eigenvalues, [1.])
+
+
 def test_exact_answers_converge():
     r = eigen.near(np.diag([1., 2., 3., 4.]), 1, 0., m=1, v0=[1., 0., 0., 0.],
                    check_multiplicity=False)

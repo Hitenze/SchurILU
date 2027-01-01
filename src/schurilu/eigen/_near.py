@@ -77,7 +77,7 @@ class _ShiftedSolver:
             self.rows = np.finfo(float).eps * self.sizes
             self.least = float(np.min(self.own[self.own > 0], initial=np.inf))
             self.width = 0.    # of the spectrum
-            self.even = False    # rows of similar size, and no cluster far from zero
+            self.precise = True    # residuals in twice the precision
             self.least = self.least if np.isfinite(self.least) else 1.
             self.diagonals = (A.diagonal().real, np.ones(A.shape[0]) if M is None
                               else M.diagonal().real)
@@ -138,13 +138,9 @@ class _ShiftedSolver:
         return np.maximum(self._absolute("A", U), abs(self.sigma) * self._absolute("M", U))
 
     def difference(self, X, s=None):
-        """(A - s M) X with s = sigma by default, in twice the precision for uneven matrices.
-
-        Rounding errors of A X would hide what sets the eigenvalues of a soft part
-        next to a stiff one, or of a cluster far from zero.
-        """
+        """(A - s M) X with s = sigma by default."""
         s = self.sigma if s is None else s
-        if self.explicit and not self.even:
+        if self.explicit and self.precise:
             if self.accurate is None:
                 self.accurate = AccurateResidual(self.A, self.M)
             return self.accurate(X, s)
@@ -549,9 +545,8 @@ def _near(solver, options, v0):
         with np.errstate(over="ignore"):
             reach = max(reach, wide / max(abs(center - sigma), tiny))
     solver.width = width
-    solver.even = (solver.explicit and np.max(solver.own) < 1e3 * np.min(solver.own)
-                   and np.max(solver.weights) < 1e3 * np.min(solver.weights)
-                   and max(np.max(solver.own), abs(sigma)) < 1e3 * width)
+    # Rounding errors of A X would hide the differences within a cluster far from zero.
+    solver.precise = solver.explicit and max(np.max(solver.own), abs(sigma)) >= 1e3 * width
     # From far away the inverse values differ little. Pairs that fail may need more digits.
     strict = min(INVERSE_TOL, max(4 * np.finfo(float).eps, 1e-5 * reach),
                     max(1e-14, INVERSE_TOL * 100 * reach))
@@ -700,7 +695,8 @@ def _near(solver, options, v0):
         space.locked = space.locked[:, :0]
         for _ in range(2):
             w, _, U, _, _ = pairs
-            if products + w.size > maxiter * m:
+            old = np.max(misfit(pairs, limit))
+            if old <= 1 or products + w.size > maxiter * m:
                 break
             MU = solver.mass(U)
             products += w.size
@@ -719,12 +715,9 @@ def _near(solver, options, v0):
             # the large projection. Project once more without them.
             trial = _extract(solver, V[:, np.sort(same)])
             bound = limits(*trial[:3])
-            old, new = np.max(misfit(pairs, limit)), np.max(misfit(trial, bound))
-            if new > max(1., .5 * old):
+            if np.max(misfit(trial, bound)) > max(1., .5 * old):
                 break
             pairs, limit = trial, bound
-            if new <= 1:
-                break
         return pairs, limit
 
     def inverse(b):
@@ -897,8 +890,6 @@ def _near(solver, options, v0):
                 return pairs, limit, "done"
             # The errors would have to move another one across this gap.
             gap = frontier - least
-            if solver.even and worst <= gap:
-                return pairs, limit, "done"
             if not least or worst <= allowed:
                 return pairs, limit, "done"
             if worst <= gap:
@@ -992,7 +983,9 @@ def _near(solver, options, v0):
         before = products
         pairs, limit = refine(pairs)
         if solver.explicit and np.any(misfit(pairs, limit) > 1):
-            pairs, limit = correct(pairs, limit)
+            # Rounding errors of the residuals may be all that fails.
+            solver.precise = True
+            pairs, limit = correct(*with_limits(_extract(solver, pairs[2])))
         w, distance, U, res, _ = pairs
         fine = misfit(pairs, limit) <= 1
         refinements += products - before
@@ -1071,14 +1064,18 @@ def _near(solver, options, v0):
         undecided = True
     if complete is not None:
         pairs, limit = complete
-        order = np.sort(np.argsort(pairs[1], kind="stable")[:k])
-        pairs, limit = tuple(x[..., order] for x in pairs), limit[order]
+    order = np.sort(np.argsort(pairs[1], kind="stable")[:k])
+    pairs, limit = tuple(x[..., order] for x in pairs), limit[order]
     w, distance, U = pairs[:3]
-    if solver.explicit and solver.M is not None:
-        # Residuals of the vectors themselves. Rounding shows in the rows with a large mass.
-        U = sweep((w, distance, U) + solver.misfits(solver.difference(U, w), w, U), limit)[2]
-    # Rounding has changed the pairs since the projection.
-    R, MU = solver.difference(U, w), solver.mass(U)
+    if solver.explicit and any(np.max(x) >= 1e3 * np.min(x) for x in (solver.own, solver.weights)):
+        # Rounding errors of large rows would take digits from the small eigenvalues.
+        solver.precise = True
+    # Rounding has changed the pairs since the projection. It shows in rows with a large mass.
+    R = solver.difference(U, w)
+    better = sweep((w, distance, U) + solver.misfits(R, w, U), limit)[2]
+    if better is not U:
+        U, R = better, solver.difference(better, w)
+    MU = solver.mass(U)
     move = np.sum(U.conj() * R, axis=0).real / np.sum(U.conj() * MU, axis=0).real
     ok = misfit((w, distance, U) + solver.misfits(R - MU * move, w, U), limit) <= 1
     rounded = w + move
