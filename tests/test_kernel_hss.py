@@ -212,3 +212,10 @@ def test_first_solve_takes_cached_entries(n, monkeypatch):
     monkeypatch.setattr("schurilu.kernels._hierarchy._basis.Evaluator.__call__", evaluate)
     x = H.solve(np.ones(n))
     np.testing.assert_allclose(K @ x, np.ones(n), rtol=1e-3)
+
+
+def test_first_solve_takes_tensors():
+    torch = pytest.importorskip("torch")
+    H = kernels.hss(kernels.matrix(np.array([[0.], [1.]]), noise=1.))
+    x = H.solve(torch.ones(2))
+    np.testing.assert_allclose(H @ np.asarray(x), np.ones(2), atol=1e-6)

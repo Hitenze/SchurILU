@@ -151,8 +151,8 @@ class ClusterTree:
             for t in reversed(range(1, self.leaves)):
                 a, b = self.boxes[2*t], self.boxes[2*t+1]
                 self.boxes[t] = np.minimum(a[0], b[0]), np.maximum(a[1], b[1])
-                c, d = self.faces[2*t], self.faces[2*t+1]
-                self.faces[t] = np.where(a[0] <= b[0], c[0], d[0]), np.where(a[1] >= b[1], c[1], d[1])
+                left, right = self.faces[2*t], self.faces[2*t+1]
+                self.faces[t] = np.where([a[0] <= b[0], a[1] >= b[1]], left, right)
         team.checked("bounding boxes", merge)
 
     def slice(self, node):

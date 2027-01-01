@@ -249,7 +249,7 @@ class _HSS:
         def signs():
             stream = np.random.PCG64(0).advance(0 if team.rows is None else team.rows.start)
             b = np.where(np.random.Generator(stream).random(len(self.X)) > .5, -1., 1.)
-            dtype = np.result_type(self.source.dtype, getattr(B, "dtype", float))
+            dtype = np.result_type(self.source.dtype, np.asarray(B).dtype)
             return b.astype(np.zeros(0, dtype).real.dtype)    # solutions are rounded to it
         b = team.checked("HSS residual", signs)
         try:
