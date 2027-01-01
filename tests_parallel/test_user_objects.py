@@ -177,6 +177,20 @@ def test_product_of_the_user(name, product, behaviour, backend):
 
 
 @pytest.mark.parametrize("behaviour", ["reuse", "column"])
+@pytest.mark.parametrize("name", ["matvec", "A.matvec", "__call__", "__matmul__", "solve", "M.solve"])
+def test_to_linear_operator_with_a_method_of_the_user(name, behaviour):
+    method = Scale(behaviour)
+    op: Any
+    if name.endswith("solve"):
+        op = (derived if name == "solve" else replaced)(sip.ilu0(matrix()), "solve", method)
+    else:
+        op = PRODUCTS[name](sip.SpMV(matrix()), method)
+    op = op.to_linear_operator()
+    for v in (B, b, b[:, None]):
+        np.testing.assert_allclose(op @ v, v / 5, rtol=1e-14)
+
+
+@pytest.mark.parametrize("behaviour", ["reuse", "column"])
 @pytest.mark.parametrize("kind", KINDS)
 @pytest.mark.parametrize("factor", ["sip.ilu0", "sip.fsai0", "sip.prepare", "mixed"])
 def test_solve_of_the_user_on_tensors(factor, kind, behaviour):

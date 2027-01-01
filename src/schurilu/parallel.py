@@ -17,7 +17,8 @@ from scipy.sparse.linalg import LinearOperator
 import schurilu as si
 from schurilu import backend as _backend
 from schurilu._operators import (
-    _SOLVE, _ParallelPlan, action, checked, csr, has_own_solve, native_solve, permutation,
+    _SOLVE, _ParallelPlan, action, checked, csr, has_own_solve, native_solve, own_action,
+    permutation,
 )
 from schurilu._params import check_int, check_nB
 from schurilu.preconditioners._base import _on_gpu, _warn_replaced_pivots, _warn_unstable_solve
@@ -254,8 +255,13 @@ class _Plan(_ParallelPlan):
 
     def to_linear_operator(self) -> LinearOperator:
         apply = action(self)
-        return LinearOperator(self.shape, matvec=apply, matmat=apply if has_own_solve(self) else None,
-                              dtype=self.dtype)
+        if has_own_solve(self) and own_action(self):
+            return LinearOperator(self.shape, matvec=apply, matmat=apply, dtype=self.dtype)
+
+        def column(x):    # a method of the user can take one only, and return the same storage again
+            return np.array(apply(np.array(x).reshape(-1)))
+
+        return LinearOperator(self.shape, matvec=column, dtype=self.dtype)
 
 
 @_no_backend
