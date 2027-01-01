@@ -17,8 +17,7 @@ class DistributedHierarchy(_Methods, RowOperator):
         # alive after its last reference.
         del self._mv, self._mm, self._rmv, self._rmm
         facts = [float(options[k]) for k in ("compression_tol", "leaf_size", "sample_size")]
-        rank = options["max_rank"]
-        self._key = _digest({}, (source._key, storage, *facts, None if rank is None else int(rank),
+        self._key = _digest({}, (source._key, storage, *facts, int(options["max_rank"] or 0),
                                  float(options.get("eta", 0.))))
 
     _mv = _mm = _Methods._forward

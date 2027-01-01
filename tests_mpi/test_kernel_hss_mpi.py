@@ -9,6 +9,13 @@ pytest.importorskip("mpi4py")
 from schurilu import distributed as dist, kernels
 
 
+def test_rank_limit_as_a_numpy_integer_on_one_process():
+    r = dist.RowLayout.from_local_size(1)
+    K = kernels.matrix([[float(r.rank)]], noise=.1, layout=r)
+    H = kernels.hss(K, max_rank=np.int64(1) if r.rank else 1)
+    np.testing.assert_allclose(H @ np.ones(1), K @ np.ones(1))
+
+
 @pytest.mark.parametrize("n,d", [(2, 2), (257, 1), (129, 3)])
 def test_distributed_sibling_actions(n, d):
     r = dist.RowLayout.from_global_size(n)
