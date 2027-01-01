@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 from contextvars import ContextVar
+from functools import partial
+from operator import matmul
 from types import MethodType
 from typing import TYPE_CHECKING, Any
 
@@ -118,8 +120,9 @@ def action(op, inverse=True):
         return solve
     if hasattr(op, "matvec"):
         return op.matvec
-    if isinstance(op, _ParallelPlan) and not has_own_solve(op) and has_own_solve(op, ("__matmul__",)):
-        return getattr(op, "__matmul__")    # op @ x was replaced, and op(x) was not
+    if (isinstance(op, _ParallelPlan) and not has_own_solve(op) and has_own_solve(op, ("__matmul__",))
+            and callable(getattr(type(op), "__matmul__", None))):
+        return partial(matmul, op)    # op @ x was replaced, and op(x) was not
     if callable(op):
         return op
     if hasattr(op, "__matmul__"):
@@ -147,7 +150,8 @@ def _own(module):
 
 def own_method(method) -> bool:
     """Whether this package defines a bound method. A subclass or an instance can replace it."""
-    return _own(getattr(getattr(method, "__func__", None), "__module__", ""))
+    # functools.wraps copies the module of a method to the function that replaces it.
+    return type(method) is MethodType and _own(getattr(method.__func__, "__globals__", {}).get("__name__"))
 
 
 def own_action(op, inverse=True) -> bool:
@@ -241,12 +245,11 @@ def check_shape(op, n):
 _SOLVE = ("solve", "__call__", "_native", "_native_level", "_apply", "_solve", "_solve_level",
           "_correct", "_forward", "_backward", "_diagonal", "_solve_compiled", "_compiled_factors",
           "_check_b", "lsolve", "usolve", "_descriptor", "__matmul__")
-_methods: dict[type, dict[str, Any]] = {}
 
 
 def native_solve(cls):
     """Decorate a class with _native, so that has_own_solve can tell when a method was replaced."""
-    _methods[cls] = {name: vars(cls)[name] for name in _SOLVE if name in vars(cls)}
+    setattr(cls, "_own_solve", {name: vars(cls)[name] for name in _SOLVE if name in vars(cls)})
     return cls
 
 
@@ -258,11 +261,17 @@ def has_own_solve(op, ignore=()) -> bool:
     """
     own: dict[str, Any] = {}
     for cls in reversed(type(op).__mro__):
-        own.update(_methods.get(cls, {}))
+        own.update(vars(cls).get("_own_solve", {}))
     for name, function in own.items():
+        if name in ignore:
+            continue
+        if name.startswith("__"):    # op(x) and op @ x look at the class only
+            if getattr(type(op), name, None) is not function:
+                return False
+            continue
         method = getattr(op, name, None)
-        if name not in ignore and (getattr(method, "__self__", None) is not op
-                                   or getattr(method, "__func__", None) is not function):
+        # A wrapper can pass on the attributes of the method in it.
+        if type(method) is not MethodType or method.__self__ is not op or method.__func__ is not function:
             return False
     return bool(own)
 
@@ -298,7 +307,8 @@ def unwrap_product(A):
 
     A product that the user has replaced stays a Python operator.
     """
-    if isinstance(A, _ParallelPlan) and A._matrix is not None and has_own_solve(A):
+    if (isinstance(A, _ParallelPlan) and A._matrix is not None and has_own_solve(A)
+            and not hasattr(A, "matvec")):
         return A._matrix, A._executor
     return A, None
 

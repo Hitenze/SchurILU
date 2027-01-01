@@ -17,7 +17,7 @@ from scipy.sparse.linalg import LinearOperator
 import schurilu as si
 from schurilu import backend as _backend
 from schurilu._operators import (
-    _ParallelPlan, checked, csr, has_own_solve, native_solve, permutation,
+    _SOLVE, _ParallelPlan, action, checked, csr, has_own_solve, native_solve, permutation,
 )
 from schurilu._params import check_int, check_nB
 from schurilu.preconditioners._base import _on_gpu, _warn_replaced_pivots, _warn_unstable_solve
@@ -253,7 +253,9 @@ class _Plan(_ParallelPlan):
         return torch.from_numpy(x) if isinstance(b, torch.Tensor) else x
 
     def to_linear_operator(self) -> LinearOperator:
-        return LinearOperator(self.shape, matvec=self, matmat=self, dtype=self.dtype)
+        apply = action(self)
+        return LinearOperator(self.shape, matvec=apply, matmat=apply if has_own_solve(self) else None,
+                              dtype=self.dtype)
 
 
 @_no_backend
@@ -374,6 +376,9 @@ class _PreparedILU(Prepared):
             # Plan from a private copy, which with_schur_solver reuses, so later
             # changes to factor reach neither.
             own = copy.copy(factor)
+            if has_own_solve(factor):    # also if factor.solve was replaced and put back
+                for name in _SOLVE:
+                    vars(own).pop(name, None)
             for name in ("L", "D", "U", "E", "F", "perm"):  # perm: ILUTP
                 value = getattr(own, name, None)
                 if value is not None:

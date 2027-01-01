@@ -13,14 +13,20 @@ from schurilu._operators import (
 )
 
 
+def _solves_by(owner, method):
+    solve = getattr(owner, "solve", None)
+    return callable(solve) and bool(solve == method)
+
+
 @native_solve
 class TwoLevel:
 
     def __init__(self, factors, solver, *, p=None, q=None):
         if factors.S is None or factors.E is None or factors.F is None:
             raise ValueError("a partial ILU with a Schur complement is required")
+        self._solver = solver
         owner = getattr(solver, "__self__", None)
-        if owner is not None and getattr(owner, "solve", None) == solver:
+        if _solves_by(owner, solver):
             solver = owner
         self.factors = factors
         self.schur_solver = solver
@@ -35,10 +41,17 @@ class TwoLevel:
         self.p = None if p is None else permutation(p, self.n)
         self.q = self.p if q is None else permutation(q, self.n, "q")
 
+    def _inner(self):
+        """The Schur solver. A given method G.solve stays the same if G.solve is replaced later."""
+        owner, given = self.schur_solver, self._solver
+        return owner if owner is given or _solves_by(owner, given) else given
+
     def _native(self, dtype):
         f = self.factors
-        inner = native(self.schur_solver, self.n - f.nB, dtype)
-        block = ("schur", described(f, dtype, ("solve", "__call__")), csr(f.E, dtype), csr(f.F, dtype), inner)
+        inner = native(self._inner(), self.n - f.nB, dtype)
+        # A two-level solve does not go through the complete solves of the factors.
+        ignore = ("solve", "__call__", "_solve_compiled", "_compiled_factors")
+        block = ("schur", described(f, dtype, ignore), csr(f.E, dtype), csr(f.F, dtype), inner)
         return ("permute", self.p, self.q, block) if self.q is not None else block
 
     def solve(self, b: npt.ArrayLike) -> npt.NDArray[Any]:
@@ -56,7 +69,7 @@ class TwoLevel:
             rhs = rhs[self.p]
         z = rhs[:k].copy()
         f._forward(z)
-        y = vector(action(self.schur_solver)(rhs[k:] - f.E @ z), self.n - k, "Schur solver output")
+        y = vector(action(self._inner())(rhs[k:] - f.E @ z), self.n - k, "Schur solver output")
         if not np.isfinite(y).all():
             raise ValueError("Schur solver returned NaN or Inf")
         if np.iscomplexobj(y) and dtype.kind != "c":

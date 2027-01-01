@@ -9,7 +9,7 @@ import numpy as np
 import scipy.sparse as sp
 from scipy.sparse.linalg import LinearOperator
 
-from schurilu._operators import scale_power2, takes_blocks
+from schurilu._operators import action, scale_power2, takes_blocks
 from schurilu.eigen._params import (SYM_TOL, as_symmetric_csr, check_int, check_operator_metadata,
                                    component_maximum)
 from schurilu.krylov._vectors import is_distributed
@@ -35,8 +35,7 @@ class _HermitianOperator(LinearOperator):
 
     def __init__(self, op, n, name):
         self.name = name
-        apply = getattr(op, "matvec", None)
-        self.apply: Callable = apply if apply is not None else (op if callable(op) else op.__matmul__)
+        self.apply: Callable = action(op, inverse=False)
         self.block: Optional[Callable] = getattr(op, "matmat", None)
         if isinstance(op, LinearOperator) and not takes_blocks(op, inverse=False):
             self.block = None

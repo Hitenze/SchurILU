@@ -4,7 +4,9 @@ FACTORS lists the preconditioners and CALLS the functions. A function that looks
 method gives the result of the original one.
 """
 
+import functools
 from types import SimpleNamespace
+from typing import Any
 
 import numpy as np
 import pytest
@@ -24,7 +26,7 @@ def matrix(A=None):
     return sp.csr_matrix(fd3d(4, 3, 3) if A is None else A)
 
 
-def eigenvalues(T):
+def eigenvalues(T: Any):
     return T if isinstance(T, np.ndarray) else np.concatenate([T.d, T.e])
 
 
@@ -40,7 +42,8 @@ CALLS = {
     "planczos": lambda A, M, b: eigenvalues(si.planczos(A, b, M, 6)),
     "lanczos_tridiagonal": lambda A, M, b: eigenvalues(si.lanczos_tridiagonal(A, b, M, 6)),
     "pcg_snapshots": lambda A, M, b: si.pcg_snapshots(A, b, M, base=2, maxiter=5).estimate(),
-    "arnoldi": lambda A, M, b: si.arnoldi(A if M is None else M.solve, N, 6, v0=b)[1],
+    "arnoldi": lambda A, M, b: np.sort(abs(np.linalg.eigvals(
+        si.arnoldi(A if M is None else M.solve, N, 6, v0=b)[1]))),
 }
 TENSORS = ["pcg", "pcg, pseudo", "fgmres", "fgmres, pseudo", "fgmrez", "solve"]
 
@@ -78,12 +81,16 @@ class Scale:
 
 
 def replaced(op, name, method):
-    setattr(op, name, method)
+    @functools.wraps(getattr(op, name, method), updated=())    # with the module of the original
+    def call(x):
+        return method(x)
+
+    setattr(op, name, call)
     return op
 
 
 def derived(op, name, method):
-    op.__class__ = type("Derived", (type(op),), {name: lambda self, x: method(x)})
+    op.__class__ = type("Derived", (type(op),), {name: method and (lambda self, x: method(x))})
     return op
 
 
@@ -106,6 +113,48 @@ def test_solve_of_the_user(factor, kind, behaviour, backend):
         np.testing.assert_allclose(got, want, rtol=1e-7, atol=1e-12, err_msg=name)
 
 
+def called(A, method):
+    """Another A(x). Python finds it on the class only, and A @ x stays the same."""
+    return derived(A, "__call__", method)
+
+
+def multiplied(A, method):
+    return derived(A, "__matmul__", method)
+
+
+PRODUCTS = {
+    "__call__": called, "__matmul__": multiplied,
+    "matvec": lambda A, method: derived(A, "matvec", method),
+    "A.matvec": lambda A, method: replaced(A, "matvec", method),
+    "A.__call__": lambda A, method: replaced(A, "__call__", lambda x: 1 / 0),
+    "A.__matmul__": lambda A, method: replaced(A, "__matmul__", lambda x: 1 / 0),
+    "no @": lambda A, method: derived(called(A, method), "__matmul__", None),
+}
+EIGEN = {
+    "spectrum_bounds": lambda A, M, b: np.array(si.eigen.spectrum_bounds(A)),
+    "spectrum_bounds, hermitian": lambda A, M, b: np.array(si.eigen.spectrum_bounds(A, hermitian=True)),
+    "extreme": lambda A, M, b: si.eigen.extreme(A, 2).eigenvalues,
+    "to_linear_operator": lambda A, M, b: (A.to_linear_operator() if isinstance(A, sip.SpMV) else A) @ b,
+}
+
+
+@pytest.mark.parametrize("backend", ["cpp", "python"])
+@pytest.mark.parametrize("behaviour", ["reuse", "column"])
+@pytest.mark.parametrize("name,product", [
+    *((name, product) for name in CALLS for product in PRODUCTS),
+    *((name, product) for name in EIGEN for product in ("__matmul__", "matvec", "A.matvec"))])
+def test_product_of_the_user(name, product, behaviour, backend):
+    A = matrix()
+    call = {**CALLS, **EIGEN}[name]
+    method = Scale(behaviour)
+    op = PRODUCTS[product](sip.SpMV(A), lambda x: method(5 * (3 * A @ x)))
+    used = "A.__" not in product
+    with si.use_backend(backend):
+        got = call(op, None, b)
+    assert bool(method.calls) == used
+    np.testing.assert_allclose(got, call(3 * A if used else A, None, b), rtol=1e-6, atol=1e-10)
+
+
 @pytest.mark.parametrize("behaviour", ["reuse", "column"])
 @pytest.mark.parametrize("kind", KINDS)
 @pytest.mark.parametrize("factor", ["sip.ilu0", "sip.fsai0", "sip.prepare", "mixed"])
@@ -120,3 +169,76 @@ def test_solve_of_the_user_on_tensors(factor, kind, behaviour):
         got = CALLS[name](G, M, torch.from_numpy(b))
         assert method.calls, name
         np.testing.assert_allclose(got, want, rtol=1e-7, atol=1e-12, err_msg=name)
+
+
+class Passed(sip.SpMV):
+    def __call__(self, x):
+        return super().__call__(x)
+
+
+@pytest.mark.parametrize("backend", ["cpp", "python"])
+@pytest.mark.parametrize("columns", [1, 2])
+def test_residual_of_a_derived_product_is_in_double_precision(columns, backend):
+    """Large entries cancel in A @ x, which has no correct digit in single precision."""
+    A = np.array([[1048577, -1048576], [-1048576, 1048577]], np.float32)
+    b, x0 = (np.full((2, columns), value, np.float32) for value in (1.375, 1.33))
+    for solve in (si.pcg, si.fgmres):
+        for method in ("pseudo", "block"):
+            x, info = solve(Passed(A), b, x0, tol=1e-5, maxiter=4, method=method, backend=backend)
+            r = b - A.astype(float) @ x
+            assert not np.any(info) and np.linalg.norm(r) <= 1.01e-5 * np.linalg.norm(b.astype(float))
+
+
+@pytest.mark.parametrize("backend", ["cpp", "python"])
+def test_schur_solver_given_as_a_method(backend):
+    F: Any = si.ilu0(np.eye(2), nB=1, backend=backend)
+    G: Any = si.ilu0(np.eye(1), backend=backend)
+    T = F.with_schur_solver(G.solve)
+    G.solve = lambda x: 2 * x
+    np.testing.assert_array_equal(T.solve(np.ones(2)), [1, 1])
+    np.testing.assert_array_equal(F.with_schur_solver(G.solve).solve(np.ones(2)), [1, 2])
+
+    class Solver:
+        solve = np.eye(1)    # not a method
+
+        def apply(self, x):
+            return self.solve @ x
+
+    np.testing.assert_array_equal(F.with_schur_solver(Solver().apply).solve(np.ones(2)), [1, 1])
+
+
+def test_wrapper_that_passes_on_attributes():
+    class Twice:
+        def __init__(self, method):
+            self.method = method
+
+        def __getattr__(self, name):
+            return getattr(self.method, name)
+
+        def __call__(self, x):
+            return 2 * self.method(x)
+
+    M: Any = si.fsai0(np.eye(1))
+    M.solve = Twice(M.solve)
+    np.testing.assert_allclose(si.planczos(np.eye(1), np.ones(1), M=M), [2])
+    with pytest.raises(TypeError, match="was replaced"):
+        sip.prepare(M)
+
+
+@pytest.mark.parametrize("readonly", [False, True])
+def test_solve_that_was_put_back(readonly):
+    F: Any = si.ilu0(2 * np.eye(3))
+    solve, F.solve = F.solve, None
+    F.solve = solve
+    np.testing.assert_array_equal(sip.prepare(F, readonly=readonly).solve(np.ones(3)), np.full(3, .5))
+
+
+def test_class_that_cannot_be_hashed():
+    class Meta(type):
+        def __eq__(cls, other):
+            return cls is other
+
+    class Product(sip.SpMV, metaclass=Meta):
+        pass
+
+    assert si.pcg(Product(2 * np.eye(3)), np.ones(3))[0].tolist() == [.5, .5, .5]
