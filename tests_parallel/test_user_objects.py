@@ -404,3 +404,14 @@ def test_derived_class_names_an_argument_like_the_matrix():
     A = matrix()
     np.testing.assert_allclose(Named("example", A=A) @ b, A @ b)
     np.testing.assert_allclose(sip.SpMV(A=A) @ b, A @ b)
+
+
+def test_preconditioners_of_this_package_get_blocks():
+    from schurilu import kernels
+    from schurilu._operators import takes_blocks
+
+    K = kernels.matrix(np.linspace(0, 1, 64)[:, None], noise=1.)
+    for M in (kernels.nystrom(K, rank=8), kernels.hss(K).factorize(), kernels.fsai(K),
+              si.mixed(si.ilu0(matrix()))):
+        assert takes_blocks(M), type(M)
+        assert not takes_blocks(replaced(M, "solve", lambda x: x)), type(M)

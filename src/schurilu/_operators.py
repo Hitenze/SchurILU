@@ -142,9 +142,10 @@ def takes_blocks(op, inverse=True) -> bool:
     name = _acting(op, inverse)
     if name == "matvec" and callable(getattr(op, "matmat", None)) and not belongs(op, "matmat", name):
         return False
-    # A user's class also speaks for the classes derived from it.
+    # A user's class also speaks for the classes derived from it, and so does this package.
     declared = next((c for c in type(op).__mro__ if "accepts_blocks" in vars(c)), type(op))
-    return belongs(op, "accepts_blocks", name) or not _own(declared.__module__)
+    return (belongs(op, "accepts_blocks", name) or not _own(declared.__module__)
+            or own_action(op, inverse, blocks=True))
 
 
 def block_product(op) -> Any:
