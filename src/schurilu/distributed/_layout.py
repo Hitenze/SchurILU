@@ -6,6 +6,7 @@ import pickle
 from dataclasses import dataclass
 from itertools import accumulate
 from math import prod, sqrt
+from types import FunctionType
 from typing import Any, Callable, Optional, Sequence, Tuple, TypeVar, cast
 
 import numpy as np
@@ -125,8 +126,9 @@ def _same(comm, value: Any, name: str):
 
 
 def _buffer(x: Any, n: Optional[int] = None) -> np.ndarray:
-    # A function computes the array here, where a failure is raised on all ranks.
-    if callable(x):
+    # A function computes the array here, where a failure is raised on all ranks. Other
+    # callables can be arrays, such as np.poly1d.
+    if isinstance(x, FunctionType):
         x = x()
     a = np.asarray(x)
     if n is not None and (a.ndim not in (1, 2) or a.shape[0] != n):

@@ -309,6 +309,14 @@ def test_maximum_with_nan(dtype):
         assert out.dtype == dtype and np.isnan(rows.max(x[0]))
 
 
+def test_norm_of_an_array_that_can_be_called():
+    """np.poly1d is an array of its coefficients, and not a function that computes one."""
+    rows = RowLayout.from_local_size(2)
+    want = 5 * np.sqrt(rows.size)
+    np.testing.assert_allclose(rows.norm(np.poly1d([3., 4.])), want)
+    np.testing.assert_allclose(rows.column_norms(np.poly1d([3., 4.]).coeffs[:, None]), [want])
+
+
 def test_equal_metadata_with_other_bytes():
     rows = RowLayout.from_local_size(1)
     word = "".join(["a", "b"])
