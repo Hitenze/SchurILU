@@ -7,7 +7,7 @@ the CPU reads the residual norms of several steps at once, since every look wait
 """
 from __future__ import annotations
 
-from math import ceil, log
+from math import ceil, fsum, log
 from typing import Any, NamedTuple, Optional
 
 import numpy as np
@@ -433,8 +433,20 @@ def _scaled(x, other=None):
 def _rounding(A, x) -> float:
     """A bound for the norm of the rounding errors in A.subtract_from(b, x)."""
     size = Csr(A.ptr, A.col, A.val.abs(), A.shape) @ x.abs()
-    _, norm, exponent, _ = _scaled(size * ((A.ptr.diff() + 2) * (_EPS / 2)) ** 2)
+    terms = (A.ptr.diff() + 2).to(size.dtype)    # else the product has the default dtype of PyTorch
+    _, norm, exponent, _ = _scaled(size * (terms * (_EPS / 2)) ** 2)
     return float(np.ldexp(norm, exponent))
+
+
+def _residual_norm(A, b, x, small) -> float:
+    """The norm of b - A x on the CPU for float32 data, with an error of at most small."""
+    A, x = csr_matrix((A.data.astype(np.float64), A.indices, A.indptr), A.shape), x.astype(np.float64)
+    r = b - A @ x
+    error = (np.diff(A.indptr) + 2) * 2.**-53 * (abs(A) @ np.abs(x))
+    for i in np.flatnonzero(error > small / len(b) ** .5):
+        row = slice(A.indptr[i], A.indptr[i + 1])
+        r[i] = fsum((b[i], *-A.data[row] * x[A.indices[row]]))    # these products are exact
+    return float(np.linalg.norm(r))
 
 
 class _Action:
@@ -616,6 +628,7 @@ def single(A, b, x0, M, tol, atol, maxiter, restart, callback, backend, **option
             raise ValueError("the solution is too large for float32")
         if not exact:    # the residual on the GPU leaves out entries of A or is all rounding
             v, y = (w.cpu().numpy().reshape(n).astype(np.float64) for w in (given.resolve_neg(), x))
-            if not np.linalg.norm(v - product(y)) <= 1.001 * max(atol, tol * np.linalg.norm(v)):
+            wanted = max(atol, tol * np.linalg.norm(v))
+            if not _residual_norm(host, v, y, 1e-3 * wanted) <= 1.001 * wanted:
                 info = None
         return x, max(used, 1) if info is None else info

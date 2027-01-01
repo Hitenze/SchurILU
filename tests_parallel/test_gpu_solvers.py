@@ -57,6 +57,14 @@ def ill_conditioned(n=12, ratio=1e6):
     return sparse.csr_matrix(D.T @ sparse.diags(k) @ D)
 
 
+def canceling():
+    """A and x with A x = [1, 1, 1, 1, 1], where the first row has the terms 2**54, 2**26 and 1."""
+    s, t = 2.**27, 2.**13
+    A = np.diag([0, 1 / t, 1, 1 / t, 1 / s])
+    A[0] = [s, t, 1, -t, -s]
+    return sparse.csr_matrix(A), np.array([s, t, 1, t, s])
+
+
 @both
 @pytest.mark.parametrize("tol", [1e-3, 1e-8, 1e-12])
 def test_double_results(solver, tol):
@@ -572,6 +580,25 @@ def test_cancellation_within_a_row(solver, start):
     x, info = getattr(si, solver)(matrix(sparse.csr_matrix(A)), tensor(b), tol=1e-6,
                                   x0=None if start is None else tensor(start))
     assert info != 0 or error(A, array(x), b) <= 1.001e-6
+
+
+@both
+def test_cancellation_beyond_double_precision(solver):
+    """A product in double precision also loses the middle term of the first row, which is the residual."""
+    A, x = canceling()
+    _, info = getattr(si, solver)(matrix(A), tensor([0, 1, 1, 1, 1]), x0=tensor(x), tol=1e-6)
+    assert info != 0    # float32 cannot hold the solution
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.float64])
+def test_default_dtype_of_pytorch(dtype):
+    """It must not decide the precision of a check."""
+    before = torch.get_default_dtype()
+    torch.set_default_dtype(dtype)
+    try:
+        test_cancellation_within_a_row("fgmres", np.ones(5))
+    finally:
+        torch.set_default_dtype(before)
 
 
 @both

@@ -5,7 +5,7 @@ import torch
 
 from schurilu.gpu import _krylov
 
-from test_gpu_solvers import Script
+from test_gpu_solvers import Script, canceling
 
 
 def test_cycles_that_make_the_residual_larger():
@@ -31,3 +31,11 @@ def test_results_of_a_preconditioner_are_contiguous(view):
     r = torch.tensor([1., .5, -.5, .25])
     z = _krylov._Action(view, torch.device("cpu"))(r)
     assert z.is_contiguous() and not z.is_neg() and torch.equal(z, view(r))
+
+
+def test_residual_norm_with_cancellation():
+    A, x = canceling()
+    assert (A @ x)[0] == 0
+    for first in (0., 1., 1. + 2.**-20):
+        norm = _krylov._residual_norm(A.astype(np.float32), np.array([first, 1, 1, 1, 1]), x, 1e-9)
+        assert norm == abs(first - 1)
