@@ -579,6 +579,13 @@ def test_shift_close_to_a_multiple_eigenvalue(distance):
         np.testing.assert_allclose(r.eigenvalues, w)
 
 
+@pytest.mark.parametrize("zeros, k", [(7, 5), (9, 5), (20, 5)])
+def test_null_space_at_sigma(zeros, k):
+    r = eigen.near(np.diag(np.r_[np.zeros(zeros), 1.]), k, 0.)
+    assert r.info["converged"] and r.info["searches"] == 1
+    np.testing.assert_allclose(r.eigenvalues, 0., atol=1e-14)
+
+
 @pytest.mark.parametrize("stiff", [2., 1e3, 1e9])
 def test_many_copies_take_one_search(stiff):
     r = eigen.near(sp.diags(np.r_[np.ones(99), stiff]), 2, 0.)

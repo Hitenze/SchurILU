@@ -908,9 +908,7 @@ def _near(solver, options, v0):
                 pairs, limit = polish(pairs, limit)
                 polished = True
                 continue
-            # Nothing is closer than sigma up to rounding errors.
-            rounded = 8 * eps * np.min(solver._absolute("shifted", U) / mass)
-            if least <= min(rounded, 1e-12 * solver.softest) or worst <= allowed:
+            if not least or worst <= allowed:
                 return pairs, limit, "done"
             if worst <= gap:
                 return pairs, limit, "done"
@@ -1021,6 +1019,10 @@ def _near(solver, options, v0):
                     maxiter * m - products >= min(m, n - np.count_nonzero(true) - 1)):
                 space.locked = U[:, true]
                 continue
+            # Nothing is closer than sigma itself.
+            if np.max(distance) <= 1e-12 * solver.softest:
+                complete = pairs, limit
+                break
             if alone and wanted < n - 1 and not uniform(w):
                 # The start led to an invariant subspace without the next one.
                 space.locked, wanted = U, wanted + 1
