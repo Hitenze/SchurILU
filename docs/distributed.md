@@ -170,7 +170,10 @@ for example for a `KeyError` or your own exception class. The message names
 the original type. On the ranks that failed `__cause__` is their own
 original exception.
 
-Inside communicating callbacks, perform checks **before** the next exchange
+Your matrix, preconditioner or callback may raise on one process while the
+others are in a product or reduction of this package. All of them then raise.
+
+With MPI calls of your own, perform checks **before** the next exchange
 and complete outstanding sends and receives. A Python error check cannot
 recover from a crashed process, a rank skipping a collective, or a callback
 that has already left peers blocked in MPI.

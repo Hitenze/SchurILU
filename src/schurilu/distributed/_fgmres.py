@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+from functools import partial
+
 import numpy as np
 
 from schurilu import backend as _backend
+from schurilu._operators import own_action
 from schurilu.krylov import _shared
 from schurilu.krylov._common import iteration_limit
 from schurilu.krylov._vectors import blocks_and_tolerances, columns_only
@@ -32,12 +35,12 @@ def _prepare(v, A, op, b, x0, M, tol, maxiter, restart, atol, callback, complex_
     scalar, B, X, rt, at = blocks_and_tolerances(v, b, x0, tol, atol, dtype)
     solve, blocks = _inverse(v, M, dtype)
     # The factors and solvers of this package take blocks without saying so.
-    blocks = blocks or type(M).__module__.startswith("schurilu.") and hasattr(M, "solve")
+    blocks = blocks or hasattr(M, "solve") and own_action(M)
     signature = (scalar, B.shape[1], dtype.str, maxiter, restart, rt.tolist(), at.tolist(),
                  x0 is None, preconditioner, blocks and preconditioner != "local",
                  callback is None, method, resolved,
                  v.device is None)
-    return (B, X, rt, at, scalar, maxiter, restart, solve, blocks, callback, x0 is None), signature
+    return [B, X, rt, at, scalar, maxiter, restart, solve, blocks, callback, x0 is None], signature
 
 
 def fgmres(A, b, x0, M, tol, maxiter, restart, atol, callback, *, complex_work, method, block_size,
@@ -49,6 +52,9 @@ def fgmres(A, b, x0, M, tol, maxiter, restart, atol, callback, *, complex_work, 
         "FGMRES inputs", _prepare, v, A, op, b, x0, M, tol, maxiter, restart, atol, callback,
         complex_work, method, block_size, deflation, backend)
     rows.require_same(signature, "FGMRES options")
+    if rows.max(int(M is not None and not own_action(M))):
+        # M can raise on one rank while the others communicate in it, and A comes next.
+        data[7] = partial(v.checked, "preconditioner", data[7])
     with _backend.use_backend(signature[-2]):
         info = _shared.fgmres(v, op, *data, scaled=_iteration_operator)
     X, scalar = data[1], data[4]

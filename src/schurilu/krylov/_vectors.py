@@ -120,11 +120,13 @@ class _Sums:
         """
         if self.rows.comm is None:
             return func(*args)
-        try:
-            return func(*args)
-        except Exception as exc:
-            if self.error is None:
-                self.error = exc
+        from schurilu.distributed._layout import attempted
+
+        value, error = attempted(self.rows.comm, func, *args)
+        if error is None:
+            return value
+        if self.error is None:
+            self.error = error
         return default
 
     def checked(self, stage, func, *args):

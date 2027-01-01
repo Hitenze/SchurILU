@@ -6,7 +6,9 @@ from typing import Any, Callable, Optional
 
 import numpy as np
 
-from ._layout import RowLayout, _checked, _checked_same, _comm
+from schurilu._operators import own_method
+
+from ._layout import RowLayout, _checked_same, _comm, _gathered
 
 
 def _numeric(x, n, ndim):
@@ -288,13 +290,14 @@ def as_row_operator(A: Any, *, comm: Any = None) -> RowOperator:
             mv = getattr(A, "__matmul__", None)
             if mm is None:
                 mm = mv
-        return np.dtype(A.dtype), mv, mm
+        return (np.dtype(A.dtype), mv, mm), own_method(mv) and own_method(mm)
 
     group = layout.comm if isinstance(layout, RowLayout) else _comm(comm)
-    dt, mv, mm = _checked(group, "square operator", validate)
+    (dt, mv, mm), own = _gathered(group, "square operator", validate)
     assert isinstance(layout, RowLayout)
     layout.require_same((layout.counts, dt.str, isinstance(A, RowOperator),
                          getattr(A, "_local_rows", None) is not None), "square operator")
-    if isinstance(A, RowOperator):
-        return A
-    return RowOperator(layout, mv, matmat=mm, dtype=dt)
+    if not isinstance(A, RowOperator):
+        return RowOperator(layout, mv, matmat=mm, dtype=dt)
+    # An overridden product can raise on one rank only.
+    return A if all(own) else RowOperator(layout, mv, matmat=mm, dtype=dt, device=A.device)

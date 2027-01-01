@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import pickle
+import threading
 from dataclasses import dataclass
 from itertools import accumulate
 from math import prod, sqrt
@@ -37,6 +38,22 @@ def _comm(comm):
     return comm
 
 
+class _Nested(threading.local):
+    """How many checked steps of each communicator this process is inside of."""
+
+    def __init__(self):
+        self.levels: dict[int, int] = {}
+
+
+_nested = _Nested()
+
+
+def _agreed(error: Any):
+    """Mark an exception that every rank raises. No frame of its traceback may hold it."""
+    error._agreed = True
+    return error
+
+
 def _agree(comm, error, stage, value=None):
     """Raise a failure of any rank everywhere, or return the values of all ranks."""
     # Exchange strings, never arbitrary exception objects. A rank can fail
@@ -47,30 +64,51 @@ def _agree(comm, error, stage, value=None):
             text = str(error)
         except Exception:
             text = "no readable message"
-        failure = type(error).__name__, text
-    status = stage, failure, value if error is None else None
-    statuses = comm.allgather(status) if comm.size > 1 else [status]
-    for rank, (where, reason, _) in enumerate(statuses):
-        if reason is not None:
-            name, text = reason
-            kind = {"ValueError": ValueError, "TypeError": TypeError,
-                    "OverflowError": OverflowError, "IndexError": IndexError,
-                    "FloatingPointError": FloatingPointError, "MemoryError": MemoryError,
-                    "LinAlgError": np.linalg.LinAlgError, "ImportError": ImportError,
-                    "NotImplementedError": NotImplementedError}.get(name, RuntimeError)
-            raise kind(f"{where} failed on rank {rank} ({name}): {text}") from error
-    if any(s[0] != stage for s in statuses):
-        raise ValueError("different collective stages across ranks")
-    return [s[2] for s in statuses]
+        failure = type(error).__name__, text, getattr(error, "_agreed", False)
+    level = _nested.levels.get(comm.py2f(), 0)
+    status = stage, level, failure, value if error is None else None
+    while True:
+        statuses: Any = comm.allgather(status) if comm.size > 1 else [status]
+        for s in statuses:
+            if s[0] != stage or s[1] != level or s[2] is not None:
+                break
+        else:
+            return [s[3] for s in statuses]
+        # A rank that leaves a user's function early meets the others in a check inside of it.
+        # They raise there and come back to this step, so wait for them.
+        if all(s[1] <= level for s in statuses):
+            break
+    failures: Any = [(s[2][2], rank, s[0], *s[2][:2]) for rank, s in enumerate(statuses) if s[2]]
+    if not failures:
+        raise _agreed(ValueError("different collective stages across ranks"))
+    # Name the first cause instead of the ranks that it was passed to.
+    rank, where, name, text = min(failures)[1:]
+    kind = {"ValueError": ValueError, "TypeError": TypeError,
+            "OverflowError": OverflowError, "IndexError": IndexError,
+            "FloatingPointError": FloatingPointError, "MemoryError": MemoryError,
+            "LinAlgError": np.linalg.LinAlgError, "ImportError": ImportError,
+            "NotImplementedError": NotImplementedError}.get(name, RuntimeError)
+    raise _agreed(kind(f"{where} failed on rank {rank} ({name}): {text}")) from error
+
+
+def attempted(comm, func, *args, **kwargs):
+    """Return func() and None, or None and its exception.
+
+    `_agree` then knows that peers can still be in a check inside of func.
+    """
+    key = comm.py2f()
+    level = _nested.levels.get(key, 0)
+    _nested.levels[key] = level + 1
+    try:
+        return func(*args, **kwargs), None
+    except Exception as exc:
+        return None, exc
+    finally:
+        _nested.levels[key] = level
 
 
 def _checked(comm, stage: str, func: Callable[..., _T], *args, **kwargs) -> _T:
-    result = None
-    error = None
-    try:
-        result = func(*args, **kwargs)
-    except Exception as exc:
-        error = exc
+    result, error = attempted(comm, func, *args, **kwargs)
     try:
         _agree(comm, error, stage)
     finally:
@@ -78,19 +116,22 @@ def _checked(comm, stage: str, func: Callable[..., _T], *args, **kwargs) -> _T:
     return cast(_T, result)
 
 
+def _gathered(comm, stage, func, *args):
+    """Like `_checked` for a function that also returns plain data. Return its result and
+    the data of all ranks."""
+    result, error = attempted(comm, func, *args)
+    try:
+        return result and result[0], _agree(comm, error, stage, result and result[1])
+    finally:
+        del error
+
+
 def _checked_same(comm, stage, func, *args):
     """Like `_checked` for a function that also returns plain metadata, which
     must agree across ranks. One exchange serves both checks."""
-    result = metadata = error = None
-    try:
-        result, metadata = func(*args)
-    except Exception as exc:
-        error = exc
-    try:
-        if any(v != metadata for v in _agree(comm, error, stage, metadata)):
-            raise ValueError(f"{stage} metadata must be the same on all ranks")
-    finally:
-        del error
+    result, metadata = _gathered(comm, stage, func, *args)
+    if any(m != metadata[comm.rank] for m in metadata):
+        raise ValueError(f"{stage} metadata must be the same on all ranks")
     return result
 
 
