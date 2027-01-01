@@ -457,6 +457,20 @@ def test_zero_block_ignores_tiny_entries(name):
     np.testing.assert_allclose(1 / M.levels[-1]["ilu_C"].D, .03)
 
 
+@pytest.mark.parametrize("name", BACKENDS)
+@pytest.mark.parametrize("dtype", [np.float64, np.complex128])
+def test_armsc_finds_a_singular_last_level(name, dtype):
+    # Dropping leaves the singular Schur complement [[3, 9], [34, 102]].
+    A = np.array([[16, 0, 1], [0, 102, 34], [3, 9, 3]], dtype)
+    b = np.ones(3, dtype)
+    with backend.use_backend(name):
+        with pytest.warns(RuntimeWarning, match="using ILUT there"):
+            M = arms(A, variant="armsc", nlev=1, droptol=.5, tol_ind=.9, droptol_last=0)
+        x, info = fgmres(A, b, M=M, tol=1e-8, restart=3, maxiter=30)
+    assert info == 0
+    np.testing.assert_allclose(A @ x, b, atol=1e-7)
+
+
 @pytest.mark.filterwarnings("ignore:.*zero or tiny pivot")
 @pytest.mark.parametrize("name", BACKENDS)
 def test_armsc_zero_block_with_couplings_far_above_the_median(name):

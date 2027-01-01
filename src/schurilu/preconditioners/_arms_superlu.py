@@ -28,6 +28,11 @@ def export(result):
     """L, U and the permutations of rows and columns, with A[rows][:, cols] = L U."""
     lu = result.lu
     L, U = lu.L, lu.U
+    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+        pivots, largest = abs(U.diagonal()), abs(U).max(axis=0).toarray().ravel()
+        # The scaled rows of a singular matrix can leave a rounding error instead of a zero pivot.
+        if (pivots < 16 * np.finfo(U.dtype).eps * largest).any():
+            raise RuntimeError("Factor is singular up to rounding errors")
     order = np.argsort(lu.perm_r)
     if result.row_scale is not None:
         d = 1 / result.row_scale[order]

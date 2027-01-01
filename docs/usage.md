@@ -582,7 +582,8 @@ eliminating explicit zeros, or 50 for the empty matrix. Set
 `last_pivot=False` to use ILUT on the final block in place of ILUTP.
 
 The armsC variant starts with incomplete SuperLU on the final block, tries
-complete LU on failure, and then tries ILUT. It warns on fallback.
+complete LU on failure or if the block is singular up to rounding errors, and
+then tries ILUT. It warns on fallback.
 `droptol_last=0` starts with complete LU. `last="ilut"` uses ILUT directly.
 With `last="ilut"`, `drop_fill=True` makes the setup much cheaper: small fill
 is dropped as it is created and not at the end of each row. On a 20 x 20 x 20
