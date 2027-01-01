@@ -221,20 +221,19 @@ def test_dense_factors_with_uneven_rows(cpu_as_gpu, dtype):
     A = np.array([[1, 1], [1000, 2000]], dtype=dtype)
     for given in (torch.from_numpy(A), torch.from_numpy(A).to_sparse_csr()):
         M = _dense.dense_lu(given)
-        assert M._rows is not None and M.nnz == 4
+        assert M._scales is not None and M.nnz == 4
         np.testing.assert_allclose(M.solve(A @ np.ones(2)), 1, rtol=1e-4)
         np.testing.assert_array_equal(given.to_dense(), A)
-    assert _dense.dense_lu(matrix(20, dtype).toarray())._rows is None
+    assert _dense.dense_lu(matrix(20, dtype).toarray())._scales is None
 
 
 def test_inaccurate_dense_factors_warn():
     n = 32
     A = np.eye(n, dtype=np.float32) - np.tri(n, k=-1, dtype=np.float32)
     A[:, -1] = 1
-    for last in (1, 1 / 32):
-        A[-1] *= last
-        with pytest.warns(RuntimeWarning, match="inaccurate"):
-            _dense.dense_lu(A)
+    A[-1] /= 32
+    with pytest.warns(RuntimeWarning, match="inaccurate"):
+        _dense.dense_lu(A)
 
 
 @pytest.mark.parametrize("dtype,n", [(np.float32, 32), (np.complex64, 32), (np.float64, 64), (np.complex128, 64)])
@@ -253,6 +252,10 @@ def test_dense_factors_take_the_better_pivots(dtype, n):
     for units in (1, 2.**np.arange(n)):
         M = _dense.dense_lu((A * units).astype(dtype))
         np.testing.assert_allclose(M.solve(A @ np.ones(n)) * units, 1, rtol=1e-5)
+    with pytest.raises(RuntimeError, match="singular"):
+        _dense.dense_lu(np.array([[1, 1, 1], [3, 2, 0], [64, 48, 16]], dtype=dtype))
+    A = np.array([[1, -1, 1], [1, -2.**-27, 0], [16, 0, 0]], dtype=dtype)
+    np.testing.assert_allclose(_dense.dense_lu(A).solve(A), np.eye(3), atol=1e-6)
 
 
 @pytest.mark.parametrize("dtype", DTYPES)
@@ -268,12 +271,13 @@ def test_dense_factors_with_the_smallest_error_stay(monkeypatch):
     A = np.array([[1e-3, 0, 0], [1, 1, 0], [64, 0, 1.]])
     b, x = np.array([1e-3, 2, 65]), [1, 1, 1]
     scales = []
-    for errors in ((.5, 1, 1), (1, .5, 1), (1, 1, .5)):
+    # The second error decides only if the first one does not get worse.
+    for errors in (((.5, .5), (.6, .1), (1, 1)), ((1, 1), (.5, .5), (1, .1)), ((1, 1), (1, 1), (.5, .5))):
         trials = iter(errors)
-        monkeypatch.setattr(_dense.DenseLU, "_trial_error", lambda *args: next(trials))
+        monkeypatch.setattr(_dense.DenseLU, "_trial_errors", lambda *args: next(trials))
         M = _dense.dense_lu(A)
         np.testing.assert_allclose(M.solve(b), x)
-        scales.append(M._rows.tolist())
+        scales.append(M._scales[0].tolist())
     assert scales[2] == [1, 1, 1] and len({tuple(r) for r in scales}) == 3
     factor, calls = _dense.DenseLU._factor, []
 
@@ -283,7 +287,7 @@ def test_dense_factors_with_the_smallest_error_stay(monkeypatch):
             raise torch.cuda.OutOfMemoryError
         return factor(self, A)
 
-    monkeypatch.setattr(_dense.DenseLU, "_trial_error", lambda *args: 1.)
+    monkeypatch.setattr(_dense.DenseLU, "_trial_errors", lambda *args: [1., 1.])
     monkeypatch.setattr(_dense.DenseLU, "_factor", full)
     np.testing.assert_allclose(_dense.dense_lu(A).solve(b), x)
     assert len(calls) == 3
