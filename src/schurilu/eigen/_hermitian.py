@@ -12,7 +12,7 @@ from scipy.sparse.linalg import LinearOperator
 from schurilu._operators import action, scale_power2, takes_blocks
 from schurilu.eigen._params import (SYM_TOL, as_symmetric_csr, check_int, check_operator_metadata,
                                    component_maximum)
-from schurilu.krylov._vectors import is_distributed
+from schurilu.krylov._vectors import require_serial
 
 
 def hermitian_mode(value):
@@ -73,8 +73,7 @@ class _HermitianOperator(LinearOperator):
 
 
 def _operator(op, n, name):
-    if is_distributed(op):
-        raise TypeError(f"{name} is distributed, use a serial operator")
+    require_serial("use a serial operator", **{name: op})
     if sp.issparse(op) or isinstance(op, (np.ndarray, list, tuple)):
         matrix = as_symmetric_csr(op, name, hermitian=True)
         if n is not None and matrix.shape[0] != n:

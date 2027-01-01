@@ -82,11 +82,6 @@ def rows_within(op, inverse=True) -> Any:
     return None
 
 
-def is_distributed(A) -> bool:
-    """Whether A has rows on processes, or is a method or wrapper of such an operator."""
-    return rows_within(A, inverse=False) is not None
-
-
 def require_serial(advice, **operators):
     """Reject operators with rows on several processes, on all of them before any communicates.
 

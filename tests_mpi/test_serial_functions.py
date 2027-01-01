@@ -120,9 +120,10 @@ def test_distributed_operator_in_arnoldi():
     fails_everywhere("matvec is distributed", si.arnoldi, A.matvec, len(b), 3)
 
 
+@pytest.mark.skipif(COMM.size == 1, reason="needs several processes")
 def test_distributed_operator_in_extreme():
     A, _, _ = problem(0)
-    fails_everywhere("row-distributed", si.eigen.extreme, A, 2)
+    fails_everywhere("distributed", si.eigen.extreme, A, 2)
 
 
 EIGEN = {
@@ -155,6 +156,21 @@ def test_distributed_preconditioner_of_a_tensor(name, owner):
     tensors = torch.from_numpy(local.toarray()), torch.from_numpy(b.copy())
     for M in (A, A.matvec, partial(A.matvec), SimpleNamespace(solve=A.matvec)):
         fails_everywhere("M is distributed", CALLS[name], *tensors, M)
+
+
+@pytest.mark.skipif(COMM.size > 1, reason="needs one process")
+@pytest.mark.parametrize("wrapper", [w for w in WRAPPERS if w != "matvec" and "solve" not in w])
+def test_eigensolvers_with_the_product_of_one_process(wrapper):
+    S = diags([-np.ones(39), 3.*np.ones(40), -np.ones(39)], [-1, 0, 1]).tocsr()
+    D, w = dist.matrix(S), np.linalg.eigvalsh(S.toarray())
+    for f in (D.matvec, D):
+        op = WRAPPERS[wrapper](f, 40) if f is not D else D
+        r = si.eigen.near(op, 2, 5., n=40,
+                          solve_shift=lambda z, b: np.linalg.solve(S.toarray() - z*np.eye(40), b))
+        np.testing.assert_allclose(r.eigenvalues, w[-2:])
+        low, high = si.eigen.spectrum_bounds(op, n=40)[:2]
+        assert low < w[0] + 1e-12 and high > w[-1] - 1e-12
+    np.testing.assert_allclose(si.eigen.extreme(D, 2).eigenvalues, w[:2])
 
 
 def test_operator_of_one_process():
