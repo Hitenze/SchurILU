@@ -492,3 +492,32 @@ def test_factor_on_another_device(nB):
         x = solver.solve(b)
         assert torch.cuda.current_device() == 0
         assert x.device == b.device and residual(A, x, b) < 1e-11
+
+
+def test_scalings_of_well_conditioned_matrices():
+    n = 32
+    A = np.eye(n, dtype=np.float32) - np.tri(n, k=-1, dtype=np.float32)
+    A[:, -1] = 1
+    A[0] /= 16
+    x = dense_lu(torch.from_numpy(A).cuda()).solve(torch.from_numpy(A.sum(axis=1)).cuda())
+    np.testing.assert_allclose(x.cpu(), 1, rtol=1e-5)
+    L = 2.**18
+    A = np.array([[L, L, 0, 0], [0, 1 / L, 1 / L, 1 / L], [0, 0, 1 / L, 0], [0, 1, 0, 2]], dtype=np.float32)
+    M = cudss(sparse.csr_matrix(A), nB=3)
+    assert M.n_pivot_replaced == 0
+    x = M.with_schur_solver(dense_lu(M.S)).solve(torch.from_numpy(A.sum(axis=1)).cuda())
+    np.testing.assert_allclose(x.cpu(), 1, rtol=1e-5)
+    L = 2.**52
+    A = np.array([[L, L, 0], [1 / L, -1 / L, 1], [0, 0, 1]], dtype=np.float32)
+    M = cudss(sparse.csr_matrix(A), nB=2)
+    x = M.with_schur_solver(dense_lu(M.S)).solve(torch.tensor([0, L, L], device="cuda"))
+    np.testing.assert_allclose(x.cpu() / L, [0, 0, 1], atol=1e-5)
+
+
+def test_nearly_singular_inner_level_in_single_precision():
+    A = np.array([[1, 0, 4], [0, 1, 1], [4, 1, 1.00001]], dtype=np.float32)
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", "GeMSLR: dropped", RuntimeWarning)
+        M = si.GeMSLR(sparse.csr_matrix(A), device="cuda", p=np.arange(3), lev_ptr=[0, 1, 2, 3], rank_k=2,
+                   block_method=dense_lu)
+    np.testing.assert_allclose(M.solve(torch.from_numpy(A[:, 1]).cuda()).cpu(), [0, 1, 0], atol=1e-5)
