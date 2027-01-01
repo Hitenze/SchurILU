@@ -465,7 +465,7 @@ class _Action:
                              f"got {tuple(z.shape)}")
         if z.is_complex():
             raise TypeError("preconditioner returned complex values in a real solve")
-        return z.detach().to(torch.float32)
+        return z.detach().to(torch.float32).resolve_neg().contiguous()    # the kernels take no strides
 
 
 def _identity(r):

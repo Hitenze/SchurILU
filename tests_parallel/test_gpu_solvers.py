@@ -523,6 +523,19 @@ def test_replaced_solve(solver):
         assert info == 0 and calls and error(A, array(y), b) <= 1.001e-4
 
 
+@both
+def test_strided_result_of_the_preconditioner(solver):
+    A = grid(8)
+    G, b, F = matrix(A), tensor(rhs(512)), METHODS[solver](matrix(A))
+    results = []
+    for M in (F.solve, lambda r: F.solve(torch.stack((r, r + 1), 1))[:, 0]):
+        norms: list = []
+        x, info = getattr(si, solver)(G, b, M=M, tol=1e-4, callback=norms.append)
+        assert info == 0 and error(A, array(x), array(b)) <= 1.001e-4
+        results.append(len(norms))
+    assert abs(results[0] - results[1]) <= 1
+
+
 @pytest.mark.parametrize("seed", [1, 2, 3])
 @pytest.mark.parametrize("method", [si.ilut, si.ilu0])
 def test_rows_in_different_units(seed, method):
