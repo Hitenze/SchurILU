@@ -252,7 +252,9 @@ def test_wide_right_hand_sides_stay_in_range(dtype):
     growth[:, -1] = 1
     for M in (dense_lu(growth, device="cuda"), cudss(growth)):
         x = M.solve(torch.full((n,), 32, dtype=b.dtype, device="cuda")).cpu()
-        np.testing.assert_allclose(x, np.where(np.arange(n) == n - 1, 32, 0), atol=1e-4)
+        # Above the last entry are rounding errors of numbers up to 2**128.
+        assert torch.isfinite(x).all()
+        np.testing.assert_allclose(x[-1], 32, rtol=1e-4)
 
 
 def test_tensors_on_the_device():
