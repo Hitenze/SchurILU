@@ -129,9 +129,14 @@ def _fgmres(A, b, x0, M, tol, maxiter, restart, atol, callback, *, complex_work,
     solvers: Any = None
     rows = layout_of(A)
     # Several processes have no block method yet, a single one can use that of the serial solver.
-    alone = rows is not None and rows.size == 1 and getattr(A, "device", None) is None
-    block = method == "block" or block_size is not None or deflation is not None
-    if rows is not None and not (alone and block):
+    if (rows is not None and rows.size == 1 and getattr(A, "device", None) is None and np.ndim(b) == 2
+            and np.shape(b)[1] > 1 and (method == "block" or block_size is not None or deflation is not None)):
+        from schurilu.distributed._fgmres import serial_operator
+
+        complex_work = complex_work or any(getattr(op, "dtype", None) is not None
+                                           and np.dtype(op.dtype).kind == "c" for op in (A, M))
+        A = serial_operator(A)
+    elif rows is not None:
         from schurilu.distributed import _fgmres as solvers
     elif on_apple_gpu(A):    # before the tensors of other devices, whose sums take double precision
         from schurilu.gpu._krylov import single

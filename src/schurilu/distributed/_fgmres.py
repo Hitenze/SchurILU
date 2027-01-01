@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from functools import partial
+from types import SimpleNamespace
 
 import numpy as np
 
@@ -16,7 +17,7 @@ from ._operator import as_row_operator
 from ._pcg import _inverse, _iteration_operator, _local_inputs, _supported, _vectors
 
 
-def _prepare(v, A, op, b, x0, M, tol, maxiter, restart, atol, callback, complex_work, method,
+def _prepare(v, kind, A, op, b, x0, M, tol, maxiter, restart, atol, callback, complex_work, method,
              block_size, deflation, backend):
     restart = iteration_limit(restart, "restart", 1)
     maxiter = iteration_limit(maxiter, "maxiter", 0)
@@ -41,6 +42,16 @@ def _prepare(v, A, op, b, x0, M, tol, maxiter, restart, atol, callback, complex_
                  callback is None, method, resolved,
                  v.device is None)
     return [B, X, rt, at, scalar, maxiter, restart, solve, blocks, callback, x0 is None], signature
+
+
+def serial_operator(A):
+    """The rows or products of an A on one process, for the serial solver."""
+    op = as_row_operator(A)
+    rows = getattr(op, "_local_rows", None)
+    if rows is not None:
+        return rows
+    return SimpleNamespace(shape=op.shape, dtype=op.dtype, matvec=op.matvec, matmat=op.matmat,
+                           accepts_blocks=True)
 
 
 def fgmres(A, b, x0, M, tol, maxiter, restart, atol, callback, *, complex_work, method, block_size,

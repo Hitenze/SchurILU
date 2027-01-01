@@ -622,6 +622,80 @@ def test_block_method_on_one_process(dtype):
         np.testing.assert_allclose(X, Y, atol=1e-6 * abs(Y).max())
 
 
+def one_process(A):
+    return RowOperator.from_local_matrix(RowLayout.from_global_size(len(A), MPI.COMM_SELF), A)
+
+
+@pytest.mark.parametrize("backend", ["cpp", "python"])
+@pytest.mark.parametrize("columns", [None, 2])
+def test_block_method_uses_products_of_a_factor(columns, backend):
+    """A Nystrom factor has both products and solves."""
+    rows = RowLayout.from_global_size(6, MPI.COMM_SELF)
+    K = si.kernels.matrix(rows.random(1, 2), noise=1., layout=rows)
+    P = si.kernels.nystrom(K, rank=3)
+    b = rows.random(2, columns)
+    x, info = si.fgmres(P, b, tol=1e-10, method="block", backend=backend)
+    assert not np.any(info)
+    np.testing.assert_allclose(P @ x, b, rtol=1e-8)
+
+
+@pytest.mark.parametrize("backend", ["cpp", "python"])
+@pytest.mark.parametrize("wrap", [one_process, lambda A: dist.matrix(A, MPI.COMM_SELF)])
+def test_block_method_checks_residuals_in_double_precision(wrap, backend):
+    n = 60
+    A = np.diag(np.full(n, 3.3)) - np.eye(n, k=1) - np.eye(n, k=-1)
+    B = np.eye(n, 2, dtype=np.float32)
+    X, info = si.fgmres(wrap(A.astype(np.float32)), B, tol=1e-10, maxiter=40, method="block", backend=backend)
+    true = np.linalg.norm(B - A.astype(np.float32).astype(float) @ X, axis=0)
+    assert info.all() and (true > 1e-10).all()    # out of reach in single precision
+
+
+def test_block_method_keeps_the_products_of_one_process():
+    widths = []
+
+    def product(x):
+        widths.append(np.shape(x)[1:])
+        return 2 * x
+
+    rows = RowLayout.from_global_size(8, MPI.COMM_SELF)
+    A = RowOperator(rows, product, matmat=product)
+    X, info = si.fgmres(A, np.eye(8), method="block", maxiter=2)
+    assert not info.any() and X.tolist() == (.5 * np.eye(8)).tolist()
+    assert widths and set(widths) == {(8,)}
+    # The dtype of M as a type, and one column of a singular system.
+    M = SimpleNamespace(dtype=complex, solve=lambda x: 1j * x)
+    X, info = si.fgmres(A, np.eye(8)[:, :2], M=M, method="block")
+    np.testing.assert_allclose(X, .5 * np.eye(8)[:, :2])
+    S, b = np.array([[1., 2.], [2., 4.]]), np.array([2., 1.])
+    x, info = si.fgmres(one_process(S), b, maxiter=4, method="block")
+    assert info and np.linalg.norm(b - S @ x) <= np.linalg.norm(b)
+
+
+@pytest.mark.parametrize("solver", ["pcg", "fgmres"])
+def test_options_that_one_process_cannot_read(solver):
+    rows = RowLayout.from_local_size(2)
+    A = RowOperator(rows, np.copy)
+    method = np.array(["auto", "block"]) if rows.rank == rows.size - 1 else "auto"
+    with pytest.raises(ValueError):
+        getattr(si, solver)(A, np.ones((2, 2)), method=method)
+    assert rows.sum(1) == rows.size
+
+
+@pytest.mark.parametrize("solver", ["pcg", "fgmres"])
+def test_local_preconditioners_of_different_types(solver):
+    """All processes work in the largest precision of any of them."""
+    rows = RowLayout.from_local_size(2)
+    A = RowOperator(rows, np.copy, dtype=np.float32)
+    kinds = [np.copy, SimpleNamespace(dtype=None, solve=np.copy),
+             SimpleNamespace(dtype=np.complex64, solve=np.copy), None]
+    for last in kinds[1:3]:
+        M = last if rows.rank == rows.size - 1 else np.copy
+        x, info = getattr(si, solver)(A, np.ones(2, np.float32), M=M)
+        assert info == 0
+        np.testing.assert_allclose(x, 1, rtol=1e-6)
+        assert len(set(rows.comm.allgather(x.dtype.str))) == 1
+
+
 def test_preconditioners_get_blocks():
     A = convection()
     n = A.shape[0]
