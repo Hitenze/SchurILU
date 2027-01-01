@@ -8,6 +8,8 @@ import numpy as np
 from scipy.sparse.linalg import LinearOperator
 
 from schurilu._params import check_int
+from schurilu.krylov._vectors import layout_of
+from .._custom import CustomKernel
 from .._matrix import KernelOperator, _indices, _ParameterSnapshot, on_matrices, on_vectors
 from ._exchange import IndexExchange
 from ._products import Representation
@@ -28,7 +30,21 @@ class _Methods(_ParameterSnapshot):
         self.amplitude, self.noise = source.amplitude, source.noise
         self.derivative_name, self.derivative_axis = source.derivative_name, source.derivative_axis
         self.derivative_names = source.derivative_names
-        self._rep = Representation(source, storage, **options)
+        self._rep = rep = Representation(source, storage, **options)
+        if source._cache is None or not isinstance(source.kind, CustomKernel):
+            return
+        ref, d = source.diag(), self.diag()
+
+        def compare():
+            # The entries are computed again, which a function with a state can change.
+            if np.any(np.abs(d - ref) > 1e3*np.finfo(ref.dtype).eps*np.abs(ref)):
+                raise ValueError("the kernel function no longer returns the cached entries")
+        rep.team.checked("cached entries", compare)
+
+    def __setstate__(self, state):
+        getattr(super(), "__setstate__", self.__dict__.update)(state)
+        self.__dict__.update(X=self.source.X, Y=self.source.X,
+                             length_scale=self.source.length_scale)
 
     def storage_stats(self):
         """Owned numerical arrays and global totals. Payload counts exclude MPI headers."""
@@ -39,7 +55,7 @@ class _Methods(_ParameterSnapshot):
                     total_cached_factor_bytes=cached.get("total_bytes", 0),
                     last_received_bytes=self._rep.received)
 
-    def _apply_nested(self, x, reverse, *, shift=None):
+    def _apply_nested(self, x, reverse, *, shift=None, inner=0.):
         team = self._rep.team
         if shift is None:
             shift = self._rep.shift
@@ -53,7 +69,7 @@ class _Methods(_ParameterSnapshot):
             B = a if a.ndim == 2 else a[:, None]
             return B.astype(np.result_type(dtype, np.float64), copy=False), a.ndim == 1, dtype
         B, vector, dtype = team.checked("hierarchical product input", prepare)
-        result = self._rep.product(B, reverse)
+        result = self._rep.product(B, reverse, inner)
 
         def finish():
             # Keep signal blocks intact even if a large shift would round
@@ -91,7 +107,15 @@ class _Methods(_ParameterSnapshot):
 
     def diag(self):
         """The diagonal is retained in the dense leaf blocks."""
-        return self.source.diag()
+        rep = self._rep
+
+        def leaves():
+            d = np.empty(len(rep.tree.X))
+            for t in rep.tree.levels[-1]:
+                d[rep.tree.slice(t)] = rep.near.blocks[t, t].diagonal()
+            return d[:, None] + rep.shift
+        d = rep.tree.perm.invert_permutation(rep.team.checked("diagonal", leaves))
+        return rep.team.checked("diagonal", lambda: d[:, 0].astype(self.source.dtype))
 
     def block(self, rows, cols, *, include_noise=True):
         """Extract entries of the represented matrix in bounded selector batches."""
@@ -103,9 +127,15 @@ class _Methods(_ParameterSnapshot):
         result = team.checked("hierarchy block allocation", np.empty, (len(i), len(j)),
                               self.source.dtype)
         offsets = (0, n) if team.rows is None else team.rows.offsets
+        parts = team.all(team.checked("block columns", lambda: (np.unique(i), np.unique(j))))
+        unions = team.checked("block columns", lambda: [
+            np.unique(np.concatenate(p)) for p in zip(*parts)])
+        # One product for each row if there are fewer of them.
+        flip = len(unions[0]) < len(unions[1])
+        union, out = unions[1 - flip], result.T if flip else result
+        if flip:
+            i, j = j, i
         fetch = IndexExchange(team, offsets, i)
-        parts = team.all(team.checked("block columns", np.unique, j))
-        union = team.checked("block columns", lambda: np.unique(np.concatenate(parts)))
         for start in range(0, len(union), 32):
             chosen = union[start:start+32]
 
@@ -116,12 +146,12 @@ class _Methods(_ParameterSnapshot):
                 B[args[local], local] = 1.
                 return B
             B = team.checked("block columns", selectors)
-            Y = self._apply_nested(B, False, shift=N.shift if include_noise else 0.)
+            Y = self._apply_nested(B, flip, shift=N.shift if include_noise else 0.)
             pulled = fetch.pull(Y)
 
             def store():
                 where = np.flatnonzero(np.isin(j, chosen))
-                result[:, where] = pulled[:, np.searchsorted(chosen, j[where])]
+                out[:, where] = pulled[:, np.searchsorted(chosen, j[where])]
             team.checked("block columns", store)
         return result
 
@@ -236,7 +266,7 @@ class _HSS:
         if error <= min(100*max(tol, float(np.finfo(self.source.dtype).eps)), .1):
             return None
         return (f"solutions of the HSS system leave a relative residual of about {error:.1g} "
-                f"in the kernel system (compression_tol={tol:g}). Reduce "
+                f"in the kernel system (compression_tol={float(tol):g}). Reduce "
                 "compression_tol, or use factorize() as a preconditioner for pcg")
 
     def _sampled_residual(self, x, b, count):
@@ -268,14 +298,25 @@ class LocalHSS(_HSS, HierarchicalOperator):
 
 
 def _compress(source, storage, options):
-    # Entries come from the kernel function, not from the methods of a subclass.
-    if type(getattr(source, "_local", source)) is not KernelOperator:
-        raise TypeError("compression requires a blocked or cached kernel operator, not a subclass")
-    local = getattr(source, "layout", None) is None
+    layout = layout_of(source)
+
+    def check():
+        # Entries come from the kernel function, not from the methods of a subclass.
+        kinds: list[Any] = [KernelOperator]
+        if layout is not None:
+            from .._distributed import DistributedKernel
+            kinds.append(DistributedKernel)
+        if (type(source) is not kinds[-1]
+                or type(getattr(source, "_local", source)) is not KernelOperator):
+            raise TypeError("compression requires a blocked or cached kernel operator, "
+                            "not a subclass")
     cls: Any
-    if local:
+    if layout is None:
+        check()
         cls = LocalHSS if storage == "hss" and source.is_symmetric else HierarchicalOperator
     else:
+        layout.checked("kernel source", check)
+        layout.require_same((source._key, storage), "kernel source")
         from ._rows import DistributedHierarchy, DistributedHSS
         cls = DistributedHSS if storage == "hss" and source.is_symmetric else DistributedHierarchy
     return cls(source, storage, options)

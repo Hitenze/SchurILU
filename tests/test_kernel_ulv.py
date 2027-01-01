@@ -124,3 +124,28 @@ def test_shifted_product_casts_after_scaling(shift, rhs):
         recovered = P @ P.solve(B)
         assert recovered.dtype == B.dtype
         np.testing.assert_allclose(recovered, B, rtol=2.e-6, atol=0.)
+
+
+def _hss_of(A, leaf_size):
+    def entries(X, Y, *, length_scale):
+        return A[X[:, 0].astype(int)[:, None], Y[:, 0].astype(int)]
+    kind = kernels.CustomKernel(entries, symmetric=True)
+    return kernels.hss(kernels.matrix(np.arange(len(A))[:, None], kind=kind), leaf_size=leaf_size)
+
+
+def test_singular_systems_without_small_pivots():
+    L = np.eye(4, 3) + 128.*np.eye(4, 3, k=-1)
+    # The cancellation is in the child here, and its parent only sees small entries.
+    A = np.array([[2., 0., .25], [0., 2., 2.], [.25, 2., 2.03125]])
+    for H in (_hss_of(L @ L.T/8192., 4), _hss_of(A, 2), _hss_of(A, 3)):
+        with pytest.raises(np.linalg.LinAlgError, match="positive definite"):
+            H.factorize()
+
+
+def test_shift_that_cancels_the_diagonal():
+    kind = kernels.CustomKernel(
+        lambda X, Y, *, length_scale: X @ Y.T/length_scale, symmetric=True,
+        derivatives={"length_scale": lambda X, Y, *, length_scale: -(X @ Y.T)/length_scale**2})
+    D = kernels.matrix([[1.]], kind=kind).derivative("length_scale")
+    P = kernels.hss(D).factorize(shift=1. + np.finfo(float).eps)
+    np.testing.assert_allclose(P @ P.solve(np.array([1.5])), [1.5])

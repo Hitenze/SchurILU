@@ -105,7 +105,7 @@ def test_block_columns_in_any_order(compress, monkeypatch):
     X = np.random.default_rng(5).random((150, 2))
     H = compress(kernels.matrix(X[r.rows], layout=r, noise=.3), leaf_size=16)
     rng = np.random.default_rng(r.rank)
-    i, j = rng.integers(0, 150, 7), np.append(rng.permutation(150), [3, 3])[r.rank:]
+    i, j = rng.permutation(150), np.append(rng.permutation(150), [3, 3])[r.rank:]
     products = []
     apply = H._apply_nested
     monkeypatch.setattr(H, "_apply_nested", lambda *a, **k: products.append(1) or apply(*a, **k))

@@ -48,31 +48,22 @@ class _Elimination:
         return self.Q[:, :r] @ y + self.Q[:, r:] @ z
 
 
-def _resolved(A, Q, H, r, L):
-    """Check the eliminated block at the scale of the original front."""
-    diagonal = A.diagonal()
-    tolerance = len(A)*np.finfo(float).eps
-    peak = diagonal.max()
-    if peak <= 0.:
+def _resolved(L, scale, tolerance):
+    """Check the eliminated block at the scale of its entries before cancellation."""
+    scale = np.sqrt(scale)
+    if not scale.all():
         return False
-    # Test suspiciously small pivots at the square root of the tolerance.
-    # Compare Cholesky diagonals directly to avoid squaring extreme values.
-    if L.diagonal().min() > np.sqrt(peak) * tolerance**.25:
-        return True
-    if r:
-        # Rotating two duplicate samples into their difference can leave
-        # a tiny positive variance. Retain the scale before cancellation.
-        Z = Q[:, r:]
-        diagonal = np.einsum("ij,i,ij->j", Z, diagonal, Z)
-    scale = np.sqrt(np.maximum(diagonal, H.diagonal()[r:]))
     # With ANORM=1, DPOCON estimates 1 / ||D (L L.T)^-1 D||_1,
     # D = diag(scale). No inverse or unscaled squared pivots are formed.
     reciprocal, info = dpocon(L/scale[:, None], 1., uplo="L")
     return info == 0 and reciprocal > tolerance
 
 
-def _eliminate(A, U, node):
-    """Keep the span of U and eliminate its orthogonal complement."""
+def _eliminate(A, U, sizes, node):
+    """Keep the span of U and eliminate its orthogonal complement.
+
+    ``sizes`` bounds the diagonal entries before the eliminations below this front.
+    """
     m, r = U.shape
     if not r:
         Q = np.eye(m)
@@ -85,12 +76,17 @@ def _eliminate(A, U, node):
     H = _symmetric_part(H)
     if not np.isfinite(H).all():
         raise FloatingPointError("nonfinite ULV front")
+    # Rotating two duplicate samples into their difference can leave
+    # a tiny positive variance. Retain the scale before cancellation.
+    if r:
+        sizes = np.einsum("ij,i,ij->j", Q, sizes, Q)
+    sizes = np.maximum(sizes, H.diagonal())
     if m == r:
         L, W = np.empty((0, 0)), np.empty((r, 0))
     else:
         try:
             L = np.linalg.cholesky(H[r:, r:])
-            if not _resolved(A, Q, H, r, L):
+            if not _resolved(L, sizes[r:], m*np.finfo(float).eps):
                 raise np.linalg.LinAlgError("numerically singular ULV block")
         except np.linalg.LinAlgError as exc:
             raise np.linalg.LinAlgError(
@@ -98,7 +94,7 @@ def _eliminate(A, U, node):
                 "reduce compression_tol, increase sample_size or use an explicit positive shift") from exc
         W = _solve(L, H[r:, :r]).T.copy()
     S = H[:r, :r] - W @ W.T
-    return _Elimination(Q, L, W), (S, R)
+    return _Elimination(Q, L, W), (S, R, sizes[:r])
 
 
 class ULV(_Solver):
@@ -125,8 +121,9 @@ class ULV(_Solver):
         self._sent = self._received = 0
         start = team.sent, team.received
         self._factorize()
-        volume = sum(np.log(e.L.diagonal()).sum() for e in self._nodes.values())
-        self._logdet = 2.*float(team.total(float(volume)))
+        volume = team.checked("ULV log determinant", lambda: float(sum(
+            np.log(e.L.diagonal()).sum() for e in self._nodes.values())))
+        self._logdet = 2.*float(team.total(volume))
         count = sum(len(e.L) for e in self._nodes.values())
         self._stats = dict(
             local_bytes=self.factor_bytes, total_bytes=int(team.total(self.factor_bytes)),
@@ -138,7 +135,7 @@ class ULV(_Solver):
 
     def _factorize(self):
         tree = self._rep.tree
-        fronts: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+        fronts: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
         for depth in range(tree.depth, -1, -1):
             child = tree.children[depth].pull(fronts) if depth < tree.depth else {}
 
@@ -155,17 +152,18 @@ class ULV(_Solver):
                     if depth == tree.depth:
                         A = self._rep.near.blocks[t, t].copy()
                         A.flat[::m+1] += self._rep.shift + self.shift
-                        U = basis.transfer
+                        U, sizes = basis.transfer, A.diagonal()
                     else:
                         a, b = 2*t, 2*t+1
                         # The parent owns its left child and thus this coupling.
-                        S1, R1 = child[a]
-                        S2, R2 = child[b]
+                        S1, R1, d1 = child[a]
+                        S2, R2, d2 = child[b]
+                        sizes = np.concatenate((d1, d2))
                         B = R1 @ self._rep.far.blocks[a, b] @ R2.T
                         A = np.block([[S1, B], [B.T, S2]])
                         U = np.vstack([R1 @ basis.transfer[:basis.left],
                                        R2 @ basis.transfer[basis.left:]])
-                    elim, out[t] = _eliminate(A, U, t)
+                    elim, out[t] = _eliminate(A, U, sizes, t)
                     self._nodes[t] = elim
                     self.factor_bytes += elim.nbytes
                 return out
@@ -237,7 +235,7 @@ class ULV(_Solver):
     def __matmul__(self, B):
         if not self.shift:
             return self.matrix @ B
-        # Apply the complete shift in the FP64 tree workspace. The scalar
-        # itself may exceed FP32 range while its product is representable.
+        # Add the complete shift to the leaves in FP64, as in the factorization.
+        # It may exceed the FP32 range while its product is representable.
         b = _rhs(self.layout, self._nloc, B, self.dtype, "product")[0]
-        return self.matrix._apply_nested(b, False, shift=self._rep.shift + self.shift)
+        return self.matrix._apply_nested(b, False, shift=0., inner=self._rep.shift + self.shift)
