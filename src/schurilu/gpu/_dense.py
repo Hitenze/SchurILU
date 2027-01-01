@@ -1,6 +1,7 @@
 """Dense LU with partial pivoting."""
 from __future__ import annotations
 
+import warnings
 from typing import Any
 
 import numpy as np
@@ -136,6 +137,9 @@ class DenseLU(DirectSolver):
                     smallest = error
                 else:
                     self._lu, self._pivots, self._rows = best
+        if eps**0.5 < smallest < float("inf"):
+            warnings.warn(f"dense_lu: the factors are inaccurate, a trial solve has relative "
+                          f"backward error {smallest:.1e}", RuntimeWarning, stacklevel=3)
 
     def _factor(self, A):
         lu, pivots, info = torch.linalg.lu_factor_ex(A)

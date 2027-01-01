@@ -210,6 +210,15 @@ def test_unscaled_rows_when_their_pivots_are_better(dtype):
     np.testing.assert_allclose(M.solve(np.array([2, 1 + big, 1], dtype=dtype)), 1, rtol=1e-5)
 
 
+def test_inaccurate_factors_warn():
+    n = 32
+    A = np.eye(n, dtype=np.float32) - np.tri(n, k=-1, dtype=np.float32)
+    A[:, -1] = 1
+    A[-1] /= 32
+    with pytest.warns(RuntimeWarning, match="inaccurate"):
+        schurilu.superlu(sp.csr_matrix(A), droptol=0, ordering="natural")
+
+
 @pytest.mark.parametrize("n", [64, 256])
 def test_pivots_of_an_unscaled_matrix_do_not_fill(n):
     """Most diagonal entries are the largest of their columns, but not the first one."""

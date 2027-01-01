@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import warnings
 from typing import Any, Dict, Optional, Union
 
 import numpy as np
@@ -253,6 +254,9 @@ def _factor(B, perm, scale, **opts):
         for exc in failures.values():
             if isinstance(exc, RuntimeError):
                 raise exc
+    if eps**.5 < error < np.inf:  # a trial overflows with entries near the largest number
+        warnings.warn(f"superlu: the factors are inaccurate, a trial solve has relative backward "
+                      f"error {error:.2g}", RuntimeWarning, stacklevel=3)
     return SuperLUResult(lu, perm, dtype, r)
 
 

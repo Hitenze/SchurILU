@@ -715,7 +715,8 @@ The solvers also work alone:
   large entries and the full solution loses digits without a warning.
 - `dense_lu(A)` is a dense LU with partial pivoting, on the CPU or the GPU. It scales
   the rows first when their largest entries differ by more than a factor of 10. If the
-  factors are inaccurate, it tries other scales and keeps the best factors.
+  factors are inaccurate, it tries other scales and keeps the best factors, with a
+  warning if these are inaccurate too.
 
 A solve can run on any `torch.cuda.Stream`. Call the solvers from one host thread at
 a time, because cuDSS is not thread-safe. If the GPU runs out of memory in a solve
@@ -777,8 +778,8 @@ offer AMD and nested dissection. An explicit `perm` overrides `ordering`.
 Complete LU first scales the rows if their largest entries differ by more than
 a factor of 10, unless most diagonal entries are the largest in their columns. It
 then checks the factors with a trial solve. If they are inaccurate, it tries another
-scaling and none, and keeps the best factors.
-`scale=False` turns this off.
+scaling and none, and keeps the best factors, with a warning if these are inaccurate
+too. `scale=False` turns this off.
 
 ## Solvers and right-hand sides
 

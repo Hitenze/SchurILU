@@ -227,6 +227,16 @@ def test_dense_factors_with_uneven_rows(cpu_as_gpu, dtype):
     assert _dense.dense_lu(matrix(20, dtype).toarray())._rows is None
 
 
+def test_inaccurate_dense_factors_warn():
+    n = 32
+    A = np.eye(n, dtype=np.float32) - np.tri(n, k=-1, dtype=np.float32)
+    A[:, -1] = 1
+    for last in (1, 1 / 32):
+        A[-1] *= last
+        with pytest.warns(RuntimeWarning, match="inaccurate"):
+            _dense.dense_lu(A)
+
+
 @pytest.mark.parametrize("dtype,n", [(np.float32, 32), (np.complex64, 32), (np.float64, 64), (np.complex128, 64)])
 def test_dense_factors_take_the_better_pivots(dtype, n):
     """Without the small first row, every pivot is on the diagonal and U doubles in each step."""
