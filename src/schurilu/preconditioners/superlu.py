@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import warnings
-from typing import Any, Dict, Optional, Union
+from typing import Any, List, Optional, Union
 
 import numpy as np
 import numpy.typing as npt
@@ -135,43 +135,31 @@ def _scale_rhs(b, row_scale, dtype):
 def _scale_rows(B):
     """Scale the rows of B by powers of two that bring their largest entries into [0.5, 1).
 
-    Return the entries, the powers and whether B itself promises less fill: whether the diagonal
-    entry is the largest in most of its columns, and in no fewer than after the scaling. Return None
-    if the rows stay as they are: if their sizes differ by a factor of at most 10, as in SuperLU's
-    dgssvx, or if entries would underflow.
+    Return the entries, the powers, and whether every diagonal entry of B is the largest of its
+    column and so a good pivot already. Return None if the sizes of the rows differ by a factor of
+    at most 10, as in SuperLU's dgssvx, or if entries would underflow.
     """
     # SuperLU returns zeros if the modulus of a complex entry exceeds the largest number.
     with np.errstate(over="ignore"):
-        size = np.abs(B.data)
-        half = np.isinf(size).any()
-    if half:
-        size = np.abs(B.data * .5)
+        half = np.isinf(_magnitudes(B.data)).any()
+    size = _magnitudes(B.data * .5 if half else B.data)
     rows = np.zeros(B.shape[0], dtype=size.dtype)
     np.maximum.at(rows, B.indices, size)
-    if not np.isfinite(rows).all() or (not half and rows.min() >= 0.1 * rows.max()):
+    if not np.isfinite(rows).all():
         return None
-    diagonal = np.abs(B.diagonal() * .5 if half else B.diagonal())
-    plain = np.count_nonzero(diagonal >= np.maximum.reduceat(size, B.indptr[:-1]))
-    scaled = _scaled(B, size, -np.frexp(rows)[1], half)
-    if scaled is None:
+    if not half and rows.min() >= 0.1 * rows.max():
         return None
-    ratio = size / rows[B.indices]
-    after = np.count_nonzero(diagonal / rows >= np.maximum.reduceat(ratio, B.indptr[:-1]))
-    return (*scaled, not half and plain >= after and 2 * plain > B.shape[0])
-
-
-def _scaled(B, size, exponents, half=False):
-    """The entries of B with scaled rows and the scale, or None if entries underflow."""
-    exponents = np.clip(exponents, -1022, 1022)
+    good = not half and np.all(_magnitudes(B.diagonal()) >= np.maximum.reduceat(size, B.indptr[:-1]))
+    exponents = np.clip(-np.frexp(rows)[1], -1022, 1022)
     if np.any(np.ldexp(size, exponents[B.indices]) < np.finfo(size.dtype).tiny):
         return None
     exponents -= half
-    return (scale_power2(B.data, exponents[B.indices]).astype(B.dtype, copy=False),
-            np.ldexp(1.0, exponents))
+    data = scale_power2(B.data, exponents[B.indices]).astype(B.dtype, copy=False)
+    return data, np.ldexp(1.0, exponents), good
 
 
 def _balance_rows(B):
-    """Scale the rows of B like _scale_rows, by Ruiz's iteration on rows and columns."""
+    """Scale the rows of B by Ruiz's iteration on rows and columns, or return None as in _scale_rows."""
     size = np.abs(B.data)
     now = np.frexp(size)[1].astype(float)
     row, columns = np.zeros(B.shape[0]), np.diff(B.indptr)
@@ -181,82 +169,74 @@ def _balance_rows(B):
         c = np.maximum.reduceat(now, B.indptr[:-1])
         row -= r / 2
         now -= r[B.indices] / 2 + np.repeat(c / 2, columns)
-    return _scaled(B, size, np.rint(row).astype(np.int32))
+    exponents = np.clip(np.rint(row).astype(np.int32), -1022, 1022)
+    if np.any(np.ldexp(size, exponents[B.indices]) < np.finfo(size.dtype).tiny):
+        return None
+    return scale_power2(B.data, exponents[B.indices]).astype(B.dtype, copy=False), np.ldexp(1.0, exponents)
 
 
-def _trial_error(lu, B, sizes):
-    """Componentwise backward error of solves for x with entries of the given sizes.
+def _trial_errors(lu, C, usual, units, noise):
+    """Componentwise backward errors of two solves, and how far the terms of C @ x exceed b.
 
-    Also return by how much the solutions exceed these sizes.
+    One is for a usual solution, the other for the largest in the units of the columns.
     """
-    size = abs(B)
+    size = csc_matrix((np.abs(C.data), C.indices, C.indptr), shape=C.shape)
     with np.errstate(all="ignore"):
-        x = np.asarray(sizes, dtype=size.dtype).T
-        b = (size @ x) * np.random.default_rng(0).uniform(.5, 1.5, x.shape)
-        x = lu.solve(b.astype(B.dtype))
-        error = np.max(abs(B @ x - b) / (size @ abs(x) + b))
-        growth = np.min(np.max(abs(x).T / sizes, axis=1))
-    return (error if error == error else np.inf), growth
+        b = np.stack([C @ usual, size @ units * noise], axis=1).astype(C.dtype)
+        x = lu.solve(b)
+        terms = size @ np.abs(x)
+        errors = np.max(np.abs(C @ x - b) / (terms + np.abs(b)), axis=0)
+        growth = np.max(terms[:, 1] / np.abs(b[:, 1]))
+    return np.where(errors >= 0, errors, np.inf), growth
 
 
 def _factor(B, perm, scale, **opts):
-    """Complete LU. Scaling rows of uneven size usually gives better pivots, but not always."""
+    """Complete LU. Scale rows of uneven size first, and try other scales if the factors are bad."""
     dtype, n = B.dtype, B.shape[0]
     scaled = _scale_rows(B) if scale and n else None
     if scaled is None:
         return SuperLUResult(splu(B, permc_spec="NATURAL", **opts), perm, dtype)
-    data, row_scale, plain_first = scaled
-    # One unknown in large units would hide the errors in others. The units can be those of all
-    # columns, before and after the scaling.
-    with np.errstate(all="ignore"):
-        sizes = [np.ones(n), *(1 / np.maximum.reduceat(np.abs(entries), B.indptr[:-1])
-                               for entries in (data, B.data))]
+    data, row_scale, good_diagonal = scaled
+    # The largest entries of the scaled rows differ by a factor of up to 2.
+    attempts: List[Any] = [lambda: (data, row_scale, {"diag_pivot_thresh": .5, **opts}),
+                           lambda: _balance_rows(B), lambda: (B.data, None)]
+    lu: Any = None
+    if good_diagonal:
+        lu = splu(B, permc_spec="NATURAL", **opts)
+        if np.array_equal(lu.perm_r, np.arange(n)):
+            return SuperLUResult(lu, perm, dtype)
+        attempts = attempts[-1:] + attempts[:-1]
     eps = np.finfo(dtype).eps
     limit = min(10 * max(n, 10) * eps, eps**.5)
-    factors: Dict[str, Any] = {}
-    failures: Dict[str, Exception] = {}
+    noise, sign = np.random.default_rng(0).uniform(.5, 1.5, (2, n))
+    usual = np.where(sign < 1, -noise, noise).astype(np.finfo(dtype).dtype)
+    with np.errstate(all="ignore"):
+        units = 1 / np.maximum.reduceat(np.abs(B.data), B.indptr[:-1])
 
-    def good(name):
-        """Factor with these scales and look at the error."""
-        entries, r, options = B.data, None, opts
-        if name == "scaled":
-            # A threshold below 1 keeps more pivots on the diagonal. The largest entries of the
-            # scaled rows differ by a factor of up to 2.
-            entries, r, options = data, row_scale, {"diag_pivot_thresh": .5, **opts}
-        elif name == "balanced":
-            entries, r = _balance_rows(B) or (data, row_scale)
+    def factor(scales, lu=None):
+        entries, r, options = (*scales, opts)[:3]
         C = csc_matrix((entries, B.indices, B.indptr), shape=B.shape)
-        try:
-            lu = splu(C, permc_spec="NATURAL", **options)
-        except (RuntimeError, MemoryError) as exc:
-            failures[name] = exc
-            return False
-        factors[name] = *_trial_error(lu, C, sizes), lu, r
-        return factors[name][0] <= limit
+        lu = lu or splu(C, permc_spec="NATURAL", **options)
+        return (*_trial_errors(lu, C, usual, units, noise), lu, r)
 
-    order = ["plain", "balanced", "scaled"] if plain_first else ["scaled", "balanced", "plain"]
-    name = next(filter(good, order), None)
-    if name is None:
-        if not factors:
-            raise failures[order[0]]
-        name = min(factors, key=lambda name: factors[name][0])
-    elif name == "plain" and plain_first:
-        # Pivots off the diagonal can fill the factors. Others may not.
-        lu = factors[name][2]
-        if lu.nnz > 4 * B.nnz and np.any(lu.perm_r != np.arange(n)) and good("scaled"):
-            name = min(factors, key=lambda name: factors[name][2].nnz)
-    error, growth, lu, r = factors[name]
-    if not growth < 1e-3 / eps:
-        # A singular matrix can have a rounding error for a zero pivot, with or without the scales.
-        for other in ("scaled", "plain"):
-            if other not in factors and other not in failures:
-                good(other)
-        for exc in failures.values():
-            if isinstance(exc, RuntimeError):
-                raise exc
-    if eps**.5 < error < np.inf:  # a trial overflows with entries near the largest number
+    best = factor(attempts[0](), lu)
+    for attempt in attempts[1:]:
+        if best[0][0] <= limit and best[0][1] <= eps**.5:
+            break
+        chosen = attempt()
+        try:
+            new = None if chosen is None else factor(chosen)
+        except (RuntimeError, MemoryError):
+            continue
+        # The usual solution decides, and the other one if the usual one does not lose.
+        if new and new[0].max() < best[0].max() and new[0][0] <= max(limit / 10, best[0][0]):
+            best = new
+    errors, growth, lu, r = best
+    if eps**.5 < errors[0] < np.inf:  # a trial overflows with entries near the largest number
         warnings.warn(f"superlu: the factors are inaccurate, a trial solve has relative backward "
-                      f"error {error:.2g}", RuntimeWarning, stacklevel=3)
+                      f"error {errors[0]:.1e}", RuntimeWarning, stacklevel=3)
+    elif growth > .01 / eps:
+        warnings.warn("superlu: the matrix is singular to working precision", RuntimeWarning, stacklevel=3)
     return SuperLUResult(lu, perm, dtype, r)
 
 

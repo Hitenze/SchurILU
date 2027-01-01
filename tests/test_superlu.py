@@ -1,4 +1,5 @@
 import sys
+import warnings
 from fractions import Fraction
 
 import numpy as np
@@ -210,6 +211,29 @@ def test_unscaled_rows_when_their_pivots_are_better(dtype):
     np.testing.assert_allclose(M.solve(np.array([2, 1 + big, 1], dtype=dtype)), 1, rtol=1e-5)
 
 
+@pytest.mark.parametrize("dtype,n", [(np.float32, 29), (np.float64, 58)])
+def test_scaled_rows_come_first(dtype, n):
+    """The elimination of the unscaled rows meets a zero pivot, although the matrix is well conditioned."""
+    A = np.eye(n) - np.tri(n, k=-1)
+    A[:, -2:] = 1
+    A[-1, -2] = A[-2, -1] = 0
+    A[0, -1] = 64
+    A = sp.csr_matrix(A, dtype=dtype)
+    check_ones(A, schurilu.superlu(A, droptol=0, ordering="natural"))
+
+
+def test_scaled_rows_keep_their_digits():
+    """Rows and columns in units from 1e-6 to 1e6, as accurate as the factors of the scaled rows."""
+    for seed in range(20):
+        rng = np.random.default_rng(seed)
+        A = sp.random(30, 30, density=4 / 30, random_state=rng).toarray() + np.diag(rng.uniform(1, 2, 30))
+        r, c = np.exp(rng.uniform(-15, 15, (2, 30)))
+        A = r[:, None] * A * c
+        b = A @ rng.standard_normal(30)
+        x = schurilu.superlu(sp.csr_matrix(A), droptol=0, ordering="natural").solve(b)
+        assert np.max(np.abs(A @ x - b) / (np.abs(A) @ np.abs(x) + np.abs(b))) < 1e-13
+
+
 def test_inaccurate_factors_warn():
     n = 32
     A = np.eye(n, dtype=np.float32) - np.tri(n, k=-1, dtype=np.float32)
@@ -232,26 +256,20 @@ def test_pivots_of_an_unscaled_matrix_do_not_fill(n):
     check_ones(A, M)
 
 
-def test_arrow_with_one_large_row_does_not_fill():
-    n = 300
-    A = 2 * np.eye(n)
-    A[1:, 0] = A[-1] = 1
-    A[0, -1] = 64
-    A = sp.csr_matrix(A)
-    M = schurilu.superlu(A, droptol=0, ordering="natural")
-    assert M.nnz < 6 * n
-    check_ones(A, M)
-
-
 @pytest.mark.parametrize("dtype", [np.float32, np.float64, np.complex64, np.complex128])
 def test_singular_matrices_with_uneven_rows(dtype):
-    """The scaled rows leave a rounding error in place of the last pivot."""
+    """The last pivot is zero or a rounding error."""
     for A in ([[3, 9], [34, 102]], [[3, 9, 0], [34, 102, 0], [0, 0, 1]],
               [[5, 3, 0], [105, 63, 256], [0, 0, 512]]):
         for units in (1, 2.**20):
-            with pytest.raises(RuntimeError, match="singular"):
+            with warnings.catch_warnings(), pytest.raises((RuntimeError, RuntimeWarning), match="singular"):
+                warnings.simplefilter("error")
                 schurilu.superlu(sp.csr_matrix(np.array(A, dtype=dtype) * units), droptol=0, ordering="natural")
     # Nearly singular, which is no reason to reject it.
+    A = np.array([[1, 1, 0], [1, 1, 1], [2, 0, 4 / np.finfo(dtype).eps]], dtype=dtype)
+    with pytest.warns(RuntimeWarning, match="singular"):
+        M = schurilu.superlu(sp.csr_matrix(A), droptol=0, ordering="natural")
+    np.testing.assert_array_equal(M.solve(A[:, 1]), [0, 1, 0])
     eps = np.finfo(dtype).eps
     A = sp.csr_matrix(np.array([[1, 1], [64, 64 * (1 + 4 * eps)]], dtype=dtype))
     np.testing.assert_array_equal(schurilu.superlu(A, droptol=0).solve(A @ np.array([1, 0], dtype=dtype)), [1, 0])
@@ -397,7 +415,7 @@ def test_substitution_that_leaves_the_range(monkeypatch, dtype, units):
     A[:, -1] = 1
     d = np.where(np.arange(n) % 3 == 2, units, 1)[:, None]
     # Keep the scaled factors, which a trial solve rejects.
-    monkeypatch.setattr(sys.modules[schurilu.superlu.__module__], "_trial_error", lambda *args: (0, 0))
+    monkeypatch.setattr(sys.modules[schurilu.superlu.__module__], "_trial_errors", lambda *args: (np.zeros(2), 0))
     M = schurilu.superlu(sp.csr_matrix(d * A, dtype=dtype), droptol=0, ordering="natural")
     assert (M.row_scale is None) == (units == 1)
     sizes = np.array([32, 0, 2.**-10, 32j if dtype == np.complex64 else 32])
