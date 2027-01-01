@@ -161,14 +161,18 @@ class _ShiftedSolver:
         root = np.sqrt(self.weights)[:, None]
         R, size = R / root, _lengths(root * U)
         # Neither an offset next to sigma nor a far sigma is part of the size of a row.
+        value = np.maximum(np.abs(w), self.least)
+        # A shift that is as far as the spectrum is wide does not excuse an error in the
+        # first three digits of a value.
         spacing = eps * np.minimum(distance, self.width)
+        spacing = np.where(distance < .1 * self.width, spacing, np.minimum(spacing, 1e-3 * value))
         rows = np.minimum(self.units[:, None] + distance,
-                          self.own[:, None] + np.abs(w) + 1e-8 * self.least + spacing / ROW_TOL)
+                          self.own[:, None] + np.abs(w) + 1e-8 * self.least + 2.5 * spacing / ROW_TOL)
         # A residual in a row changes the value by its square over the size of the row.
         # Rounding errors of the residual are another part.
         change = (_lengths(R / np.sqrt(rows)) / size)**2
         change += 4 * eps * (lengths + 4 * eps * self._absolute("A", U)) / _lengths(self.mass(U))
-        value = 1e-6 * np.maximum(np.abs(w), self.least) + spacing
+        value = 1e-6 * value + spacing
         return lengths, np.maximum(_lengths(R / rows) / size / ROW_TOL, change / value)
 
     def _absolute(self, matrix, U):
@@ -854,7 +858,11 @@ def _near(solver, options, v0):
             allowed = max(min(slack(w[last], least, U[:, last:last+1]), 1e-8 * least),
                           1e-12 * min(least, width), 4 * eps * abs(w[last]))
             # From far away the solves cannot tell the next one from the k-th.
-            if w.size < n and frontier - least <= 64 * eps * least > 100 * allowed and not uniform(w):
+            blind = 64 * eps * least
+            lost = solver.explicit and least >= width and (
+                blind > 1e-3 * max(abs(w[last]), solver.least))
+            if (w.size < n and frontier - least <= blind and (blind > 100 * allowed or lost)
+                    and not uniform(w)):
                 return pairs, limit, "open"
             if w.size == n or not solver.explicit:
                 return pairs, limit, "done"
@@ -965,6 +973,9 @@ def _near(solver, options, v0):
         w, distance, U, res, _ = pairs
         fine = misfit(pairs, limit) <= 1
         refinements += products - before
+        if exact and k == 1 and fine.all() and not res.any() and distance[0] <= 10 * width:
+            complete = pairs, limit
+            break
         if w.size == wanted and fine.all():
             if alone and wanted < n - 1:
                 # The start led to an invariant subspace without the next one.
@@ -991,13 +1002,13 @@ def _near(solver, options, v0):
                 pass
             refinements += products - before
             complete, undecided = (pairs, limit), state != "done"
-            size = pairs[0].size
-            if state != "more" or size > k + EXTRA:
+            count = pairs[0].size
+            if state != "more" or count > k + EXTRA:
                 break
-            wanted = min(size + extra, n - 1)
+            wanted = min(count + extra, n - 1)
             extra *= 2
             space.locked = pairs[2]
-            if wanted <= size or maxiter * m - products < min(m, n - size - 1):
+            if wanted <= count or maxiter * m - products < min(m, n - count - 1):
                 break
             continue
         # A residual larger than the distance leaves the order next to sigma open.

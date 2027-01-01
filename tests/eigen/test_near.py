@@ -646,6 +646,23 @@ def test_default_limit_includes_the_rounding_of_the_shift():
     np.testing.assert_allclose(r.eigenvalues, np.zeros(3), atol=2e-17)
 
 
+def test_default_limit_of_tiny_eigenvalues():
+    r = eigen.near(np.diag([1e-12, 1e-12, 2e-12, 1.]), 1, 0.)
+    assert r.info["converged"] and r.info["tol"] < 1e-19
+    np.testing.assert_allclose(r.eigenvalues, [1e-12])
+
+
+def test_far_shift_next_to_a_huge_eigenvalue():
+    # In double precision 1, 2 and 3 have the same distance from the shift.
+    assert not near_or_warn(np.diag([1., 2., 3., 1e17]), 3, 1.5e17).info["converged"]
+
+
+def test_start_with_an_exact_eigenvector_and_no_further_check():
+    options = dict(m=1, v0=[1., 0., 0., 0.], check_multiplicity=False)
+    r = eigen.near(np.diag([1., 2., 3., 4.]), 1, 0., **options)
+    assert r.info["converged"] and r.info["matvecs"] == 1 and r.eigenvalues[0] == 1.
+
+
 @pytest.mark.parametrize("n", [300, 600])
 def test_corrections_go_on_after_one_that_stalls(n):
     A = laplacian(n)
