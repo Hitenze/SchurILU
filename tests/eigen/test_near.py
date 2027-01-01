@@ -520,6 +520,37 @@ def test_soft_and_stiff_free_chains(stiffness):
                                        atol=1e-15 * min(stiffness, 1e13))
 
 
+@pytest.mark.parametrize("mass", [1e4, 1e6])
+def test_a_heavy_block_does_not_make_the_shift_a_far_one(mass):
+    def block(rng, n):
+        A = sp.random(n, n, .3, random_state=rng, data_rvs=rng.standard_normal)
+        return (A + A.T).tocsr()
+
+    M = sp.diags(np.r_[np.ones(30), np.full(45, mass)])
+    for seed in range(20):
+        rng = np.random.default_rng(seed)
+        A = sp.block_diag([block(rng, 30), block(rng, 45)]).tocsr()
+        w = la.eigvalsh(A[:30, :30].toarray())
+        assert eigen.near(A, 5, .5*(w[0] + w[-1]), M=M).info["converged"]
+
+
+@pytest.mark.parametrize("apart", [1e-12, 1e-14])
+def test_shift_on_one_of_two_close_eigenvalues(apart):
+    d = np.r_[1., 1. + apart, np.arange(2., 40.)]
+    for seed in range(5):
+        r = eigen.near(sp.diags(d), 3, d[1], seed=seed)
+        assert r.info["converged"] and r.info["matvecs"] < 250
+        np.testing.assert_allclose(r.eigenvalues, d[:3], atol=1e-10)
+
+
+@pytest.mark.parametrize("seed", range(3))
+def test_tie_of_stiff_eigenvalues_behind_the_wanted(seed):
+    stiff = 2.**45 * np.array([[1., -1.], [-1., 1.]])
+    r = eigen.near(sp.block_diag([1., 1.] + 3*[stiff]), 3, 1., seed=seed)
+    assert r.info["converged"]
+    np.testing.assert_allclose(r.eigenvalues, [0., 1., 1.], atol=1e-6)
+
+
 @pytest.mark.parametrize("n", [3, 12])
 def test_all_but_one_eigenvalue_next_to_a_singular_shift(n):
     r = eigen.near(sp.diags(np.arange(n) - 1.), n - 1, 0.)

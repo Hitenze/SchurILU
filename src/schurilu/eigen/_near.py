@@ -272,10 +272,11 @@ def _row_sizes(A, M, sigma, S, error):
 
     rows = np.maximum(size(S), size(error) / np.finfo(float).eps)
     own, moves = size(A), rows / mass
-    # A row that vanishes belongs to an eigenvalue at sigma. Any small number will do.
+    # A row that vanishes belongs to an eigenvalue at sigma. Any number will do whose rounding
+    # error is small next to the other rows. A tiny one would cost the solves their digits.
     whole = np.maximum(own, abs(sigma) * (mass if M is None else size(M))) / mass
     least = np.min(moves[rows > 0]) if rows.any() else 1.
-    moves[rows == 0] = np.minimum(np.where(whole > 0, whole, least), least)[rows == 0]
+    moves[rows == 0] = np.where(whole > 0, np.minimum(whole, 1e14 * least), 1e5 * least)[rows == 0]
     return np.where(rows > 0, rows, moves * mass), mass, moves, own / mass
 
 
@@ -987,9 +988,11 @@ def _near(solver, options, v0):
             # The distance of the next one in the solves.
             edge = behind[0] if behind.size else magnitudes[-1]
             frontier = float(np.ldexp(1. / edge, exponent or 0))
+            # A tie farther away than the k-th does not matter.
+            reaches = frontier <= 1.001 * np.sort(distance)[k - 1]
             state = "open"
             try:
-                if tied is not None and not resolved(pairs, tied):
+                if tied is not None and reaches and not resolved(pairs, tied):
                     inner, bound, tied = separate(pairs, tied)
                     i = np.argmax(distance)
                     if not resolved(inner, tied):
