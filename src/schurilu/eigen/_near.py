@@ -40,6 +40,8 @@ LIGHTEST = 1e-145
 LEVELS = (0., 2., -2., 8., -8., 32., -32., 128.)
 # Errors that move a distance from sigma by less than this part of it do not matter.
 SAME = 1e-7
+# A shift this many widths of the spectrum away needs more digits than INVERSE_TOL.
+FAR = 1e4
 # Further pairs to look at when these errors have moved the k-th one closer.
 EXTRA = 31
 
@@ -550,9 +552,9 @@ def _near(solver, options, v0):
     solver.even = (solver.explicit and np.max(solver.own) < 1e3 * np.min(solver.own)
                    and np.max(solver.weights) < 1e3 * np.min(solver.weights)
                    and max(np.max(solver.own), abs(sigma)) < 1e3 * width)
-    # From far away the inverse values differ little and need more digits.
-    space.tol = min(INVERSE_TOL, max(4 * np.finfo(float).eps, 1e-5 * reach),
-                    max(1e-14, INVERSE_TOL * 10 * reach))
+    # From far away the inverse values differ little. Pairs that fail may need more digits.
+    strict = min(INVERSE_TOL, max(4 * np.finfo(float).eps, 1e-5 * reach),
+                    max(1e-14, INVERSE_TOL * 100 * reach))
 
     def measure():
         nonlocal products
@@ -589,6 +591,9 @@ def _near(solver, options, v0):
         own = 1e-12 * np.maximum(solver._absolute("A", U), typical)
         # Errors must not reach the differences between the eigenvalues.
         own = np.maximum(1e-8 * np.minimum(np.abs(w), distance) * mass, own)
+        # The solves lose digits with the distance.
+        soft = solver.least if solver.explicit else width
+        own = np.maximum(np.minimum(1e-12 * distance, 1e-8 * soft) * mass, own)
         least = 64 * np.finfo(float).eps * np.maximum(solver.rounding(U), typical)
         # Far from sigma the solves cannot tell the eigenvalues apart.
         least = np.minimum(least, 1e6 * own) if far else 0.
@@ -804,6 +809,22 @@ def _near(solver, options, v0):
         most = np.max(np.abs(w))
         return width <= np.finfo(float).eps * max(4 * most, min(worst, 64 * most))
 
+    def far(pairs):
+        """Whether the distance from sigma leaves the solves few digits for the eigenvalues."""
+        w, distance = pairs[:2]
+        # Stiff rows hide how close the soft eigenvalues are.
+        if solver.explicit and np.max(distance) > 1e10 * solver.least:
+            return True
+        wide = max(width, float(np.max(np.abs(w - inside))))
+        if np.max(distance) <= FAR * wide:
+            return False
+        if products >= maxiter * m:
+            return True
+        # A solve shows the eigenvalues that an ill-conditioned M hides from a product.
+        y = inverse(space.rng.random(n) - .5)[:, None]
+        value = np.vdot(y, solver.A @ y).real / max(np.vdot(y, solver.mass(y)).real, tiny)
+        return bool(np.max(distance) > FAR * max(wide, abs(value - inside)))
+
     def resolved(pairs, tied):
         """Whether pairs with the same inverse value are no mixtures of closer eigenvectors."""
         if products + 2 > maxiter * m:
@@ -936,7 +957,7 @@ def _near(solver, options, v0):
     # rest in their complement.
     refinements = searches = 0
     peak = 0.
-    wanted, extra, complete, undecided = k, 1, None, False
+    wanted, extra, complete, undecided, hasty = k, 1, None, False, False
     while True:
         found = space.locked.shape[1]
         steps = min(m, n - found - 1)
@@ -994,6 +1015,12 @@ def _near(solver, options, v0):
         if exact and k == 1 and fine.all() and not res.any() and distance[0] <= 10 * width:
             complete = pairs, limit
             break
+        if space.tol > strict and not uniform(w) and far(pairs):
+            space.tol = strict
+            if maxiter * m - products >= steps:
+                space.locked = locked
+                continue
+            hasty = True
         if w.size == wanted and fine.all():
             # A rounding error among the inverse values can lead to any eigenvalue.
             seen = float(np.ldexp(1. / magnitudes[-1], exponent or 0)) if magnitudes[-1] else np.inf
@@ -1029,7 +1056,7 @@ def _near(solver, options, v0):
             except (_SolveFailed, la.LinAlgError):
                 pass
             refinements += products - before
-            complete, undecided = (pairs, limit), state != "done"
+            complete, undecided = (pairs, limit), hasty or state != "done"
             count = pairs[0].size
             if state != "more" or count > k + EXTRA:
                 break
@@ -1039,6 +1066,8 @@ def _near(solver, options, v0):
             if wanted <= count or maxiter * m - products < min(m, n - count - 1):
                 break
             continue
+        if not fine.all():
+            space.tol = strict
         # A residual larger than the distance leaves the order next to sigma open.
         order = np.lexsort((~fine,
                             np.where(distance * _lengths(solver.mass(U)) <= res, 0., distance)))
