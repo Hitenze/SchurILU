@@ -501,6 +501,11 @@ def test_scalings_of_well_conditioned_matrices():
     A[0] /= 16
     x = dense_lu(torch.from_numpy(A).cuda()).solve(torch.from_numpy(A.sum(axis=1)).cuda())
     np.testing.assert_allclose(x.cpu(), 1, rtol=1e-5)
+    A[0] *= 16
+    A[0, -1] = 4
+    A[:, 0] /= 16
+    x = dense_lu(torch.from_numpy(A).cuda()).solve(torch.from_numpy(A.sum(axis=1)).cuda())
+    np.testing.assert_allclose(x.cpu(), 1, rtol=1e-5)
     L = 2.**18
     A = np.array([[L, L, 0, 0], [0, 1 / L, 1 / L, 1 / L], [0, 0, 1 / L, 0], [0, 1, 0, 2]], dtype=np.float32)
     M = cudss(sparse.csr_matrix(A), nB=3)

@@ -236,6 +236,13 @@ def test_dense_factors_take_the_better_pivots(dtype, n):
     for given in (A, torch.from_numpy(A).to_sparse_csr()):
         M = _dense.dense_lu(given)
         np.testing.assert_allclose(M.solve(A @ np.ones(n)), 1, rtol=1e-5)
+    # Rows of similar size do not promise good pivots.
+    A[0] *= 16
+    A[0, -1] = 4
+    A[:, 0] /= 16
+    for units in (1, 2.**np.arange(n)):
+        M = _dense.dense_lu((A * units).astype(dtype))
+        np.testing.assert_allclose(M.solve(A @ np.ones(n)) * units, 1, rtol=1e-5)
 
 
 @pytest.mark.parametrize("dtype", DTYPES)

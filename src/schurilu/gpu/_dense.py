@@ -1,6 +1,8 @@
 """Dense LU with partial pivoting."""
 from __future__ import annotations
 
+from typing import Any
+
 import numpy as np
 
 from ._direct import (
@@ -21,7 +23,12 @@ def _largest(A, dim):
         step = max(1, _CHUNK // vectors.shape[1])
         return torch.cat([torch.linalg.vector_norm(batch.contiguous(), ord=torch.inf, dim=1)
                           for batch in vectors.split(step)])
-    return torch.linalg.vector_norm(A, ord=torch.inf, dim=dim)
+    if A.is_cuda:
+        return torch.linalg.vector_norm(A, ord=torch.inf, dim=dim)
+    if A.stride(0) < A.stride(1):
+        A, dim = A.T, 1 - dim
+    parts = [rows.abs().amax(dim=dim) for rows in A.split(max(1, 2**17 // A.shape[1]))]    # in the cache
+    return torch.cat(parts) if dim else torch.stack(parts).amax(dim=0)
 
 
 def _row_scale(A):
@@ -30,8 +37,6 @@ def _row_scale(A):
     None if these entries are within a factor of 10. Otherwise partial pivoting would compare
     equations in very different units.
     """
-    if not A.numel():
-        return None
     largest = _largest(A, 1)
     if not bool(largest.min() < largest.max() / 10):
         return None
@@ -66,35 +71,61 @@ def _products(A, x, y):
     return [torch.cat(part) for part in zip(*parts)]
 
 
+def _grows(lu, largest):
+    """Whether a column of U has entries above n times the largest one of A in this column."""
+    n = len(lu)
+    top = torch.zeros_like(largest)
+    for i in range(0, n, 256):
+        j = min(i + 256, n)
+        top[i:j] = torch.maximum(top[i:j], _largest(lu[i:j, i:j].triu(), 0))
+        if j < n:
+            top[j:] = torch.maximum(top[j:], _largest(lu[i:j, j:], 0))
+    return not bool((top <= max(n, 10) * largest).all())
+
+
+def _scaled(A, scale, own):
+    """A with scaled rows, in place if it is our own."""
+    return A.mul_(scale[:, None]) if own else A * scale[:, None]
+
+
 class DenseLU(DirectSolver):
+    _rows: Any
 
     def __init__(self, A: torch.Tensor, own: bool = False) -> None:
         """Factor A, which is overwritten if it is our own."""
         super().__init__(A.shape[0], A.dtype, A.device)
-        self._rows = scale = _row_scale(A)
-        if scale is None:
+        if not self.n:
+            self._rows = None
             self._lu, self._pivots = self._factor(A)
+            return
+        scale = _row_scale(A)
+        sizes = [_largest(A, 0)]
+        if scale is not None:
+            A = _scaled(A, scale, own)
+            own = True
+            sizes.append(_largest(A, 0))
+        self._rows = scale
+        self._lu, self._pivots = self._factor(A)
+        if scale is None and not _grows(self._lu, *sizes):
             return
         # One unknown in large units would hide the errors in others. The units can be those of all
         # columns, before and after the scaling.
-        sizes = [torch.ones_like(scale), _reciprocals(_largest(A, 0))]
-        if not own:
-            A = A.clone()
-        A *= scale[:, None]
-        sizes.append(_reciprocals(_largest(A, 0)))
-        self._lu, self._pivots = self._factor(A)
+        one = torch.ones_like(sizes[0])
+        sizes = [one, *map(_reciprocals, sizes)]
+        others = [_balance_rows] if scale is None else [_balance_rows, lambda A, scale: one]
         eps = torch.finfo(A.dtype).eps
         limit = min(10 * max(self.n, 10) * eps, eps**0.5)
         with full_precision(self.device):
             smallest = self._trial_error(A, sizes)
             # Other scales have better pivots at times.
-            for other in (_balance_rows, lambda A, scale: torch.ones_like(scale)):
+            for other in others:
                 if smallest <= limit:
                     break
                 best = self._lu, self._pivots, self._rows
-                new = other(A, scale)
-                A *= (new / scale)[:, None]
-                scale = new
+                old = one if scale is None else scale
+                scale = other(A, old)
+                A = _scaled(A, scale / old, own)
+                own = True
                 try:
                     self._lu, self._pivots = self._factor(A)
                     self._rows = scale
