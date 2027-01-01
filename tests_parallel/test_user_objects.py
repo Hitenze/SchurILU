@@ -376,6 +376,26 @@ def test_solve_that_was_put_back(readonly):
     np.testing.assert_array_equal(sip.prepare(F, readonly=readonly).solve(np.ones(3)), np.full(3, .5))
 
 
+@pytest.mark.parametrize("accepts", [False, True])
+def test_linear_operator_passes_blocks_on(accepts):
+    class Product(sip.SpMV):
+        accepts_blocks = accepts
+
+        def __call__(self, x):
+            widths.append(x.shape[1:])
+            out = memory.setdefault(x.shape, np.empty(x.shape))
+            out[:] = super().__call__(x)
+            return out
+
+    widths: Any = []
+    memory: Any = {}
+    L = Product(matrix()).to_linear_operator()
+    np.testing.assert_allclose(L.matmat(B), matrix() @ B)
+    assert widths == ([(3,)] if accepts else [()] * 3)
+    first, second = L.matmat(B), L.matmat(2 * B)
+    np.testing.assert_allclose(second, 2 * first)
+
+
 def test_class_that_cannot_be_hashed():
     class Meta(type):
         def __eq__(cls, other):
