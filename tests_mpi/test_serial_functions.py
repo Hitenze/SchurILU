@@ -175,6 +175,17 @@ def test_distributed_product_in_a_serial_eigensolver(name, wrapper, owner):
 
 
 @pytest.mark.skipif(COMM.size == 1, reason="needs several processes")
+def test_distributed_mass_matrix_with_a_local_solve():
+    A, local, b = problem(0)
+    M = SimpleNamespace(shape=local.shape, dtype=float, matvec=A.matvec, solve=np.copy)
+    for call in (lambda: si.eigen.near(local, 2, 5., M=M, solve_shift=lambda z, b: b),
+                 lambda: si.eigen.extreme(local, 1, M=M)):
+        with pytest.raises((TypeError, ValueError), match="distributed|nonempty"):
+            call()
+        COMM.Barrier()
+
+
+@pytest.mark.skipif(COMM.size == 1, reason="needs several processes")
 @pytest.mark.parametrize("owner", sorted({0, COMM.size-1}))
 @pytest.mark.parametrize("name", ["pcg", "fgmres", "fgmrez"])
 def test_distributed_preconditioner_of_a_tensor(name, owner):

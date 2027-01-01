@@ -56,7 +56,7 @@ def layout_of(A) -> Any:
     return rows if module is not None and isinstance(rows, module.RowLayout) else None
 
 
-def rows_within(op, inverse=True) -> Any:
+def rows_within(op) -> Any:
     """The RowLayout of op, or of a distributed operator that op applies. Otherwise None.
 
     It can be the owner of a method or inside functools.partial, mixed or the operators of
@@ -80,10 +80,8 @@ def rows_within(op, inverse=True) -> Any:
         elif owner is not None:
             if layout_of(owner) is not None or _wrapper(owner):
                 left.append(owner)
-        elif inverse and hasattr(op, "solve"):
-            left.append(op.solve)
         else:
-            left.extend(getattr(op, name) for name in ("matvec", "matmat") if hasattr(op, name))
+            left.extend(getattr(op, name) for name in ("solve", "matvec", "matmat") if hasattr(op, name))
     return None
 
 
@@ -100,7 +98,7 @@ def require_serial(advice, **operators):
     product for the others.
     """
     for name, op in operators.items():
-        rows = rows_within(op, name in ("M", "preconditioner"))
+        rows = rows_within(op)
         if rows is not None and rows.size > 1:
             raise TypeError(f"{name} is distributed over {rows.size} processes, {advice}")
 
