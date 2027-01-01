@@ -4,6 +4,7 @@ from __future__ import annotations
 from typing import Optional
 
 import numpy as np
+from scipy.sparse import issparse
 
 from schurilu._params import check_int
 
@@ -33,7 +34,10 @@ def _factor(plan, P, x, inverse=False):
     return plan.local("preconditioning factor", check)
 
 
-def _width(plan, batch_size):
+def _width(plan, batch_size, A=None):
+    """By default 8 probes together, or one for a SciPy matrix, which gains nothing from blocks."""
+    if batch_size is None:
+        batch_size = 1 if issparse(A) else 8
     width = plan.all("batch_size", check_int, batch_size, "batch_size", 1)
     plan.same(width, "batch_size")
     return width
@@ -67,16 +71,18 @@ def _estimate(A, function, P, probes, seed, m, reorth, batch_size, probe_start, 
               determinant=False, logdet_P=None):
     plan = _Probes(A, probes, seed, probe_start, probe_comm, P)
     limit, window, offset = _controls(plan, P, m, reorth, determinant, logdet_P)
-    width = _width(plan, batch_size)
+    width = _width(plan, batch_size, A)
 
     def value(T):
         if T is None:
             return offset, 0, 0.
         q = _real(T.quadrature(function), "quadrature")
-        # An invariant subspace gives the exact value.
-        done = T.steps < limit or T.steps == plan.n
-        half = q if done else _real(T.quadrature(function, max(1, T.steps//2)), "quadrature")
-        return offset + q, T.steps, q - half
+        # An invariant subspace gives the exact value, and so do n orthogonal directions.
+        if T.steps < min(limit, plan.n) or T.steps == plan.n <= T.reorth:
+            return offset + q, T.steps, 0.
+        if T.steps == 1:
+            return offset + q, 1, np.inf
+        return offset + q, T.steps, q - _real(T.quadrature(function, T.steps//2), "quadrature")
 
     def evaluate(B, ids):
         results = lanczos(plan, A, P, _factor(plan, P, B), limit, window)
@@ -86,7 +92,7 @@ def _estimate(A, function, P, probes, seed, m, reorth, batch_size, probe_start, 
 
 
 def slq(A, function, *, P=None, probes=16, seed: int = 0, m: int = 50,
-        reorth: Optional[int] = None, batch_size: int = 8, probe_start: int = 0,
+        reorth: Optional[int] = None, batch_size: Optional[int] = None, probe_start: int = 0,
         probe_comm=None) -> TraceEstimate:
     """Estimate tr(f(A)) or, with P = F F*, tr(f(F^-1 A F^-*)).
 
@@ -99,7 +105,7 @@ def slq(A, function, *, P=None, probes=16, seed: int = 0, m: int = 50,
 
 
 def logdet(A, *, P=None, probes=16, seed: int = 0, m: int = 50,
-           reorth: Optional[int] = None, batch_size: int = 8, probe_start: int = 0,
+           reorth: Optional[int] = None, batch_size: Optional[int] = None, probe_start: int = 0,
            probe_comm=None, logdet_P=None) -> TraceEstimate:
     """Estimate log det A for a Hermitian positive definite operator.
 
@@ -111,10 +117,10 @@ def logdet(A, *, P=None, probes=16, seed: int = 0, m: int = 50,
                      True, logdet_P)
 
 
-def trace(A, *, probes=16, seed: int = 0, batch_size: int = 8,
+def trace(A, *, probes=16, seed: int = 0, batch_size: Optional[int] = None,
           probe_start: int = 0, probe_comm=None) -> TraceEstimate:
     """Estimate tr(A) with one Hermitian quadratic form per probe."""
-    plan = _Probes(A, probes, seed, probe_start, probe_comm)
+    plan = _Probes(A, probes, seed, probe_start, probe_comm, symmetric=False)
     width = _width(plan, batch_size)
 
     def product(X):

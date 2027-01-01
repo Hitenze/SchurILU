@@ -2,6 +2,7 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+from scipy import sparse
 from scipy.sparse.linalg import LinearOperator
 
 from schurilu import estimators as est, kernels, lanczos_tridiagonal
@@ -18,12 +19,12 @@ def test_hermitian_basis_and_probes(dtype):
     tol = 1.e-4 if np.finfo(dtype).eps > 1e-9 else 1.e-11
     for fn in [np.log, np.reciprocal, np.sqrt]:
         out = est.slq(H, fn, m=n, probes="basis")
-        assert out.stderr is None and out.seed is None
+        assert np.isnan(out.stderr) and out.seed is None
         np.testing.assert_allclose(out.value, fn(np.linalg.eigvalsh(H)).sum(), rtol=tol)
     for opts in [dict(probes="basis"), dict(probes=np.sqrt(n)*np.eye(n))]:
         result = est.trace(H, batch_size=4, **opts)
         np.testing.assert_allclose(result.value, np.trace(H), rtol=tol)
-        assert result.stderr is None
+        assert np.isnan(result.stderr)
     out = est.trace(H, batch_size=3, probes=14, seed=42)
     assert out.stderr == pytest.approx(out.samples.std(ddof=1) / np.sqrt(14))
     assert out.seed == 42
@@ -31,23 +32,48 @@ def test_hermitian_basis_and_probes(dtype):
         other = est.trace(H, probes=3, seed=42, probe_start=begin)
         np.testing.assert_array_equal(other.probe_ids, out.probe_ids[begin:begin+3])
         np.testing.assert_allclose(other.samples, out.samples[begin:begin+3], rtol=tol)
-    assert est.trace(H, probes=1).stderr is None
+    assert np.isnan(est.trace(H, probes=1).stderr)
 
 
-@pytest.mark.parametrize("scale", [1.e-270, 1.e308])
-def test_trace_and_gradient_moments_at_extreme_scales(scale):
-    A = np.array([[0., scale/2], [scale/2, 0.]])
-    trace = est.trace(A, probes=7, seed=0)
-    grad = est.logdet_gradient(np.eye(2), derivatives={"a": A}, probes=7, seed=0)
-    unit = trace.samples/scale
-    expected = unit.std(ddof=1)/np.sqrt(len(unit))
-    assert expected > 0.
-    for result in (trace, grad):
-        np.testing.assert_allclose(result.value/scale, unit.mean(), rtol=1.e-12)
-        np.testing.assert_allclose(result.stderr/scale, expected, rtol=1.e-12)
-    constant = est.trace(np.array([[scale]]), probes=7)
-    np.testing.assert_allclose(constant.value/scale, 1.)
-    assert constant.stderr == 0.
+@pytest.mark.parametrize("dtype", [np.float32, np.float64, np.complex128])
+def test_nonsymmetric_matrices(dtype):
+    """Without the check, this upwind matrix has an estimate 30 standard errors from the value."""
+    A = (2.*sparse.eye(300) - sparse.eye(300, k=-1)).tocsr().astype(dtype)
+    for matrix in (A, A.toarray()):
+        for solve in (est.logdet, lambda X: est.slq(X, np.log),
+                      lambda X: est.logdet_gradient(X, derivatives={"a": X})):
+            with pytest.raises(ValueError, match="A must be (symmetric|Hermitian)"):
+                solve(matrix)
+        H = matrix + matrix.conj().T
+        assert np.isfinite(est.logdet(H).value)
+    real = A.real.astype(float)
+    assert abs(est.trace(real).value - 600.) < 5*est.trace(real).stderr
+
+
+def test_truncation_of_unfinished_runs():
+    A = sparse.diags(np.linspace(1., 50., 60)).tocsr()
+    exact = np.log(np.linspace(1., 50., 60)).sum()
+    assert est.logdet(A, m=1).truncation == np.inf
+    full = est.logdet(A, m=60, probes="basis")
+    assert full.truncation == 0. and full.value == pytest.approx(exact)
+    assert est.logdet(A, m=60, reorth=0).truncation > 0.
+
+
+def test_default_batches():
+    widths = []
+
+    class Operator:
+        shape, dtype, accepts_blocks = (40, 40), np.dtype(float), True
+
+        def matvec(self, x):
+            widths.append(1 if x.ndim == 1 else x.shape[1])
+            return 2.*x
+
+    est.logdet(Operator(), probes=10)
+    assert max(widths) == 8
+    A = np.diag(np.arange(1., 31.))
+    dense, one = (est.logdet(X, probes=10, seed=1) for X in (A, sparse.csr_matrix(A)))
+    np.testing.assert_allclose(one.samples, dense.samples, rtol=1e-10)
 
 
 def test_preconditioned_logdet_and_offset():

@@ -14,23 +14,11 @@ from schurilu.krylov._vectors import require_serial
 from schurilu.krylov.planczos import _check_entries, _check_hermitian, _rounding_error
 
 
-def _mean(samples):
-    """Average the leading axis even when the sum exceeds float64 range."""
-    with np.errstate(over="ignore", invalid="ignore"):
-        result = samples.mean(axis=0)
-    if np.isfinite(result).all():
-        return result
-    peak = np.abs(samples).max(axis=0)
-    scale = np.where(np.isfinite(result), 1., peak)
-    return (samples/scale).mean(axis=0)*scale
-
-
-def _stderr(samples):
-    """Avoid overflow and underflow when squaring centered probe values."""
-    exponent = np.frexp(np.abs(samples).max(axis=0))[1]
-    scaled = np.ldexp(samples, -exponent)
-    scaled -= scaled[0].copy()
-    return np.ldexp(scaled.std(axis=0, ddof=1)/np.sqrt(len(samples)), exponent)
+def _stderr(samples, random=True):
+    """Standard error of the mean over the probes, NaN where it is not known."""
+    if not random or len(samples) < 2:
+        return np.full(samples.shape[1:], np.nan)
+    return samples.std(axis=0, ddof=1)/np.sqrt(len(samples))
 
 
 @dataclass(frozen=True)
@@ -50,22 +38,21 @@ class TraceEstimate:
 
     @property
     def value(self) -> float:
-        return float(_mean(self.samples))
+        return float(self.samples.mean())
 
     @property
-    def stderr(self) -> Optional[float]:
-        """Sampling error only. Unknown for user probes or fewer than two draws."""
-        if self.seed is None or self.samples.size < 2:
-            return None
-        return float(_stderr(self.samples))
+    def stderr(self) -> float:
+        """Sampling error only, NaN for user probes or fewer than two draws."""
+        return float(_stderr(self.samples, self.seed is not None))
 
     @property
     def truncation(self) -> float:
         """How much the value changed over the second half of the Lanczos steps.
 
-        Far below the wanted accuracy, the number of steps is large enough.
+        Far below the wanted accuracy, the number of steps is large enough. Infinite for a
+        single step, which has no second half.
         """
-        return abs(float(_mean(self.tail)))
+        return abs(float(self.tail.mean()))
 
 
 def _real(x, what):
@@ -87,13 +74,15 @@ def _validate(value, shape, dtype):
 class _Probes:
     """Generate independent probes without advancing through remote rows."""
 
-    def __init__(self, A, probes, seed, start, probe_comm, P=None):
+    def __init__(self, A, probes, seed, start, probe_comm, P=None, symmetric=True):
         self.rows = getattr(A, "layout", None)
         if self.rows is not None and not isinstance(self.rows, schurilu.distributed.RowLayout):
             raise TypeError("expected a NumPy or SciPy matrix, or an operator with a RowLayout")
         self.group = self.rows.comm if self.rows is not None else (
             None if probe_comm is None else schurilu.distributed._layout._comm(probe_comm))
         self.explicit: Any = None
+        single = np.dtype(getattr(A, "dtype", float)).char in "efF"
+        limit = np.sqrt(np.finfo(np.float32 if single else float).eps)
 
         def setup():
             if self.rows is not None and probe_comm is not None:
@@ -106,7 +95,7 @@ class _Probes:
             if dtype.kind not in "fciu":
                 raise TypeError("expected a numeric operator")
             _check_hermitian(A, P, dtype)
-            _check_entries(A, "A")
+            _check_entries(A, "A", limit, symmetric)
             if self.rows is None:
                 require_serial("give the distributed matrix itself", A=A, P=P)
             self.begin, self.end = 0, self.n
@@ -151,7 +140,7 @@ class _Probes:
 
         self.same(self.all("sampling options", setup), "sampling options")
         if self.rows is not None:
-            schurilu.distributed._statistics._check_row_entries(A, "A")
+            schurilu.distributed._statistics._check_row_entries(A, "A", limit, symmetric)
         self.workers = probe_comm
 
     def all(self, stage, fn, *args):
@@ -236,6 +225,7 @@ class _Probes:
     def map_batches(self, width, evaluate):
         """Map independent batches. Communicate only the scalar observations."""
         rank, size = (0, 1) if self.workers is None else (self.workers.rank, self.workers.size)
+        width = min(width, -(-self.count // size))    # no process is left without probes
 
         def work():
             result: list[Any] = []

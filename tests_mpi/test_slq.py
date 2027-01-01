@@ -78,3 +78,25 @@ def test_one_worker_fails():
             return fail(y*0. + 1.) if comm.rank == 0 else y
     with pytest.raises(ValueError, match="failed probe"):
         est.logdet(A, P=Failing(), probes=3)
+
+
+def test_every_process_gets_probes():
+    comm = MPI.COMM_WORLD
+    products = []
+
+    class Operator:
+        shape, dtype, accepts_blocks = (20, 20), np.dtype(float), True
+
+        def matvec(self, x):
+            products.append(x.shape)
+            return 2.*x
+
+    est.logdet(Operator(), probes=4*comm.size, probe_comm=comm)
+    assert products
+
+
+def test_nonsymmetric_rows():
+    rows = RowLayout.from_global_size(30)
+    A = 2.*np.eye(30) - np.eye(30, k=-1)
+    with pytest.raises(ValueError, match="A must be symmetric"):
+        est.logdet(RowOperator.from_local_matrix(rows, rows.local(A)))

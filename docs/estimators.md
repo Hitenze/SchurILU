@@ -28,26 +28,28 @@ assert abs(r.value - exact) < 5*r.stderr
 
 ## Preconditioning
 
-A preconditioner `P = F Fᴴ` needs `P.solve`, `P.factor` and `P.logdet()`, as the
-[kernel preconditioners](kernel-preconditioners.md) have. `logdet(A, P=P)` adds
-`log det P` to an estimate of the remaining part, which needs fewer steps and
-has less variance. `logdet_P` supplies the log determinant when `P` has no
-such method. `slq(A, f, P=P)` estimates `tr f(F⁻¹ A F⁻ᴴ)`.
+A preconditioner `P = F Fᴴ` needs `P.solve`, `P.factor` and `P.logdet()`. The
+[kernel preconditioners](kernel-preconditioners.md) have them, and the same `P` serves as `M`
+in `pcg(K, b, M=P)`. `logdet(A, P=P)` adds `log det P` to an estimate of the remaining part,
+which needs fewer steps and has less variance. `logdet_P` supplies the log determinant when
+`P` has no such method. In a class of your own, `factor(x, inverse_transpose=False)` returns
+`F x` or, if true, `F⁻ᴴ x`. `slq(A, f, P=P)` estimates `tr f(F⁻¹ A F⁻ᴴ)`.
 
 ## Errors
 
 - `r.stderr` is the standard error from the random probes, `r.samples` holds one
-  value per probe.
+  value per probe. `r.stderr` is NaN for a single probe and for probes of your own.
 - `r.truncation` tells how much the value changed over the second half of the
   Lanczos steps. Too few steps bias the value, and more probes do not help.
-  `m` is large enough when `truncation` is well below `stderr`.
+  `m` is large enough when `truncation` is well below `stderr`. With `m=1` it is infinite.
 - `seed` fixes the probes, for any number of processes. `probe_start` continues
   with further ones.
 - `slq` and `logdet` run `batch_size` probes together, with one product of `A` in each
-  step. They keep `m` vectors for each of these probes. A smaller `batch_size` or a
-  window `reorth` needs less memory.
-- `probes` can also be an array with one probe per column. `probes="basis"` uses
-  all coordinate directions, for an exact trace.
+  step: by default 8, which is much faster for kernel matrices, and one for a SciPy sparse
+  matrix. They keep `m` vectors for each of these probes, `2m` with `P`. A smaller
+  `batch_size` or a window `reorth` needs less memory.
+- `probes` can also be an array with one probe `z` per column, drawn so that the mean of
+  `z zᴴ` is the identity. `probes="basis"` uses all coordinate directions, for an exact trace.
 
 `logdet` raises a `LinAlgError` when it meets a value that is not positive.
 
@@ -59,7 +61,7 @@ for name, value, error in zip(g.parameters, g.value, g.stderr):
     print(name, value, error)
 ```
 
-Each probe takes one PCG solve, shared by all parameters. `parameters` selects
+Each probe is one right-hand side for PCG, shared by all parameters. `parameters` selects
 some of them, with `("length_scale", j)` for one of several length scales.
 `derivatives={"theta": D}` passes the matrices of derivatives for an `A` without a
 `derivative` method.
@@ -80,3 +82,6 @@ There are two ways to use several processes:
 
 - S. Ubaru, J. Chen and Y. Saad, Fast estimation of tr(f(A)) via stochastic
   Lanczos quadrature, *SIAM J. Matrix Anal. Appl.* 38 (2017), 1075–1099.
+- J. Wenger, G. Pleiss, P. Hennig, J. P. Cunningham and J. R. Gardner,
+  Preconditioning for scalable Gaussian process hyperparameter optimization, *ICML*
+  (2022), for the use of `P` in the log determinant and its derivatives.

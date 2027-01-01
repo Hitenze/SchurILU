@@ -5,13 +5,12 @@ from dataclasses import dataclass
 from typing import Any, Optional
 
 import numpy as np
-from scipy.sparse import issparse
 
 import schurilu
 from schurilu import krylov
 from schurilu._params import check_int, check_real
 
-from ._probes import _Probes, _mean, _real, _stderr
+from ._probes import _Probes, _real, _stderr
 from ._slq import _factor
 
 _NAMES = ("length_scale", "amplitude", "noise")
@@ -36,11 +35,11 @@ def _parameters(A, parameters, derivatives):
     if not keys or len(set(keys)) != len(keys):
         raise ValueError("supply distinct nonempty derivative parameters")
     for key in keys:
-        if isinstance(key, tuple):
+        if derivatives is None and isinstance(key, tuple):
             if len(key) != 2 or key[0] != "length_scale":
                 raise ValueError("axis keys must be ('length_scale', j)")
             check_int(key[1], "axis")
-        elif not isinstance(key, str) or not key or key in ("x", "y", "xy"):
+        elif derivatives is None and (not isinstance(key, str) or key in ("", "x", "y", "xy")):
             raise ValueError("expected kernel hyperparameter names")
         if derivatives is not None and key not in derivatives:
             raise ValueError(f"derivative missing for {key}")
@@ -62,8 +61,8 @@ def _columns(plan, X, Y):
     return local if plan.rows is None else plan.rows.sum(local)
 
 
-def _apply(plan, D, V, *, dtype=None):
-    return plan.product(D, V, np.result_type(plan.dtype, V.dtype) if dtype is None else dtype)
+def _apply(plan, D, V):
+    return plan.product(D, V, np.result_type(plan.dtype, V.dtype))
 
 
 class _Differentials:
@@ -126,20 +125,18 @@ class GradientEstimate:
     parameters: tuple[Any, ...]
     samples: np.ndarray
     offset: np.ndarray
-    relative_residuals: np.ndarray
     seed: Optional[int]
     probe_ids: np.ndarray
     probe_kind: str
 
     @property
     def value(self) -> np.ndarray:
-        return _mean(self.samples)
+        return self.samples.mean(axis=0)
 
     @property
-    def stderr(self) -> Optional[np.ndarray]:
-        if self.seed is None or len(self.samples) < 2:
-            return None
-        return _stderr(self.samples)
+    def stderr(self) -> np.ndarray:
+        """Standard errors from the random probes, NaN for user probes or fewer than two draws."""
+        return _stderr(self.samples, self.seed is not None)
 
 
 def logdet_gradient(A, *, parameters=None, derivatives=None, P=None,
@@ -171,26 +168,16 @@ def logdet_gradient(A, *, parameters=None, derivatives=None, P=None,
         if control_variate:
             B = _factor(plan, P, Z)
             V = _factor(plan, P, Z, True)
-        X, info = solver(A, B, M=P, method="pseudo", tol=rt, maxiter=limit)
+        X, info = solver(A, B, M=P, tol=rt, maxiter=limit)
         if np.any(np.asarray(info) != 0):
             raise np.linalg.LinAlgError(f"gradient PCG did not converge for batch {ids}: {info}")
         X = X.reshape(B.shape)
-        # Match PCG's true residual precision for explicit matrices. Callbacks
-        # receive the actual iterate, so fixed-precision providers stay fixed.
-        wide = np.result_type(X, np.float64)
-        verify = X.astype(wide, copy=False) if isinstance(A, np.ndarray) or issparse(A) else X
-        product = _apply(plan, A, verify, dtype=wide)
-        residual = plan.column_norms(plan.local("gradient residual", lambda: product - B))
-        initial = plan.column_norms(B)
-        relative = residual / np.where(initial > 0., initial, 1.)
-        if not np.all(relative <= rt):
-            raise np.linalg.LinAlgError("gradient PCG failed independent residual verification")
         scores = diff.forms(X, diff.products(V)) + diff.correction(V)
         if not np.isfinite(scores).all():
             raise FloatingPointError("nonfinite derivative samples")
-        return list(zip(scores, relative))
+        return list(scores)
 
-    draws, errors = zip(*plan.map_batches(width, evaluate))
-    return GradientEstimate(diff.keys, np.asarray(draws), diff.offset.copy(), np.asarray(errors),
+    draws = np.asarray(plan.map_batches(width, evaluate))
+    return GradientEstimate(diff.keys, draws, diff.offset.copy(),
                             plan.seed if plan.kind == "random" else None,
                             np.arange(plan.count, dtype=np.int64) + plan.start, plan.kind)

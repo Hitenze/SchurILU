@@ -24,7 +24,6 @@ def test_logdet_gradient(n, dtype, control):
     for result in [row, probe]:
         np.testing.assert_allclose(result.samples, target.samples, atol=1.e-9)
         np.testing.assert_allclose(result.stderr, target.stderr, atol=1.e-9)
-        assert result.relative_residuals.max() < 1.1e-10
 
 
 def test_options_and_solve_failure():

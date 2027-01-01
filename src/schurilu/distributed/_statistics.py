@@ -94,10 +94,10 @@ def _scaled(rows, compute):
     return x, frexp(peak[0])[1]
 
 
-def _check_row_entries(A, name):
-    """Reject explicit complex rows with ||A - A*|| above 0.05 ||A||, as in serial Lanczos."""
+def _check_row_entries(A, name, limit=.05, real=False):
+    """Reject explicit rows with ||A - A*|| above limit ||A||, as in serial Lanczos."""
     X: Any = getattr(A, "_local_rows", None)
-    if X is None or X.dtype.kind != "c":
+    if X is None or not (real or X.dtype.kind == "c"):
         return
     rows = A.layout
     cuts = list(zip(rows.offsets[:-1], rows.offsets[1:]))
@@ -122,8 +122,8 @@ def _check_row_entries(A, name):
         blocks, adjoints = rows.checked("Hermitian check", split)
         received = _messages.alltoall(private_comm(rows.comm), adjoints)
         skew, size = map(sqrt, rows.sum(rows.checked("Hermitian check", squares, received)))
-    if skew > .05 * size:
-        raise ValueError(f"{name} must be Hermitian")
+    if skew > limit * size:
+        raise ValueError(f"{name} must be {'Hermitian' if X.dtype.kind == 'c' else 'symmetric'}")
 
 
 def _rounding_error(rows, apply, x):

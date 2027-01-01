@@ -33,15 +33,17 @@ def _check_hermitian(A, M, dtype):
                 raise ValueError(f"{label} must be Hermitian")
 
 
-def _check_entries(A, name):
-    """Reject an explicit matrix with ||A - A*|| above 0.05 ||A||."""
-    explicit = (issparse(A) or isinstance(A, np.ndarray)) and np.iscomplexobj(A)
+def _check_entries(A, name, limit=.05, real=False):
+    """Reject an explicit complex or, if asked, real matrix with ||A - A*|| above limit ||A||."""
+    explicit = (issparse(A) or isinstance(A, np.ndarray)) and (real or np.iscomplexobj(A))
     if explicit and A.ndim == 2 and A.shape[0] == A.shape[1]:
         A = csr_matrix(A) if issparse(A) else A
+        if A.dtype.kind in "biu":
+            A = A.astype(np.float64)
         parts = [X.data if issparse(X) else np.ravel(X) for X in (A - A.conj().T, A)]
         skew, size = [norm(X, check_finite=False) if X.size else 0. for X in parts]
-        if skew > .05 * size:
-            raise ValueError(f"{name} must be Hermitian")
+        if skew > limit * size:
+            raise ValueError(f"{name} must be {'Hermitian' if np.iscomplexobj(A) else 'symmetric'}")
 
 
 def _rounding_error(apply, x):
