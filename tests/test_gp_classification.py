@@ -135,7 +135,8 @@ def test_bounded_prediction_batches(monkeypatch):
                                     np.full(6, 2**63, dtype=np.uint64),
                                     np.array(["a", "b", None]*2, dtype=object),
                                     np.array(["a", 1]*3, dtype=object),
-                                    np.array([1, 2**70]*3, dtype=object)])
+                                    np.array([1, 2**70]*3, dtype=object),
+                                    ["a", float("nan")]*3, [1, "1", "a"]*2, ["a", None]*3])
 def test_bad_labels(labels):
     K = kernels.matrix(np.arange(6.)[:, None])
     with pytest.raises(ValueError):
@@ -237,3 +238,13 @@ def test_pickle(classes):
                            (classes*X[:, 0]).astype(int))
     again = pickle.loads(pickle.dumps(model))
     np.testing.assert_array_equal(again.predict(X).probabilities, model.predict(X).probabilities)
+
+
+def test_batch_size_of_a_small_integer_type():
+    X = np.linspace(0., 1., 40)[:, None]
+    K = kernels.matrix(X, length_scale=.2, noise=.05)
+    points = np.linspace(0., 1., 130)[:, None]
+    for labels in (X[:, 0] > .5, np.digitize(X[:, 0], [.3, .6])):
+        model = fit_classifier(K, labels)
+        np.testing.assert_allclose(model.predict(points, batch_size=np.int8(64)).probabilities,
+                                   model.predict(points).probabilities, atol=1e-12)

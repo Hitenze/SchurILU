@@ -33,6 +33,10 @@ def _responses(K, y):
     return data
 
 
+def _system(K, Y):
+    return [(K, Y)]    # one solve for all responses
+
+
 def regression_loss(K: Any, y: Any, *, rank: Optional[int] = None,
                     preconditioner: Optional[Callable] = None, tol: float = 1.e-8,
                     maxiter: int = 500, seed: int = 0, **estimate: Any) -> GPObjective:
@@ -45,7 +49,7 @@ def regression_loss(K: Any, y: Any, *, rank: Optional[int] = None,
     opts = options(K, rank, preconditioner, tol, maxiter, seed)
     data = _responses(K, y)
     Y = data[:, None] if data.ndim == 1 else data
-    return objective(K, Y, lambda A: (A,)*Y.shape[1], opts, **estimate)
+    return objective(K, Y, _system, opts, estimate)
 
 
 @dataclass(frozen=True)
@@ -105,12 +109,12 @@ def fit_regressor(K: Any, y: Any, *, rank: Optional[int] = None,
     opts = options(K, rank, preconditioner, tol, maxiter, seed)
     data = _responses(K, y)
     Y = data[:, None] if data.ndim == 1 else data
-    fitted, training = train(K, Y, lambda A: (A,)*Y.shape[1], opts, optimize)
+    fitted, training = train(K, Y, _system, opts, optimize)
     P = opts.build(fitted)
     weights, report = solve(fitted, data, P, opts)
     weights.setflags(write=False)
     info = dict(iterations=report.iterations, relative_residuals=report.relative_residuals,
-                rank=opts.rank, effective_rank=getattr(P, "effective_rank", None),
+                rank=opts.rank, effective_rank=P.effective_rank if opts.rank else None,
                 seed=opts.seed, tol=opts.tol,
                 optimizer_converged=None if training is None else training.converged)
     return GPRegressor(fitted, weights, training, info, P, opts)

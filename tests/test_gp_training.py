@@ -6,11 +6,11 @@ from scipy.sparse.linalg import aslinearoperator
 
 from schurilu import gp, kernels
 from schurilu.gp._common import options
-from schurilu.gp._training import objective, train
+from schurilu.gp._training import GPObjective, _minimize, objective, train
 
 
-def systems(K):
-    return (K,)
+def systems(K, Y):
+    return [(K, Y)]
 
 
 def problem():
@@ -32,8 +32,8 @@ def dense_score(X, y, values):
 def test_basis_scores_match_physical_finite_differences(rank):
     K, X, y = problem()
     opts = options(K, rank, None, 1.e-11, 80, 5)
-    out = objective(K, y, systems, opts, probes="basis", m=len(X),
-                    control_variate=rank is not None)
+    out = objective(K, y, systems, opts, dict(probes="basis", m=len(X),
+                                              control_variate=rank is not None))
     assert out.parameters == (("length_scale", 0), ("length_scale", 1), "amplitude", "noise")
     theta = np.array([.65, .95, 1.1, .22])
     np.testing.assert_array_equal(out.values, theta)
@@ -42,18 +42,21 @@ def test_basis_scores_match_physical_finite_differences(rank):
     for delta in np.eye(4)*1.e-5:
         derivative.append((dense_score(X, y, theta+delta)-dense_score(X, y, theta-delta))/2.e-5)
     np.testing.assert_allclose(out.gradient, derivative, rtol=1.e-7, atol=1.e-8)
-    assert out.info["max_relative_residual"] <= opts.tol
+    assert out.info["max_data_residual"] <= opts.tol
 
 
 def test_correlated_class_probes_and_standard_errors():
     K, _, y = problem()
     opts = options(K, None, None, 1.e-10, 50, 33)
-    a = objective(K, y, systems, opts, probes=9, m=7)
-    both = objective(K, np.hstack((y, y)), lambda K: (K, K), opts, probes=9, m=7)
-    np.testing.assert_allclose(both.loss, 2.*a.loss)
-    np.testing.assert_allclose(both.gradient, 2.*a.gradient)
-    for key in ("loss_stderr", "gradient_stderr"):
-        np.testing.assert_allclose(both.info[key], 2.*a.info[key])
+    a = objective(K, y, systems, opts, dict(probes=9, m=7))
+    both = objective(K, y, lambda K, Y: [(K, Y), (K, Y)], opts, dict(probes=9, m=7))
+    block = objective(K, np.hstack((y, y)), systems, opts, dict(probes=9, m=7))
+    for b in (both, block):
+        np.testing.assert_allclose(b.loss, 2.*a.loss)
+        np.testing.assert_allclose(b.gradient, 2.*a.gradient)
+        for key in ("loss_stderr", "gradient_stderr"):
+            np.testing.assert_allclose(b.info[key], 2.*a.info[key])
+    assert len(block.info["data_steps"]) == 1    # one solve for both responses
 
 
 def test_bounded_ard_training_and_final_report():
@@ -103,7 +106,7 @@ def test_fixed_zero_parameter():
     opts = options(K, None, None, 1.e-8, 100, 2)
     with pytest.raises(ValueError, match="positive"):
         train(K, y, systems, opts, dict(parameters=["noise"]))
-    score = objective(K, y, systems, opts, probes="basis", parameters="noise")
+    score = objective(K, y, systems, opts, dict(probes="basis", parameters="noise"))
     assert score.parameters == ("noise",) and score.values[0] == 0.
 
 
@@ -191,3 +194,45 @@ def test_wrong_option_is_named(wrong):
     K, _, y = problem()
     with pytest.raises((TypeError, ValueError), match="probe|noise"):
         gp.fit_regressor(K, y[:, 0], optimize=wrong)
+
+
+def test_repeated_failure_at_a_bound_is_not_convergence():
+    """The minimum is beyond the bound, where each step tries the same value again."""
+    def evaluate(v):
+        if v[0] > 1.1 - 1e-9:
+            raise np.linalg.LinAlgError("no solution")
+        u = np.log(v[0])
+        return GPObjective(50.*(u - 1.)**2, ("noise",), v, np.array([100.*(u - 1.)/v[0]]), {})
+
+    result = _minimize(np.array([1.]), ((.01, 1.1),), 100, 1e-8, 1e-5, 100, evaluate)
+    assert not result.converged and "fails" in result.message
+
+
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+def test_end_at_the_accuracy_of_the_estimates_is_convergence(dtype):
+    """Rounding or random probes end the line search before the gradient is zero."""
+    seed = 1 if dtype == "float32" else 0
+    d = 1 if dtype == "float32" else 10
+    rng = np.random.default_rng(seed)
+    X = rng.random((400, d))
+    y = np.sin(6*X[:, 0]) + .1*rng.normal(size=400)
+    K = kernels.matrix(X.astype(dtype), length_scale=.5, noise=.1)
+    training = gp.fit_regressor(K, y - y.mean(), optimize=True).training
+    assert training.converged
+    assert abs(training.final.gradient*training.final.values).max() < 1.
+
+
+def test_float32_length_scale_stays_within_its_bounds():
+    X = np.random.default_rng(0).random((60, 1)).astype(np.float32)
+    K = kernels.matrix(X, length_scale=[.15], noise=.1)
+    for bounds in ((.05, .2), (.1, .3)):
+        with pytest.warns(RuntimeWarning, match="length_scale"):
+            fit = gp.fit_regressor(K, np.sin(6.*X[:, 0]),
+                                   optimize=dict(bounds={"length_scale": bounds}))
+        assert bounds[0] <= float(fit.kernel.length_scale[0]) <= bounds[1]
+
+
+def test_complex_preconditioner_is_rejected():
+    K, _, y = problem()
+    with pytest.raises(TypeError, match="must be real"):
+        gp.regression_loss(K, y, preconditioner=lambda A: aslinearoperator(1j*np.eye(len(y))))

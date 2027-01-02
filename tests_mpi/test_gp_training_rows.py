@@ -1,18 +1,20 @@
 """One optimizer, shared physical trial points and collective failure paths."""
 
+import warnings
+
 import numpy as np
 import pytest
 
 pytest.importorskip("mpi4py")
 
-from schurilu import kernels
+from schurilu import estimators, gp, kernels
 from schurilu.distributed import RowLayout
 from schurilu.gp._common import options
 from schurilu.gp._training import objective, train
 
 
-def systems(K):
-    return (K,)
+def systems(K, Y):
+    return [(K, Y)]
 
 
 def problem():
@@ -27,8 +29,8 @@ def test_distributed_scores_against_dense():
     K, X, y = problem()
     rows = K.layout
     opts = options(K, 3, None, 1.e-10, 50, 9)
-    result = objective(K, rows.local(y), systems, opts, probes="basis", m=len(X),
-                       control_variate=True)
+    result = objective(K, rows.local(y), systems, opts,
+                       dict(probes="basis", m=len(X), control_variate=True))
     rows.require_same(result, "scores")
     A = np.exp(-.5*((X-X.T)/K.length_scale)**2) + K.noise*np.eye(len(X))
     weight = np.linalg.solve(A, y)
@@ -97,3 +99,42 @@ def test_solve_that_fails_on_one_rank_during_line_search():
     assert result.converged and result.final.loss < result.initial.loss
     (values, reason), = result.failures
     assert "injected" in reason and len(called) == len(result.history) + 1
+
+
+def test_warning_as_an_error_is_raised_by_all():
+    K, X, y = problem()
+    config = dict(parameters="amplitude", bounds={"amplitude": (.99, 1.01)})
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        with pytest.raises((RuntimeError, RuntimeWarning), match="bound of amplitude"):
+            gp.fit_regressor(K, K.layout.local(y), optimize=config)
+
+
+@pytest.mark.parametrize("name", ["opts", "fitting", "unknown"])
+def test_wrong_option_on_one_rank(name):
+    K, X, y = problem()
+    with pytest.raises(TypeError, match=name):
+        gp.regression_loss(K, K.layout.local(y), **({name: 1} if K.layout.rank == 0 else {}))
+
+
+def test_preconditioner_of_each_process_is_not_used_for_the_determinant():
+    K, X, y = problem()
+    rows = K.layout
+
+    class Local:
+        """Twice the identity, whose determinant here counts only the rows of the process."""
+        def solve(self, x):
+            return x/2.
+        matvec = solve
+
+        def factor(self, x, inverse_transpose=False):
+            return x/2.**.5 if inverse_transpose else x*2.**.5
+
+        def logdet(self):
+            return np.log(2.)
+
+    options = dict(probes="basis", m=6)
+    loss = gp.regression_loss(K, rows.local(y), preconditioner=lambda A: Local(), **options).loss
+    np.testing.assert_allclose(loss, gp.regression_loss(K, rows.local(y), **options).loss)
+    with pytest.raises(TypeError, match="layout"):
+        estimators.logdet(K, P=Local())

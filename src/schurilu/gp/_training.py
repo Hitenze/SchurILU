@@ -18,6 +18,8 @@ from schurilu.estimators._probes import _stderr
 from ._common import checked, same, solve, total
 
 _NAMES = ("length_scale", "amplitude", "noise")
+# A change of the log likelihood by this much is within the uncertainty of one parameter.
+_GAIN = .5
 
 
 @dataclass(frozen=True)
@@ -86,7 +88,7 @@ def _parameters(K, requested, fitting):
     return tuple(keys)
 
 
-def _estimate_options(K, fitting, *, parameters=None, probes=8, m=None, batch_size=8,
+def _estimate_options(K, fitting, /, *, parameters=None, probes=8, m=None, batch_size=8,
                       control_variate=None, **unknown):
     if unknown:
         raise TypeError(f"unknown training options: {', '.join(sorted(map(str, unknown)))}")
@@ -106,10 +108,17 @@ def _evaluate(K, targets, systems, opts, settings):
     rows = getattr(K, "layout", None)
     keys = settings["parameters"]
     P = opts.build(K)
-    factored = all(callable(getattr(P, f, None)) for f in ("factor", "solve", "logdet"))
-    control = settings["control_variate"]
-    if control is None:
-        control = factored and callable(getattr(P, "derivative", None))
+
+    def abilities():
+        # Without the layout, P can be a part of each process, which has no common determinant.
+        factored = (rows is None or getattr(P, "layout", None) is not None) and all(
+            callable(getattr(P, f, None)) for f in ("factor", "solve", "logdet"))
+        control = settings["control_variate"]
+        if control is None:
+            control = factored and callable(getattr(P, "derivative", None))
+        return factored, control
+
+    factored, control = checked(rows, "GP quadrature preconditioner", abilities)
     same(rows, (factored, control), "GP quadrature preconditioner")
     derivatives = {key: _partial(K, key) for key in keys}
     probes = dict(probes=settings["probes"], seed=opts.seed, batch_size=settings["batch_size"])
@@ -119,34 +128,29 @@ def _evaluate(K, targets, systems, opts, settings):
     lanczos_steps = 0
     max_residual = 0.
     trace_samples = None
-    trace_cache = None
     tail = 0.
     info = dict(settings, seed=opts.seed, control_variate=control, preconditioned_logdet=factored,
                 loss_stderr=np.nan, gradient_stderr=np.full(len(keys), np.nan))
-    for j, A in enumerate(systems(K)):
-        y = targets[:, j]
-        x, report = solve(A, y, P, opts)
-        # Multiple regression outputs share a covariance. Compute the
-        # probe terms once, preserving their contribution to each score.
-        if trace_cache is None or trace_cache[0] is not A:
-            determinant = estimators.logdet(A, m=settings["m"], P=P if factored else None,
-                                            **probes)
-            gradient = estimators.logdet_gradient(
-                A, P=P, parameters=keys, derivatives=derivatives, tol=opts.tol,
-                maxiter=opts.maxiter, control_variate=control, **probes)
-            trace_cache = A, determinant, gradient
-        _, determinant, gradient = trace_cache
-        data = total(rows, np.asarray([y @ x] + [x @ (D @ x) for D in derivatives.values()]))
-        loss += .5*(A.shape[0]*np.log(2.*np.pi) + data[0] + determinant.value)
-        scores += .5*(gradient.value - data[1:])
-        tail += .5*float(np.mean(determinant.tail))
+    for A, Y in systems(K, targets):
+        X, report = solve(A, Y, P, opts)
+        determinant = estimators.logdet(A, m=settings["m"], P=P if factored else None, **probes)
+        gradient = estimators.logdet_gradient(
+            A, P=P, parameters=keys, derivatives=derivatives, tol=opts.tol,
+            maxiter=opts.maxiter, control_variate=control, **probes)
+        # The responses of a regression share the determinant.
+        k = Y.shape[1]
+        data = total(rows, np.asarray([np.vdot(Y, X)] + [np.vdot(X, D @ X)
+                                                         for D in derivatives.values()]))
+        loss += .5*(k*A.shape[0]*np.log(2.*np.pi) + data[0] + k*determinant.value)
+        scores += .5*(k*gradient.value - data[1:])
+        tail += .5*k*float(np.mean(determinant.tail))
         iterations.append(report.iterations)
         max_residual = max(max_residual, float(report.relative_residuals.max()))
         lanczos_steps = max(lanczos_steps, int(determinant.steps.max()))
         if determinant.seed is not None and len(determinant.samples) > 1:
             # The same random probes are reused across classes. Sum by
             # probe before estimating uncertainty to include covariance.
-            samples = np.column_stack((determinant.samples, gradient.samples))
+            samples = k*np.column_stack((determinant.samples, gradient.samples))
             trace_samples = samples if trace_samples is None else trace_samples + samples
     if not np.isfinite(loss) or not np.isfinite(scores).all():
         raise FloatingPointError("nonfinite GP objective or gradient")
@@ -154,11 +158,11 @@ def _evaluate(K, targets, systems, opts, settings):
         stderr = .5*_stderr(trace_samples)
         info.update(loss_stderr=float(stderr[0]), gradient_stderr=stderr[1:])
     info.update(loss_truncation=abs(tail), data_steps=tuple(iterations),
-                max_lanczos_steps=lanczos_steps, max_relative_residual=max_residual)
+                max_lanczos_steps=lanczos_steps, max_data_residual=max_residual)
     return GPObjective(float(loss), keys, np.asarray([_value(K, k) for k in keys]), scores, info)
 
 
-def objective(K, targets, systems, opts, **estimate):
+def objective(K, targets, systems, opts, estimate):
     rows = getattr(K, "layout", None)
     settings = checked(rows, "GP estimator options",
                        lambda: _estimate_options(K, False, **estimate))
@@ -198,6 +202,10 @@ def _bounds(K, keys, supplied):
         lo, hi = check_real(lo, "lower bound"), check_real(hi, "upper bound")
         if lo <= 0. or lo >= hi or not lo <= value <= hi:
             raise ValueError(f"bounds for {key} must be positive, ordered and contain {value}")
+        if group == "length_scale":    # kept in the precision of K
+            a, b = K.dtype.type(lo), K.dtype.type(hi)
+            lo = float(a if float(a) >= lo else np.nextafter(a, b))
+            hi = float(b if float(b) <= hi else np.nextafter(b, a))
         limits.append((lo, hi))
     return tuple(limits)
 
@@ -222,6 +230,7 @@ def _minimize(values, limits, steps, ftol, gtol, count, evaluate):
     """Run only on rank zero. Bounds and reported scores use physical units."""
     cache: Dict[Tuple[float, ...], GPObjective] = {}
     failures: Dict[Tuple[float, ...], Tuple[np.ndarray, str]] = {}
+    fails = 0    # with repetitions
     bounds = np.asarray(limits)
     start = np.log(values)
 
@@ -234,9 +243,11 @@ def _minimize(values, limits, steps, ftol, gtol, count, evaluate):
         return cache[key]
 
     def value_gradient(x):
+        nonlocal fails
         try:
             item = candidate(x)
         except (np.linalg.LinAlgError, FloatingPointError) as exc:
+            fails += 1
             failures[tuple(x)] = np.exp(x), str(exc)
             # Rise quadratically from the best point, which shortens the step.
             origin, best = min(cache.items(), key=lambda pair: pair[1].loss)
@@ -250,17 +261,26 @@ def _minimize(values, limits, steps, ftol, gtol, count, evaluate):
     initial = candidate(start)
     failed = [0, 0]    # failures before each of the last two steps
     def mark(_):
-        failed[:] = failed[1], len(failures)
+        failed[:] = failed[1], fails
     result = minimize(value_gradient, start, jac=True, method="L-BFGS-B", bounds=np.log(bounds),
                       callback=mark,
                       options=dict(maxiter=steps, ftol=ftol, gtol=gtol))
     final = cache.get(tuple(result.x))
-    success, message = bool(result.success) and final is not None, str(result.message)
-    if success and len(failures) > failed[0]:
-        # The step was small since solves failed, not since this is a minimum.
-        success, message = False, "stopped next to parameters at which a solve fails"
+    success, message = False, str(result.message)
     if final is None:
         final = min(cache.values(), key=lambda item: item.loss)
+    elif fails > failed[0]:
+        # The step was small since solves failed, not since this is a minimum.
+        message = "stopped next to parameters at which a solve fails"
+    elif result.status != 1:    # the limit of steps
+        # The line search can end at the accuracy of the estimates. What counts is the decrease
+        # that the gradient and the curvature still promise.
+        x, g = result.x, result.jac
+        g = np.where(np.clip(x - g, *np.log(bounds).T) == x, 0., g)
+        gain = .5*count*float(g @ (result.hess_inv @ g))
+        success = gain < _GAIN
+        if result.status:
+            message = f"the estimates allow no further decrease, a gain of {gain:.1g} is left"
     return GPTraining(initial, final, tuple(cache.values()), int(result.nit), success,
                       message, tuple(failures.values()))
 
@@ -317,7 +337,12 @@ def train(K, targets, systems, opts, optimize):
                 error = exc
     ends = [key for key, value, (lo, hi) in zip(keys, result.final.values, limits)
             if not lo*(1. + 1e-6) < value < hi*(1. - 1e-6)]
-    if ends and (rows is None or rows.rank == 0):
-        warnings.warn(f"training stopped at a bound of {', '.join(map(str, ends))}. Set wider "
-                      "bounds or start closer", RuntimeWarning, stacklevel=3)
+    if ends:
+        text = (f"training stopped at a bound of {', '.join(map(str, ends))}. Set wider bounds "
+                "or start closer")
+        if rows is None:
+            warnings.warn(text, RuntimeWarning, stacklevel=3)
+        else:    # by one process, but an exception from it goes to all
+            rows.checked("GP training", lambda: rows.rank or warnings.warn(
+                text, RuntimeWarning, stacklevel=7))
     return _replace(K, keys, result.final.values), result

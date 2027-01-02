@@ -35,6 +35,9 @@ solves. `batch_size` is the number of points per solve.
 ## Classification
 
 ```python
+import numpy as np
+from schurilu import gp, kernels
+
 points = np.linspace(-1., 1., 40)[:, None]
 labels = np.where(points[:, 0] < 0., "west", "east")
 K = kernels.matrix(points, length_scale=.3, noise=.02)
@@ -58,10 +61,15 @@ default. Set a larger `rank` for a small noise or a short length scale, or
 matrix:
 
 ```python
+import numpy as np
+from schurilu import gp, kernels
+
 def prepare(A):
     return kernels.afn(A, rank=10, neighbors=8)
 
-model = gp.fit_classifier(K, labels, preconditioner=prepare)
+X = np.random.default_rng(0).random((300, 2))
+K = kernels.matrix(X, length_scale=.3, noise=.01)
+model = gp.fit_regressor(K, np.sin(6*X[:, 0]), preconditioner=prepare)
 ```
 
 A [compressed matrix](kernel-hierarchies.md) can serve the same way, as
@@ -104,7 +112,9 @@ early, so compare a few starting points.
 `probes="basis"` with `m=n` gives the exact likelihood of a small problem.
 
 `model.training` holds `initial`, `final` and all trials in `history`, with
-`converged` and `message` of the optimizer. A parameter that ends at a bound gives
+`converged` and `message`. The estimates limit the accuracy of the minimum, so
+`converged` means that gradient and curvature promise a further decrease of the
+loss by less than 0.5. A parameter that ends at a bound gives
 a warning. When a trial fails, for example at a tiny noise, the optimizer takes a
 shorter step and `failures` lists it. If it stops there, `converged` is false.
 
@@ -115,11 +125,16 @@ and gradient once.
 
 With a row layout each process passes its own points, observations and prediction
 points, and receives the predictions for its own points. All calls are
-collective.
+collective. The determinant uses a preconditioner of your own only if it acts on
+all rows and has the `layout` of `K`.
 
 ```python
-from schurilu import distributed as dist
+# mpiexec -n 4 python example.py
+import numpy as np
+from schurilu import distributed as dist, gp, kernels
 
+X = np.linspace(0., 1., 200)[:, None]
+y = np.sin(7*X[:, 0]) + .1*np.random.default_rng(1).standard_normal(200)
 rows = dist.RowLayout.from_global_size(len(X))
 K = kernels.matrix(X[rows.rows], length_scale=.5, noise=.1, layout=rows)
 model = gp.fit_regressor(K, y[rows.rows], optimize=True)

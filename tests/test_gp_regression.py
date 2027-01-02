@@ -19,7 +19,7 @@ def test_float32_kernel_with_default_score_tolerance(rank):
     K = kernels.matrix(X, length_scale=.26, noise=.31)
     score = regression_loss(K, y, rank=rank, control_variate=rank is not None,
                             probes="basis", maxiter=48)
-    assert score.info["max_relative_residual"] <= 1.e-8
+    assert score.info["max_data_residual"] <= 1.e-8
     # Use the rounded covariance and derivatives actually represented by K.
     I = np.eye(len(y))
     A = K @ I

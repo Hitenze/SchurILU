@@ -52,6 +52,8 @@ def _controls(plan, P, m, reorth, determinant, logdet_P):
         if P is not None:
             if not callable(getattr(P, "factor", None)) or not callable(getattr(P, "solve", None)):
                 raise TypeError("preconditioned probes require P.factor and P.solve")
+            if plan.rows is not None and getattr(P, "layout", None) is None:
+                raise TypeError("P must act on all rows of A and have its layout")
             if determinant and logdet_P is None and not callable(getattr(P, "logdet", None)):
                 raise TypeError("provide P.logdet() or an explicit logdet_P")
         given = None if logdet_P is None else _real(logdet_P, "logdet_P")

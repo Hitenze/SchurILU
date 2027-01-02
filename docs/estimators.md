@@ -33,7 +33,8 @@ A preconditioner `P = F Fᴴ` needs `P.solve`, `P.factor` and `P.logdet()`. The
 in `pcg(K, b, M=P)`. `logdet(A, P=P)` adds `log det P` to an estimate of the remaining part,
 which needs fewer steps and has less variance. `logdet_P` supplies the log determinant when
 `P` has no such method. In a class of your own, `factor(x, inverse_transpose=False)` returns
-`F x` or, if true, `F⁻ᴴ x`. `slq(A, f, P=P)` estimates `tr f(F⁻¹ A F⁻ᴴ)`.
+`F x` or, if true, `F⁻ᴴ x`. For a distributed matrix it also needs the `layout` of `A`.
+`slq(A, f, P=P)` estimates `tr f(F⁻¹ A F⁻ᴴ)`.
 
 ## Errors
 

@@ -60,12 +60,15 @@ class SolveOptions:
             K = K.with_params(noise=K.noise + self.extra_noise)
         if self.rank is not None:
             return kernels.nystrom(K, rank=self.rank, seed=self.seed)
-        rows = getattr(K, "layout", None)
-        P = checked(rows, "GP preconditioner factory", self.preconditioner, K)
-        same(rows, P is None, "GP preconditioner")
-        if P is None:
-            raise TypeError("preconditioner(K) must return an inverse action")
-        return P
+
+        def make():
+            P = self.preconditioner(K)
+            if P is None:
+                raise TypeError("preconditioner(K) must return an inverse action")
+            if np.dtype(getattr(P, "dtype", None) or float).kind == "c":
+                raise TypeError("the preconditioner must be real")
+            return P
+        return checked(getattr(K, "layout", None), "GP preconditioner factory", make)
 
 
 def options(K, rank, preconditioner, tol, maxiter, seed, extra_noise=0.):
@@ -132,7 +135,8 @@ def solve(A, B, P, opts):
     relative = residuals / np.where(rhs_norms > 0., rhs_norms, 1.)
     if not np.all(relative <= opts.tol):
         raise np.linalg.LinAlgError("GP PCG failed independent residual verification")
-    return X, SolveReport(steps, relative, residuals, rhs_norms)
+    # Columns that are solved apart from the others add to the number of steps.
+    return X, SolveReport(min(steps, opts.maxiter), relative, residuals, rhs_norms)
 
 
 def _cross(K, Xnew):

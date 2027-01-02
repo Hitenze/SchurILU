@@ -37,6 +37,8 @@ def _concentration(alpha):
 
 def _labels(labels, n):
     x = np.asarray(labels)
+    if x.dtype.kind == "U" and not hasattr(labels, "dtype"):
+        x = np.asarray(labels, dtype=object)    # a number or NaN in a list became text
     if x.shape != (n,):
         raise ValueError(f"labels must be a vector of {n} local labels")
     if x.dtype.kind in "OT":
@@ -96,6 +98,10 @@ def _system(K, noise):
                                             rmatmat=apply, dtype=float)
 
 
+def _pairs(build):
+    return lambda K, Y: ((A, Y[:, [j]]) for j, A in enumerate(build(K)))
+
+
 def _problem(K, labels, alpha, rank, preconditioner, tol, maxiter, seed):
     rows = getattr(K, "layout", None)
     alpha = checked(rows, "Dirichlet concentration", _concentration, alpha)
@@ -104,10 +110,10 @@ def _problem(K, labels, alpha, rank, preconditioner, tol, maxiter, seed):
     same(rows, alpha, "Dirichlet concentration")
     classes, y, noise = _targets(K, labels, alpha)
 
-    def systems(kernel):
+    def build(kernel):
         return tuple(_system(kernel, d) for d in noise.T)
 
-    return alpha, classes, y, systems, opts
+    return alpha, classes, y, build, opts
 
 
 def classification_loss(K: Any, labels: Any, *, alpha: float = .01, rank: Optional[int] = None,
@@ -118,8 +124,8 @@ def classification_loss(K: Any, labels: Any, *, alpha: float = .01, rank: Option
     The class-specific label variances and targets are held fixed. The
     estimator options are those of regression_loss.
     """
-    _, _, y, systems, opts = _problem(K, labels, alpha, rank, preconditioner, tol, maxiter, seed)
-    return objective(K, y, systems, opts, **estimate)
+    _, _, y, build, opts = _problem(K, labels, alpha, rank, preconditioner, tol, maxiter, seed)
+    return objective(K, y, _pairs(build), opts, estimate)
 
 
 def _integration_options(samples, quadrature, seed):
@@ -241,6 +247,7 @@ class GPClassifier:
         quadrature or the Monte Carlo standard error, respectively.
         """
         rows = getattr(self.kernel, "layout", None)
+        batch_size = checked(rows, "batch_size", check_int, batch_size, "batch_size", 1)
         if seed is None:
             seed = self._options.seed
         settings = checked(rows, "probability integration", _integration_options,
@@ -277,7 +284,7 @@ def fit_classifier(K: Any, labels: Any, *, alpha: float = .01, rank: Optional[in
     """
     alpha, classes, y, build, opts = _problem(K, labels, alpha, rank, preconditioner,
                                              tol, maxiter, seed)
-    K, training = train(K, y, build, opts, optimize)
+    K, training = train(K, y, _pairs(build), opts, optimize)
     systems = build(K)
     P = opts.build(K)
     weights = np.empty_like(y)
@@ -290,7 +297,7 @@ def fit_classifier(K: Any, labels: Any, *, alpha: float = .01, rank: Optional[in
     classes.setflags(write=False)
     weights.setflags(write=False)
     info = dict(method="dirichlet", iterations=iterations, relative_residuals=residuals,
-                rank=opts.rank, effective_rank=getattr(P, "effective_rank", None),
+                rank=opts.rank, effective_rank=P.effective_rank if opts.rank else None,
                 seed=opts.seed, tol=opts.tol,
                 optimizer_converged=None if training is None else training.converged)
     return GPClassifier(K, classes, alpha, weights, info, systems, P, opts, training)
