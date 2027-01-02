@@ -46,6 +46,33 @@ bool csr_matmat(idx_t nrows, idx_t ncols, idx_t k, const I *indptr, const I *ind
     return !bad;
 }
 
+// Whether all column indices of the n rows lie in [0, ncols).
+template <class I>
+bool columns_in_range(idx_t n, idx_t ncols, const I *indptr, const I *indices) {
+    bool ok = true;
+    for (idx_t i = 0; i < n; ++i)
+        for (idx_t p = idx_t(indptr[i]); p < idx_t(indptr[i + 1]); ++p)
+            ok &= (indices[p] >= 0) & (idx_t(indices[p]) < ncols);
+    return ok;
+}
+
+// One step of the recurrence of cheb_apply for a vector, each row at once: W_j from W = W_{j-1}
+// and Next = W_{j-2}, which it replaces, and Y += m W_j. The first step does not read Next.
+// A can have further columns after the first n, the rows of other processes.
+template <class I>
+void cheb_step(idx_t n, const I *indptr, const I *indices, const double *data, bool first,
+               double m, double cc, double dd, const double *W, double *Next, double *Y) {
+    const double scale = 2.0 / dd;
+    for (idx_t i = 0; i < n; ++i) {
+        double s = 0.0;
+        for (idx_t p = idx_t(indptr[i]); p < idx_t(indptr[i + 1]); ++p)
+            s += data[p] * W[indices[p]];
+        s -= cc * W[i];
+        Next[i] = first ? s / dd : scale * s - Next[i];
+        Y[i] += m * Next[i];
+    }
+}
+
 // Y = sum_j mu[j] T_j((A - cc I) / dd) X for a square CSR matrix A (n x n)
 // and a row-major block X (n x k), by the Chebyshev three-term recurrence
 //   W0 = X,  W1 = (A W0 - cc W0) / dd,  W_{j+1} = (2/dd) (A W_j - cc W_j) - W_{j-1}.
@@ -60,25 +87,11 @@ bool cheb_apply(idx_t n, idx_t k, const I *indptr, const I *indices, const doubl
 
     const double scale = 2.0 / dd;
     if (k == 1) {
-        bool ok = true;
-        for (idx_t i = 0; i < n; ++i)
-            for (idx_t p = idx_t(indptr[i]); p < idx_t(indptr[i + 1]); ++p)
-                ok &= (indices[p] >= 0) & (idx_t(indices[p]) < n);
-        if (!ok) return false;
-        // Each row goes through all steps of the recurrence at once.
-        std::vector<double> w0(X, X + n), w1(n);
+        if (!columns_in_range(n, n, indptr, indices)) return false;
+        std::vector<double> w0(n), w1(X, X + n);
         for (idx_t j = 1; j < nmu; ++j) {
-            const double m = mu[j], *w = j == 1 ? w0.data() : w1.data();
-            double *next = j == 1 ? w1.data() : w0.data();
-            for (idx_t i = 0; i < n; ++i) {
-                double s = 0.0;
-                for (idx_t p = idx_t(indptr[i]); p < idx_t(indptr[i + 1]); ++p)
-                    s += data[p] * w[indices[p]];
-                s -= cc * w[i];
-                next[i] = j == 1 ? s / dd : scale * s - next[i];
-                Y[i] += m * next[i];
-            }
-            if (j > 1) w0.swap(w1);  // now w0 = W_{j-1}, w1 = W_j
+            w0.swap(w1);
+            cheb_step(n, indptr, indices, data, j == 1, mu[j], cc, dd, w0.data(), w1.data(), Y);
         }
         return true;
     }

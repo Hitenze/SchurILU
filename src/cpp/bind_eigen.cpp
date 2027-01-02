@@ -15,6 +15,8 @@ template <class T> using In1 = nb::ndarray<const T, nb::ndim<1>, nb::c_contig, n
 using InBlock = nb::ndarray<const double, nb::c_contig, nb::device::cpu>;
 using OutBlock = nb::ndarray<double, nb::c_contig, nb::device::cpu>;
 
+using Out1 = nb::ndarray<double, nb::ndim<1>, nb::c_contig, nb::device::cpu>;
+
 template <class I>
 static void check_csr(idx_t nrows, const In1<I> &Ap, const In1<I> &Aj, const In1<double> &Ax) {
     if (nrows < 0) throw nb::value_error("negative matrix size");
@@ -68,6 +70,26 @@ template <class I> static void bind_index(nb::module_ &m) {
           nb::arg("indptr").noconvert(), nb::arg("indices").noconvert(), nb::arg("data"),
           nb::arg("n"), nb::arg("mu"), nb::arg("cc"), nb::arg("dd"), nb::arg("X"), nb::arg("Y").noconvert(),
           "Y[:] = sum_j mu[j] T_j((A - cc I)/dd) X by the three-term recurrence.");
+    m.def("cheb_step",
+          [](In1<I> Ap, In1<I> Aj, In1<double> Ax, idx_t n, bool first, double mu, double cc,
+             double dd, In1<double> W, Out1 Next, Out1 Y) {
+              // The first step checks the matrix for the later ones, which reuse it.
+              if (first) {
+                  check_csr<I>(n, Ap, Aj, Ax);
+                  if (!schurilu_eigen::columns_in_range<I>(n, idx_t(W.shape(0)), Ap.data(), Aj.data()))
+                      throw nb::value_error("column index out of range");
+              }
+              if (n < 0 || Ap.shape(0) != size_t(n) + 1 || W.shape(0) < size_t(n) ||
+                  Next.shape(0) != W.shape(0) || Y.shape(0) != size_t(n))
+                  throw nb::value_error("vector lengths do not match the matrix");
+              nb::gil_scoped_release release;
+              schurilu_eigen::cheb_step<I>(n, Ap.data(), Aj.data(), Ax.data(), first, mu, cc, dd,
+                                          W.data(), Next.data(), Y.data());
+          },
+          nb::arg("indptr").noconvert(), nb::arg("indices").noconvert(), nb::arg("data").noconvert(),
+          nb::arg("n"), nb::arg("first"), nb::arg("mu"), nb::arg("cc"), nb::arg("dd"),
+          nb::arg("W").noconvert(), nb::arg("Next").noconvert(), nb::arg("Y").noconvert(),
+          "One step of cheb_apply for the rows of one process.");
 }
 
 } // namespace
