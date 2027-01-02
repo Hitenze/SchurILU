@@ -184,7 +184,8 @@ def test_parameter_at_a_bound_warns():
 def test_training_keeps_the_cache():
     K, _, y = problem()
     K = K.cached(max_bytes=10**6)
-    model = gp.fit_regressor(K, y[:, 0], optimize=dict(max_steps=2))
+    with pytest.warns(RuntimeWarning, match="training did not converge"):
+        model = gp.fit_regressor(K, y[:, 0], optimize=dict(max_steps=2))
     assert model.kernel.storage == "cached" and model.kernel.cache_bytes == K.cache_bytes
     assert model.kernel.noise != K.noise
 
@@ -236,3 +237,13 @@ def test_complex_preconditioner_is_rejected():
     K, _, y = problem()
     with pytest.raises(TypeError, match="must be real"):
         gp.regression_loss(K, y, preconditioner=lambda A: aslinearoperator(1j*np.eye(len(y))))
+
+
+def test_loose_ftol_is_not_called_convergence():
+    rng = np.random.default_rng(1)
+    X = rng.uniform(size=(150, 2))
+    y = np.sin(6*X[:, 0]) + .1*rng.normal(size=150)
+    with pytest.warns(RuntimeWarning, match="ftol or gtol is met, a gain of"):
+        model = gp.fit_regressor(kernels.matrix(X, noise=.3, length_scale=.1), y,
+                                 optimize=dict(ftol=.1))
+    assert not model.training.converged and "CONVERGENCE" not in model.training.message

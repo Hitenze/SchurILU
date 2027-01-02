@@ -100,3 +100,32 @@ def test_nonsymmetric_rows():
     A = 2.*np.eye(30) - np.eye(30, k=-1)
     with pytest.raises(ValueError, match="A must be symmetric"):
         est.logdet(RowOperator.from_local_matrix(rows, rows.local(A)))
+
+
+def test_replaced_products_and_local_preconditioner():
+    r = RowLayout.from_global_size(8)
+    d = np.arange(1., 9.)
+
+    class Doubled(RowOperator):
+        def matvec(self, x):
+            return 2. * super().matvec(x)
+
+    A = Doubled(r, lambda x: d[r.rows] * x, matmat=lambda X: d[r.rows, None] * X)
+    assert est.trace(A, probes="basis").value == pytest.approx(72.)
+    assert est.logdet(A, probes="basis").value == pytest.approx(np.log(2. * d).sum())
+
+    class Local:
+        """An inverse for the rows of this process."""
+        shape = (r.nloc, r.nloc)
+
+        def solve(self, x):
+            return x / d[r.rows]
+
+        def factor(self, x, inverse_transpose=False):
+            return x
+
+    D = RowOperator(r, lambda x: d[r.rows] * x)
+    g = est.logdet_gradient(D, derivatives={"a": D}, P=Local(), probes=4)
+    assert g.value == pytest.approx([8.])
+    with pytest.raises(TypeError, match="P must act on all rows"):
+        est.slq(D, np.log, P=Local())

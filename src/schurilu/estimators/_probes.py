@@ -6,9 +6,10 @@ from typing import Any, Optional
 
 import numpy as np
 from scipy.linalg import norm
+from scipy.sparse import issparse
 
 import schurilu
-from schurilu._operators import on_columns
+from schurilu._operators import block_product, on_columns, own_action
 from schurilu._params import check_int
 from schurilu.krylov._vectors import require_serial
 from schurilu.krylov.planczos import _check_entries, _check_hermitian, _rounding_error
@@ -106,7 +107,10 @@ class _Probes:
                 self.begin, self.end = self.rows.start, self.rows.stop
             self.nloc = self.end - self.begin
             if P is not None:
-                if getattr(P, "shape", shape) != shape:
+                size: Any = getattr(P, "shape", shape)
+                # P of a distributed solve can act on the rows of this process alone.
+                local = self.rows is not None and getattr(P, "layout", None) is None
+                if size != shape and not (local and size == (self.nloc, self.nloc)):
                     raise ValueError("P must match A")
                 if self.rows is None:
                     if getattr(P, "layout", None) is not None:
@@ -161,12 +165,20 @@ class _Probes:
         """D V for an operator, a callback on columns or an object that only has @."""
         whole = callable(getattr(D, "__matmul__", None))
         if self.rows is None or not whole:
-            if whole and not hasattr(D, "matvec"):
+            array = isinstance(D, np.ndarray) or issparse(D)
+            if array or whole and own_action(D, False, blocks=True):
                 return _validate(D @ V.copy(), V.shape, dtype)
             return self.local("operator product", on_columns(D, self.nloc, dtype, False), V)
         # A distributed product communicates, so the copies around it are separate steps.
         x = self.local("operator input", np.array, V)
-        out = self.local("operator product", lambda: D @ x)
+
+        def apply():
+            if getattr(D, "matvec", None) is None:
+                return D @ x
+            block = block_product(D)
+            return (np.column_stack([D.matvec(v.copy()) for v in x.T]) if block is None else
+                    block(x))
+        out = self.local("operator product", apply)
         return self.local("operator output", _validate, out, V.shape, dtype)
 
     def vector(self, i):
@@ -204,7 +216,7 @@ class _Probes:
         # can be too, from rounding errors.
         if np.any(v.imag):
             size, imag = self.column_norms(X), np.abs(v.imag)
-            for j in np.flatnonzero(imag > .5*size*self.column_norms(Y)):
+            for j in np.flatnonzero(imag > .05*size*self.column_norms(Y)):
                 if not imag[j] <= 10.*size[j]*self.rounding_error(apply, X[:, j]):
                     raise ValueError(f"{name} must be Hermitian")
         return v.real
