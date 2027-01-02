@@ -1,6 +1,7 @@
 #include "bind_common.hpp"
 #include "block.hpp"
 #include "iluc.hpp"
+#include "match.hpp"
 #include "order.hpp"
 #include "reorder.hpp"
 #include "ddpq.hpp"
@@ -155,6 +156,16 @@ template <class I> static void bind_order(nb::module_ &m) {
             return to_numpy(std::move(perm));
         },
         nb::arg("Ap"), nb::arg("Aj"), nb::arg("n"), nb::arg("leaf") = 256);
+    m.def("match_rows", [](In1<I> p, In1<I> j, In1<double> mag, idx_t n) {
+        check_csr(n, 0, p, j, mag.shape(0));
+        std::vector<double> u, v;
+        auto rows = [&] {
+            nb::gil_scoped_release release;
+            return match_rows(n, p.data(), j.data(), mag.data(), u, v);
+        }();
+        return nb::make_tuple(to_numpy(std::move(rows)), to_numpy(std::move(u)),
+                              to_numpy(std::move(v)));
+    });
 }
 
 #include "bind_partition.hpp"

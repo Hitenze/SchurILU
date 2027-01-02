@@ -6,10 +6,12 @@ from typing import Any
 import numpy as np
 import pytest
 import torch
+from pivot_cases import (NAMES, SCALED, backward_error, componentwise_error, far_apart,
+                         pivot_case, scaled_case)
 from scipy import sparse
 
 import schurilu as si
-from schurilu.gpu import _cudss, _dense, _direct, cudss, dense_lu
+from schurilu.gpu import GpuMatrix, _cudss, _dense, _direct, cudss, dense_lu
 from schurilu.utils import fd3d
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs an NVIDIA GPU")
@@ -116,23 +118,73 @@ def cyclic(n, weak=1e-3):
 
 @pytest.mark.parametrize("dtype", DTYPES)
 def test_zero_diagonal(dtype):
-    """Matching handles it in a whole matrix. Schur mode has no matching and must at least warn."""
-    n = 300
-    A = cyclic(n).astype(dtype)
-    b = rhs(n, 2, dtype)
+    """cuDSS matches the rows of a whole matrix itself."""
+    A = cyclic(300).astype(dtype)
+    b = rhs(300, 2, dtype)
     assert residual(A, quiet(cudss, A).solve(b), b) < 1e4 * np.finfo(dtype).eps
-    P = sparse.block_diag((cyclic(200), matrix(100))) + 0.01 * sparse.random(300, 300, 0.02, random_state=1)
-    P = sparse.csr_matrix(P, dtype=dtype)
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        M = cudss(P, nB=200)
-        try:
-            error = residual(P, M.with_schur_solver(dense_lu(M.S)).solve(b), b)
-        except (RuntimeError, ValueError):  # S is singular or has overflowed
-            error = np.inf
-    print(f"Schur mode, zero diagonal: {M.n_pivot_replaced} pivots replaced, residual {error:.1e}")
-    # The trial solve warns above the square root of the machine precision.
-    assert caught or error < (1e-6 if np.finfo(dtype).eps < 1e-10 else 1e-2)
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize("name", NAMES)
+def test_rows_of_the_leading_block_are_matched(name, dtype):
+    """Schur mode has no matching, so SchurILU orders the rows of B."""
+    A, nB = pivot_case(name, dtype)
+    double = np.finfo(dtype).bits == 64
+    b = rhs(A.shape[0], 2, dtype)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error" if double else "ignore")
+        M = cudss(A, nB=nB)
+        x = M.with_schur_solver(dense_lu(M.S)).solve(b)
+    assert M.S is not None
+    D = A.toarray().astype(np.result_type(dtype, np.float64))
+    S = D[nB:, nB:] - D[nB:, :nB] @ np.linalg.solve(D[:nB, :nB], D[:nB, nB:])
+    np.testing.assert_allclose(M.S.to_dense().cpu().numpy(), S, atol=1e-9 if double else 1e-2)
+    error = backward_error(A, x.cpu().numpy(), b.cpu().numpy())
+    print(f"{name}: rows matched {M._order is not None}, {M.n_pivot_replaced} pivots replaced, "
+          f"backward error {error:.1e}")
+    assert error < (1e-11 if double else 1e-3)
+
+
+@pytest.mark.parametrize("dtype, name, scale", SCALED)
+def test_scales_of_the_rows_of_the_leading_block(dtype, name, scale):
+    A, nB = scaled_case(name, dtype, scale)
+    M = quiet(cudss, A, nB=nB)
+    b = rhs(A.shape[0], 2, dtype)
+    x = M.solve(b)[:nB].cpu().numpy()
+    assert componentwise_error(A[:nB, :nB], x, b[:nB].cpu().numpy()) < 1e4 * np.finfo(dtype).eps
+
+
+@pytest.mark.parametrize("dtype, decades", [(np.float64, 4), (np.float32, 2), (np.complex64, 2)])
+def test_schur_complement_with_rows_of_different_sizes(dtype, decades):
+    rng = np.random.default_rng(0)
+    for _ in range(10):
+        A, nB, S = far_apart(rng, decades)
+        M = quiet(cudss, sparse.csr_matrix(A.astype(dtype)), nB=nB)
+        np.testing.assert_allclose(M.S.to_dense().cpu().numpy(), S,
+                                   atol=1e4 * np.finfo(dtype).eps * abs(S).max())
+
+
+def test_matched_rows_with_worse_factors():
+    """Mixed Poisson. The matched rows need fewer replaced pivots here, but lose four digits."""
+    m = 12
+    rng = np.random.default_rng(132)
+    cells = np.arange(m * m).reshape(m, m)
+    i = np.append(cells[1:], cells[:, 1:])
+    j = np.append(cells[:-1], cells[:, :-1])
+    k = len(i)
+    faces = np.arange(k)
+    D = sparse.hstack((sparse.csr_matrix((np.ones(k), (i, faces)), shape=(m * m, k))
+                       - sparse.csr_matrix((np.ones(k), (j, faces)), shape=(m * m, k)),
+                       sparse.eye(m * m, m)))
+    H = sparse.diags(10**rng.uniform(-2, 2, k + m))
+    A = sparse.csr_matrix(sparse.bmat([[H, D.T], [D, None]]))
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        M = cudss(A, nB=A.shape[0] - m)
+    b = torch.ones(A.shape[0], dtype=torch.float64, device="cuda")
+    x, info = si.fgmres(GpuMatrix(A, device="cuda"), b, M=M.with_schur_solver(dense_lu(M.S)),
+                        tol=1e-10, maxiter=20)
+    assert not np.any(info) and residual(A, x, b) < 1e-9
 
 
 def test_weak_diagonal():

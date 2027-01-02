@@ -13,10 +13,15 @@ import fake_cudss
 import numpy as np
 import pytest
 import torch
+from pivot_cases import (NAMES, SCALED, backward_error, componentwise_error, far_apart,
+                         pivot_case, scaled_case)
 from scipy import sparse
+from scipy.optimize import linear_sum_assignment
 
 import schurilu as si
 import schurilu.parallel as sip
+from schurilu import _core
+from schurilu import backend as _backend
 from schurilu.gpu import GpuMatrix, _cudss, _dense, _direct, _gemslr
 from schurilu.preconditioners._storage import factor_nnz
 from schurilu.utils import fd3d
@@ -314,30 +319,180 @@ def test_scaling_for_the_schur_complement():
     np.testing.assert_array_equal(x, [0, 0, L])
 
 
-def test_the_scaling_with_the_fewest_replaced_pivots_stays(monkeypatch):
-    made, factor = [], _cudss._factor
+@pytest.mark.parametrize("index", [np.int32, np.int64])
+def test_match_rows(index):
+    def match(A):
+        A = sparse.csr_matrix(A)
+        ptr, col = A.indptr.astype(index), A.indices.astype(index)
+        rows, u, v = _core.match_rows(ptr, col, abs(A.data), A.shape[0])
+        if len(rows):
+            row = np.repeat(np.arange(A.shape[0]), np.diff(ptr))
+            with np.errstate(divide="ignore"):
+                scaled = sparse.csr_matrix((np.exp(np.log(abs(A.data)) + u[row] + v[col]), col, ptr))
+            assert scaled.data.max() < 1 + 1e-9
+            np.testing.assert_allclose(scaled[rows].diagonal(), 1, rtol=1e-9)
+        return rows
 
-    def keep(*args, **kwargs):
-        made.append(factor(*args, **kwargs))
+    rng = np.random.default_rng(0)
+    singular = 0
+    for trial in range(200):
+        n = int(rng.integers(1, 30))
+        A = sparse.random(n, n, min(1, rng.uniform(1, 6) / n), random_state=rng, format="csr")
+        if trial % 2:
+            A = sparse.csr_matrix(A + sparse.eye(n) * 10.0**rng.integers(-20, 1))[rng.permutation(n)]
+        if trial % 5 == 0:
+            A.data = np.ceil(3 * A.data)  # ties
+        cost = np.full((n, n), 1e6)
+        row = np.repeat(np.arange(n), np.diff(A.indptr))
+        cost[row, A.indices] = -np.log(A.data)
+        best = cost[linear_sum_assignment(cost)].sum()
+        rows = match(A)
+        assert rows.dtype == np.int64
+        if best > 1e5:
+            assert len(rows) == 0
+            singular += 1
+        else:
+            np.testing.assert_array_equal(np.sort(rows), np.arange(n))
+            np.testing.assert_allclose(cost[rows, np.arange(n)].sum(), best, atol=1e-10 * n)
+    assert 20 < singular < 180
+    assert len(match(sparse.csr_matrix((0, 0)))) == 0
+    explicit = sparse.csr_matrix((np.array([0.0, 1, 1]), ([0, 0, 1], [0, 1, 0])), shape=(2, 2))
+    np.testing.assert_array_equal(match(explicit), [1, 0])
+    L = fd3d(24, 24, 24)  # many ties: SciPy's matching takes minutes here
+    p = rng.permutation(L.shape[0])
+    np.testing.assert_array_equal(p[match(L[p])], np.arange(L.shape[0]))
+    for ptr, col in (([0, 1, 3], [0, 1]), ([0, 1, 2], [0, 2]), ([0, 2, 1], [0, 1])):
+        with pytest.raises(ValueError):
+            _core.match_rows(np.array(ptr, index), np.array(col, index), np.ones(2), 2)
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize("name", NAMES)
+def test_rows_of_the_leading_block_are_matched(name, dtype):
+    A, nB = pivot_case(name, dtype)
+    D = A.toarray().astype(np.result_type(dtype, np.float64))
+    double = np.finfo(dtype).bits == 64
+    gc.collect()
+    before = len(fake_cudss.objects)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error" if double else "ignore")
+        M = fake(A, nB)
+    assert M._order is not None and M.n_pivot_replaced == 0
+    S = D[nB:, nB:] - D[nB:, :nB] @ np.linalg.solve(D[:nB, :nB], D[:nB, nB:])
+    np.testing.assert_allclose(M.S.to_dense().numpy(), S, atol=1e-10 if double else 1e-3)
+    b = rhs(A.shape[0], 2, dtype)
+    limit = 1e-13 if double else 1e-5
+    inner = M.solve(b)
+    assert backward_error(A[:nB, :nB], inner[:nB], b[:nB]) < limit
+    np.testing.assert_array_equal(inner[nB:], b[nB:])
+    x = M.with_schur_solver(_dense.dense_lu(M.S)).solve(torch.from_numpy(b))
+    assert backward_error(A, x.numpy(), b) < limit
+    del M
+    gc.collect()
+    assert len(fake_cudss.objects) == before
+
+
+@pytest.mark.parametrize("dtype, name, scale", SCALED)
+def test_scales_of_the_matching(dtype, name, scale):
+    """Row and column maxima leave small pivots here, the scales of the matching do not."""
+    A, nB = scaled_case(name, dtype, scale)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        M = fake(A, nB)
+    b = rhs(A.shape[0], 2, dtype)
+    x = M.solve(b)[:nB]
+    assert componentwise_error(A[:nB, :nB], x, b[:nB]) < 1e4 * np.finfo(dtype).eps
+
+
+@pytest.mark.parametrize("dtype, decades", [(np.float64, 4), (np.float32, 2), (np.complex64, 2)])
+def test_matched_rows_of_different_sizes(dtype, decades):
+    rng = np.random.default_rng(0)
+    for _ in range(60):
+        A, nB, S = far_apart(rng, decades)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            M = fake(sparse.csr_matrix(A.astype(dtype)), nB)
+        np.testing.assert_allclose(M.S.to_dense(), S, atol=1e3 * np.finfo(dtype).eps * abs(S).max())
+
+
+@pytest.mark.parametrize("fault", ["worse", "memory", "host memory"])
+def test_the_first_factors_stay_if_matching_does_not_help(monkeypatch, fault):
+    made: Any = []
+    factor = _cudss._factor
+
+    def second(lib, A, *args, **options):
+        if made and fault == "memory":
+            raise torch.cuda.OutOfMemoryError("cuDSS failed in phase 3: ALLOC_FAILED (2)")
+        if made:
+            A = torch.sparse_csr_tensor(A.crow_indices(), A.col_indices(), 0 * A.values(), A.shape,
+                                        check_invariants=False)
+        made.append(factor(lib, A, *args, **options))
         return made[-1]
 
-    monkeypatch.setattr(_cudss, "_factor", keep)
-    L = 2.**18
-    A = np.array([[L, L, 0, 0, 0], [0, 1 / L, 1 / L, 0, 1 / L], [0, 0, 1 / L, 0, 0],
-                  [0, 0, 0, 0, 1], [0, 1, 0, 1, 2]], dtype=np.float32)
-    with pytest.warns(RuntimeWarning, match="replaced 1 zero"):
-        M = fake(sparse.csr_matrix(A), 4, check_stability=False)
-    assert [h.perturbed for h in made] == [2, 1, 2]
-    assert M._handle is made[1]
-    assert [h.release.alive for h in made] == [False, True, False]
-    made.clear()
-    with pytest.warns(RuntimeWarning, match="replaced 2 zero"):
-        fake(sparse.diags([0., 0, 1], format="csr"), 2, check_stability=False)
-    assert len(made) == 1
+    def full(*args):
+        raise MemoryError
+
+    A, nB = pivot_case("cyclic", np.float64)
+    monkeypatch.setattr(_cudss, "_factor", second)
+    if fault == "host memory":
+        monkeypatch.setattr(_core, "match_rows", full)
+    with pytest.warns(RuntimeWarning, match="replaced"):
+        M = fake(A, nB, check_stability=False)
+    assert M._handle is made[0] and M._order is None
+    assert M.n_pivot_replaced == made[0].perturbed
+    assert [h.release.alive for h in made] == [True, False][:len(made)]
 
 
-def test_memory_for_another_scaling_leaves_the_first_factors_in_place(monkeypatch):
-    """cuDSS has the addresses of their arrays, and all scalings share the integers of A."""
+@pytest.mark.parametrize("check_stability", [True, False])
+@pytest.mark.parametrize("first, second, kept", [
+    ((11, 1.6e-4), (10, 1.0), 0), ((16, 1.3e-2), (4, 1.0), 0), ((11, 1.6e-4), (0, 1e-3), 1),
+    ((11, 1e-14), (0, 1e-10), 1),
+    ((5, 1e-6), (5, 1e-9), 1), ((5, 1e-9), (5, 1e-6), 0), ((5, 1e-3), (6, 1e-4), 0),
+    ((5, 1e-3), (0, np.inf), 0), ((5, np.inf), (4, np.inf), 1), ((5, np.inf), (4, 1e-9), 1)])
+def test_which_factors_stay(monkeypatch, first, second, kept, check_stability):
+    """Each pair is the number of replaced pivots and the trial error."""
+    made: Any = []
+    factor = _cudss._factor
+
+    def record(*args, **options):
+        made.append(factor(*args, **options))
+        made[-1].perturbed = (first, second)[len(made) - 1][0]
+        return made[-1]
+
+    A, nB = pivot_case("cyclic", np.float64)
+    monkeypatch.setattr(_cudss, "_factor", record)
+    monkeypatch.setattr(_cudss.CuDSSResult, "_trial_error",
+                        lambda self, A: (first, second)[len(made) - 1][1])
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        M = fake(A, nB, check_stability=check_stability)
+    assert M._handle is made[kept] and M.n_pivot_replaced == (first, second)[kept][0]
+    inaccurate = check_stability and (first, second)[kept][1] > 1e-7
+    assert any("inaccurate" in str(w.message) for w in caught) == inaccurate
+
+
+def test_when_rows_are_matched(monkeypatch):
+    calls, match = [], _cudss._match_rows
+    monkeypatch.setattr(_cudss, "_match_rows", lambda A, nB: calls.append(nB))
+    A, nB = pivot_case("cyclic", np.float64)
+    fake(matrix(40), 25)
+    fake(A)  # cuDSS matches the rows of a whole matrix itself
+    assert calls == []
+    with pytest.warns(RuntimeWarning, match="replaced"):
+        fake(A, nB)
+    assert calls == [nB]
+    monkeypatch.setattr(_cudss, "_match_rows", match)
+    empty = sparse.lil_matrix(A)
+    empty[3, :nB] = 0
+    with pytest.warns(RuntimeWarning, match="replaced"):
+        assert fake(empty.tocsr(), nB)._order is None
+    monkeypatch.setattr(_backend, "_core", None)
+    with pytest.warns(RuntimeWarning, match="replaced"):
+        assert fake(A, nB)._order is None
+
+
+def test_memory_for_matched_rows_leaves_the_first_factors_in_place(monkeypatch):
+    """cuDSS has the addresses of their arrays, and may share the integers of A."""
     L = 2.**18
     A = torch.sparse_csr_tensor(
         torch.tensor([0, 2, 5, 6, 8], dtype=torch.int32),
@@ -470,6 +625,11 @@ def test_factors_outlive_a_solve_on_another_stream(cpu_as_gpu, monkeypatch):
     assert held(dense.solve) == {id(dense._lu), id(dense._pivots)}
     scales = {id(v) for v in partial._scales}
     assert held(partial.solve) == held(partial.eliminate) == scales
+    with monkeypatch.context() as m:
+        m.setattr(_direct, "current_stream", lambda device: first)
+        matched = fake(sparse.csr_matrix(np.roll(A.toarray(), 1, axis=0)), 63)
+    assert matched._order is not None
+    assert held(matched.solve) == {id(v) for v in (*matched._scales, matched._order)}
     kept = held(M.solve)
     assert M._hierarchy is not None
     level = M._hierarchy._levels[0]
