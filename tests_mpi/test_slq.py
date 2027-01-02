@@ -1,0 +1,102 @@
+import numpy as np
+import pytest
+
+pytest.importorskip("mpi4py")
+from mpi4py import MPI
+
+from schurilu import estimators as est, kernels
+from schurilu.distributed import RowLayout, RowOperator
+
+comm = MPI.COMM_WORLD
+
+
+@pytest.mark.parametrize("n", [2, 9])
+def test_row_and_probe_sampling(n):
+    r = RowLayout.from_global_size(n)
+    X = np.random.default_rng(36).normal(size=(n, 2))
+    A = kernels.matrix(X, noise=.25)
+    K = kernels.matrix(X[r.rows], layout=r, noise=.25)
+    options = dict(probes=5, seed=12, probe_start=15)
+    for fn in [est.trace, est.logdet]:
+        args = dict(batch_size=2) if fn is est.trace else dict(m=5)
+        out = fn(K, **options, **args)
+        ref = fn(A, **options, **args)
+        split = fn(A, **options, **args, probe_comm=comm)
+        for other in [out, split]:
+            np.testing.assert_allclose(other.samples, ref.samples, atol=2.e-11)
+            np.testing.assert_array_equal(other.probe_ids, ref.probe_ids)
+            assert other.stderr == pytest.approx(ref.stderr, abs=1.e-10)
+    P = kernels.nystrom(K, rank=2)
+    for width in (1, 3, 8):
+        out = est.logdet(K, P=P, probes=5, seed=3, batch_size=width)
+        ref = est.logdet(A, P=kernels.nystrom(A, rank=2), probes=5, seed=3)
+        np.testing.assert_allclose(out.samples, ref.samples, atol=2.e-11)
+    got = est.logdet(K, P=P, probes="basis")
+    np.testing.assert_allclose(got.value, np.linalg.slogdet(A @ np.eye(n))[1], atol=2e-11)
+
+
+def test_trace_checks_hermitian_forms_globally():
+    rows = RowLayout.from_global_size(2)
+    H = np.array([[1., 1j], [-1j, 2.]])
+    probes = np.ones((rows.nloc, 1), dtype=complex)
+    A = RowOperator.from_local_matrix(rows, rows.local(H))
+    # Each of the two local contributions has a nonzero imaginary part.
+    assert est.trace(A, probes=probes).value == pytest.approx(3.)
+    H[0, 0] += 1j
+    bad = RowOperator.from_local_matrix(rows, rows.local(H))
+    with pytest.raises(ValueError, match="Hermitian"):
+        est.trace(bad, probes=probes)
+
+
+def test_one_worker_fails():
+    def fail(x):
+        if comm.rank == 0:
+            raise ValueError("failed probe")
+        return np.log(x)
+    with pytest.raises(ValueError, match="failed probe"):
+        est.slq(np.eye(4), fail, probes=1, probe_comm=comm)
+    r = RowLayout.from_global_size(7)
+    A = kernels.matrix(r.random(22, 2), layout=r, noise=.2)
+    with pytest.raises(ValueError, match="replicated"):
+        est.trace(A, probe_comm=comm)
+    if comm.size > 1:
+        with pytest.raises(ValueError, match="same"):
+            est.logdet(A, m=1+comm.rank)
+        with pytest.raises(ValueError, match="same"):
+            est.trace(np.eye(4), probes=1+comm.rank, probe_comm=comm)
+    with pytest.raises(ValueError, match="probes"):
+        est.trace(A, probes=np.zeros((r.nloc + (r.rank == 0), 2)))
+    with pytest.raises(ValueError, match="failed probe"):
+        est.slq(A, fail, probes=1)
+    P = kernels.nystrom(A, rank=2)
+
+    class Failing:
+        factor, logdet, layout = P.factor, P.logdet, r
+
+        def solve(self, x):
+            y = P.solve(x)
+            return fail(y*0. + 1.) if comm.rank == 0 else y
+    with pytest.raises(ValueError, match="failed probe"):
+        est.logdet(A, P=Failing(), probes=3)
+
+
+def test_every_process_gets_probes():
+    comm = MPI.COMM_WORLD
+    products = []
+
+    class Operator:
+        shape, dtype, accepts_blocks = (20, 20), np.dtype(float), True
+
+        def matvec(self, x):
+            products.append(x.shape)
+            return 2.*x
+
+    est.logdet(Operator(), probes=4*comm.size, probe_comm=comm)
+    assert products
+
+
+def test_nonsymmetric_rows():
+    rows = RowLayout.from_global_size(30)
+    A = 2.*np.eye(30) - np.eye(30, k=-1)
+    with pytest.raises(ValueError, match="A must be symmetric"):
+        est.logdet(RowOperator.from_local_matrix(rows, rows.local(A)))
