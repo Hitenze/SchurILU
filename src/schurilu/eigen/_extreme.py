@@ -9,7 +9,7 @@ import numpy as np
 import scipy.sparse as sp
 
 from schurilu.krylov._vectors import layout_of, require_serial
-from ._params import SYM_TOL, as_symmetric_csr, check_int, check_nonneg, check_tol, extreme_limits
+from ._params import as_symmetric_csr, check_int, check_nonneg, check_tol, extreme_limits
 from ._lobpcg import choose_method, lobpcg
 from ._result import EigResult
 from .linalg import trlan
@@ -173,7 +173,9 @@ def _check_symmetric_rows(A, rows):
         X = rows.random(columns=3)
         AX = A.matmat(X)
         G = rows.dot(X, AX)
-        if np.max(np.abs(G - G.T)) > SYM_TOL * rows.norm(X) * rows.norm(AX) / np.sqrt(rows.n):
+        # The entries can be results of single precision.
+        limit = float(np.sqrt(np.finfo(np.float32).eps)) / np.sqrt(rows.n)
+        if np.max(np.abs(G - G.T)) > limit * rows.norm(X) * rows.norm(AX):
             raise ValueError("A is not symmetric")
 
 

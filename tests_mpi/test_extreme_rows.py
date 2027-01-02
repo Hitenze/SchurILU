@@ -229,7 +229,7 @@ def test_declared_nonsymmetric(flag):
             eigen.extreme(A, 2, method=method)
 
 
-@pytest.mark.parametrize("entry", [1e-5, .6])
+@pytest.mark.parametrize("entry", [.01, .6])
 def test_nonsymmetric_matrix(entry):
     rows = RowLayout.from_global_size(400)
     A = (sparse.diags([-1., 2., -1.], [-1, 0, 1], shape=(400, 400)) * 1e200).tocsr()
@@ -239,6 +239,20 @@ def test_nonsymmetric_matrix(entry):
                RowOperator.from_local_matrix(rows, A[rows.rows])):
         with pytest.raises(ValueError, match="not symmetric"):
             eigen.extreme(op, 1)
+
+
+def test_matrix_computed_in_single_precision():
+    """Its entries differ from their mirror images by about 1e-6."""
+    rows = RowLayout.from_global_size(200)
+    x = np.linspace(0., 1., 200)
+    A = np.exp(-50.*(x[:, None] - x)**2) + np.diag(1. + x)
+    A *= 1. + 1e-6*np.random.default_rng(0).standard_normal((200, 200))
+    for op in (dist.matrix(sparse.csr_matrix(A[rows.rows]), layout=rows),
+               RowOperator.from_local_matrix(rows, A[rows.rows])):
+        r = eigen.extreme(op, 2, which="LA", tol=1e-4)
+        assert r.converged
+        np.testing.assert_allclose(r.eigenvalues, np.linalg.eigvalsh(.5*(A + A.T))[:-3:-1],
+                                   rtol=1e-6)
 
 
 def test_process_without_rows(monkeypatch):

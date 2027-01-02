@@ -200,8 +200,9 @@ solutions of `solve_shift` and all vectors of the result hold the rows of each p
 
 ```python
 # mpiexec -n 4 python example.py
+import scipy.sparse as sp
 import schurilu as si
-from schurilu import distributed as dist
+from schurilu import distributed as dist, eigen
 
 n = 900
 T = sp.diags([-1.2, 2., -.8], [-1, 0, 1], shape=(30, 30))
