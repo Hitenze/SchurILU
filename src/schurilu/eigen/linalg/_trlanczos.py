@@ -90,6 +90,8 @@ class VectorSpace(Protocol):
     # the Ritz values and how far rounding errors move them. It may order them
     # by magnitude and has to check the pairs on its own, since trlan then only
     # looks at the estimates.
+    # A method checked(stage, func) returns func() and raises a failure of one
+    # process on all of them. The large arrays are allocated through it.
 
     def dense(self, matvec: Callable[[np.ndarray], np.ndarray], n: int) -> np.ndarray:
         """The whole operator as a dense symmetric matrix (small ``n`` only)."""
@@ -138,9 +140,15 @@ def _fresh_direction(space, Q, direction=None):
     raise np.linalg.LinAlgError("could not find a direction outside the Lanczos basis")
 
 
+def _checked(space, stage, func):
+    """func(), where a failure of one process is raised on all of them if space can do that."""
+    return space.checked(stage, func) if hasattr(space, "checked") else func()
+
+
 def _residuals(space, matvec, w, X):
     """Residual vectors from new products, and their norms."""
-    R = np.column_stack([matvec(x) - value * x for value, x in zip(w, X.T)])
+    R = [matvec(x) - value * x for value, x in zip(w, X.T)]
+    R = _checked(space, "residuals", lambda: np.column_stack(R))
     return R, np.array([space.norm(r) for r in R.T])
 
 
@@ -272,8 +280,12 @@ def trlan(matvec: Callable[[np.ndarray], np.ndarray], n: int, nev: int, *,
     # Internal Hermitian spaces use complex bases and restart couplings.
     # The public real matvec interface keeps its strict float64 checks.
     dtype = getattr(space, "dtype", np.float64)
-    V = np.zeros((nloc, min(n, 2 * m + nev) + 1), dtype=dtype, order="F")
-    H = np.zeros((V.shape[1], V.shape[1]), dtype=dtype)
+
+    def zeros(columns):
+        return (np.zeros((nloc, columns), dtype=dtype, order="F"),
+                np.zeros((columns, columns), dtype=dtype))
+
+    V, H = _checked(space, "Lanczos basis", lambda: zeros(min(n, 2 * m + nev) + 1))
     v = space.random() if v0 is None else np.array(v0, dtype=dtype, copy=True)
     nrm = space.norm(v)
     if nrm == 0.0:
@@ -302,10 +314,10 @@ def trlan(matvec: Callable[[np.ndarray], np.ndarray], n: int, nev: int, *,
         msz = min(trlen + m, n)
         if msz + 1 > V.shape[1]:
             grow = msz + 1 + m
-            V = np.hstack([V, np.zeros((nloc, grow - V.shape[1]), dtype=dtype, order="F")])
-            H2 = np.zeros((grow, grow), dtype=dtype)
-            H2[:H.shape[0], :H.shape[1]] = H
-            H = H2
+            old = V.shape[1]
+            V2, H2 = _checked(space, "Lanczos basis", lambda: zeros(grow))
+            V2[:, :old], H2[:old, :old] = V, H
+            V, H = V2, H2
         basis = V.view()
         basis.flags.writeable = False    # orth of the caller's space gets the basis itself
         for j in range(trlen, msz):
@@ -382,7 +394,7 @@ def trlan(matvec: Callable[[np.ndarray], np.ndarray], n: int, nev: int, *,
             if done and custom is not None:
                 ok = True
                 break
-            Q = V[:, :msz] @ Y[:, :nev]
+            Q = _checked(space, "Ritz vectors", lambda: V[:, :msz] @ Y[:, :nev])
             direction = None
             if done:
                 # The last-row estimate misses rounding errors and, after an
@@ -443,8 +455,7 @@ def trlan(matvec: Callable[[np.ndarray], np.ndarray], n: int, nev: int, *,
         keep = np.sort(np.concatenate([np.flatnonzero(conv), unconv[:npick]]))
         keep = keep[:max(1, min(keep.size, n - 1, msz - 1))]
         p = keep.size
-        Vk = V[:, :msz] @ Y[:, keep]
-        resid = V[:, msz].copy()
+        Vk, resid = _checked(space, "restart", lambda: (V[:, :msz] @ Y[:, keep], V[:, msz].copy()))
         V[:, :p] = Vk
         V[:, p] = resid
         H[:, :] = 0.0
@@ -453,7 +464,7 @@ def trlan(matvec: Callable[[np.ndarray], np.ndarray], n: int, nev: int, *,
         H[:p, p] = H[p, :p].conj()
         trlen = p
     nr = nev if nreturn is None else max(nev, min(int(nreturn), msz))
-    X = V[:, :msz] @ Y[:, :nr]
+    X = _checked(space, "Ritz vectors", lambda: V[:, :msz] @ Y[:, :nr])
     if residuals is not None:
         X[:, :nev] = Q    # the vectors with these residuals, up to rounding the same
     elif custom is None:

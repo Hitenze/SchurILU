@@ -313,8 +313,8 @@ def search(space, op, inverse, k, which, m, maxiter, seed, start, dtype, tol, ai
     if aim is not None and inverse is not None:
         with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
             targets = 1./(aim - inverse.sigma)
-    Q = np.empty((space.nloc, m), dtype=dtype)
-    FQ = np.empty_like(Q)
+    Q, FQ = space.checked(
+        "Krylov basis", lambda: [np.empty((space.nloc, m), dtype=dtype) for _ in range(2)])
     transform = op if inverse is None else inverse
     # Large entries can hide small eigenvalues of the direct search only.
     rel = EXTREME_FLOOR if inverse is None else 1e-12
