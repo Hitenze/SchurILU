@@ -12,6 +12,7 @@ from mpi4py import MPI
 import schurilu as si
 from schurilu import distributed as dist, eigen
 from schurilu.distributed import RowLayout, RowOperator
+from schurilu.eigen.linalg._rows import RowSpace
 
 COMM = MPI.COMM_WORLD
 
@@ -275,3 +276,14 @@ def test_mass_without_rows():
     A = dist.matrix(sparse.eye(12).tocsr()[rows.rows], layout=rows)
     with pytest.raises(ValueError, match="M must be a distributed matrix"):
         eigen.extreme(A, 1, M=sparse.eye(12).tocsr()[rows.rows])
+
+
+def test_function_with_read_only_result_on_one_process():
+    rows = dist.RowLayout.from_global_size(8, COMM)
+
+    def identity(x):
+        x.flags.writeable = COMM.rank > 0
+        return x
+
+    r = eigen.trlan(identity, 8, 1, m=2, space=RowSpace(rows, 0))
+    assert r.converged and abs(r.eigenvalues[0] - 1.) < 1e-14

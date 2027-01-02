@@ -217,6 +217,7 @@ def trlan(matvec: Callable[[np.ndarray], np.ndarray], n: int, nev: int, *,
     if tr_factor > 1.0:
         raise ValueError("tr_factor must not exceed 1")
     tol = check_tol(tol)
+    apply = matvec
     if space is None:
         space = SequentialSpace(n, rng if rng is not None else np.random.default_rng(0))
         if v0 is not None:
@@ -226,12 +227,19 @@ def trlan(matvec: Callable[[np.ndarray], np.ndarray], n: int, nev: int, *,
             # The caller's direction is independent of its magnitude.
             _, exponent = np.frexp(np.max(np.abs(v0)))
             np.ldexp(v0, -exponent, out=v0)
-        apply = matvec
 
         def checked_matvec(x: np.ndarray) -> np.ndarray:
             return _vector(apply(x.copy()), n, "matvec result")
 
         matvec = checked_matvec
+    else:
+        def own_matvec(x: np.ndarray) -> np.ndarray:
+            # The caller's function may write into x, and orth writes into the product.
+            x = x.copy()
+            y = np.asarray(apply(x))
+            return y if y.flags.writeable and not np.may_share_memory(x, y) else y.copy()
+
+        matvec = own_matvec
 
     nloc = space.nloc
     if m >= n:
@@ -254,7 +262,7 @@ def trlan(matvec: Callable[[np.ndarray], np.ndarray], n: int, nev: int, *,
         if tol is None and np.any(measured > top):
             # A dense solve cannot do better than the products.
             noise = _rounding_error(space, matvec, X[:, int(np.argmax(measured - top))])
-            products += 2
+            products += 3
             cap = rounding_limits(w[wanted], np.max(np.abs(w)), spread=_spectral_width(w))
             top = np.maximum(top, np.minimum(cap, ROUNDING_FACTOR * noise))
         count = int(np.count_nonzero(measured <= top))
@@ -264,7 +272,7 @@ def trlan(matvec: Callable[[np.ndarray], np.ndarray], n: int, nev: int, *,
     # Internal Hermitian spaces use complex bases and restart couplings.
     # The public real matvec interface keeps its strict float64 checks.
     dtype = getattr(space, "dtype", np.float64)
-    V = np.zeros((nloc, min(n, 2 * m + nev) + 1), dtype=dtype)
+    V = np.zeros((nloc, min(n, 2 * m + nev) + 1), dtype=dtype, order="F")
     H = np.zeros((V.shape[1], V.shape[1]), dtype=dtype)
     v = space.random() if v0 is None else np.array(v0, dtype=dtype, copy=True)
     nrm = space.norm(v)
@@ -294,14 +302,16 @@ def trlan(matvec: Callable[[np.ndarray], np.ndarray], n: int, nev: int, *,
         msz = min(trlen + m, n)
         if msz + 1 > V.shape[1]:
             grow = msz + 1 + m
-            V = np.hstack([V, np.zeros((nloc, grow - V.shape[1]), dtype=dtype)])
+            V = np.hstack([V, np.zeros((nloc, grow - V.shape[1]), dtype=dtype, order="F")])
             H2 = np.zeros((grow, grow), dtype=dtype)
             H2[:H.shape[0], :H.shape[1]] = H
             H = H2
+        basis = V.view()
+        basis.flags.writeable = False    # orth of the caller's space gets the basis itself
         for j in range(trlen, msz):
             w = matvec(V[:, j])
             matvecs += 1
-            w, h, nrm0, beta = space.orth(V[:, :j + 1], w)
+            w, h, nrm0, beta = space.orth(basis[:, :j + 1], w)
             H[:j + 1, j] = h
             H[j + 1, :j + 1] = 0.0
             if j + 1 >= n:
@@ -345,11 +355,11 @@ def trlan(matvec: Callable[[np.ndarray], np.ndarray], n: int, nev: int, *,
         estimates = np.abs(beta * Y[msz - 1, :])
         reach = 0.5 * limit if verify else limit
         if (tol is None and custom is None and 1e-4 * spread < 10 * eps * anorm
-                and matvecs + m <= maxiter * m
+                and matvecs + max(m, 3) <= maxiter * m
                 and not np.all(estimates[:nev] <= reach[:nev]) and error is None):
             # Rounding errors of the products can be wider than the spectrum.
             error = _rounding_error(space, matvec, V[:, :msz] @ Y[:, 0])
-            matvecs += 2
+            matvecs += 3
         if error is not None:
             reach = np.maximum(reach, np.minimum(cap, error))
         conv = estimates <= reach
@@ -382,9 +392,9 @@ def trlan(matvec: Callable[[np.ndarray], np.ndarray], n: int, nev: int, *,
                 matvecs += nev
                 small = residuals <= limit[:nev]
                 if tol is None and not small.all():
-                    if error is None and it < maxiter and matvecs + 2 <= maxiter * m:
+                    if error is None and it < maxiter and matvecs + 3 <= maxiter * m:
                         error = _rounding_error(space, matvec, Q[:, int(np.argmin(small))])
-                        matvecs += 2
+                        matvecs += 3
                     if error is not None and (missed is not None or msz >= n):
                         # Rounding errors of the products keep a residual from
                         # falling between two checks.
@@ -444,7 +454,9 @@ def trlan(matvec: Callable[[np.ndarray], np.ndarray], n: int, nev: int, *,
         trlen = p
     nr = nev if nreturn is None else max(nev, min(int(nreturn), msz))
     X = V[:, :msz] @ Y[:, :nr]
-    if residuals is None and custom is None:
+    if residuals is not None:
+        X[:, :nev] = Q    # the vectors with these residuals, up to rounding the same
+    elif custom is None:
         residuals = _residuals(space, matvec, theta[:nev], X[:, :nev])[1]
         matvecs += len(residuals)
     nconv = lead if residuals is None else int(np.count_nonzero(residuals <= limit[:nev]))
