@@ -217,6 +217,7 @@ def trlan(matvec: Callable[[np.ndarray], np.ndarray], n: int, nev: int, *,
     if tr_factor > 1.0:
         raise ValueError("tr_factor must not exceed 1")
     tol = check_tol(tol)
+    apply = matvec
     if space is None:
         space = SequentialSpace(n, rng if rng is not None else np.random.default_rng(0))
         if v0 is not None:
@@ -226,12 +227,13 @@ def trlan(matvec: Callable[[np.ndarray], np.ndarray], n: int, nev: int, *,
             # The caller's direction is independent of its magnitude.
             _, exponent = np.frexp(np.max(np.abs(v0)))
             np.ldexp(v0, -exponent, out=v0)
-        apply = matvec
 
         def checked_matvec(x: np.ndarray) -> np.ndarray:
             return _vector(apply(x.copy()), n, "matvec result")
 
         matvec = checked_matvec
+    else:
+        matvec = lambda x: apply(x.copy())    # the caller's function may write into x
 
     nloc = space.nloc
     if m >= n:

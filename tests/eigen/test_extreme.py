@@ -9,6 +9,7 @@ import scipy.sparse as sp
 from scipy.sparse.linalg import LinearOperator, splu
 
 from schurilu import eigen
+from schurilu.eigen.linalg._trlanczos import SequentialSpace
 
 EPS = np.finfo(float).eps
 
@@ -428,6 +429,22 @@ def test_trlan_checks_the_residuals_of_a_full_basis(m):
     calls.clear()
     r = eigen.trlan(multiply, 2, 2, m=1, maxiter=1)
     assert len(calls) == r.matvecs == 2 and not r.converged
+
+
+@pytest.mark.parametrize("own_space", [False, True])
+def test_trlan_keeps_its_basis_from_the_function(own_space):
+    d = np.arange(1., 401.)
+
+    def multiply(x):
+        z = np.ascontiguousarray(x)
+        y = d * z
+        z[:] = 0.
+        return y
+
+    space = SequentialSpace(400, np.random.default_rng(0)) if own_space else None
+    r = eigen.trlan(multiply, 400, 3, which="LA", space=space)
+    assert r.converged
+    np.testing.assert_allclose(r.eigenvalues, [400., 399., 398.], rtol=1e-12)
 
 
 def test_restart_skips_a_random_vector_inside_the_basis():
