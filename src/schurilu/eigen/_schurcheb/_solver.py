@@ -50,7 +50,10 @@ def orthonormal_basis(space: BlockSpace, X: np.ndarray) -> np.ndarray:
 
     def combine():
         Q, R = np.linalg.qr(np.vstack(parts))
-        U, s, _ = la.svd(R, full_matrices=False)
+        try:
+            U, s, _ = la.svd(R, full_matrices=False)
+        except la.LinAlgError:    # the faster driver can fail for many equal singular values
+            U, s, _ = la.svd(R, full_matrices=False, lapack_driver="gesvd")
         return np.split(Q @ U[:, s > 1e-14 * s[0]], np.cumsum([len(R) for R in parts])[:-1])
 
     if space.rows is None:
@@ -110,6 +113,9 @@ def _distributed(A, M, ndom, partition, seed):
         parts = max(1, round(ndom / rows.size))
         return decompose(A.diag, None if M is None else M.diag, parts, partition, seed, outside)
 
+    A, M = (X if X is None or X.dtype == float else
+            matrix(rows.checked("matrices", X._local_rows.astype, float), layout=rows)
+            for X in (A, M))
     pencil = DistributedSplit(A, M, rows.checked("partition", split))
     return rows, pencil, lambda X: X if X is None else matrix(abs(X._local_rows), layout=rows)
 
@@ -148,9 +154,10 @@ def schurcheb(A: Any, M: Any = None, a: float = 0.0, b: float = 1.0, neig: int =
     rows = layout_of(A)
     if rows is None:
         require_serial("use a serial matrix", A=A, M=M)
-        A = as_symmetric_csr(A)
+        other = "eigen.near with hermitian=True"
+        A = as_symmetric_csr(A, option=other)
         if M is not None:
-            M = as_symmetric_csr(M, "M")
+            M = as_symmetric_csr(M, "M", option=other)
             if M.shape != A.shape:
                 raise ValueError("M must have the shape of A")
             check_spd(M)
@@ -214,12 +221,17 @@ def schurcheb(A: Any, M: Any = None, a: float = 0.0, b: float = 1.0, neig: int =
     G, H = space.dot(Q, AQ), space.dot(Q, MQ)
     rank = Q.shape[1]
     kept = min(neig, rank)
+    w, Y = space.root("projected problem",
+                      lambda: la.eigh(.5 * (G + G.T), .5 * (H + H.T)))
     # One pair more than returned shows whether neig cuts the interval short.
-    w, Y = space.root("projected problem", lambda: la.eigh(
-        .5 * (G + G.T), .5 * (H + H.T), subset_by_index=[0, min(kept, rank - 1)]))
-    beyond, w, Y = w[kept:], w[:kept], Y[:, :kept]
+    w, Y = w[:kept + 1], Y[:, :kept + 1]
     V, MV = Q @ Y, MQ @ Y
     residuals = space.norms(AQ @ Y - MV * w)
+    # An inaccurate pair above b can stand for an eigenvalue in [a, b].
+    error = residuals / space.norms(MV)
+    unclear = bool(np.any((w > b) & (error > residual_tol * peak) & (w - error <= b)))
+    short = kept < neig and w[-1] <= b
+    beyond, w, V, MV, residuals = w[kept:], w[:kept], V[:, :kept], MV[:, :kept], residuals[:kept]
     # Rounding errors of the products can move an eigenvalue across an end of [a, b].
     forms = space.column_dots(np.abs(V), absolute(A) @ np.abs(V))
     slack = 100 * np.finfo(float).eps * (peak + forms)
@@ -233,13 +245,16 @@ def schurcheb(A: Any, M: Any = None, a: float = 0.0, b: float = 1.0, neig: int =
     truncated = bool(np.any(beyond <= b + slack[-1]))
     if truncated:
         _warn(f"[a, b] holds more than neig={neig} eigenvalues, so the result is not complete")
-    if kept < neig:
+    if unclear:
+        _warn("a pair above b is too inaccurate to tell whether [a, b] holds its eigenvalue, try "
+              "more nodes, node_vectors or subdomains")
+    if short:
         _warn(f"the search space holds only {rank} vectors for neig={neig} eigenvalues, try more "
               "node_vectors or subdomains")
     parts = dd.ndom if rows is None else rows.sum(dd.ndom)
     info = dict(ritz_values=w, shifts=shifts, ndom=parts, n_interface=nc, basis_rank=rank,
                 interior_modes=len(poles), matvecs=matvecs, unconverged_shifts=unconverged,
                 relative_residuals=errors, nconv=nconv, truncated=truncated,
-                converged=nconv == len(errors) and not unconverged and kept == neig
-                and not truncated)
+                converged=nconv == len(errors)
+                and not (unconverged or truncated or unclear or short))
     return EigResult(w[inside], V[:, inside] if eigvecs else None, residuals[inside], info)

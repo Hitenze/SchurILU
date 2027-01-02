@@ -22,6 +22,7 @@ def solve(A, M, b, neig, rows=None, **options):
     N = None if M is None else dist.matrix(M[rows.rows], layout=rows)
     r = eigen.schurcheb(K, N, 0., b, neig, **options)
     rows.require_same((r.eigenvalues, r.info["converged"], r.info["basis_rank"]))
+    A, M = A.astype(float), None if M is None else M.astype(float)
     w = linalg.eigh(A.toarray(), None if M is None else M.toarray(), eigvals_only=True)
     w = w[w <= b]
     assert r.info["converged"] and len(r.eigenvalues) == len(w)
@@ -77,3 +78,9 @@ def test_rejected_input():
             eigen.schurcheb(K, b=1., neig=5 + COMM.rank)
         with pytest.raises(ValueError, match="nnode"):
             eigen.schurcheb(K, b=1., nnode=0 if COMM.rank else 4)
+
+
+def test_single_precision():
+    A = fd3d(14, 13)
+    M = sparse.diags(np.linspace(1., 2., A.shape[0]), format="csr")
+    solve(A.astype(np.float32), M.astype(np.float32), .4, 14)

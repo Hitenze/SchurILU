@@ -298,3 +298,40 @@ def test_units_of_the_unknowns_do_not_move_the_interval():
         warnings.simplefilter("ignore", RuntimeWarning)
         r = ae.schurcheb(A, M, 0., b, neig=12, ndom=4)
     np.testing.assert_allclose(r.eigenvalues, want, rtol=1e-6)
+
+
+@pytest.mark.parametrize("seed", range(3))
+def test_inaccurate_pair_above_the_interval_is_reported(seed):
+    """A Ritz value above b can belong to an eigenvalue in [a, b]."""
+    A = laplacian(8, 8, 8)
+    w = sla.eigvalsh(A.toarray())
+    with pytest.warns(RuntimeWarning, match="above b"):
+        r = ae.schurcheb(A, a=.638, b=.7092, neig=9, nnode=1, seed=seed)
+    assert len(r.eigenvalues) < np.count_nonzero((w >= .638) & (w <= .7092))
+    assert not r.info["converged"]
+
+
+@pytest.mark.parametrize("block, count, b, neig", [
+    (3*np.eye(3) - 1, 90, 1e-3, 90), (4*np.eye(4) - 1, 70, 1e-3, 70),
+    (laplacian(22, 1).toarray(), 22, .306719, 88)])
+def test_many_equal_components(block, count, b, neig):
+    A = sp.block_diag([block] * count, format="csr")
+    r = ae.schurcheb(A, a=-1e-3, b=b, neig=neig)
+    w = np.sort(np.tile(sla.eigvalsh(block), count))
+    assert r.info["converged"]
+    np.testing.assert_allclose(r.eigenvalues, w[w <= b], atol=1e-10)
+
+
+def test_small_search_space_with_a_complete_result():
+    n = 200
+    A = sp.csr_matrix(n*np.eye(n) - 1)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        r = ae.schurcheb(A, a=-.01, b=100., neig=5)
+    assert r.info["converged"] and r.info["basis_rank"] < 5
+    np.testing.assert_allclose(r.eigenvalues, [0.], atol=1e-10)
+
+
+def test_complex_matrix_names_another_solver():
+    with pytest.raises(TypeError, match="eigen.near"):
+        ae.schurcheb(sp.csr_matrix(np.array([[2., 1j], [-1j, 2.]])))
