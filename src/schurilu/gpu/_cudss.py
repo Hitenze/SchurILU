@@ -322,7 +322,7 @@ class CuDSSResult(DirectSolver):
         if self.n_pivot_replaced:
             warnings.warn(f"cudss: replaced {self.n_pivot_replaced} zero or tiny pivot(s)",
                           RuntimeWarning, stacklevel=3)
-        if not error <= torch.finfo(self._torch_dtype).eps ** 0.5:
+        if check_stability and not error <= torch.finfo(self._torch_dtype).eps ** 0.5:
             warnings.warn(f"cudss: the factors are inaccurate, a trial solve has relative "
                           f"backward error {error:.1e}", RuntimeWarning, stacklevel=3)
 
@@ -389,7 +389,8 @@ class CuDSSResult(DirectSolver):
         r, c = equilibrate(rows, cols, A.values() * inside, A.shape)
         del rows, cols, inside  # cuDSS needs the memory
         error = self._factor_scaled(A, r, c, None, check)
-        if not self.n_pivot_replaced and error <= torch.finfo(self._torch_dtype).eps ** 0.5:
+        limit = torch.finfo(self._torch_dtype).eps ** 0.5
+        if not self.n_pivot_replaced and error <= limit:
             return error
         try:
             matching = _match_rows(A, self.nB)
@@ -402,8 +403,12 @@ class CuDSSResult(DirectSolver):
         handle = self._handle
         first = handle, self.S, self._scales, self._order, self.n_pivot_replaced
         try:
-            other = self._factor_scaled(A, r, c, order, check)
-            better = (self.n_pivot_replaced, other) < (first[-1], error)
+            if not check:
+                error = self._trial(A)
+            other = self._factor_scaled(A, r, c, order, True)
+            # Fewer replaced pivots can still give much worse factors.
+            better = ((self.n_pivot_replaced, other) < (first[-1], error)
+                      and other <= max(limit, 10 * error))
         except RuntimeError:
             better = False
         if better:

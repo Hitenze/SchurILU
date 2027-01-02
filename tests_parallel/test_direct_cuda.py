@@ -11,7 +11,7 @@ from pivot_cases import (NAMES, SCALED, backward_error, componentwise_error, far
 from scipy import sparse
 
 import schurilu as si
-from schurilu.gpu import _cudss, _dense, _direct, cudss, dense_lu
+from schurilu.gpu import GpuMatrix, _cudss, _dense, _direct, cudss, dense_lu
 from schurilu.utils import fd3d
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs an NVIDIA GPU")
@@ -162,6 +162,29 @@ def test_schur_complement_with_rows_of_different_sizes(dtype, decades):
         M = quiet(cudss, sparse.csr_matrix(A.astype(dtype)), nB=nB)
         np.testing.assert_allclose(M.S.to_dense().cpu().numpy(), S,
                                    atol=1e4 * np.finfo(dtype).eps * abs(S).max())
+
+
+def test_matched_rows_with_worse_factors():
+    """Mixed Poisson. The matched rows need fewer replaced pivots here, but lose four digits."""
+    m = 12
+    rng = np.random.default_rng(132)
+    cells = np.arange(m * m).reshape(m, m)
+    i = np.append(cells[1:], cells[:, 1:])
+    j = np.append(cells[:-1], cells[:, :-1])
+    k = len(i)
+    faces = np.arange(k)
+    D = sparse.hstack((sparse.csr_matrix((np.ones(k), (i, faces)), shape=(m * m, k))
+                       - sparse.csr_matrix((np.ones(k), (j, faces)), shape=(m * m, k)),
+                       sparse.eye(m * m, m)))
+    H = sparse.diags(10**rng.uniform(-2, 2, k + m))
+    A = sparse.csr_matrix(sparse.bmat([[H, D.T], [D, None]]))
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        M = cudss(A, nB=A.shape[0] - m)
+    b = torch.ones(A.shape[0], dtype=torch.float64, device="cuda")
+    x, info = si.fgmres(GpuMatrix(A, device="cuda"), b, M=M.with_schur_solver(dense_lu(M.S)),
+                        tol=1e-10, maxiter=20)
+    assert not np.any(info) and residual(A, x, b) < 1e-9
 
 
 def test_weak_diagonal():

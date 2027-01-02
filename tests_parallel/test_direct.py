@@ -443,6 +443,34 @@ def test_the_first_factors_stay_if_matching_does_not_help(monkeypatch, fault):
     assert [h.release.alive for h in made] == [True, False][:len(made)]
 
 
+@pytest.mark.parametrize("check_stability", [True, False])
+@pytest.mark.parametrize("first, second, kept", [
+    ((11, 1.6e-4), (10, 1.0), 0), ((16, 1.3e-2), (4, 1.0), 0), ((11, 1.6e-4), (0, 1e-3), 1),
+    ((11, 1e-14), (0, 1e-10), 1),
+    ((5, 1e-6), (5, 1e-9), 1), ((5, 1e-9), (5, 1e-6), 0), ((5, 1e-3), (6, 1e-4), 0),
+    ((5, 1e-3), (0, np.inf), 0), ((5, np.inf), (4, np.inf), 1), ((5, np.inf), (4, 1e-9), 1)])
+def test_which_factors_stay(monkeypatch, first, second, kept, check_stability):
+    """Each pair is the number of replaced pivots and the trial error."""
+    made: Any = []
+    factor = _cudss._factor
+
+    def record(*args, **options):
+        made.append(factor(*args, **options))
+        made[-1].perturbed = (first, second)[len(made) - 1][0]
+        return made[-1]
+
+    A, nB = pivot_case("cyclic", np.float64)
+    monkeypatch.setattr(_cudss, "_factor", record)
+    monkeypatch.setattr(_cudss.CuDSSResult, "_trial_error",
+                        lambda self, A: (first, second)[len(made) - 1][1])
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        M = fake(A, nB, check_stability=check_stability)
+    assert M._handle is made[kept] and M.n_pivot_replaced == (first, second)[kept][0]
+    inaccurate = check_stability and (first, second)[kept][1] > 1e-7
+    assert any("inaccurate" in str(w.message) for w in caught) == inaccurate
+
+
 def test_when_rows_are_matched(monkeypatch):
     calls, match = [], _cudss._match_rows
     monkeypatch.setattr(_cudss, "_match_rows", lambda A, nB: calls.append(nB))
