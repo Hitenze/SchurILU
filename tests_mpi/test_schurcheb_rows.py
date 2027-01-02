@@ -140,3 +140,22 @@ def test_one_uncoupled_unknown_per_process():
             w = np.sort(values[values <= 3.5])
             np.testing.assert_allclose(r.eigenvalues, w[:nev], atol=1e-13)
             assert r.info["converged"] == (len(w) <= nev)
+
+
+@pytest.mark.parametrize("name", ["_blocks", "_own", "extend"])
+def test_one_process_runs_out_of_memory(name, monkeypatch):
+    from schurilu.eigen._schurcheb import _schur
+
+    cls = _schur.ShiftedSchur if name == "extend" else _schur.DistributedSplit
+    original = getattr(cls, name)
+
+    def fail(self, *args):
+        if COMM.rank == COMM.size - 1:
+            raise MemoryError("simulated")
+        return original(self, *args)
+
+    monkeypatch.setattr(cls, name, fail)
+    A = sparse.csr_matrix(fd3d(24, 20))
+    rows = dist.RowLayout.from_global_size(480)
+    with pytest.raises(MemoryError, match="simulated"):
+        eigen.schurcheb(dist.matrix(A[rows.rows], layout=rows), b=.15, nev=12)

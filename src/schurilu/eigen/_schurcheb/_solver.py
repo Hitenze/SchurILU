@@ -244,7 +244,7 @@ def schurcheb(A: Any, M: Any = None, a: float = 0.0, b: float = 1.0, nev: int = 
         r = trlan(S.matvec, nc, k, m=min(max(steps, k + 1), nc), maxiter=maxiter,
                   tol=limit or None, rng=rng, nreturn=min(count, nc), check_multiplicity=False,
                   v0=rng.random(nc) if vectors is None else vectors.random(), space=vectors)
-        blocks.append(S.extend(r.eigenvectors))
+        blocks.append(space.checked("interior vectors", S.extend, r.eigenvectors))
         matvecs += r.matvecs
         if not r.converged:
             unconverged.append(float(shifts[i]))

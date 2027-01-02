@@ -49,13 +49,15 @@ class DistributedSplit(SplitPencil):
     def __init__(self, A, M, dd: DomainDecomposition):
         from schurilu.distributed import RowLayout
 
-        super().__init__(A.diag, None if M is None else M.diag, dd)
+        checked = A.layout.checked
+        checked("blocks", super().__init__, A.diag, None if M is None else M.diag, dd)
         rows = dd.perm[dd.n_interior:]
         self.rows = RowLayout.from_local_size(len(rows), A.layout.comm)
         number = np.full(A.layout.nloc, -1.)
         number[rows] = self.rows.start + np.arange(len(rows))
         self.C = self._coupled(A, self.C, rows, number)
-        self.MC = (self._own(self.MC) if M is None else self._coupled(M, self.MC, rows, number))
+        self.MC = (checked("interface", self._own, self.MC) if M is None else
+                   self._coupled(M, self.MC, rows, number))
 
     def _own(self, C):
         C = C.tocoo()
@@ -65,13 +67,17 @@ class DistributedSplit(SplitPencil):
     def _coupled(self, A, C, rows, number):
         """Interface rows with the global numbers of the interface unknowns as columns."""
         ghosts = A.exchange(number).astype(np.int64)
-        other = A.offdiag[rows].tocoo()
-        # An entry without its transpose is zero up to rounding, and the other unknown can be
-        # interior.
-        kept = ghosts[other.col] >= 0
-        return self._own(C) + sp.csr_matrix(
-            (other.data[kept], (other.row[kept], ghosts[other.col[kept]])),
-            shape=(self.rows.nloc, self.rows.n))
+
+        def assemble():
+            other = A.offdiag[rows].tocoo()
+            # An entry without its transpose is zero up to rounding, and the other unknown can
+            # be interior.
+            kept = ghosts[other.col] >= 0
+            return self._own(C) + sp.csr_matrix(
+                (other.data[kept], (other.row[kept], ghosts[other.col[kept]])),
+                shape=(self.rows.nloc, self.rows.n))
+
+        return self.rows.checked("interface", assemble)
 
     def interface(self, sigma: float):
         from schurilu.distributed import matrix

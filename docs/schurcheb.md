@@ -40,7 +40,9 @@ smallest values of the search space, up to `nev`. Those above `b` need not be ac
 and `extreme` `tol` is an absolute limit.
 
 The search also counts as not converged if it cannot tell on which side of `b` an eigenvalue
-lies. Choose `b` in a gap of the spectrum.
+lies. Choose `b` in a gap of the spectrum, and `a` a little below the smallest eigenvalue,
+which `eigen.extreme(A, 1)` can supply. The nodes lie in `[a, b]`, so an `a` far below it costs
+accuracy.
 
 ## Distributed matrices
 
