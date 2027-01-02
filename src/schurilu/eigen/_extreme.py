@@ -166,14 +166,17 @@ def _run(apply: Callable, n: int, opts: _Options, v0, space=None):
 
 
 def _check_symmetric_rows(A, rows):
-    """Compare products of stored rows with random vectors."""
+    """Compare stored rows with their transpose, or products with them for random vectors."""
     from schurilu.distributed._matrix import DistributedMatrix
+    from schurilu.distributed._statistics import _check_row_entries
 
-    if isinstance(A, DistributedMatrix) or getattr(A, "_local_rows", None) is not None:
-        X = rows.random(columns=3)
-        AX = A.matmat(X)
-        G = rows.dot(X, AX)
+    if getattr(A, "_local_rows", None) is not None:
         # The entries can be results of single precision.
+        _check_row_entries(A, "A", 1e-5, real=True, entrywise=True)
+    elif isinstance(A, DistributedMatrix) or getattr(A, "_stored", False):
+        X = rows.random(columns=3)
+        AX = A.matmat(X.copy())
+        G = rows.dot(X, AX)
         limit = float(np.sqrt(np.finfo(np.float32).eps)) / np.sqrt(rows.n)
         if np.max(np.abs(G - G.T)) > limit * rows.norm(X) * rows.norm(AX):
             raise ValueError("A is not symmetric")
