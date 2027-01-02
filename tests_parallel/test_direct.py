@@ -448,6 +448,7 @@ def test_the_first_factors_stay_if_matching_does_not_help(monkeypatch, fault):
     ((11, 1.6e-4), (10, 1.0), 0), ((16, 1.3e-2), (4, 1.0), 0), ((11, 1.6e-4), (0, 1e-3), 1),
     ((11, 1e-14), (0, 1e-10), 1),
     ((5, 1e-6), (5, 1e-9), 1), ((5, 1e-9), (5, 1e-6), 0), ((5, 1e-3), (6, 1e-4), 0),
+    ((5, 1e-3), (6, 1e-9), 1), ((5, 1e-9), (0, 1e-3), 0),
     ((5, 1e-3), (0, np.inf), 0), ((5, np.inf), (4, np.inf), 1), ((5, np.inf), (4, 1e-9), 1)])
 def test_which_factors_stay(monkeypatch, first, second, kept, check_stability):
     """Each pair is the number of replaced pivots and the trial error."""
