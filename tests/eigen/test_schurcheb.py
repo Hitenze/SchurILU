@@ -254,7 +254,7 @@ def test_coarse_result_is_reported():
     np.testing.assert_array_equal(s.eigenvalues, r.eigenvalues)
     assert s.info["nconv"] == 15
     # With one node values are missing, which the inaccurate pair above b shows.
-    with pytest.warns(RuntimeWarning, match="pair above b"):
+    with pytest.warns(RuntimeWarning, match="too inaccurate to tell"):
         s = ae.schurcheb(A, M, 0., b, tol=1., nev=15, ndom=6, nnode=1, node_vectors=15)
     assert len(s.eigenvalues) < 15 and not s.info["converged"]
 
@@ -310,7 +310,7 @@ def test_inaccurate_pair_above_the_interval_is_reported(seed):
     """A Ritz value above b can belong to an eigenvalue in [a, b]."""
     A = laplacian(8, 8, 8)
     w = sla.eigvalsh(A.toarray())
-    with pytest.warns(RuntimeWarning, match="above b"):
+    with pytest.warns(RuntimeWarning, match="too inaccurate to tell"):
         r = ae.schurcheb(A, a=.638, b=.7092, nev=9, nnode=1, seed=seed)
     assert len(r.eigenvalues) < np.count_nonzero((w >= .638) & (w <= .7092))
     assert not r.info["converged"]
@@ -463,3 +463,13 @@ def test_end_with_very_different_units():
     r = ae.schurcheb(S @ A @ S, S @ S, 0., w[8] / 1.01, nev=12, ndom=4)
     assert r.info["converged"]
     np.testing.assert_allclose(r.eigenvalues, w[:8])
+
+
+@pytest.mark.parametrize("b", [1e-9, 1e-12, 1e-13])
+def test_interval_shorter_than_the_rounding_errors(b):
+    for seed in range(12):
+        R = sp.random(40, 40, .15, random_state=seed)
+        R = R + R.T + sp.diags([1., 1.], [-1, 1], shape=(40, 40))
+        A = sp.csr_matrix(sp.diags(np.asarray(R.sum(1)).ravel()) - R)    # a connected graph
+        r = ae.schurcheb(A, b=b, nev=3, ndom=1, maxiter=5)
+        assert len(r.eigenvalues) == 1 or not r.info["converged"]

@@ -74,7 +74,8 @@ def orthonormal_basis(space: BlockSpace, X: np.ndarray) -> np.ndarray:
 
 
 def row_sum_norm(space: BlockSpace, X) -> float:
-    return space.largest(np.asarray(abs(X).sum(axis=1)).ravel())
+    return space.largest(space.checked(
+        "norm", lambda: np.asarray(abs(X).sum(axis=1)).ravel()))
 
 
 def _lowest_modes(space, split, top, width, count):
@@ -271,8 +272,9 @@ def schurcheb(A: Any, M: Any = None, a: float = 0.0, b: float = 1.0, nev: int = 
     R = A @ V - MV * w
     residuals = space.norms(R)
     # Rounding errors, also those of an end computed elsewhere, can move an eigenvalue across it.
-    slack = 100 * np.finfo(float).eps * size * space.norms(V)**2
-    slack = np.minimum(slack, tol * peak)    # the bound is far too large for very different units
+    rounding = 100 * np.finfo(float).eps * size
+    # For very different units of the unknowns the first bound is far too large.
+    slack = np.minimum(rounding * space.norms(V)**2, tol * peak)
     inside = (w >= a - slack) & (w <= b + slack)
     # How far the eigenvalue can be from w. An inaccurate pair can stand for one farther away.
     if M is not None:
@@ -280,7 +282,9 @@ def schurcheb(A: Any, M: Any = None, a: float = 0.0, b: float = 1.0, nev: int = 
     error = space.norms(R)
     sharp = (error <= np.minimum(tol * peak, gaps)) & (gaps > 0.) & (gaps < np.inf)
     error[sharp] *= error[sharp] / gaps[sharp]
-    unclear = bool(np.any((w > b + slack) & (w - error <= b)))
+    least = rounding / mass    # [a, b] can be shorter than the rounding errors
+    unclear = bool(np.any((w > b + slack) & (w - np.maximum(error, least) <= b))
+                   or np.any((w < a - slack) & (w + least >= a)))
     # Without a further value the interval can hold more eigenvalues than the search space.
     short = len(w) <= min(nev, n - 1) and w[-1] <= b
     truncated = bool(np.any(w[kept:] <= b + slack[kept:]))
@@ -305,8 +309,8 @@ def schurcheb(A: Any, M: Any = None, a: float = 0.0, b: float = 1.0, nev: int = 
     if truncated:
         _warn(f"more than nev={nev} eigenvalues lie below b, so the result is not complete")
     if unclear:
-        _warn("a pair above b is too inaccurate to tell whether [a, b] holds its eigenvalue, try "
-              "more subdomains, nodes or node_vectors, or move b away from it")
+        _warn("a pair outside [a, b] is too inaccurate to tell whether the interval holds its "
+              "eigenvalue, try more subdomains, nodes or node_vectors, or move the end away")
     if short:
         _warn(f"the search space holds only {rank} vectors for nev={nev} eigenvalues, try more "
               "node_vectors or subdomains")

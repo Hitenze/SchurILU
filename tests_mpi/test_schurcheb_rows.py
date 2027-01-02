@@ -159,3 +159,26 @@ def test_one_process_runs_out_of_memory(name, monkeypatch):
     rows = dist.RowLayout.from_global_size(480)
     with pytest.raises(MemoryError, match="simulated"):
         eigen.schurcheb(dist.matrix(A[rows.rows], layout=rows), b=.15, nev=12)
+
+
+def test_every_absolute_value_fails_once(monkeypatch):
+    """The norms and the checks of the matrices take absolute values of their entries."""
+    A = sparse.csr_matrix(fd3d(24, 20))
+    rows = dist.RowLayout.from_global_size(480)
+    K = dist.matrix(A[rows.rows], layout=rows)
+    original, calls = type(A).__abs__, [0, 0]
+
+    def fail(self):
+        calls[0] += 1
+        if calls[0] == calls[1] and COMM.rank == COMM.size - 1:
+            raise MemoryError("simulated")
+        return original(self)
+
+    monkeypatch.setattr(type(A), "__abs__", fail)
+    eigen.schurcheb(K, b=.15, nev=12)
+    total = COMM.bcast(calls[0], COMM.size - 1)
+    assert total
+    for number in range(1, total + 1):
+        calls[:] = 0, number
+        with pytest.raises(MemoryError, match="simulated"):
+            eigen.schurcheb(K, b=.15, nev=12)
