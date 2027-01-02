@@ -268,6 +268,18 @@ class RowOperator:
         return op
 
 
+class _ByAdjoint:
+    """y -> A.H @ y for an operator of the user, which builds A.H at the first product."""
+
+    def __init__(self, A):
+        self.A, self.H = A, None
+
+    def __call__(self, y):
+        if self.H is None:
+            self.H = self.A.H
+        return self.H @ y
+
+
 def as_row_operator(A: Any, *, comm: Any = None) -> RowOperator:
     """Check a square row operator and adapt its local product callbacks.
 
@@ -292,19 +304,23 @@ def as_row_operator(A: Any, *, comm: Any = None) -> RowOperator:
                 mm = mv
         elif mm is not None and not belongs(A, "matmat", "matvec"):
             mm = None
-        rmv = rmm = None
-        if isinstance(A, RowOperator):
-            adjoint = A._rmv is not None or not own_method(A.rmatvec)
-        else:
-            adjoint = getattr(A, "rmatvec", None) is not None
-        if adjoint:
-            rmv = A.rmatvec
+        rmm = None
+        try:
+            rmv = getattr(A, "rmatvec", None)
+        except Exception:    # a property for an adjoint that only some solvers need
+            rmv = None
+        if isinstance(A, RowOperator) and A._rmv is None and own_method(rmv):
+            rmv = None
+        if rmv is not None:
             rmm = getattr(A, "rmatmat", None) if belongs(A, "rmatmat", "rmatvec") else None
+        elif getattr(type(A), "H", RowOperator.H) is not RowOperator.H or "H" in vars(A):
+            rmv = _ByAdjoint(A)
         # The solvers do not use the adjoint, so a replaced one can stay where it is.
         own = all(f is None or own_method(f) and getattr(f, "__self__", None) is A for f in (mv, mm))
         flags = {name: getattr(A, name) for name in ("is_symmetric", "is_hermitian")
                  if getattr(A, name, None) is not None}
-        return (np.dtype(A.dtype), mv, mm, rmv, rmm, flags), own
+        dt = np.dtype(A.dtype)
+        return (np.dtype(float) if dt.kind in "biu" else dt, mv, mm, rmv, rmm, flags), own
 
     group = layout.comm if isinstance(layout, RowLayout) else _comm(comm)
     (dt, mv, mm, rmv, rmm, flags), own = _gathered(group, "square operator", validate)

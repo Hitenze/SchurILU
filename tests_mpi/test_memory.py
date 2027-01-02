@@ -12,7 +12,7 @@ import pytest
 pytest.importorskip("mpi4py")
 
 from schurilu import distributed as dist
-from schurilu import kernels
+from schurilu import eigen, kernels
 from schurilu import ilu0
 
 from .guard import SIDE, together
@@ -55,11 +55,7 @@ BUILDS = {
 }
 
 
-@pytest.mark.parametrize("name", [*CALLS, *BUILDS])
-def test_allocation_fails_on_one_process(name, memory):
-    p = Problem(n=1600)
-    call = CALLS.get(name) or BUILDS[name]
-    threshold = 4 * p.rows.nloc
+def check_allocations(memory, p, call, threshold):
     _, errors = together(lambda: call(p))
     assert not errors, errors
     memory.arm(threshold, 0)
@@ -72,3 +68,18 @@ def test_allocation_fails_on_one_process(name, memory):
             together(lambda: call(p))
         finally:
             memory.disarm()
+
+
+@pytest.mark.parametrize("name", [*CALLS, *BUILDS])
+def test_allocation_fails_on_one_process(name, memory):
+    p = Problem(n=1600)
+    check_allocations(memory, p, CALLS.get(name) or BUILDS[name], 4 * p.rows.nloc)
+
+
+@pytest.mark.parametrize("vectors, call", [
+    (4, lambda A: eigen.extreme(A, 1, which="LA")),
+    (4, lambda A: eigen.extreme(A, 4, which="LA", m=6)),
+    (12, lambda A: eigen.eigs(A, 3, which="LM", m=12))], ids=["extreme", "restarts", "eigs"])
+def test_basis_does_not_fit_on_one_process(vectors, call, memory):
+    p = Problem(n=1600)
+    check_allocations(memory, p, lambda p: call(p.A), 8 * vectors * p.rows.nloc)

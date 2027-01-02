@@ -94,8 +94,11 @@ def _scaled(rows, compute):
     return x, frexp(peak[0])[1]
 
 
-def _check_row_entries(A, name, limit=.05, real=False):
-    """Reject explicit rows with ||A - A*|| above limit ||A||, as in serial Lanczos."""
+def _check_row_entries(A, name, limit=.05, real=False, entrywise=False):
+    """Reject explicit rows with ||A - A*|| above limit ||A||, as in serial Lanczos.
+
+    The norm is the Frobenius norm or, entrywise, the largest entry.
+    """
     X: Any = getattr(A, "_local_rows", None)
     if X is None or not (real or X.dtype.kind == "c"):
         return
@@ -106,7 +109,7 @@ def _check_row_entries(A, name, limit=.05, real=False):
     _, shift = _scaled(rows, lambda: values)
 
     def split():
-        S = _scaled_matrix(X, np.complex128, shift)
+        S = _scaled_matrix(X, np.complex128 if X.dtype.kind == "c" else np.float64, shift)
         blocks = [S[:, i:j] for i, j in cuts]
         for block in blocks if issparse(S) else []:
             block.sum_duplicates()
@@ -115,15 +118,20 @@ def _check_row_entries(A, name, limit=.05, real=False):
     def squares(received):
         parts = [Y.data if issparse(Y) else np.ravel(Y)
                  for block, adjoint in zip(blocks, received) for Y in (block - adjoint, block)]
+        if entrywise:
+            sizes = [float(np.max(np.abs(y), initial=0.)) for y in parts]
+            return max(sizes[::2]), max(sizes[1::2])
         sizes = [float(norm(y))**2 if y.size else 0. for y in parts]
         return np.array([sum(sizes[::2]), sum(sizes[1::2])])
 
     with np.errstate(all="ignore"):
         blocks, adjoints = rows.checked("Hermitian check", split)
         received = _messages.alltoall(private_comm(rows.comm), adjoints)
-        skew, size = map(sqrt, rows.sum(rows.checked("Hermitian check", squares, received)))
+        sizes = rows.checked("Hermitian check", squares, received)
+        skew, size = (map(rows.max, sizes) if entrywise else map(sqrt, rows.sum(sizes)))
     if skew > limit * size:
-        raise ValueError(f"{name} must be {'Hermitian' if X.dtype.kind == 'c' else 'symmetric'}")
+        kind = "Hermitian" if X.dtype.kind == "c" else "symmetric"
+        raise ValueError(f"{name} is not {kind}" if entrywise else f"{name} must be {kind}")
 
 
 def _rounding_error(rows, apply, x):

@@ -19,6 +19,7 @@ class RowSpace:
 
     def __init__(self, rows, seed: int) -> None:
         self.rows, self.comm, self.nloc = rows, rows.comm, rows.nloc
+        self.checked = rows.checked
         self._bits = np.random.PCG64(seed).advance(rows.start)
         self._rng = np.random.Generator(self._bits)
 

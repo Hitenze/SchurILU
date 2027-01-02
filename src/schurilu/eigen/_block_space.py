@@ -79,7 +79,9 @@ class BlockMap:
                 dim = space.nloc
             if (not inverse or hasattr(A, "shape")) and _shape(A) != (dim, dim):
                 raise ValueError(f"{name} must have square shape {(dim, dim)}")
-            if inverse and not _explicit(A) and not hasattr(A, "dtype"):
+            if inverse and isinstance(A, SuperLU):
+                dt = A.L.dtype
+            elif inverse and not _explicit(A) and not hasattr(A, "dtype"):
                 dt = np.dtype(fallback)
             else:
                 dt = _dtype(A)

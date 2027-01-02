@@ -49,6 +49,13 @@ def _options(n, k, which, tol, m, maxiter, seed, tr_factor, check_multiplicity, 
             check_int(seed, "seed"), bool(check_multiplicity), bool(allow_dense))
 
 
+def _check_cholesky(B):
+    try:
+        la.cholesky(B)
+    except la.LinAlgError as exc:
+        raise ValueError("M must be positive definite") from exc
+
+
 def _mass_diagonal(op, M):
     """Check an explicit mass matrix and return its (local) diagonal, None for an operator."""
     B = op.explicit
@@ -62,10 +69,7 @@ def _mass_diagonal(op, M):
     if np.any(diagonal.real <= 0.):
         raise ValueError("M must be positive definite")
     if B is not None and B.shape[0] <= 200:
-        try:
-            la.cholesky(B.toarray() if sp.issparse(B) else B)
-        except la.LinAlgError as exc:
-            raise ValueError("M must be positive definite") from exc
+        _check_cholesky(B.toarray() if sp.issparse(B) else B)
     return diagonal.real.astype(float)
 
 
@@ -315,6 +319,9 @@ def lobpcg(A, k, *, which, M, preconditioner, constraints, tol, m, maxiter, v0,
     mass = None if M is None else BlockMap(space, M, "M")
     diagonal = None if mass is None else space.checked("mass matrix", _mass_diagonal, mass, M)
     space.same(diagonal is None, "mass matrix")
+    if rows is not None and mass is not None and diagonal is not None and space.n <= 200:
+        full = rows.allgather(mass(np.eye(space.n)[rows.rows]))
+        space.root("mass matrix", _check_cholesky, full)
     B = (lambda X: X) if mass is None else mass
     dtype = np.result_type(op.dtype, float if mass is None else mass.dtype,
                            init.dtype, fixed.dtype)
