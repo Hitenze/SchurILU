@@ -130,6 +130,7 @@ With sparse LU it converges in **29 iterations**, before the first restart.
 | [Single precision preconditioners](https://github.com/Hitenze/SchurILU/blob/main/docs/usage.md#preconditioners-in-single-precision) in double precision solvers | `mixed` |
 | [Smallest or largest eigenpairs](https://github.com/Hitenze/SchurILU/blob/main/docs/extreme.md) of a symmetric or Hermitian operator or pencil | `eigen.extreme`, also over MPI processes, `eigen.trlan` |
 | [Eigenpairs closest to a shift](https://github.com/Hitenze/SchurILU/blob/main/docs/near.md) of a symmetric or Hermitian matrix or pencil | `eigen.near` |
+| [The low end of a spectrum by domain decomposition](https://github.com/Hitenze/SchurILU/blob/main/docs/schurcheb.md), also over MPI processes | `eigen.schurcheb` |
 | [Selected eigenpairs](https://github.com/Hitenze/SchurILU/blob/main/docs/eigs.md) of a general matrix or operator, also over MPI processes | `eigen.eigs` |
 | [All eigenpairs in an interval](https://github.com/Hitenze/SchurILU/blob/main/docs/evsl.md) of a symmetric or Hermitian operator or pencil | `eigen.evsl` |
 | [Spectral bounds, density and eigenvalue counts](https://github.com/Hitenze/SchurILU/blob/main/docs/spectrum.md) | `eigen.spectrum_bounds`, `eigen.spectral_density`, `eigen.eigenvalue_count` |

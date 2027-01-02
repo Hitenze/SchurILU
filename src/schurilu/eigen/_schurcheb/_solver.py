@@ -1,0 +1,245 @@
+# SPDX-License-Identifier: LGPL-2.1-only
+"""SchurCheb: Chebyshev interpolation of the eigenvectors of Schur complements.
+
+T. Xu, A. P. Austin, V. Kalantzis, Y. Saad, A parallel algorithm for computing partial
+spectral factorizations of matrix pencils via Chebyshev approximation, SIAM J. Sci.
+Comput. 46 (2024), doi:10.1137/22M1501155.
+
+1. Split the unknowns into the interiors of subdomains (block diagonal ``B``) and the
+   interface.
+2. At each Chebyshev node ``sigma`` in ``[a, b]`` compute the eigenvectors ``Z`` of the
+   Schur complement ``S(sigma)`` for its smallest eigenvalues and extend them to the interior.
+3. Orthonormalize all these vectors and do Rayleigh-Ritz with ``(A, M)``.
+"""
+
+from __future__ import annotations
+
+import warnings
+from typing import Any, List, Optional, Tuple, Union
+
+import numpy as np
+import scipy.linalg as la
+
+from schurilu.krylov._vectors import layout_of, require_serial
+from .._block_space import BlockSpace
+from .._params import as_symmetric_csr, check_int, check_interval, check_positive, check_spd
+from .._extreme import check_symmetric_rows, numpy_rows
+from .._result import EigResult
+from ..linalg import trlan
+from ..linalg._rows import RowSpace
+from ._dd import decompose
+from ._interior import clear_of_poles, interior_modes
+from ._schur import DistributedSplit, ShiftedSchur, SplitPencil
+
+# A pole of S(sigma) just above b slows the interpolation as well.
+MODE_MARGIN = 0.5
+
+
+def chebyshev_nodes(a: float, b: float, nnode: int) -> np.ndarray:
+    """Chebyshev-Lobatto points of ``[a, b]``, or its midpoint for a single node."""
+    if nnode == 1:
+        return np.array([.5 * (a + b)])
+    return .5 * (a + b) + .5 * (b - a) * np.cos(np.arange(nnode) * np.pi / (nnode - 1))
+
+
+def orthonormal_basis(space: BlockSpace, X: np.ndarray) -> np.ndarray:
+    """Local rows of an orthonormal basis of the numerical range of X, from one QR per process."""
+    norms = space.norms(X)
+    Q, R = space.checked("QR", np.linalg.qr, X[:, norms > 0.] / norms[norms > 0.])
+    parts = [R] if space.rows is None else space.rows.comm.gather(R)
+
+    def combine():
+        Q, R = np.linalg.qr(np.vstack(parts))
+        U, s, _ = la.svd(R, full_matrices=False)
+        return np.split(Q @ U[:, s > 1e-14 * s[0]], np.cumsum([len(R) for R in parts])[:-1])
+
+    if space.rows is None:
+        return Q @ combine()[0]
+    factors = space.checked("basis", lambda: combine() if space.rows.rank == 0 else None)
+    return Q @ space.rows.comm.scatter(factors)
+
+
+def row_sum_norm(space: BlockSpace, X) -> float:
+    return space.largest(np.asarray(abs(X).sum(axis=1)).ravel())
+
+
+def _lowest_modes(space, split, top, width, count):
+    """The ``count`` lowest interior modes of all processes as local rows, interiors first."""
+    poles, modes = space.checked("interior modes", interior_modes, split.B, split.MB, top, width,
+                                 count)
+    before, values = 0, poles
+    if space.rows is not None:
+        parts = space.rows.comm.allgather(poles)
+        before, values = sum(map(len, parts[:space.rows.rank])), np.concatenate(parts)
+    pick = np.argsort(values, kind="stable")[:count]
+    own = (pick >= before) & (pick < before + len(poles))
+    X = np.zeros((space.nloc, len(pick)))
+    X[:modes.shape[0], own] = modes[:, pick[own] - before].toarray()
+    return values[pick], X
+
+
+def _distributed(A, M, ndom, partition, seed):
+    """Check the rows of a distributed pencil and split those of each process on their own."""
+    from schurilu.distributed import DistributedMatrix, matrix
+
+    rows = numpy_rows(A)[1]
+
+    def check():
+        for X, name in ((A, "A"), (M, "M")):
+            if X is None:
+                continue
+            if not isinstance(X, DistributedMatrix) or not rows.compatible(X.layout) or (
+                    not rows.compatible(X.column_layout)):
+                raise TypeError(f"{name} must be a distributed.matrix with the rows of A")
+            if X.dtype.kind == "c":
+                raise TypeError(f"{name} must be real")
+            if X is M and np.any(X.diag.diagonal() <= 0.):
+                raise ValueError("M must be symmetric positive definite")
+        if not isinstance(partition, str):
+            raise TypeError("the partition of a distributed matrix is a string")
+
+    rows.checked("matrices", check)
+    for X, name in ((A, "A"), (M, "M")):
+        if X is not None:
+            check_symmetric_rows(X, rows, name)
+
+    def split():
+        outside = np.diff(A.offdiag.indptr) > 0
+        if M is not None:
+            outside |= np.diff(M.offdiag.indptr) > 0
+        parts = max(1, round(ndom / rows.size))
+        return decompose(A.diag, None if M is None else M.diag, parts, partition, seed, outside)
+
+    pencil = DistributedSplit(A, M, rows.checked("partition", split))
+    return rows, pencil, lambda X: X if X is None else matrix(abs(X._local_rows), layout=rows)
+
+
+def _warn(message: str) -> None:
+    warnings.warn(message, RuntimeWarning, stacklevel=3)
+
+
+def schurcheb(A: Any, M: Any = None, a: float = 0.0, b: float = 1.0, neig: int = 20, *,
+              ndom: int = 8, nnode: int = 8, m: Optional[int] = None,
+              node_vectors: Optional[int] = None, tol: float = 1e-8, maxiter: int = 100,
+              residual_tol: float = 1e-5, partition: Union[str, Tuple[Any, Any]] = "auto",
+              eigvecs: bool = True, seed: int = 0) -> EigResult:
+    """Eigenpairs of ``A x = lambda M x`` in ``[a, b]`` at the low end of the spectrum.
+
+    Computes the ``neig`` smallest eigenvalues and returns those in ``[a, b]``, which should
+    hold no more than ``neig``. ``A`` is a real symmetric matrix and ``M`` a symmetric
+    positive definite one, by default the identity.
+
+    The unknowns are split into ``ndom`` subdomains and their interface. At each of
+    ``nnode`` Chebyshev nodes in ``[a, b]``, thick-restart Lanczos finds ``neig``
+    eigenvectors of the Schur complement on the interface with a tolerance ``tol`` relative
+    to the norm of ``max(|a|, |b|) M``. It takes ``m`` steps per cycle (default ``2 neig``)
+    and up to ``maxiter`` cycles. ``node_vectors`` (default ``2 neig``) Ritz vectors of each
+    node enter the search space of the whole problem. More nodes, ``node_vectors`` or
+    subdomains make the result more accurate.
+
+    A pair counts as converged if ``||A x - lambda M x||`` is at most ``residual_tol`` times
+    ``max(|a|, |b|) ||M x||``. ``partition`` is ``"auto"``, ``"kway"``, ``"spectral"`` or a
+    pair ``(perm, dom_ptr)``, where rows ``perm[dom_ptr[j]:dom_ptr[j+1]]`` are the interior
+    of subdomain j and the rows after the last one the interface.
+
+    With distributed matrices, call it on all processes with the same options. Each process
+    splits its own rows, and the eigenvectors hold the rows of each process.
+    """
+    rows = layout_of(A)
+    if rows is None:
+        require_serial("use a serial matrix", A=A, M=M)
+        A = as_symmetric_csr(A)
+        if M is not None:
+            M = as_symmetric_csr(M, "M")
+            if M.shape != A.shape:
+                raise ValueError("M must have the shape of A")
+            check_spd(M)
+    space = BlockSpace(A, rows)
+    n = space.n
+
+    def options():
+        size = min(check_int(neig, "neig", 1), n)
+        if isinstance(partition, str) and partition not in ("auto", "kway", "spectral"):
+            raise ValueError('partition must be "auto", "kway", "spectral" or (perm, dom_ptr)')
+        return (check_interval((a, b), "[a, b]"), size, check_int(ndom, "ndom", 1),
+                check_int(nnode, "nnode", 1), 2 * size if m is None else check_int(m, "m", 1),
+                2 * size if node_vectors is None else max(
+                    size, check_int(node_vectors, "node_vectors", 1)),
+                check_int(maxiter, "maxiter", 1), check_int(seed, "seed", 0),
+                check_positive(tol, "tol"), check_positive(residual_tol, "residual_tol"))
+
+    opts = space.checked("options", options)
+    space.same(opts + (M is None,), "options")
+    (a, b), neig, ndom, nnode, steps, count, maxiter, seed, tol, residual_tol = opts
+    split: SplitPencil
+    if rows is None:
+        split, absolute = SplitPencil(A, M, decompose(A, M, ndom, partition, seed)), abs
+    else:
+        rows, split, absolute = _distributed(A, M, ndom, partition, seed)
+    dd = split.dd
+    ni = dd.n_interior
+    interface = getattr(split, "rows", None)
+    nc = n - ni if interface is None else interface.n
+    size = row_sum_norm(space, A if rows is None else A._local_rows)
+    mass = 1. if M is None else row_sum_norm(space, M if rows is None else M._local_rows)
+    peak, width = max(abs(a), abs(b)), b - a
+    node_tol = tol * min(peak * mass, size)
+    poles, modes = _lowest_modes(space, split, b + MODE_MARGIN * width, width, count)
+    blocks = [modes if nc else np.ones((1, 1))]
+    shifts = clear_of_poles(chebyshev_nodes(a, b, nnode), poles, width)
+    rng = np.random.default_rng(seed)
+    vectors = None if interface is None else RowSpace(interface, seed)
+    matvecs = 0
+    unconverged: List[float] = []
+    k = min(neig, nc)
+    for sigma in shifts if nc else ():
+        C = split.interface(sigma)
+        S = space.checked("interior factorization", ShiftedSchur, split, sigma, C)
+        r = trlan(S.matvec, nc, k, m=min(max(steps, k + 1), nc), maxiter=maxiter,
+                  tol=node_tol or None, rng=rng, nreturn=min(count, nc), check_multiplicity=False,
+                  v0=rng.random(nc) if vectors is None else vectors.random(), space=vectors)
+        blocks.append(S.extend(r.eigenvectors))
+        matvecs += r.matvecs
+        if not r.converged:
+            unconverged.append(float(sigma))
+    if unconverged:
+        _warn(f"the eigensolver of the Schur complement did not converge at {unconverged}")
+
+    X = np.hstack(blocks)
+    Q = np.empty_like(X)
+    Q[dd.perm] = X
+    Q = orthonormal_basis(space, Q)
+    AQ = A @ Q
+    MQ = Q if M is None else M @ Q
+    G, H = space.dot(Q, AQ), space.dot(Q, MQ)
+    rank = Q.shape[1]
+    kept = min(neig, rank)
+    # One pair more than returned shows whether neig cuts the interval short.
+    w, Y = space.root("projected problem", lambda: la.eigh(
+        .5 * (G + G.T), .5 * (H + H.T), subset_by_index=[0, min(kept, rank - 1)]))
+    beyond, w, Y = w[kept:], w[:kept], Y[:, :kept]
+    V, MV = Q @ Y, MQ @ Y
+    residuals = space.norms(AQ @ Y - MV * w)
+    # Rounding errors of the products can move an eigenvalue across an end of [a, b].
+    forms = space.column_dots(np.abs(V), absolute(A) @ np.abs(V))
+    slack = 100 * np.finfo(float).eps * (peak + forms)
+    inside = (w >= a - slack) & (w <= b + slack)
+    errors = (residuals / np.minimum(peak * space.norms(MV), size * space.norms(V)))[inside]
+    nconv = int(np.count_nonzero(errors <= residual_tol))
+    if nconv < len(errors):
+        _warn(f"{len(errors) - nconv} of {len(errors)} eigenpairs have a relative residual above "
+              f"residual_tol={residual_tol:g} (largest {np.max(errors):.1e}), eigenvalues may be "
+              "missing. Try more nodes, node_vectors or subdomains")
+    truncated = bool(np.any(beyond <= b + slack[-1]))
+    if truncated:
+        _warn(f"[a, b] holds more than neig={neig} eigenvalues, so the result is not complete")
+    if kept < neig:
+        _warn(f"the search space holds only {rank} vectors for neig={neig} eigenvalues, try more "
+              "node_vectors or subdomains")
+    parts = dd.ndom if rows is None else rows.sum(dd.ndom)
+    info = dict(ritz_values=w, shifts=shifts, ndom=parts, n_interface=nc, basis_rank=rank,
+                interior_modes=len(poles), matvecs=matvecs, unconverged_shifts=unconverged,
+                relative_residuals=errors, nconv=nconv, truncated=truncated,
+                converged=nconv == len(errors) and not unconverged and kept == neig
+                and not truncated)
+    return EigResult(w[inside], V[:, inside] if eigvecs else None, residuals[inside], info)

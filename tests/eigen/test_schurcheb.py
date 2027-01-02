@@ -1,0 +1,300 @@
+# SPDX-License-Identifier: LGPL-2.1-only
+"""SchurCheb against dense reference eigenvalues on self-made problems."""
+
+import warnings
+
+import numpy as np
+import pytest
+import scipy.linalg as sla
+import scipy.sparse as sp
+
+import schurilu.eigen as ae
+from schurilu.eigen._block_space import BlockSpace
+from schurilu.eigen._schurcheb._dd import decompose
+from schurilu.eigen._schurcheb._schur import ShiftedSchur, SplitPencil
+from schurilu.eigen._schurcheb._solver import chebyshev_nodes, orthonormal_basis
+from schurilu.utils import fd3d as laplacian
+
+
+def mass_1d(n):
+    """P1 finite element mass matrix on a uniform grid with ``n`` interior nodes."""
+    h = 1.0 / (n + 1)
+    return sp.diags([np.full(n - 1, h / 6), np.full(n, 4 * h / 6), np.full(n - 1, h / 6)],
+                    [-1, 0, 1], format="csr")
+
+
+def stiff_1d(n):
+    h = 1.0 / (n + 1)
+    return sp.diags([np.full(n - 1, -1 / h), np.full(n, 2 / h), np.full(n - 1, -1 / h)],
+                    [-1, 0, 1], format="csr")
+
+
+def fem_2d(nx, ny):
+    """Q1-like tensor product pencil (K, M) on the unit square, both SPD."""
+    Kx, Ky, Mx, My = stiff_1d(nx), stiff_1d(ny), mass_1d(nx), mass_1d(ny)
+    K = sp.kron(My, Kx) + sp.kron(Ky, Mx)
+    M = sp.kron(My, Mx)
+    return K.tocsr(), M.tocsr()
+
+
+def random_pencil(nx, ny, seed=0):
+    """SPD pencil with random weights on the 5-point grid graph."""
+    rng = np.random.default_rng(seed)
+    P = laplacian(nx, ny).tocoo()
+    off = P.row < P.col
+    r, c = P.row[off], P.col[off]
+    n = nx * ny
+
+    def spd(scale, shift):
+        v = -rng.uniform(0.2, 1.0, r.size) * scale
+        W = sp.coo_matrix((np.r_[v, v], (np.r_[r, c], np.r_[c, r])), shape=(n, n)).tocsr()
+        d = np.abs(W).sum(axis=1).A1 + rng.uniform(0.0, shift, n)
+        return (W + sp.diags(d)).tocsr()
+
+    return spd(1.0, 0.5), spd(0.2, 1.0)
+
+
+def reference(A, M=None):
+    Ad = A.toarray()
+    if M is None:
+        return np.linalg.eigvalsh(Ad)
+    return sla.eigh(Ad, M.toarray(), eigvals_only=True)
+
+
+def _expected(w, a, b, neig):
+    w = w[:neig]
+    return w[(w >= a) & (w <= b)]
+
+
+def _check(A, M, r, a, b, neig, rtol):
+    ref = _expected(reference(A, M), a, b, neig)
+    assert len(r.eigenvalues) == len(ref)
+    np.testing.assert_allclose(r.eigenvalues, ref, rtol=rtol, atol=rtol * max(abs(a), abs(b)))
+    V = r.eigenvectors
+    assert V.shape == (A.shape[0], len(ref))
+    Mv = V if M is None else M @ V
+    R = A @ V - Mv * r.eigenvalues
+    np.testing.assert_allclose(np.linalg.norm(R, axis=0), r.residuals, rtol=1e-6, atol=1e-12)
+    np.testing.assert_allclose(V.T @ Mv, np.eye(len(ref)), atol=1e-8)
+
+
+def test_nodes_are_chebyshev_lobatto():
+    s = chebyshev_nodes(0.0, 2.0, 5)
+    np.testing.assert_allclose(s, 1 + np.cos(np.arange(5) * np.pi / 4))
+    assert chebyshev_nodes(1.0, 3.0, 1)[0] == 2.0
+
+
+@pytest.mark.parametrize("partition", ["auto", "spectral"])
+def test_laplacian_3d(partition):
+    A = laplacian(12, 12, 12)
+    r = ae.schurcheb(A, a=0.5, b=1.0, neig=30, partition=partition)
+    _check(A, None, r, 0.5, 1.0, 30, 1e-10)
+
+
+def test_laplacian_2d_more_nodes_is_exact():
+    A = laplacian(40, 40)
+    r = ae.schurcheb(A, a=0.0, b=0.5, neig=20, nnode=16)
+    _check(A, None, r, 0.0, 0.5, 20, 1e-10)
+
+
+def test_generalized_fem():
+    A, M = fem_2d(30, 25)
+    r = ae.schurcheb(A, M, a=0.0, b=400.0, neig=20)
+    _check(A, M, r, 0.0, 400.0, 20, 1e-8)
+
+
+def test_random_pencil_and_options():
+    A, M = random_pencil(30, 20, seed=3)
+    w = reference(A, M)
+    a, b = w[0] - 0.1, 0.5 * (w[14] + w[15])
+    # Fewer nodes give a coarser Chebyshev approximation, hence the looser tolerance.
+    for kw, rtol in ((dict(), 1e-8), (dict(m=40), 1e-8),
+                     (dict(ndom=4, nnode=6), 1e-4)):
+        r = ae.schurcheb(A, M, a=a, b=b, neig=15, **kw)
+        _check(A, M, r, a, b, 15, rtol)
+
+
+def test_ritz_values_and_dict_access():
+    A = laplacian(15, 15)
+    r = ae.schurcheb(A, a=0.0, b=0.3, neig=10)
+    assert r["eigenvalues"] is r.eigenvalues
+    assert len(r.info["ritz_values"]) == 10
+    inside = r.info["ritz_values"][(r.info["ritz_values"] >= 0) & (r.info["ritz_values"] <= 0.3)]
+    np.testing.assert_array_equal(inside, r.eigenvalues)
+    w, V = r
+    assert V.shape[1] == len(w)
+
+
+def test_eigvecs_off():
+    A = laplacian(10, 10)
+    r = ae.schurcheb(A, a=0.0, b=1.0, neig=5, eigvecs=False)
+    assert r.eigenvectors is None and len(r.eigenvalues) == len(r.residuals)
+
+
+def test_node_vectors_improve_accuracy():
+    # [a, b] holds many more eigenvalues than neig: the interpolation, not the
+    # Krylov tolerance, limits accuracy, and more Ritz vectors per node help.
+    A = laplacian(30, 30)
+    w = sla.eigh(A.toarray(), eigvals_only=True)[:20]
+    ref = w[w <= 0.6]
+    errs = {}
+    for nv in (20, None):
+        r = ae.schurcheb(A, a=0.0, b=0.6, neig=20, ndom=8, node_vectors=nv)
+        assert len(r.eigenvalues) == len(ref)
+        errs[nv] = np.max(np.abs(r.eigenvalues - ref) / ref)
+    assert errs[None] < errs[20] / 10
+    assert errs[None] < 1e-6
+    with pytest.raises(ValueError):
+        ae.schurcheb(A, a=0.0, b=0.6, neig=20, node_vectors=0)
+
+
+@pytest.mark.parametrize("n", [1, 2, 3, 5, 9])
+def test_default_partition_of_small_matrices(n):
+    G = np.random.default_rng(n).standard_normal((n, n))
+    path = sp.diags([-1., 2., -1.], [-1, 0, 1], shape=(n, n)).tocsr()
+    M = sp.diags(np.arange(1., n + 1)).tocsr()
+    for A in (path, sp.csr_matrix(G + G.T)):
+        for mass in (None, M):
+            w = sla.eigh(A.toarray(), None if mass is None else M.toarray(), eigvals_only=True)
+            r = ae.schurcheb(A, mass, w[0] - 1., w[-1] + 1.)
+            np.testing.assert_allclose(r.eigenvalues, w, atol=1e-10)
+            assert r.info["converged"]
+            assert len(ae.schurcheb(A, mass, w[0] - 2., w[0] - 1.).eigenvalues) == 0
+
+
+def test_partition():
+    A = laplacian(20, 20)
+    dd = decompose(A, None, 4)
+    assert sorted(dd.perm) == list(range(A.shape[0]))
+    B = SplitPencil(A, None, dd).B.tocoo()
+    dom = np.repeat(np.arange(dd.ndom), np.diff(dd.dom_ptr))
+    assert np.all(dom[B.row] == dom[B.col])
+    assert 0 < dd.n_interface < A.shape[0] // 2
+
+
+def test_schur_complement_matches_dense():
+    A, M = fem_2d(12, 10)
+    split = SplitPencil(A, M, decompose(A, M, 4))
+    S = ShiftedSchur(split, 30., split.interface(30.))
+    B, F, C = ((X - 30 * Y).toarray() for X, Y in ((split.B, split.MB), (split.F, split.MF),
+                                                   (split.C, split.MC)))
+    Z = np.random.default_rng(1).standard_normal((split.C.shape[0], 3))
+    Y = np.linalg.solve(B, F @ Z)
+    np.testing.assert_allclose(S.matvec(Z[:, 0]), (C @ Z - F.T @ Y)[:, 0], rtol=1e-10, atol=1e-10)
+    np.testing.assert_allclose(S.extend(Z), np.vstack([-Y, Z]), rtol=1e-10, atol=1e-10)
+
+
+def test_partition_of_the_user():
+    A = laplacian(16, 16)
+    dd = decompose(A, None, 4)
+    r = ae.schurcheb(A, a=0., b=.5, neig=12, partition=(dd.perm, dd.dom_ptr))
+    _check(A, None, r, 0., .5, 12, 1e-9)
+    for bad in ((np.arange(256), [0, 10, 300]), (np.arange(256), [0, 128, 240]),
+                (np.arange(5), [0, 2])):
+        with pytest.raises(ValueError):
+            ae.schurcheb(A, partition=bad)
+
+
+def test_basis_drops_dependent_columns():
+    X = np.random.default_rng(0).standard_normal((50, 6)) * 10. ** np.arange(-60, 60, 20)
+    Y = np.hstack([X, X @ np.ones((6, 2)), np.zeros((50, 1))])
+    Q = orthonormal_basis(BlockSpace(np.eye(50)), Y)
+    assert Q.shape == (50, 6)
+    np.testing.assert_allclose(Q.T @ Q, np.eye(6), atol=1e-14)
+    unit = X / np.linalg.norm(X, axis=0)
+    np.testing.assert_allclose(Q @ (Q.T @ unit), unit, atol=1e-13)
+
+
+@pytest.mark.parametrize("options", [
+    dict(neig=0), dict(nnode=0), dict(ndom=0),
+    dict(a=1., b=1.), dict(partition="metis"), dict(tol=0.), dict(m=0),
+    dict(M=-np.eye(64)), dict(M=np.eye(5))])
+def test_bad_arguments(options):
+    with pytest.raises(ValueError):
+        ae.schurcheb(laplacian(8, 8), **options)
+
+
+# Convergence reports
+
+def check_report(A, M, r, b):
+    V = r.eigenvectors
+    MV = V if M is None else M @ V
+    want = np.linalg.norm(A @ V - MV * r.eigenvalues, axis=0) / (b * np.linalg.norm(MV, axis=0))
+    np.testing.assert_allclose(r.info["relative_residuals"], want, rtol=1e-3, atol=1e-13)
+    assert r.info["nconv"] == np.count_nonzero(want <= 1e-5)
+
+
+def coarse_case():
+    A, M = fem_2d(30, 27)
+    w = reference(A, M)
+    return A, M, .5 * (w[14] + w[15])
+
+
+def test_accurate_result_is_converged():
+    A, M, b = coarse_case()
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        r = ae.schurcheb(A, M, 0., b, neig=15, ndom=6, nnode=12)
+    assert r.info["converged"] and r.info["nconv"] == 15 and not r.info["truncated"]
+    check_report(A, M, r, b)
+
+
+def test_coarse_result_is_reported():
+    A, M, b = coarse_case()
+    options = dict(neig=15, ndom=6, nnode=2, node_vectors=15)
+    with pytest.warns(RuntimeWarning, match="relative residual above residual_tol"):
+        r = ae.schurcheb(A, M, 0., b, **options)
+    assert not r.info["converged"] and r.info["nconv"] < 15
+    check_report(A, M, r, b)
+    # The limit only affects the report.
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        s = ae.schurcheb(A, M, 0., b, residual_tol=1., **options)
+    np.testing.assert_array_equal(s.eigenvalues, r.eigenvalues)
+    assert s.info["converged"] and s.info["nconv"] == 15
+
+
+@pytest.mark.parametrize("scale", [1e-9, 1., 1e9])
+def test_report_does_not_depend_on_the_scale(scale):
+    A = laplacian(20, 20)
+    r = ae.schurcheb(scale * A, a=0., b=.3 * scale, neig=20, ndom=4)
+    assert r.info["converged"]
+    r = ae.schurcheb(scale * A, a=0., b=.3 * scale, neig=20, ndom=4, nnode=1, node_vectors=20)
+    assert not r.info["converged"]
+
+
+def test_interval_with_more_than_neig_eigenvalues():
+    A = laplacian(16, 16)
+    w = reference(A)
+    b = .5 * (w[9] + w[10])
+    r = ae.schurcheb(A, a=0., b=b, neig=10)
+    assert len(r.eigenvalues) == 10 and r.info["converged"]
+    with pytest.warns(RuntimeWarning, match="not complete"):
+        r = ae.schurcheb(A, a=0., b=b, neig=9)
+    assert len(r.eigenvalues) == 9 and r.info["truncated"] and not r.info["converged"]
+    assert len(r.info["ritz_values"]) == 9
+
+
+def test_empty_interval_and_bad_tolerance():
+    A = laplacian(10, 10)
+    r = ae.schurcheb(A, a=-2., b=-1., neig=4)
+    assert len(r.eigenvalues) == 0 and r.info["nconv"] == 0 and r.info["converged"]
+    for tol in (0., -1., np.nan):
+        with pytest.raises(ValueError, match="residual_tol"):
+            ae.schurcheb(A, a=0., b=1., residual_tol=tol)
+
+
+def scaled_unknowns():
+    """A pencil whose unknowns have units over seven orders of magnitude."""
+    A = laplacian(12, 12)
+    w = reference(A)
+    S = sp.diags(10. ** (7. * np.random.default_rng(1).random(A.shape[0])))
+    return (S @ A @ S).tocsr(), (S @ S).tocsr(), w[:8], .9*w[7] + .1*w[8]
+
+
+def test_units_of_the_unknowns_do_not_move_the_interval():
+    A, M, want, b = scaled_unknowns()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        r = ae.schurcheb(A, M, 0., b, neig=12, ndom=4)
+    np.testing.assert_allclose(r.eigenvalues, want, rtol=1e-6)

@@ -165,7 +165,7 @@ def _run(apply: Callable, n: int, opts: _Options, v0, space=None):
     return w, V, result.residuals, info
 
 
-def _check_symmetric_rows(A, rows):
+def check_symmetric_rows(A, rows, name="A"):
     """Compare products of stored rows with random vectors."""
     from schurilu.distributed._matrix import DistributedMatrix
 
@@ -176,7 +176,7 @@ def _check_symmetric_rows(A, rows):
         # The entries can be results of single precision.
         limit = float(np.sqrt(np.finfo(np.float32).eps)) / np.sqrt(rows.n)
         if np.max(np.abs(G - G.T)) > limit * rows.norm(X) * rows.norm(AX):
-            raise ValueError("A is not symmetric")
+            raise ValueError(f"{name} is not symmetric")
 
 
 def _run_rows(A, rows, args, v0):
@@ -189,7 +189,7 @@ def _run_rows(A, rows, args, v0):
         if not largest:
             raise ValueError("v0 must be nonzero")
         v0 = np.ldexp(v0, -np.frexp(largest)[1])
-    _check_symmetric_rows(A, rows)
+    check_symmetric_rows(A, rows)
     return _run(lambda x: A.matvec(x.copy()), rows.n, opts, v0, RowSpace(rows, opts.seed))
 
 
