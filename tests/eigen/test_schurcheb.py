@@ -247,11 +247,16 @@ def test_coarse_result_is_reported():
         r = ae.schurcheb(A, M, 0., b, **options)
     assert not r.info["converged"] and r.info["nconv"] < 15
     check_report(A, M, r, b)
-    # The limit only affects the report. The pair above b stays too inaccurate.
-    with pytest.warns(RuntimeWarning, match="pair above b"):
+    # The limit only affects the report.
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
         s = ae.schurcheb(A, M, 0., b, tol=1., **options)
     np.testing.assert_array_equal(s.eigenvalues, r.eigenvalues)
-    assert s.info["nconv"] == 15 and not s.info["converged"]
+    assert s.info["nconv"] == 15
+    # With one node values are missing, which the inaccurate pair above b shows.
+    with pytest.warns(RuntimeWarning, match="pair above b"):
+        s = ae.schurcheb(A, M, 0., b, tol=1., nev=15, ndom=6, nnode=1, node_vectors=15)
+    assert len(s.eigenvalues) < 15 and not s.info["converged"]
 
 
 @pytest.mark.parametrize("scale", [1e-9, 1., 1e9])
