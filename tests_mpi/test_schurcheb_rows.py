@@ -14,13 +14,13 @@ from schurilu.utils import fd3d
 COMM = MPI.COMM_WORLD
 
 
-def solve(A, M, b, neig, rows=None, **options):
+def solve(A, M, b, nev, rows=None, **options):
     """Compare with the dense solution and check the vectors and the report."""
     n = A.shape[0]
     rows = dist.RowLayout.from_global_size(n, COMM) if rows is None else rows
     K = dist.matrix(A[rows.rows], layout=rows)
     N = None if M is None else dist.matrix(M[rows.rows], layout=rows)
-    r = eigen.schurcheb(K, N, 0., b, neig, **options)
+    r = eigen.schurcheb(K, N, 0., b, nev, **options)
     rows.require_same((r.eigenvalues, r.info["converged"], r.info["basis_rank"]))
     A, M = A.astype(float), None if M is None else M.astype(float)
     w = linalg.eigh(A.toarray(), None if M is None else M.toarray(), eigvals_only=True)
@@ -75,7 +75,7 @@ def test_rejected_input():
         eigen.schurcheb(dist.matrix(U[rows.rows], layout=rows), b=1.)
     if COMM.size > 1:
         with pytest.raises(ValueError, match="same"):
-            eigen.schurcheb(K, b=1., neig=5 + COMM.rank)
+            eigen.schurcheb(K, b=1., nev=5 + COMM.rank)
         with pytest.raises(ValueError, match="nnode"):
             eigen.schurcheb(K, b=1., nnode=0 if COMM.rank else 4)
 

@@ -12,8 +12,8 @@ Two kinds of eigenvectors are out of its reach or badly approximated:
 
 Adding the interior eigenvectors below ``b`` to the search space covers both.
 By eigenvalue interlacing, the ``j``-th interior eigenvalue is at least the
-``j``-th eigenvalue of ``(A, M)``. The ``neig`` smallest interior modes are
-therefore enough for the ``neig`` smallest eigenpairs. This is the exact
+``j``-th eigenvalue of ``(A, M)``. The ``nev`` smallest interior modes are
+therefore enough for the ``nev`` smallest eigenpairs. This is the exact
 part of the space used in component mode synthesis.
 """
 

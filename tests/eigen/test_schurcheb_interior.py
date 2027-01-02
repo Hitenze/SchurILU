@@ -54,13 +54,13 @@ CASES = {
 @pytest.mark.parametrize("generalized", [False, True])
 @pytest.mark.parametrize("name", CASES)
 def test_every_eigenvalue_is_found(name, generalized):
-    make, b, neig, options = CASES[name]
+    make, b, nev, options = CASES[name]
     A = make()
     M = mass(A) if generalized else None
     w = sla.eigh(A.toarray(), None if M is None else M.toarray(), eigvals_only=True)
-    r = ae.schurcheb(A, M, 0., b, neig=neig, **options)
+    r = ae.schurcheb(A, M, 0., b, nev=nev, **options)
     want = w[w <= b]
-    assert len(want) <= neig and len(r.eigenvalues) == len(want)
+    assert len(want) <= nev and len(r.eigenvalues) == len(want)
     np.testing.assert_allclose(r.eigenvalues, want, rtol=0, atol=1e-10 * abs(w).max())
     V = r.eigenvectors
     MV = V if M is None else M @ V
@@ -86,7 +86,7 @@ def test_random_disconnected_pencils():
         w = sla.eigh(A.toarray(), None if M is None else M.toarray(), eigvals_only=True)
         k = 12 + int(np.argmax(np.diff(w[12:]) > 1e-4)) + 1
         b = .5 * (w[k - 1] + w[k])
-        r = ae.schurcheb(A, M, w[0] - .1, b, neig=k + 3, ndom=4)
+        r = ae.schurcheb(A, M, w[0] - .1, b, nev=k + 3, ndom=4)
         assert len(r.eigenvalues) == k, seed
         np.testing.assert_allclose(r.eigenvalues, w[:k], rtol=0, atol=1e-8 * abs(w).max())
 

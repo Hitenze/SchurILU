@@ -7,6 +7,7 @@ import numpy as np
 import pytest
 import scipy.linalg as sla
 import scipy.sparse as sp
+import scipy.sparse.linalg as spla
 
 import schurilu.eigen as ae
 from schurilu.eigen._block_space import BlockSpace
@@ -61,13 +62,13 @@ def reference(A, M=None):
     return sla.eigh(Ad, M.toarray(), eigvals_only=True)
 
 
-def _expected(w, a, b, neig):
-    w = w[:neig]
+def _expected(w, a, b, nev):
+    w = w[:nev]
     return w[(w >= a) & (w <= b)]
 
 
-def _check(A, M, r, a, b, neig, rtol):
-    ref = _expected(reference(A, M), a, b, neig)
+def _check(A, M, r, a, b, nev, rtol):
+    ref = _expected(reference(A, M), a, b, nev)
     assert len(r.eigenvalues) == len(ref)
     np.testing.assert_allclose(r.eigenvalues, ref, rtol=rtol, atol=rtol * max(abs(a), abs(b)))
     V = r.eigenvectors
@@ -87,19 +88,19 @@ def test_nodes_are_chebyshev_lobatto():
 @pytest.mark.parametrize("partition", ["auto", "spectral"])
 def test_laplacian_3d(partition):
     A = laplacian(12, 12, 12)
-    r = ae.schurcheb(A, a=0.5, b=1.0, neig=30, partition=partition)
+    r = ae.schurcheb(A, a=0.5, b=1.0, nev=30, partition=partition)
     _check(A, None, r, 0.5, 1.0, 30, 1e-10)
 
 
 def test_laplacian_2d_more_nodes_is_exact():
     A = laplacian(40, 40)
-    r = ae.schurcheb(A, a=0.0, b=0.5, neig=20, nnode=16)
+    r = ae.schurcheb(A, a=0.0, b=0.5, nev=20, nnode=16)
     _check(A, None, r, 0.0, 0.5, 20, 1e-10)
 
 
 def test_generalized_fem():
     A, M = fem_2d(30, 25)
-    r = ae.schurcheb(A, M, a=0.0, b=400.0, neig=20)
+    r = ae.schurcheb(A, M, a=0.0, b=400.0, nev=20)
     _check(A, M, r, 0.0, 400.0, 20, 1e-8)
 
 
@@ -110,13 +111,13 @@ def test_random_pencil_and_options():
     # Fewer nodes give a coarser Chebyshev approximation, hence the looser tolerance.
     for kw, rtol in ((dict(), 1e-8), (dict(m=40), 1e-8),
                      (dict(ndom=4, nnode=6), 1e-4)):
-        r = ae.schurcheb(A, M, a=a, b=b, neig=15, **kw)
+        r = ae.schurcheb(A, M, a=a, b=b, nev=15, **kw)
         _check(A, M, r, a, b, 15, rtol)
 
 
 def test_ritz_values_and_dict_access():
     A = laplacian(15, 15)
-    r = ae.schurcheb(A, a=0.0, b=0.3, neig=10)
+    r = ae.schurcheb(A, a=0.0, b=0.3, nev=10)
     assert r["eigenvalues"] is r.eigenvalues
     assert len(r.info["ritz_values"]) == 10
     inside = r.info["ritz_values"][(r.info["ritz_values"] >= 0) & (r.info["ritz_values"] <= 0.3)]
@@ -127,25 +128,25 @@ def test_ritz_values_and_dict_access():
 
 def test_eigvecs_off():
     A = laplacian(10, 10)
-    r = ae.schurcheb(A, a=0.0, b=1.0, neig=5, eigvecs=False)
+    r = ae.schurcheb(A, a=0.0, b=1.0, nev=5, eigvecs=False)
     assert r.eigenvectors is None and len(r.eigenvalues) == len(r.residuals)
 
 
 def test_node_vectors_improve_accuracy():
-    # [a, b] holds many more eigenvalues than neig: the interpolation, not the
+    # [a, b] holds many more eigenvalues than nev: the interpolation, not the
     # Krylov tolerance, limits accuracy, and more Ritz vectors per node help.
     A = laplacian(30, 30)
     w = sla.eigh(A.toarray(), eigvals_only=True)[:20]
     ref = w[w <= 0.6]
     errs = {}
     for nv in (20, None):
-        r = ae.schurcheb(A, a=0.0, b=0.6, neig=20, ndom=8, node_vectors=nv)
+        r = ae.schurcheb(A, a=0.0, b=0.6, nev=20, ndom=8, node_vectors=nv)
         assert len(r.eigenvalues) == len(ref)
         errs[nv] = np.max(np.abs(r.eigenvalues - ref) / ref)
     assert errs[None] < errs[20] / 10
     assert errs[None] < 1e-6
     with pytest.raises(ValueError):
-        ae.schurcheb(A, a=0.0, b=0.6, neig=20, node_vectors=0)
+        ae.schurcheb(A, a=0.0, b=0.6, nev=20, node_vectors=0)
 
 
 @pytest.mark.parametrize("n", [1, 2, 3, 5, 9])
@@ -187,7 +188,7 @@ def test_schur_complement_matches_dense():
 def test_partition_of_the_user():
     A = laplacian(16, 16)
     dd = decompose(A, None, 4)
-    r = ae.schurcheb(A, a=0., b=.5, neig=12, partition=(dd.perm, dd.dom_ptr))
+    r = ae.schurcheb(A, a=0., b=.5, nev=12, partition=(dd.perm, dd.dom_ptr))
     _check(A, None, r, 0., .5, 12, 1e-9)
     for bad in ((np.arange(256), [0, 10, 300]), (np.arange(256), [0, 128, 240]),
                 (np.arange(5), [0, 2])):
@@ -206,8 +207,8 @@ def test_basis_drops_dependent_columns():
 
 
 @pytest.mark.parametrize("options", [
-    dict(neig=0), dict(nnode=0), dict(ndom=0),
-    dict(a=1., b=1.), dict(partition="metis"), dict(tol=0.), dict(m=0),
+    dict(nev=0), dict(nnode=0), dict(ndom=0),
+    dict(a=1., b=1.), dict(partition="metis"), dict(node_tol=0.), dict(m=0),
     dict(M=-np.eye(64)), dict(M=np.eye(5))])
 def test_bad_arguments(options):
     with pytest.raises(ValueError):
@@ -234,22 +235,22 @@ def test_accurate_result_is_converged():
     A, M, b = coarse_case()
     with warnings.catch_warnings():
         warnings.simplefilter("error")
-        r = ae.schurcheb(A, M, 0., b, neig=15, ndom=6, nnode=12)
+        r = ae.schurcheb(A, M, 0., b, nev=15, ndom=6, nnode=12)
     assert r.info["converged"] and r.info["nconv"] == 15 and not r.info["truncated"]
     check_report(A, M, r, b)
 
 
 def test_coarse_result_is_reported():
     A, M, b = coarse_case()
-    options = dict(neig=15, ndom=6, nnode=2, node_vectors=15)
-    with pytest.warns(RuntimeWarning, match="relative residual above residual_tol"):
+    options = dict(nev=15, ndom=6, nnode=2, node_vectors=15)
+    with pytest.warns(RuntimeWarning, match="relative residual above tol"):
         r = ae.schurcheb(A, M, 0., b, **options)
     assert not r.info["converged"] and r.info["nconv"] < 15
     check_report(A, M, r, b)
     # The limit only affects the report.
     with warnings.catch_warnings():
         warnings.simplefilter("error")
-        s = ae.schurcheb(A, M, 0., b, residual_tol=1., **options)
+        s = ae.schurcheb(A, M, 0., b, tol=1., **options)
     np.testing.assert_array_equal(s.eigenvalues, r.eigenvalues)
     assert s.info["converged"] and s.info["nconv"] == 15
 
@@ -257,9 +258,9 @@ def test_coarse_result_is_reported():
 @pytest.mark.parametrize("scale", [1e-9, 1., 1e9])
 def test_report_does_not_depend_on_the_scale(scale):
     A = laplacian(20, 20)
-    r = ae.schurcheb(scale * A, a=0., b=.3 * scale, neig=20, ndom=4)
+    r = ae.schurcheb(scale * A, a=0., b=.3 * scale, nev=20, ndom=4)
     assert r.info["converged"]
-    r = ae.schurcheb(scale * A, a=0., b=.3 * scale, neig=20, ndom=4, nnode=1, node_vectors=20)
+    r = ae.schurcheb(scale * A, a=0., b=.3 * scale, nev=20, ndom=4, nnode=1, node_vectors=20)
     assert not r.info["converged"]
 
 
@@ -267,21 +268,21 @@ def test_interval_with_more_than_neig_eigenvalues():
     A = laplacian(16, 16)
     w = reference(A)
     b = .5 * (w[9] + w[10])
-    r = ae.schurcheb(A, a=0., b=b, neig=10)
+    r = ae.schurcheb(A, a=0., b=b, nev=10)
     assert len(r.eigenvalues) == 10 and r.info["converged"]
     with pytest.warns(RuntimeWarning, match="not complete"):
-        r = ae.schurcheb(A, a=0., b=b, neig=9)
+        r = ae.schurcheb(A, a=0., b=b, nev=9)
     assert len(r.eigenvalues) == 9 and r.info["truncated"] and not r.info["converged"]
     assert len(r.info["ritz_values"]) == 9
 
 
 def test_empty_interval_and_bad_tolerance():
     A = laplacian(10, 10)
-    r = ae.schurcheb(A, a=-2., b=-1., neig=4)
+    r = ae.schurcheb(A, a=-2., b=-1., nev=4)
     assert len(r.eigenvalues) == 0 and r.info["nconv"] == 0 and r.info["converged"]
     for tol in (0., -1., np.nan):
-        with pytest.raises(ValueError, match="residual_tol"):
-            ae.schurcheb(A, a=0., b=1., residual_tol=tol)
+        with pytest.raises(ValueError, match="tol"):
+            ae.schurcheb(A, a=0., b=1., tol=tol)
 
 
 def scaled_unknowns():
@@ -296,7 +297,7 @@ def test_units_of_the_unknowns_do_not_move_the_interval():
     A, M, want, b = scaled_unknowns()
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", RuntimeWarning)
-        r = ae.schurcheb(A, M, 0., b, neig=12, ndom=4)
+        r = ae.schurcheb(A, M, 0., b, nev=12, ndom=4)
     np.testing.assert_allclose(r.eigenvalues, want, rtol=1e-6)
 
 
@@ -306,17 +307,17 @@ def test_inaccurate_pair_above_the_interval_is_reported(seed):
     A = laplacian(8, 8, 8)
     w = sla.eigvalsh(A.toarray())
     with pytest.warns(RuntimeWarning, match="above b"):
-        r = ae.schurcheb(A, a=.638, b=.7092, neig=9, nnode=1, seed=seed)
+        r = ae.schurcheb(A, a=.638, b=.7092, nev=9, nnode=1, seed=seed)
     assert len(r.eigenvalues) < np.count_nonzero((w >= .638) & (w <= .7092))
     assert not r.info["converged"]
 
 
-@pytest.mark.parametrize("block, count, b, neig", [
+@pytest.mark.parametrize("block, count, b, nev", [
     (3*np.eye(3) - 1, 90, 1e-3, 90), (4*np.eye(4) - 1, 70, 1e-3, 70),
     (laplacian(22, 1).toarray(), 22, .306719, 88)])
-def test_many_equal_components(block, count, b, neig):
+def test_many_equal_components(block, count, b, nev):
     A = sp.block_diag([block] * count, format="csr")
-    r = ae.schurcheb(A, a=-1e-3, b=b, neig=neig)
+    r = ae.schurcheb(A, a=-1e-3, b=b, nev=nev)
     w = np.sort(np.tile(sla.eigvalsh(block), count))
     assert r.info["converged"]
     np.testing.assert_allclose(r.eigenvalues, w[w <= b], atol=1e-10)
@@ -327,7 +328,7 @@ def test_small_search_space_with_a_complete_result():
     A = sp.csr_matrix(n*np.eye(n) - 1)
     with warnings.catch_warnings():
         warnings.simplefilter("error")
-        r = ae.schurcheb(A, a=-.01, b=100., neig=5)
+        r = ae.schurcheb(A, a=-.01, b=100., nev=5)
     assert r.info["converged"] and r.info["basis_rank"] < 5
     np.testing.assert_allclose(r.eigenvalues, [0.], atol=1e-10)
 
@@ -335,3 +336,24 @@ def test_small_search_space_with_a_complete_result():
 def test_complex_matrix_names_another_solver():
     with pytest.raises(TypeError, match="eigen.near"):
         ae.schurcheb(sp.csr_matrix(np.array([[2., 1j], [-1j, 2.]])))
+
+
+@pytest.mark.parametrize("X", [lambda x: x, spla.aslinearoperator(sp.eye(5))])
+def test_operators_are_rejected(X):
+    with pytest.raises(TypeError, match="explicit"):
+        ae.schurcheb(X)
+
+
+def test_default_options_on_a_larger_problem():
+    A = laplacian(20, 20, 20)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        r = ae.schurcheb(A, a=0., b=.35, nev=17)
+    assert r.info["converged"] and r.info["ndom"] == 16 and len(r.eigenvalues) == 17
+    assert r.info["relative_residuals"].max() < 1e-6
+
+
+def test_eigenvalues_below_the_interval_count():
+    with pytest.warns(RuntimeWarning, match="nev=10 eigenvalues lie below b"):
+        r = ae.schurcheb(laplacian(12, 12), a=3., b=3.2, nev=10)
+    assert not len(r.eigenvalues) and not r.info["converged"]

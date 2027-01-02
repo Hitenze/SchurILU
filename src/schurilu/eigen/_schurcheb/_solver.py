@@ -43,9 +43,19 @@ def chebyshev_nodes(a: float, b: float, nnode: int) -> np.ndarray:
 
 
 def orthonormal_basis(space: BlockSpace, X: np.ndarray) -> np.ndarray:
-    """Local rows of an orthonormal basis of the numerical range of X, from one QR per process."""
+    """Local rows of an orthonormal basis of the range of X, from one QR per process.
+
+    X is overwritten.
+    """
     norms = space.norms(X)
-    Q, R = space.checked("QR", np.linalg.qr, X[:, norms > 0.] / norms[norms > 0.])
+    X /= np.where(norms > 0., norms, 1.)
+
+    def factor():
+        if not len(X):    # an error in older versions of SciPy
+            return X[:, :0], np.zeros((0, X.shape[1]))
+        return la.qr(X, overwrite_a=True, mode="economic")
+
+    Q, R = space.checked("QR", factor)
     parts = [R] if space.rows is None else space.rows.comm.gather(R)
 
     def combine():
@@ -124,26 +134,27 @@ def _warn(message: str) -> None:
     warnings.warn(message, RuntimeWarning, stacklevel=3)
 
 
-def schurcheb(A: Any, M: Any = None, a: float = 0.0, b: float = 1.0, neig: int = 20, *,
-              ndom: int = 8, nnode: int = 8, m: Optional[int] = None,
-              node_vectors: Optional[int] = None, tol: float = 1e-8, maxiter: int = 100,
-              residual_tol: float = 1e-5, partition: Union[str, Tuple[Any, Any]] = "auto",
+def schurcheb(A: Any, M: Any = None, a: float = 0.0, b: float = 1.0, nev: int = 20, *,
+              ndom: Optional[int] = None, nnode: int = 8, m: Optional[int] = None,
+              node_vectors: Optional[int] = None, tol: float = 1e-5, node_tol: float = 1e-8,
+              maxiter: int = 100, partition: Union[str, Tuple[Any, Any]] = "auto",
               eigvecs: bool = True, seed: int = 0) -> EigResult:
     """Eigenpairs of ``A x = lambda M x`` in ``[a, b]`` at the low end of the spectrum.
 
-    Computes the ``neig`` smallest eigenvalues and returns those in ``[a, b]``, which should
-    hold no more than ``neig``. ``A`` is a real symmetric matrix and ``M`` a symmetric
+    Computes the ``nev`` smallest eigenvalues and returns those in ``[a, b]``, which should
+    hold no more than ``nev``. ``A`` is a real symmetric matrix and ``M`` a symmetric
     positive definite one, by default the identity.
 
-    The unknowns are split into ``ndom`` subdomains and their interface. At each of
-    ``nnode`` Chebyshev nodes in ``[a, b]``, thick-restart Lanczos finds ``neig``
-    eigenvectors of the Schur complement on the interface with a tolerance ``tol`` relative
-    to the norm of ``max(|a|, |b|) M``. It takes ``m`` steps per cycle (default ``2 neig``)
-    and up to ``maxiter`` cycles. ``node_vectors`` (default ``2 neig``) Ritz vectors of each
+    The unknowns are split into ``ndom`` subdomains and their interface, by default one for
+    500 unknowns, but 8 at least and 32 at most. At each of
+    ``nnode`` Chebyshev nodes in ``[a, b]``, thick-restart Lanczos finds ``nev``
+    eigenvectors of the Schur complement on the interface with a tolerance ``node_tol`` relative
+    to the norm of ``max(|a|, |b|) M``. It takes ``m`` steps per cycle (default ``2 nev``)
+    and up to ``maxiter`` cycles. ``node_vectors`` (default ``2 nev``) Ritz vectors of each
     node enter the search space of the whole problem. More nodes, ``node_vectors`` or
     subdomains make the result more accurate.
 
-    A pair counts as converged if ``||A x - lambda M x||`` is at most ``residual_tol`` times
+    A pair counts as converged if ``||A x - lambda M x||`` is at most ``tol`` times
     ``max(|a|, |b|) ||M x||``. ``partition`` is ``"auto"``, ``"kway"``, ``"spectral"`` or a
     pair ``(perm, dom_ptr)``, where rows ``perm[dom_ptr[j]:dom_ptr[j+1]]`` are the interior
     of subdomain j and the rows after the last one the interface.
@@ -154,6 +165,8 @@ def schurcheb(A: Any, M: Any = None, a: float = 0.0, b: float = 1.0, neig: int =
     rows = layout_of(A)
     if rows is None:
         require_serial("use a serial matrix", A=A, M=M)
+        if any(callable(X) or hasattr(X, "matvec") for X in (A, M)):
+            raise TypeError("A and M must be explicit matrices, eigen.extreme takes operators")
         other = "eigen.near with hermitian=True"
         A = as_symmetric_csr(A, option=other)
         if M is not None:
@@ -165,19 +178,20 @@ def schurcheb(A: Any, M: Any = None, a: float = 0.0, b: float = 1.0, neig: int =
     n = space.n
 
     def options():
-        size = min(check_int(neig, "neig", 1), n)
+        size = min(check_int(nev, "nev", 1), n)
         if isinstance(partition, str) and partition not in ("auto", "kway", "spectral"):
             raise ValueError('partition must be "auto", "kway", "spectral" or (perm, dom_ptr)')
-        return (check_interval((a, b), "[a, b]"), size, check_int(ndom, "ndom", 1),
+        return (check_interval((a, b), "[a, b]"), size, 
+                min(32, max(8, n // 500)) if ndom is None else check_int(ndom, "ndom", 1),
                 check_int(nnode, "nnode", 1), 2 * size if m is None else check_int(m, "m", 1),
                 2 * size if node_vectors is None else max(
                     size, check_int(node_vectors, "node_vectors", 1)),
                 check_int(maxiter, "maxiter", 1), check_int(seed, "seed", 0),
-                check_positive(tol, "tol"), check_positive(residual_tol, "residual_tol"))
+                check_positive(node_tol, "node_tol"), check_positive(tol, "tol"))
 
     opts = space.checked("options", options)
     space.same(opts + (M is None,), "options")
-    (a, b), neig, ndom, nnode, steps, count, maxiter, seed, tol, residual_tol = opts
+    (a, b), nev, ndom, nnode, steps, count, maxiter, seed, node_tol, tol = opts
     split: SplitPencil
     if rows is None:
         split, absolute = SplitPencil(A, M, decompose(A, M, ndom, partition, seed)), abs
@@ -190,7 +204,7 @@ def schurcheb(A: Any, M: Any = None, a: float = 0.0, b: float = 1.0, neig: int =
     size = row_sum_norm(space, A if rows is None else A._local_rows)
     mass = 1. if M is None else row_sum_norm(space, M if rows is None else M._local_rows)
     peak, width = max(abs(a), abs(b)), b - a
-    node_tol = tol * min(peak * mass, size)
+    limit = node_tol * min(peak * mass, size)
     poles, modes = _lowest_modes(space, split, b + MODE_MARGIN * width, width, count)
     blocks = [modes if nc else np.ones((1, 1))]
     shifts = clear_of_poles(chebyshev_nodes(a, b, nnode), poles, width)
@@ -198,58 +212,63 @@ def schurcheb(A: Any, M: Any = None, a: float = 0.0, b: float = 1.0, neig: int =
     vectors = None if interface is None else RowSpace(interface, seed)
     matvecs = 0
     unconverged: List[float] = []
-    k = min(neig, nc)
+    k = min(nev, nc)
     for sigma in shifts if nc else ():
         C = split.interface(sigma)
         S = space.checked("interior factorization", ShiftedSchur, split, sigma, C)
         r = trlan(S.matvec, nc, k, m=min(max(steps, k + 1), nc), maxiter=maxiter,
-                  tol=node_tol or None, rng=rng, nreturn=min(count, nc), check_multiplicity=False,
+                  tol=limit or None, rng=rng, nreturn=min(count, nc), check_multiplicity=False,
                   v0=rng.random(nc) if vectors is None else vectors.random(), space=vectors)
         blocks.append(S.extend(r.eigenvectors))
         matvecs += r.matvecs
         if not r.converged:
             unconverged.append(float(sigma))
     if unconverged:
-        _warn(f"the eigensolver of the Schur complement did not converge at {unconverged}")
+        _warn(f"the eigensolver of the Schur complement did not converge at {unconverged}, "
+              "try a larger m or maxiter")
 
-    X = np.hstack(blocks)
-    Q = np.empty_like(X)
-    Q[dd.perm] = X
+    # Only one copy of the large blocks at a time.
+    Q = np.empty((len(dd.perm), sum(X.shape[1] for X in blocks)), order="F")
+    end = Q.shape[1]
+    while blocks:
+        X = blocks.pop()
+        Q[dd.perm, end - X.shape[1]:end] = X
+        end -= X.shape[1]
     Q = orthonormal_basis(space, Q)
     AQ = A @ Q
     MQ = Q if M is None else M @ Q
     G, H = space.dot(Q, AQ), space.dot(Q, MQ)
     rank = Q.shape[1]
-    kept = min(neig, rank)
+    kept = min(nev, rank)
     w, Y = space.root("projected problem",
                       lambda: la.eigh(.5 * (G + G.T), .5 * (H + H.T)))
-    # One pair more than returned shows whether neig cuts the interval short.
+    # One pair more than returned shows whether nev cuts the interval short.
     w, Y = w[:kept + 1], Y[:, :kept + 1]
     V, MV = Q @ Y, MQ @ Y
     residuals = space.norms(AQ @ Y - MV * w)
     # An inaccurate pair above b can stand for an eigenvalue in [a, b].
     error = residuals / space.norms(MV)
-    unclear = bool(np.any((w > b) & (error > residual_tol * peak) & (w - error <= b)))
-    short = kept < neig and w[-1] <= b
+    unclear = bool(np.any((w > b) & (error > tol * peak) & (w - error <= b)))
+    short = kept < nev and w[-1] <= b
     beyond, w, V, MV, residuals = w[kept:], w[:kept], V[:, :kept], MV[:, :kept], residuals[:kept]
     # Rounding errors of the products can move an eigenvalue across an end of [a, b].
     forms = space.column_dots(np.abs(V), absolute(A) @ np.abs(V))
     slack = 100 * np.finfo(float).eps * (peak + forms)
     inside = (w >= a - slack) & (w <= b + slack)
     errors = (residuals / np.minimum(peak * space.norms(MV), size * space.norms(V)))[inside]
-    nconv = int(np.count_nonzero(errors <= residual_tol))
+    nconv = int(np.count_nonzero(errors <= tol))
     if nconv < len(errors):
         _warn(f"{len(errors) - nconv} of {len(errors)} eigenpairs have a relative residual above "
-              f"residual_tol={residual_tol:g} (largest {np.max(errors):.1e}), eigenvalues may be "
-              "missing. Try more nodes, node_vectors or subdomains")
+              f"tol={tol:g} (largest {np.max(errors):.1e}), eigenvalues may be "
+              "missing. Try more subdomains, nodes or node_vectors")
     truncated = bool(np.any(beyond <= b + slack[-1]))
     if truncated:
-        _warn(f"[a, b] holds more than neig={neig} eigenvalues, so the result is not complete")
+        _warn(f"more than nev={nev} eigenvalues lie below b, so the result is not complete")
     if unclear:
         _warn("a pair above b is too inaccurate to tell whether [a, b] holds its eigenvalue, try "
-              "more nodes, node_vectors or subdomains")
+              "more subdomains, nodes or node_vectors")
     if short:
-        _warn(f"the search space holds only {rank} vectors for neig={neig} eigenvalues, try more "
+        _warn(f"the search space holds only {rank} vectors for nev={nev} eigenvalues, try more "
               "node_vectors or subdomains")
     parts = dd.ndom if rows is None else rows.sum(dd.ndom)
     info = dict(ritz_values=w, shifts=shifts, ndom=parts, n_interface=nc, basis_rank=rank,
