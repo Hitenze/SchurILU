@@ -43,7 +43,17 @@ def test_grids(ndom, generalized):
     off = A - sparse.diags(A.diagonal())
     M = (sparse.diags(np.linspace(1., 2., A.shape[0])) - .1 * off).tocsr() if generalized else None
     r = solve(A, M, .4, 14, ndom=ndom)
-    assert r.info["ndom"] >= COMM.size
+    # A process has a subdomain if it has a row without entries in the columns of others.
+    rows = dist.RowLayout.from_global_size(A.shape[0], COMM)
+    inner = np.any(np.diff(dist.matrix(A[rows.rows], layout=rows).offdiag.indptr) == 0)
+    assert r.info["ndom"] >= rows.sum(int(inner)) and r.info["ndom"] > 0
+
+
+def test_processes_without_subdomains():
+    """With one grid line per process all unknowns belong to the interface."""
+    A = fd3d(14, COMM.size)
+    r = solve(A, None, 2.5, 60, dist.RowLayout.from_local_size(14, COMM))
+    assert (r.info["ndom"] == 0) == (COMM.size > 1)
 
 
 def test_uneven_rows():
