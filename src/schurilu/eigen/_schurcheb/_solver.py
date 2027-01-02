@@ -59,12 +59,13 @@ def orthonormal_basis(space: BlockSpace, X: np.ndarray) -> np.ndarray:
     parts = [R] if space.rows is None else space.rows.comm.gather(R)
 
     def combine():
-        Q, R = np.linalg.qr(np.vstack(parts))
+        Q, R = np.linalg.qr(np.vstack(parts)) if len(parts) > 1 else (None, parts[0])
         try:
             U, s, _ = la.svd(R, full_matrices=False)
         except la.LinAlgError:    # the faster driver can fail for many equal singular values
             U, s, _ = la.svd(R, full_matrices=False, lapack_driver="gesvd")
-        return np.split(Q @ U[:, s > 1e-14 * s[0]], np.cumsum([len(R) for R in parts])[:-1])
+        U = U[:, s > 1e-14 * s[0]]
+        return np.split(U if Q is None else Q @ U, np.cumsum([len(R) for R in parts])[:-1])
 
     if space.rows is None:
         return Q @ combine()[0]
@@ -77,9 +78,12 @@ def row_sum_norm(space: BlockSpace, X) -> float:
 
 
 def _lowest_modes(space, split, top, width, count):
-    """The ``count`` lowest interior modes of all processes as local rows, interiors first."""
-    poles, modes = space.checked("interior modes", interior_modes, split.B, split.MB, top, width,
-                                 count)
+    """The ``count`` lowest interior modes of all processes as local rows, interiors first.
+
+    The last result says whether all of them have converged.
+    """
+    poles, modes, complete = space.checked("interior modes", interior_modes, split.B, split.MB,
+                                           top, width, count)
     before, values = 0, poles
     if space.rows is not None:
         parts = space.rows.comm.allgather(poles)
@@ -88,7 +92,25 @@ def _lowest_modes(space, split, top, width, count):
     own = (pick >= before) & (pick < before + len(poles))
     X = np.zeros((space.nloc, len(pick)))
     X[:modes.shape[0], own] = modes[:, pick[own] - before].toarray()
-    return values[pick], X
+    return values[pick], X, not space.largest(np.array([not complete], dtype=float))
+
+
+def _shifted_schur(space, split, sigma, step):
+    """S at sigma, or a few steps beside it if that is an eigenvalue of an interior block."""
+    def factor():
+        try:
+            return ShiftedSchur(split, point, C)
+        except RuntimeError as exc:
+            return exc
+
+    for j in (0, 1, -1, 2, -2, 3, -3):
+        point = sigma + j * step
+        C = split.interface(point)
+        S = space.checked("interior factorization", factor)
+        if not space.largest(np.array([not isinstance(S, ShiftedSchur)], dtype=float)):
+            return point, S
+    raise RuntimeError(f"an interior block has an eigenvalue at the node {sigma:g}, try "
+                       "another number of nodes or subdomains")
 
 
 def _distributed(A, M, ndom, partition, seed):
@@ -155,7 +177,8 @@ def schurcheb(A: Any, M: Any = None, a: float = 0.0, b: float = 1.0, nev: int = 
     ``node_vectors`` or subdomains make the result more accurate.
 
     A pair counts as converged if ``||A x - lambda M x||`` is at most ``tol`` times
-    ``max(|a|, |b|) ||M x||``. ``partition`` is ``"auto"``, ``"kway"``, ``"spectral"`` or a
+    ``max(|a|, |b|) ||M x||``, or times the largest row sum of ``|A|`` and ``||x||`` if
+    that is smaller. ``partition`` is ``"auto"``, ``"kway"``, ``"spectral"`` or a
     pair ``(perm, dom_ptr)``, where rows ``perm[dom_ptr[j]:dom_ptr[j+1]]`` are the interior
     of subdomain j and the rows after the last one the interface.
 
@@ -185,7 +208,7 @@ def schurcheb(A: Any, M: Any = None, a: float = 0.0, b: float = 1.0, nev: int = 
                 min(32, max(8, n // 500)) if ndom is None else check_int(ndom, "ndom", 1),
                 check_int(nnode, "nnode", 1), 2 * size + 20 if m is None else check_int(m, "m", 1),
                 2 * size if node_vectors is None else max(
-                    size, check_int(node_vectors, "node_vectors", 1)),
+                    size + 1, check_int(node_vectors, "node_vectors", 1)),
                 check_int(maxiter, "maxiter", 1), check_int(seed, "seed", 0),
                 check_positive(node_tol, "node_tol"), check_positive(tol, "tol"))
 
@@ -205,27 +228,26 @@ def schurcheb(A: Any, M: Any = None, a: float = 0.0, b: float = 1.0, nev: int = 
     mass = 1. if M is None else row_sum_norm(space, M if rows is None else M._local_rows)
     peak, width = max(abs(a), abs(b)), b - a
     limit = node_tol * min(peak * mass, size)
-    poles, modes = _lowest_modes(space, split, b + MODE_MARGIN * width, width, count)
-    blocks = [modes if nc else np.ones((1, 1))]
+    top = b + MODE_MARGIN * width
+    if not nc:    # a diagonal pencil with one unknown in each process
+        top = 2 * space.largest(split.B.diagonal() / split.MB.diagonal())
+    poles, modes, complete = _lowest_modes(space, split, top, width, count)
+    blocks = [modes]
     shifts = clear_of_poles(chebyshev_nodes(a, b, nnode), poles, width)
     rng = np.random.default_rng(seed)
     vectors = None if interface is None else RowSpace(interface, seed)
     matvecs = 0
     unconverged: List[float] = []
     k = min(nev, nc)
-    for sigma in shifts if nc else ():
-        C = split.interface(sigma)
-        S = space.checked("interior factorization", ShiftedSchur, split, sigma, C)
+    for i in range(nnode if nc else 0):
+        shifts[i], S = _shifted_schur(space, split, shifts[i], 1e-3 * width / nnode)
         r = trlan(S.matvec, nc, k, m=min(max(steps, k + 1), nc), maxiter=maxiter,
                   tol=limit or None, rng=rng, nreturn=min(count, nc), check_multiplicity=False,
                   v0=rng.random(nc) if vectors is None else vectors.random(), space=vectors)
         blocks.append(S.extend(r.eigenvectors))
         matvecs += r.matvecs
         if not r.converged:
-            unconverged.append(float(sigma))
-    if unconverged:
-        _warn(f"the eigensolver of the Schur complement did not converge at {unconverged}, "
-              "try a larger m or maxiter")
+            unconverged.append(float(shifts[i]))
 
     # Only one copy of the large blocks at a time.
     Q = np.empty((len(dd.perm), sum(X.shape[1] for X in blocks)), order="F")
@@ -243,37 +265,55 @@ def schurcheb(A: Any, M: Any = None, a: float = 0.0, b: float = 1.0, nev: int = 
     w, Y = space.root("projected problem",
                       lambda: la.eigh(.5 * (G + G.T), .5 * (H + H.T)))
     # One pair more than returned shows whether nev cuts the interval short.
-    w, Y = w[:kept + 1], Y[:, :kept + 1]
-    V, MV = Q @ Y, MQ @ Y
-    residuals = space.norms(AQ @ Y - MV * w)
-    # An inaccurate pair above b can stand for an eigenvalue in [a, b].
-    error = residuals / space.norms(MV)
-    unclear = bool(np.any((w > b) & (error > tol * peak) & (w - error <= b)))
-    short = kept < nev and w[-1] <= b
-    beyond, w, V, MV, residuals = w[kept:], w[:kept], V[:, :kept], MV[:, :kept], residuals[:kept]
+    gaps = np.diff(w, prepend=-np.inf, append=np.inf)
+    gaps = np.minimum(gaps[:-1], gaps[1:])[:kept + 1]
+    w, V = w[:kept + 1], Q @ Y[:, :kept + 1]
+    MV = V if M is None else M @ V
+    R = A @ V - MV * w
+    residuals = space.norms(R)
     # Rounding errors of the products can move an eigenvalue across an end of [a, b].
     forms = space.column_dots(np.abs(V), absolute(A) @ np.abs(V))
-    slack = 100 * np.finfo(float).eps * (peak + forms)
+    slack = np.finfo(float).eps * (100 * (np.abs(w) + forms) + 4 * size * space.norms(V)**2)
     inside = (w >= a - slack) & (w <= b + slack)
-    errors = (residuals / np.minimum(peak * space.norms(MV), size * space.norms(V)))[inside]
+    # How far the eigenvalue can be from w. An inaccurate pair can stand for one farther away.
+    if M is not None:
+        R /= np.sqrt((M if rows is None else M.diag).diagonal())[:, None]
+    error = space.norms(R)
+    sharp = (error <= np.minimum(tol * peak, gaps)) & (gaps > 0.) & (gaps < np.inf)
+    error[sharp] *= error[sharp] / gaps[sharp]
+    unclear = bool(np.any((w > b + slack) & (w - error <= b)))
+    # Without a further value the interval can hold more eigenvalues than the search space.
+    short = len(w) <= min(nev, n - 1) and w[-1] <= b
+    truncated = bool(np.any(w[kept:] <= b + slack[kept:]))
+    w, residuals, inside = w[:kept], residuals[:kept], inside[:kept]
+    V, MV = V[:, :kept], MV[:, :kept]
+    allowed = np.minimum(peak * space.norms(MV), size * space.norms(V))
+    errors = np.divide(residuals, allowed, out=np.where(residuals > 0., np.inf, 0.),
+                       where=allowed > 0.)[inside]
     nconv = int(np.count_nonzero(errors <= tol))
+    parts = dd.ndom if rows is None else rows.sum(dd.ndom)
+    # A warning can raise in one process, so nothing waits for the others from here on.
+    if unconverged:
+        _warn(f"the eigensolver of the Schur complement did not converge at {unconverged}, "
+              "try a larger m or maxiter")
+    if not complete:
+        _warn(f"not all eigenvalues below {top:g} of the subdomains converged, so eigenvalues "
+              "may be missing. Try more subdomains")
     if nconv < len(errors):
         _warn(f"{len(errors) - nconv} of {len(errors)} eigenpairs have a relative residual above "
               f"tol={tol:g} (largest {np.max(errors):.1e}), eigenvalues may be "
               "missing. Try more subdomains, nodes or node_vectors")
-    truncated = bool(np.any(beyond <= b + slack[-1]))
     if truncated:
         _warn(f"more than nev={nev} eigenvalues lie below b, so the result is not complete")
     if unclear:
         _warn("a pair above b is too inaccurate to tell whether [a, b] holds its eigenvalue, try "
-              "more subdomains, nodes or node_vectors")
+              "more subdomains, nodes or node_vectors, or move b away from it")
     if short:
         _warn(f"the search space holds only {rank} vectors for nev={nev} eigenvalues, try more "
               "node_vectors or subdomains")
-    parts = dd.ndom if rows is None else rows.sum(dd.ndom)
     info = dict(ritz_values=w, shifts=shifts, ndom=parts, n_interface=nc, basis_rank=rank,
                 interior_modes=len(poles), matvecs=matvecs, unconverged_shifts=unconverged,
                 relative_residuals=errors, nconv=nconv, truncated=truncated,
                 converged=nconv == len(errors)
-                and not (unconverged or truncated or unclear or short))
+                and complete and not (unconverged or truncated or unclear or short))
     return EigResult(w[inside], V[:, inside] if eigvecs else None, residuals[inside], info)

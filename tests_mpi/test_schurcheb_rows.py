@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: LGPL-2.1-only
 """SchurCheb with one group of subdomains per process."""
 
+import warnings
+
 import numpy as np
 import pytest
 from scipy import linalg, sparse
@@ -94,3 +96,47 @@ def test_single_precision():
     A = fd3d(14, 13)
     M = sparse.diags(np.linspace(1., 2., A.shape[0]), format="csr")
     solve(A.astype(np.float32), M.astype(np.float32), .4, 14)
+
+
+def test_entry_without_its_transpose():
+    """A stored zero or a rounding error, as check_symmetric allows it."""
+    n = 2 * COMM.size
+    for value in (0., 1e-14):
+        A = sparse.identity(n, format="lil")
+        for i in range(1, n - 1, 2):
+            A[i, i + 1] = 1.
+        A = A.tocsr()
+        A.data[A.indices > np.repeat(np.arange(n), np.diff(A.indptr))] = value
+        rows = dist.RowLayout.from_global_size(n, COMM)
+        r = eigen.schurcheb(dist.matrix(A[rows.rows], layout=rows), b=2., nev=n)
+        assert r.info["converged"]
+        np.testing.assert_allclose(r.eigenvalues, 1.)
+
+
+@pytest.mark.filterwarnings("ignore")
+@pytest.mark.parametrize("options", [dict(nev=1), dict(nev=4, m=5, maxiter=1, node_tol=1e-15)])
+def test_warning_as_an_error_on_one_process(options):
+    A = fd3d(14, 13)
+    rows = dist.RowLayout.from_global_size(A.shape[0], COMM)
+    K = dist.matrix(A[rows.rows], layout=rows)
+    with warnings.catch_warnings():
+        if COMM.rank == 0:
+            warnings.simplefilter("error", RuntimeWarning)
+            with pytest.raises(RuntimeWarning):
+                eigen.schurcheb(K, b=.4, **options)
+        else:
+            assert not eigen.schurcheb(K, b=.4, **options).info["converged"]
+
+
+def test_one_uncoupled_unknown_per_process():
+    k = np.arange(COMM.size)
+    rows = dist.RowLayout.from_global_size(COMM.size, COMM)
+    for values, mass in ((1. + 2. * k, 1. + 99. * k), (-1. - k, 1. + k)):
+        A, M = (dist.matrix(np.diag(x)[rows.rows], layout=rows) for x in (values * mass, mass))
+        for nev in (1, COMM.size, COMM.size + 3):
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", RuntimeWarning)
+                r = eigen.schurcheb(A, M, a=-20., b=3.5, nev=nev)
+            w = np.sort(values[values <= 3.5])
+            np.testing.assert_allclose(r.eigenvalues, w[:nev], atol=1e-13)
+            assert r.info["converged"] == (len(w) <= nev)

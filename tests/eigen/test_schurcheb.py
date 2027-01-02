@@ -247,12 +247,11 @@ def test_coarse_result_is_reported():
         r = ae.schurcheb(A, M, 0., b, **options)
     assert not r.info["converged"] and r.info["nconv"] < 15
     check_report(A, M, r, b)
-    # The limit only affects the report.
-    with warnings.catch_warnings():
-        warnings.simplefilter("error")
+    # The limit only affects the report. The pair above b stays too inaccurate.
+    with pytest.warns(RuntimeWarning, match="pair above b"):
         s = ae.schurcheb(A, M, 0., b, tol=1., **options)
     np.testing.assert_array_equal(s.eigenvalues, r.eigenvalues)
-    assert s.info["converged"] and s.info["nconv"] == 15
+    assert s.info["nconv"] == 15 and not s.info["converged"]
 
 
 @pytest.mark.parametrize("scale", [1e-9, 1., 1e9])
@@ -368,3 +367,67 @@ def test_eigenvalues_below_the_interval_count():
     with pytest.warns(RuntimeWarning, match="nev=10 eigenvalues lie below b"):
         r = ae.schurcheb(laplacian(12, 12), a=3., b=3.2, nev=10)
     assert not len(r.eigenvalues) and not r.info["converged"]
+
+
+# Is the interval complete?
+
+def quiet(*args, **options):
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        return ae.schurcheb(*args, **options)
+
+
+@pytest.mark.parametrize("shift", [0., 1e6, -1e6])
+def test_eigenvalue_just_inside_of_b(shift):
+    lowest = 4 - 4 * np.cos(np.pi / 51)
+    A = laplacian(50, 50) + shift * sp.identity(2500)
+    r = quiet(A.tocsr(), a=shift, b=shift + lowest + 1e-7, nev=1)
+    assert len(r.eigenvalues) == 1 or not r.info["converged"]
+
+
+def test_eigenvalue_at_b():
+    h = 2.**-16
+    A = np.array([[2., h], [h, 1. + h * h]])    # the smallest one is 1
+    r = quiet(A, b=1., nev=1, ndom=1, nnode=1)
+    assert len(r.eigenvalues) == 1 or not r.info["converged"]
+    # With units of the unknowns far apart
+    T = np.array([[.01, 2 / 3], [0., 1.]])
+    r = quiet(T.T @ np.array([[2., -1.], [-1., 2.]]) @ T, T.T @ T, b=1.01, nev=1, ndom=1, nnode=1)
+    assert len(r.eigenvalues) == 1 or not r.info["converged"]
+
+
+@pytest.mark.parametrize("diagonal, interior, b", [([1., 2., 3., 4.], 3, 2.1),
+                                                   ([10., 1., 3.], 1, 4.)])
+def test_nev_too_small_for_a_small_search_space(diagonal, interior, b):
+    partition = np.arange(len(diagonal)), [0, interior]
+    r = quiet(np.diag(diagonal), b=b, nev=1, node_vectors=1, partition=partition)
+    assert r.eigenvalues == pytest.approx([1.]) and not r.info["converged"]
+
+
+def test_ends_far_apart():
+    r = ae.schurcheb(np.diag([1.00000001, 2.]), a=-1e6, b=1.)
+    assert len(r.eigenvalues) == 0
+
+
+def test_node_on_an_eigenvalue_of_a_subdomain():
+    with pytest.warns(RuntimeWarning, match="more than nev"):
+        r = ae.schurcheb(np.diag([1., 2., 3., 4.]), b=3., nev=1, ndom=1)
+    assert r.eigenvalues == pytest.approx([1.]) and r.info["truncated"]
+
+
+def test_zero_matrix():
+    r = ae.schurcheb(np.zeros((2, 2)))
+    assert r.info["converged"] and np.all(r.info["relative_residuals"] == 0.)
+
+
+def test_residuals_and_lengths_of_the_returned_vectors():
+    c = 5e11
+    A = sp.csr_matrix([[c + 1, -c], [-c, c + 1]])
+    r = quiet(A, b=2., nev=1, ndom=1)
+    V = r.eigenvectors
+    np.testing.assert_allclose(r.residuals, np.linalg.norm(A @ V - V * r.eigenvalues, axis=0))
+
+
+def test_partition_with_fractions():
+    with pytest.raises(ValueError, match="integers"):
+        ae.schurcheb(np.diag([1., 2.]), b=1.5, partition=([.1, 1.1], [.2, 1.9]))

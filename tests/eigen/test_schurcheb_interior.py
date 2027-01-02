@@ -7,6 +7,7 @@ import scipy.linalg as sla
 import scipy.sparse as sp
 
 import schurilu.eigen as ae
+from schurilu.eigen._schurcheb import _interior
 from schurilu.eigen._schurcheb._interior import (
     clear_of_poles, interior_modes, negative_eigenvalues)
 
@@ -97,7 +98,8 @@ def test_interior_modes_match_dense():
     for M in (sp.identity(753, format="csr"), mass(B)):
         w = sla.eigh(B.toarray(), M.toarray(), eigvals_only=True)
         for limit in (200, 7):
-            got, X = interior_modes(B, M, .01, .01, limit)
+            got, X, complete = interior_modes(B, M, .01, .01, limit)
+            assert complete
             want = w[w <= .01][:limit]
             np.testing.assert_allclose(got, want, atol=1e-10)
             assert abs(B @ X - (M @ X) @ sp.diags(got)).max() < 1e-7
@@ -122,3 +124,44 @@ def test_nodes_keep_clear_of_poles():
     # The first node has poles all around it and only gets the widest gap.
     assert np.min(abs(moved[:, None] - poles), axis=1)[1:].min() >= 1e-3 / 3
     assert abs(moved[0] - poles).min() > 0.
+
+
+def test_interior_far_from_a():
+    """Shift-invert has to start close to the spectrum to resolve its low end."""
+    n = 1500
+    A = sp.block_diag([path(n), sp.csr_matrix([[10.]])], format="csr")
+    r = ae.schurcheb(A, a=-10., b=1e-5, nev=1, ndom=1)
+    assert r.info["converged"]
+    np.testing.assert_allclose(r.eigenvalues, [2 - 2 * np.cos(np.pi / (n + 1))], atol=1e-12)
+
+
+def test_failure_in_a_subdomain_is_reported(monkeypatch):
+    def fails(*args, **options):
+        r = near(*args, **options)
+        r.info["converged"] = False
+        return r
+
+    near = _interior.near
+    monkeypatch.setattr(_interior, "near", fails)
+    with pytest.warns(RuntimeWarning, match="of the subdomains converged"):
+        r = ae.schurcheb(path(1500), b=.005, nev=50, ndom=2)
+    assert not r.info["converged"]
+
+
+def test_all_eigenvalues_of_a_large_subdomain():
+    r = ae.schurcheb(path(602), b=4., nev=602, ndom=1)
+    assert len(r.eigenvalues) == 602 and r.info["converged"]
+
+
+def test_only_low_parts_are_diagonalized(monkeypatch):
+    sizes = []
+    dense = _interior._dense_pairs
+    monkeypatch.setattr(_interior, "_dense_pairs",
+                        lambda B, *args: sizes.append(B.shape[0]) or dense(B, *args))
+    high = path(300) + sp.identity(300)
+    A = sp.block_diag([high, path(20), high, .01 * sp.identity(1), high], format="csr")
+    values, _, complete = _interior.interior_modes(A, sp.identity(921, format="csr"), .1, .1, 9)
+    assert sizes == [20] and complete
+    w = np.r_[.01, 2 - 2 * np.cos(np.pi * np.arange(1, 21) / 21)]
+    np.testing.assert_allclose(values, np.sort(w[w <= .1]), atol=1e-14)
+    assert _interior.negative_eigenvalues(sp.identity(3, dtype=np.float32, format="csr")) == 0

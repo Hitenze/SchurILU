@@ -66,8 +66,12 @@ class DistributedSplit(SplitPencil):
         """Interface rows with the global numbers of the interface unknowns as columns."""
         ghosts = A.exchange(number).astype(np.int64)
         other = A.offdiag[rows].tocoo()
-        return self._own(C) + sp.csr_matrix((other.data, (other.row, ghosts[other.col])),
-                                            shape=(self.rows.nloc, self.rows.n))
+        # An entry without its transpose is zero up to rounding, and the other unknown can be
+        # interior.
+        kept = ghosts[other.col] >= 0
+        return self._own(C) + sp.csr_matrix(
+            (other.data[kept], (other.row[kept], ghosts[other.col[kept]])),
+            shape=(self.rows.nloc, self.rows.n))
 
     def interface(self, sigma: float):
         from schurilu.distributed import matrix

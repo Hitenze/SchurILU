@@ -31,12 +31,16 @@ first, then `nnode` or `node_vectors`.
 | `ndom` | one for 500 rows, from 8 to 32 | Number of subdomains. More of them give smaller factors, a larger interface and smaller residuals. |
 | `nnode` | 8 | Number of Chebyshev nodes, with one factorization each |
 | `node_vectors` | `2 nev` | Vectors per node in the search space |
-| `tol` | 1e-5 | Largest `‖A x − λ M x‖ / (max(\|a\|, \|b\|) ‖M x‖)` of a converged pair |
+| `tol` | 1e-5 | Largest `‖A x − λ M x‖` of a converged pair relative to `max(\|a\|, \|b\|) ‖M x‖`, or to `‖A‖∞ ‖x‖` if that is smaller |
 | `m`, `node_tol`, `maxiter` | `2 nev + 20`, 1e-8, 100 | Lanczos steps per cycle, relative tolerance and largest number of cycles at each node |
-| `partition` | `"auto"` | `"kway"`, `"spectral"` or a pair `(perm, dom_ptr)` |
+| `partition` | `"auto"` | `"kway"`, `"spectral"` or a pair `(perm, dom_ptr)`. `"spectral"` can need a factorization of the whole graph, and `"auto"` uses it where the compiled `"kway"` is missing. |
 
-`info["relative_residuals"]` holds the errors that `tol` limits and `info["ritz_values"]` all
-`nev` values. In `near` and `extreme` `tol` is an absolute limit.
+`info["relative_residuals"]` holds the errors that `tol` limits and `info["ritz_values"]` the
+smallest values of the search space, up to `nev`. Those above `b` need not be accurate. In `near`
+and `extreme` `tol` is an absolute limit.
+
+The search also counts as not converged if it cannot tell on which side of `b` an eigenvalue
+lies. Choose `b` in a gap of the spectrum.
 
 ## Distributed matrices
 
@@ -55,7 +59,8 @@ assert r.info["converged"] and r.eigenvectors.shape == (rows.nloc, 10)
 ```
 
 Each process splits and factors its own rows, in about `ndom` subdomains over all processes and
-at least one each. The interface holds the unknowns that are coupled to other processes, so
+at least one each. A process whose unknowns are all coupled to others has none, and
+`info["ndom"]` does not count it. The interface holds the unknowns that are coupled to other processes, so
 distribute the rows in a way that keeps neighbours together. The eigenvectors hold the rows of
 each process.
 

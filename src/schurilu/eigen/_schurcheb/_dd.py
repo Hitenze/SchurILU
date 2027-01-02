@@ -116,8 +116,10 @@ def _user_partition(A, M, partition) -> DomainDecomposition:
     except (TypeError, ValueError):
         raise ValueError("partition must be a string or a pair (perm, dom_ptr)") from None
     n = A.shape[0]
-    perm = np.asarray(perm, dtype=np.int64)
-    dom_ptr = np.asarray(dom_ptr, dtype=np.int64)
+    given = np.asarray(perm), np.asarray(dom_ptr)
+    perm, dom_ptr = (x.astype(np.int64) for x in given)
+    if not (np.array_equal(perm, given[0]) and np.array_equal(dom_ptr, given[1])):
+        raise ValueError("perm and dom_ptr must hold integers")
     if perm.shape != (n,) or not np.array_equal(np.sort(perm), np.arange(n)):
         raise ValueError("perm must be a permutation of range(n)")
     if dom_ptr.ndim != 1 or dom_ptr.size < 2 or dom_ptr[0] != 0 or np.any(np.diff(dom_ptr) <= 0):
