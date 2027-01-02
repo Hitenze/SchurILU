@@ -20,8 +20,8 @@ Save it as `example.py` and start it with `mpiexec -n 4 python example.py`.
 Importing `schurilu.distributed` alone leaves MPI uninitialized.
 
 For preconditioners see [Preconditioners over MPI rows](distributed-preconditioners.md), for
-eigenvalues [`eigen.extreme`](extreme.md#distributed-matrices) and
-[`eigen.eigs`](eigs.md#distributed-matrices).
+eigenvalues [`eigen.extreme`](extreme.md#distributed-matrices),
+[`eigen.eigs`](eigs.md#distributed-matrices) and [`eigen.evsl`](evsl.md#distributed-matrices).
 
 ## Installation
 
