@@ -14,7 +14,7 @@ from schurilu import backend, eigen
 from schurilu.eigen._evsl import _operators, _solvers
 from schurilu.eigen._evsl._filter import cheb_eval, find_pol
 from schurilu.eigen._evsl._hermitian import HermitianPencil
-from schurilu.eigen._evsl._ops import NotPositiveDefiniteError, random_start
+from schurilu.eigen._evsl._ops import NotPositiveDefiniteError, borth, random_start
 from schurilu.eigen._evsl._solver import cut_slices, merge_slices, orthonormalize, spectral_range
 from schurilu.eigen._kernels import cheb_apply
 
@@ -459,7 +459,7 @@ def test_copies_from_two_slices_are_merged():
     # Two bases of the same null space with very different rounding errors.
     V = np.eye(3)[:, :2]
     W = V @ np.array([[1., 1.], [-1., 1.]])/np.sqrt(2)
-    mu, X = merge_slices(np.diag([0., 0., 1.]), lambda x: x,
+    mu, X = merge_slices(_operators.OperatorPencil(np.diag([0., 0., 1.])), np.diag([0., 0., 1.]),
                          [np.array([1e-37, 2e-36]), np.array([1e-32, 4e-31])], [V, W], 1.)
     np.testing.assert_allclose(mu, [0., 0.], atol=1e-15)
     np.testing.assert_allclose(X @ X.T, V @ V.T, atol=1e-15)
@@ -473,7 +473,7 @@ def test_copies_with_a_large_tolerance_are_merged():
         u /= np.linalg.norm(u)
         X = np.c_[np.eye(4)[:, 0], u, np.eye(4)[:, 2]]
         lam = np.array([1., u @ A @ u, 1.2])
-        lam, X, res = orthonormalize(A, None, lam, X, np.full(3, 1e-4), 1e-3)
+        lam, X, res = orthonormalize(_operators.OperatorPencil(A), A, None, lam, X, np.full(3, 1e-4), 1e-3)
         np.testing.assert_allclose(lam, [1., 1.2] if count == 2 else [1., 1.1, 1.2], atol=1e-6)
         np.testing.assert_allclose(X.T @ X, np.eye(count), atol=1e-13)
         assert np.all(res < 1e-3)
@@ -509,6 +509,65 @@ def test_empty_interval_and_values_only():
     assert len(r) == 0 and r.eigenvectors.shape == (100, 0) and r.info["slice_results"] == []
     r = solve(A, None, 1., 2., "plann", eigvecs=False)
     assert r.eigenvectors is None and len(r) == len(between(np.linalg.eigvalsh(A.toarray()), 1., 2.))
+
+
+@pytest.mark.parametrize("kind", ["real", "mass", "complex"])
+def test_gram_schmidt(kind):
+    n, rng = 60, np.random.default_rng(4)
+    if kind == "complex":
+        pencil = HermitianPencil(sp.csr_matrix(rotated(np.arange(1., n + 1), dtype=complex)))
+    else:
+        pencil = _operators.OperatorPencil(grid(n), fem(n, 1)[1] if kind == "mass" else None)
+    Q = BQ = np.empty((n, 0), dtype=pencil.dtype, order="F")
+    for size in range(12):
+        # Almost all of the vector lies in the last two columns, or in all of them.
+        for part in (slice(-2, None), slice(None)):
+            C = pencil.random(rng, max(size, 1))[:size, 0]
+            x = Q[:, part] @ C[part] + 1e-6 * pencil.random(rng)
+            y, By, h, before, after = borth(Q, BQ, x, pencil)
+            np.testing.assert_allclose(y + Q @ h, x, rtol=0., atol=1e-14)
+            np.testing.assert_allclose(By, pencil.bmul(y), rtol=0., atol=1e-15)
+            assert np.max(np.abs(BQ.conj().T @ y), initial=0.) < 1e-14 * after
+            assert after == pytest.approx(np.sqrt(np.vdot(y, By).real))
+            assert before == pytest.approx(np.sqrt(np.vdot(x, pencil.bmul(x)).real))
+        Q, BQ = (np.asfortranarray(np.column_stack([U, u / after])) for U, u in ((Q, y), (BQ, By)))
+    assert borth(Q, BQ, Q @ np.ones(12), pencil)[-1] < 1e-14
+
+
+def test_restarted_lanczos_stops_with_its_basis_half_full():
+    # Both methods stop at the same step if no restart is needed.
+    A = grid(11, 12, 13)
+    A = A + sp.diags(np.random.default_rng(0).uniform(-.1, .1, A.shape[0]))
+    steps, pairs = [], []
+    for method in ("PLanN", "PLanR"):
+        r = solve(A, None, 2., 2.4, method, mlan=500)
+        steps.append(r.info["slice_results"][0].steps)
+        pairs.append(r.eigenvalues)
+    np.testing.assert_allclose(*pairs, rtol=0., atol=1e-12)
+    assert steps[1] <= steps[0] + 20 < 300
+
+
+def test_restarted_lanczos_fills_its_basis_after_a_failed_stop(monkeypatch):
+    w = np.random.default_rng(0).uniform(0., 10., 400)
+    pencil = _operators.OperatorPencil(sp.csr_matrix(rotated(w)))
+    ritz, sizes = _solvers._rayleigh_ritz, []
+
+    def first_fails(pencil, Y, *args):
+        out = ritz(pencil, Y, *args)
+        out.candidates += not sizes
+        sizes.append(len(out.eigenvalues))
+        return out
+
+    steps = []
+    for replaced in (ritz, first_fails):
+        monkeypatch.setattr(_solvers, "_rayleigh_ritz", replaced)
+        out = _solvers.lanczos_tr(pencil, find_pol(4., 4.5, 0., 10.), 4., 4.5, nev=24, mlan=200,
+                                  max_its=600, tol=1e-10, rng=np.random.default_rng(1))
+        assert out.converged
+        np.testing.assert_allclose(out.eigenvalues, between(np.sort(w), 4., 4.5), atol=1e-12)
+        steps.append(out.steps)
+    # Early, with the whole basis, and after one restart to confirm the number of pairs.
+    assert steps[0] < 150 and len(sizes) == 3 and 200 < steps[1] < 400
 
 
 @needs_cpp
@@ -875,7 +934,7 @@ def test_projection_when_divide_and_conquer_fails(monkeypatch):
 
     monkeypatch.setattr(_solvers.sla, "eigh", fail)
     A = np.diag([1., 2., 2., 3.])
-    lam, Z, R = _solvers.project(A, np.eye(4), np.eye(4), np.eye(4))
+    lam, Z, R = _solvers.project(_operators.OperatorPencil(A), A, np.eye(4), np.eye(4), np.eye(4))
     np.testing.assert_allclose(lam, [1., 2., 2., 3.])
     assert np.max(np.abs(R)) < 1e-14
 
@@ -970,7 +1029,7 @@ def test_the_last_step_keeps_to_the_interval():
     X = np.c_[[1., 0.], u]
     lam = np.array([1., u @ A @ u])
     res = np.linalg.norm(A @ X - X*lam, axis=0)
-    lam, _, _ = orthonormalize(A, None, lam, X, res, 1e-3, a=.95, b=1.09999999)
+    lam, _, _ = orthonormalize(_operators.OperatorPencil(A), A, None, lam, X, res, 1e-3, a=.95, b=1.09999999)
     np.testing.assert_allclose(lam, [1.])
 
 
@@ -986,7 +1045,7 @@ def test_a_pair_lost_in_the_last_step_is_reported():
     records = [eigen.SliceResult((1., 1.1), np.ones(1), np.zeros(1), 1, 1, 1, True),
                eigen.SliceResult((1.1, 1.3), np.ones(1), np.zeros(1), 1, 1, 1, True)]
     X = np.c_[u, u]
-    lam, _, _ = orthonormalize(A, None, np.full(2, u @ A @ u), X, np.full(2, 1e-4), 1e-5, records)
+    lam, _, _ = orthonormalize(_operators.OperatorPencil(A), A, None, np.full(2, u @ A @ u), X, np.full(2, 1e-4), 1e-5, records)
     assert len(lam) == 0 and [r.converged for r in records] == [False, True]
 
 
@@ -1015,5 +1074,5 @@ def test_almost_parallel_vectors_and_an_end_on_an_eigenvalue(b):
     X = np.c_[[1., 0.], u]
     lam = np.diag(X.T @ A @ X)
     res = np.linalg.norm(A @ X - X*lam, axis=0)
-    lam, _, _ = orthonormalize(A, None, lam, X, res, 2e-6, a=.9, b=b)
+    lam, _, _ = orthonormalize(_operators.OperatorPencil(A), A, None, lam, X, res, 2e-6, a=.9, b=b)
     np.testing.assert_allclose(lam, [1., 1.001])

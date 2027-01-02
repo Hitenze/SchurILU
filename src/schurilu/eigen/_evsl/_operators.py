@@ -54,8 +54,8 @@ def as_operator(X: Any, n: Optional[int], name: str) -> Any:
 
     A plain function ``x -> X x`` needs the size ``n``.
     """
-    if X is None:
-        return None
+    if X is None or getattr(X, "checked", False):
+        return X
     if sp.issparse(X) or isinstance(X, (np.ndarray, list, tuple)):
         X = as_symmetric_csr(X, name)
         if n is not None and X.shape[0] != n:
@@ -118,8 +118,8 @@ class PolyFunction:
     """
 
     def __init__(self, B: Any, exponent: float, *, tol: float, max_deg: int,
-                 rng: np.random.Generator):
-        ends = bounds_or_point(OperatorPencil(B), lanm=100, rng=rng)
+                 rng: np.random.Generator, pencil: Any = None):
+        ends = bounds_or_point((pencil or OperatorPencil)(B), lanm=100, rng=rng)
         lo, hi = positive_bounds(ends, exponent)
         self.B = B
         self.c, self.cc, self.dd, self.err = interpolate_power(lo, hi, exponent, tol, max_deg,
@@ -180,7 +180,7 @@ class OperatorPencil(Pencil):
             self.bsolve_kind = "lu"
         elif isinstance(bsolve, str) and bsolve == "poly":
             p = PolyFunction(self.B, -1., tol=self._poly_tol, max_deg=self._poly_deg,
-                             rng=self._rng)
+                             rng=self._rng, pencil=type(self))
             if p.err > self._poly_tol:
                 raise ValueError(f"mass polynomial error {p.err:.3g} exceeds bsolve_tol="
                                  f"{self._poly_tol:g} at bsolve_deg={self._poly_deg}, "
@@ -218,7 +218,7 @@ class OperatorPencil(Pencil):
                 self._inv_sqrt = _columnwise(spec)
             else:
                 p = PolyFunction(self.B, -.5, tol=min(self._poly_tol, 1e-10),
-                                 max_deg=max(self._poly_deg, 500), rng=self._rng)
+                                 max_deg=max(self._poly_deg, 500), rng=self._rng, pencil=type(self))
                 if p.err > PROBE_TOL and self._lu is not None and spec is None:
                     self._inv_sqrt = factor_probe(self.B, self._lu)
                 if self._inv_sqrt is None:

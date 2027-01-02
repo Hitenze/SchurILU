@@ -103,6 +103,51 @@ up to `dos_deg * dos_nvec` products (18000 with the defaults of `PLanR` and `PSI
 `info["ecount_stderr"]` leaves out the smoothing of the density, which can be much
 larger for short intervals.
 
+## Distributed matrices
+
+`evsl` also takes a [distributed matrix](distributed.md). Call it on all processes with the same
+options:
+
+```python
+# mpiexec -n 4 python example.py
+from schurilu import distributed as dist, eigen
+from schurilu.utils import fd3d
+
+K = fd3d(12, 12, 12)
+rows = dist.RowLayout.from_global_size(K.shape[0])
+A = dist.matrix(K[rows.rows], layout=rows)
+r = eigen.evsl(A, None, 1.0, 1.3)
+X = r.eigenvectors
+assert X.shape == (rows.nloc, len(r))
+assert rows.norm(A @ X - X * r.eigenvalues) < 1e-9
+r = eigen.evsl(A, None, 1.0, 2.0, nslices=4, groups=2)
+```
+
+The processes form `groups` groups. Each group computes some of the slices, and its processes
+share the rows of the matrix and of the vectors. By default there is one group for each slice, but
+not more than processes, so the processes share the rows if `nslices` is 1. The eigenvectors come
+back as the local rows of `A.layout` in either case.
+
+Start with one slice. The number of products grows with `nslices`, because each polynomial then has
+a higher degree. Slices pay off when there are several hundred eigenvalues or more, where
+orthogonalization takes most of the time. Each group stores its rows of the matrix once more.
+
+`M` is a distributed matrix with `layout=A.layout`. The solves with `M` depend on the groups:
+
+- With one process in each group, every process factors the whole `M`.
+- Otherwise there is no factorization, and `bsolve="lu"` means the same as `"poly"`. This needs a
+  condition number of `M` below about 1e3, after scaling its diagonal to 1, as mass matrices
+  of finite elements usually have. If it is larger, there is a `ValueError`. One solve takes
+  about 130 products with the mass matrix of trilinear elements in 3-D. The factorization is
+  faster up to some ten thousand rows.
+- With `groups=1`, `bsolve` and `bsqrt` can be functions of local rows. They have to be linear and
+  accurate to about `bsolve_tol`.
+
+With `groups=1`, `A` and `M` can also be a `RowOperator` that calls your functions. The matrices take
+NumPy vectors, so a matrix on a GPU is not accepted. In `info`, `matvecs` and `solves` count
+all groups, and `times` are those of the process itself. `times["slices_here"]` is the time in the
+slices of its group, without waiting for the other groups.
+
 The methods and their defaults follow
 [EVSL](https://www-users.cse.umn.edu/~saad/software/EVSL/): R. Li, Y. Xi, L. Erlandson and
 Y. Saad, *The Eigenvalues Slicing Library (EVSL)*, SIAM J. Sci. Comput. 41 (2019),

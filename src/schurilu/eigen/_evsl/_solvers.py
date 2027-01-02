@@ -28,13 +28,11 @@ from typing import Any, Optional, Tuple
 
 import numpy as np
 import scipy.linalg as sla
-import scipy.sparse as sp
 
 from schurilu._operators import scale_power2
 from schurilu.eigen._evsl._dos import BoundsError
-from schurilu.eigen._evsl._ops import (EPS, NotPositiveDefiniteError, Pencil, borth, column_norms,
+from schurilu.eigen._evsl._ops import (EPS, NotPositiveDefiniteError, Pencil, borth, explicit,
                                       random_direction, random_start)
-from schurilu.eigen._params import component_maximum
 
 
 class _Emptiness:
@@ -98,21 +96,21 @@ class Sides:
 
 def quotient_errors(pencil: Pencil, lam: np.ndarray, X: np.ndarray) -> np.ndarray:
     """Rounding errors of the quotients of ``X``, large if ``B`` is ill-conditioned there."""
-    if not all(sp.issparse(C) or isinstance(C, np.ndarray) for C in (pencil.A, pencil.B)):
+    if not (explicit(pencil.A) and explicit(pencil.B)):
         return np.zeros(len(lam))
     Y = np.abs(X)
-    a, b = (np.einsum("ij,ij->j", Y, abs(C) @ Y) for C in (pencil.A, pencil.B))
+    a, b = (pencil.inner(Y, abs(C) @ Y) for C in (pencil.A, pencil.B))
     return 8. * EPS * (a + np.abs(lam) * b)
 
 
 def _error_bounds(pencil: Pencil, R: np.ndarray) -> np.ndarray:
     """Norms of the residuals in ``B^{-1}``. An eigenvalue lies within them of each Ritz value."""
     if pencil.B is None:
-        return column_norms(R)
-    e = np.frexp(component_maximum(R, axis=0))[1]
+        return pencil.norms(R)
+    e = np.frexp(pencil.peak(R, axis=0))[1]
     R = scale_power2(R, -e)
     pencil.solves += R.shape[1] - 1
-    return np.ldexp(np.sqrt(np.abs(np.einsum("ij,ij->j", R.conj(), pencil.solve(R)))), e)
+    return np.ldexp(np.sqrt(np.abs(pencil.inner(R, pencil.solve(R)))), e)
 
 
 @dataclass
@@ -128,7 +126,7 @@ class SliceSolve:
 
 
 def _empty(pencil: Pencil, steps: int = 0, converged: bool = True) -> SliceSolve:
-    X = np.empty((pencil.n, 0), dtype=pencil.dtype)
+    X = np.empty((pencil.nloc, 0), dtype=pencil.dtype)
     return SliceSolve(np.zeros(0), X, np.zeros(0), steps, converged, basis=X)
 
 
@@ -147,14 +145,14 @@ def _rayleigh_ritz(pencil: Pencil, Y: np.ndarray, a: float, b: float, tol: float
     BY, H = _gram(pencil, Y)
     if np.max(np.abs(H - np.eye(len(H)))) > 1e-6:
         # Rounding made the basis dependent. Keep its independent part.
-        w, U = sla.eigh(H)
+        w, U = pencil.small(sla.eigh, H)
         if w[0] < -1e-5 * abs(w).max():
             raise NotPositiveDefiniteError("B (the matrix M) is not positive definite")
         good = w > max(1e-10 * w[-1], -w[0])
         Y = _borthonormalize(pencil, Y @ (U[:, good] / np.sqrt(w[good])))
         # With an ill-conditioned B this is orthonormal only up to rounding errors.
         BY, H = _gram(pencil, Y)
-    lam, Z, R = project(pencil.A @ Y, Y, BY, H)
+    lam, Z, R = project(pencil, pencil.A @ Y, Y, BY, H)
     pencil.matvecs += Y.shape[1]
     X, res = Y @ Z, pencil.residual_norms(R)
     own = quotient_errors(pencil, lam, X)
@@ -171,7 +169,7 @@ def _apply(pencil: Pencil, f: Any, v: np.ndarray, V: np.ndarray, BV: np.ndarray)
     The filter is at most 1 on the spectrum up to rounding errors.
     """
     w = f.apply(pencil, v)
-    if np.all(np.isfinite(w)):
+    if np.isfinite(pencil.peak(w)):
         out = borth(V, BV, w, pencil)
         if out[3] <= 2. + 8. * EPS * f.deg * (abs(f.cc) / f.dd + 1.):
             return out
@@ -190,31 +188,31 @@ def _useful(theta: np.ndarray, S: np.ndarray, beta: float, bar: float) -> np.nda
     return (theta >= bar) | near
 
 
-def project(AY: np.ndarray, Y: np.ndarray, BY: np.ndarray, H: np.ndarray
+def project(pencil: Pencil, AY: np.ndarray, Y: np.ndarray, BY: np.ndarray, H: np.ndarray
             ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Ritz values, coefficients and residuals in span(Y) with ``Y^H B Y = H``.
 
     ``A - c B`` is projected, since the errors of the small eigenproblem would grow
     with an offset ``c`` that all eigenvalues share.
     """
-    c = float(np.vdot(Y[:, 0], AY[:, 0]).real / H[0, 0].real)
+    c = float(pencil.total(np.vdot(Y[:, 0], AY[:, 0])).real / H[0, 0].real)
     AY = AY - c * BY
-    G = Y.conj().T @ AY
+    G = pencil.total(Y.conj().T @ AY)
     G = 0.5 * (G + G.conj().T)
     try:
-        mu, Z = sla.eigh(G, H)
+        mu, Z = pencil.small(sla.eigh, G, H)
     except np.linalg.LinAlgError:
         # Divide and conquer in some LAPACK versions fails for many equal eigenvalues.
-        mu, Z = sla.eigh(G, H, driver="gv")
+        mu, Z = pencil.small(sla.eigh, G, H, driver="gv")
     return mu + c, Z, AY @ Z - (BY @ Z) * mu
 
 
-def _tridiagonal(d: np.ndarray, e: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+def _tridiagonal(d: np.ndarray, e: np.ndarray, **options: Any) -> Any:
     try:
-        return sla.eigh_tridiagonal(d, e)
+        return sla.eigh_tridiagonal(d, e, **options)
     except np.linalg.LinAlgError:
         # MRRR in some LAPACK versions fails for many equal eigenvalues.
-        return sla.eigh_tridiagonal(d, e, lapack_driver="stev")
+        return sla.eigh_tridiagonal(d, e, lapack_driver="stev", **options)
 
 
 def lanczos_nr(pencil: Pencil, f: Any, a: float, b: float, *, mlan: int, tol: float,
@@ -232,7 +230,7 @@ def lanczos_nr(pencil: Pencil, f: Any, a: float, b: float, *, mlan: int, tol: fl
         return _empty(pencil)
     # The locked vectors come first. Removing them in the same pass as the
     # Krylov basis keeps a direction at rounding level orthogonal to both.
-    V = np.zeros((pencil.n, nlock + mlan + 1), dtype=pencil.dtype)
+    V = np.zeros((pencil.nloc, nlock + mlan + 1), dtype=pencil.dtype, order="F")
     BV = V if pencil.B is None else np.zeros_like(V)
     if lock is not None:
         V[:, :nlock], BV[:, :nlock] = lock
@@ -269,7 +267,7 @@ def lanczos_nr(pencil: Pencil, f: Any, a: float, b: float, *, mlan: int, tol: fl
         if getattr(f, "kind", 0) == 3:
             continue
         if test.hit and (k == mlan or (k >= ntest and (k - ntest) % cycle == 0)):
-            theta = sla.eigh_tridiagonal(alpha[:k], beta[:k - 1], eigvals_only=True)
+            theta = pencil.small(_tridiagonal, alpha[:k], beta[:k - 1], eigvals_only=True)
             tr1 = float(theta[theta >= f.bar].sum())
             if tr0 is not None and abs(tr1 - tr0) < 2e-12:
                 converged = True
@@ -279,7 +277,7 @@ def lanczos_nr(pencil: Pencil, f: Any, a: float, b: float, *, mlan: int, tol: fl
         out = _empty(pencil, k)
         out.empty = True
         return out
-    theta, S = _tridiagonal(alpha[:k], beta[:k - 1])
+    theta, S = pencil.small(_tridiagonal, alpha[:k], beta[:k - 1])
     if k < n - nlock:
         S = S[:, _useful(theta, S, beta[k - 1], f.bar)]
     Y = V[:, nlock:nlock + k] @ S
@@ -292,21 +290,28 @@ def lanczos_nr(pencil: Pencil, f: Any, a: float, b: float, *, mlan: int, tol: fl
 
 
 def lanczos_tr(pencil: Pencil, f: Any, a: float, b: float, *, nev: int, mlan: int,
-               max_its: int, tol: float, rng: np.random.Generator,
-               sides: Sides = Sides()) -> SliceSolve:
-    """Thick-restart Lanczos on ``f(B^{-1}A)``; ``max_its`` bounds the filter applications."""
+               max_its: int, tol: float, rng: np.random.Generator, ntest: int = 30,
+               cycle: int = 20, sides: Sides = Sides()) -> SliceSolve:
+    """Thick-restart Lanczos on ``f(B^{-1}A)``; ``max_its`` bounds the filter applications.
+
+    A cycle ends before the basis is full if the sum of the wanted Ritz values stops changing,
+    as in :func:`lanczos_nr`. If a wanted pair has not converged then, the cycle goes on, and
+    this and later ones fill the basis.
+    """
     n = pencil.n
     m = min(max(mlan, 2 * nev + 10), n)
-    V = np.zeros((n, m + 1), dtype=pencil.dtype)
+    V = np.zeros((pencil.nloc, m + 1), dtype=pencil.dtype, order="F")
     BV = V if pencil.B is None else np.zeros_like(V)
     H = np.zeros((m + 1, m + 1), dtype=pencil.dtype)
     V[:, 0], BV[:, 0] = random_start(pencil, rng)
     start = 0
     its = 0
     last = None
+    early = getattr(f, "kind", 0) != 3
     test = _Emptiness(f.bar, n)      # until the first restart
     while True:
         mm = min(m, start + max_its - its)
+        tr0, steady, check = None, False, start + ntest
         for j in range(start, mm):
             w, Bw, h, nrm0, bt = _apply(pencil, f, V[:, j], V[:, :j + 1], BV[:, :j + 1])
             its += 1
@@ -327,9 +332,23 @@ def lanczos_tr(pencil: Pencil, f: Any, a: float, b: float, *, nev: int, mlan: in
             else:
                 V[:, j + 1], BV[:, j + 1] = w / bt, Bw / bt
                 H[j + 1, j] = bt
+            if early and j + 1 == check:
+                if start:
+                    # Dense after a restart, so a large basis is tested more rarely.
+                    check += max(cycle, check // 8)
+                    values = pencil.small(sla.eigvalsh, H[:j + 1, :j + 1])    # lower triangle
+                else:
+                    check += cycle
+                    values = pencil.small(_tridiagonal, H.diagonal()[:j + 1].real,
+                                          H.diagonal(-1)[:j].real, eigvals_only=True)
+                tr1 = float(values[values >= f.bar].sum())
+                if tr0 is not None and values[-1] >= f.bar and abs(tr1 - tr0) < 2e-12:
+                    mm, steady = j + 1, True
+                    break
+                tr0 = tr1
         T = H[:mm, :mm]
         T = 0.5 * (T + T.conj().T)
-        theta, S = sla.eigh(T)
+        theta, S = pencil.small(sla.eigh, T)
         theta, S = theta[::-1], S[:, ::-1]           # largest filter values first
         nwant = int(np.sum(theta >= f.bar))
         Y = V[:, :mm] @ S[:, _useful(theta, S, H[mm, mm - 1].real if mm < n else 0., f.bar)]
@@ -337,20 +356,22 @@ def lanczos_tr(pencil: Pencil, f: Any, a: float, b: float, *, nev: int, mlan: in
         # How many of the wanted Ritz pairs are inside [a, b] (converged or not)?
         found = len(out.eigenvalues)
         full = mm >= n
-        settled = (last is not None and found == last and found == out.candidates
-                   and nwant < mm - 5)
+        settled = (steady or found == last) and found == out.candidates and nwant < mm - 5
         if full or settled or its >= max_its:
             out.steps = its
             out.converged = (full or settled) and found == out.candidates
             out.empty = full and out.converged
             return out
+        if steady and mm < m:
+            early, start = False, mm
+            continue
         last = found
         if nwant + 10 >= m and m < n:
             # The space is too small for every wanted vector: grow it.
             grow = min(n, 2 * m)
-            V = np.hstack([V, np.zeros((n, grow - m), dtype=pencil.dtype)])
-            BV = V if pencil.B is None else np.hstack(
-                [BV, np.zeros((n, grow - m), dtype=pencil.dtype)])
+            more = np.zeros((pencil.nloc, grow - m), dtype=pencil.dtype, order="F")
+            V = np.hstack([V, more])
+            BV = V if pencil.B is None else np.hstack([BV, more])
             H2 = np.zeros((grow + 1, grow + 1), dtype=pencil.dtype)
             H2[:m + 1, :m + 1] = H
             H = H2
@@ -428,7 +449,7 @@ def _borthonormalize(pencil: Pencil, X: np.ndarray) -> np.ndarray:
             break
         G = pencil.dot(X, pencil.bmul(X))
         G = np.atleast_2d(0.5 * (G + G.conj().T))
-        w, U = sla.eigh(G)
+        w, U = pencil.small(sla.eigh, G)
         good = w > 1e-14 * max(w[-1], 1e-300)
         X = (X @ U[:, good]) / np.sqrt(w[good])
     return X
@@ -470,7 +491,7 @@ def subspace_iteration(pencil: Pencil, f: Any, a: float, b: float, *, nev: int, 
             extra = min(n - X.shape[1], max(1, X.shape[1] // 2))
             X = _borthonormalize(pencil, np.hstack([X, pencil.random(rng, extra)]))
             continue
-        lam, Z, R = project(pencil.A @ X, X, pencil.bmul(X), np.eye(X.shape[1]))
+        lam, Z, R = project(pencil, pencil.A @ X, X, pencil.bmul(X), np.eye(X.shape[1]))
         pencil.matvecs += X.shape[1]
         X, res = X @ Z, pencil.residual_norms(R)
         own = quotient_errors(pencil, lam, X)

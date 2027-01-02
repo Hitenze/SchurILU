@@ -21,7 +21,6 @@ from scipy.special import erf
 
 from schurilu._operators import scale_power2
 from schurilu.eigen._evsl._ops import EPS, Pencil, borth, norm_estimate, random_bunit
-from schurilu.eigen._params import component_maximum
 
 
 class BoundsError(ValueError):
@@ -46,7 +45,7 @@ def _residual(pencil: Pencil, theta: float, x: np.ndarray) -> float:
     """
     pencil.matvecs += 1
     r = pencil.A @ x - theta * pencil.bmul(x)
-    peak = float(component_maximum(r))
+    peak = float(pencil.peak(r))
     if not 0. < peak < np.inf:
         return peak
     e = int(np.frexp(peak)[1])
@@ -65,7 +64,8 @@ def check_callback(pencil: Pencil, rng: np.random.Generator) -> None:
     x = random_bunit(mass, rng)[0]
     low = _trlan_end(mass, "SA", 30, 1, 1e-8, rng)[0]
     # Rounding errors of the products move the Ritz values by less than this.
-    if low < 0. and low < -8 * EPS * np.sqrt(pencil.n) * norm_estimate(pencil.B, x):
+    if low < 0. and low < (-8 * EPS * np.sqrt(pencil.n)
+                           * norm_estimate(pencil.bmul, x, pencil.norms)):
         raise ValueError(f"M must be positive definite, it has a Ritz value {low:.3g}")
     pencil.solve_error = solve_error(pencil, rng)
     if not pencil.solve_error < 0.5:
@@ -93,8 +93,8 @@ def solve_error(pencil: Pencil, rng: np.random.Generator, steps: int = 40) -> fl
     small mass, which moves the eigenvalues as much as any other.
     """
     m = min(steps, pencil.n)
-    V = np.zeros((pencil.n, m + 1), dtype=pencil.dtype)
-    BV = np.zeros((pencil.n, m + 1), dtype=pencil.dtype)
+    V = np.zeros((pencil.nloc, m + 1), dtype=pencil.dtype, order="F")
+    BV = np.zeros_like(V)
     H = np.zeros((m, m), dtype=pencil.dtype)
     V[:, 0], BV[:, 0] = random_bunit(pencil, rng, light=True)
     size, beta, error = m, 0., 0.
@@ -109,7 +109,7 @@ def solve_error(pencil: Pencil, rng: np.random.Generator, steps: int = 40) -> fl
             break
         V[:, j + 1], BV[:, j + 1] = w / beta, Bw / beta
     T = np.triu(H[:size, :size], 1)
-    values, S = np.linalg.eigh(T + T.conj().T + np.diag(H.diagonal()[:size].real))
+    values, S = pencil.small(np.linalg.eigh, T + T.conj().T + np.diag(H.diagonal()[:size].real))
     # The Ritz values lie inside the spectrum, by up to about their residuals.
     return max(error, float(np.max(np.abs(values) + beta * np.abs(S[-1]))))
 
@@ -126,8 +126,8 @@ def _trlan_end(pencil: Pencil, which: str, m: int, maxit: int, tol: float,
     """
     n = pencil.n
     m = min(m, n)
-    V = np.zeros((n, m + 1), dtype=pencil.dtype)
-    BV = np.zeros((n, m + 1), dtype=pencil.dtype)
+    V = np.zeros((pencil.nloc, m + 1), dtype=pencil.dtype, order="F")
+    BV = V if pencil.B is None else np.zeros_like(V)
     H = np.zeros((m, m), dtype=pencil.dtype)
     # A loose tolerance needs a start that sees all eigenvectors alike.
     V[:, 0], BV[:, 0] = random_bunit(pencil, rng, pencil.inv_sqrt if coarse else None,
@@ -158,7 +158,7 @@ def _trlan_end(pencil: Pencil, which: str, m: int, maxit: int, tol: float,
             shift = float(diagonal[0])
             if not np.isfinite(diagonal - shift).all():
                 shift = 0.
-            values, S = np.linalg.eigh(T + T.conj().T + np.diag(diagonal - shift))
+            values, S = pencil.small(np.linalg.eigh, T + T.conj().T + np.diag(diagonal - shift))
             width = float(values[-1] - values[0])
         i = 0 if which == "SA" else size - 1
         theta = shift + float(values[i])
@@ -173,7 +173,8 @@ def _trlan_end(pencil: Pencil, which: str, m: int, maxit: int, tol: float,
         p = min(max(1, m // 4), size - 1)
         idx = np.arange(p) if which == "SA" else np.arange(size - 1, size - 1 - p, -1)
         V[:, :p] = V[:, :size] @ S[:, idx]
-        BV[:, :p] = BV[:, :size] @ S[:, idx]
+        if BV is not V:
+            BV[:, :p] = BV[:, :size] @ S[:, idx]
         V[:, p], BV[:, p] = V[:, size], BV[:, size]
         H[:, :] = 0.0
         H[np.arange(p), np.arange(p)] = shift + values[idx]
@@ -332,6 +333,7 @@ def _kpm_block(pencil: Pencil, v: np.ndarray, cc: float, dd: float, deg: int) ->
             w2 = 2.0 * ((pencil.op(w1) - cc * w1) / dd) - w0
             record(k, w2)
             w0, w1 = w1, w2
+    moments = pencil.total(moments)
     if not np.all((moments[:, 0] > 0) & np.isfinite(moments[:, 0])):
         raise ValueError("the density needs finite nonzero probes, check bsqrt and M")
     rounding = min(8 * deg * EPS * (abs(cc) / dd + 1.), 0.1)
@@ -355,14 +357,14 @@ def kpm_moments(pencil: Pencil, lmin: float, lmax: float, deg: int, nvec: int,
     cc, dd = 0.5 * lmax + 0.5 * lmin, 0.5 * lmax - 0.5 * lmin
     W = pencil.inv_sqrt
     width = _kpm_width(pencil.n, deg) if pencil.blocks else 1
-    moments = np.empty((nvec, deg + 1))
-    for i in range(0, nvec, width):
-        probes = [pencil.random(rng) for _ in range(min(width, nvec - i))]
+
+    def moments(probes: list) -> np.ndarray:
         if W is not None:
             probes = [W(g) for g in probes]
         v = probes[0] if len(probes) == 1 else np.column_stack(probes)
-        moments[i:i + len(probes)] = _kpm_block(pencil, v, cc, dd, deg)
-    return moments
+        return _kpm_block(pencil, v, cc, dd, deg)
+
+    return np.concatenate(pencil.probes(moments, nvec, width, rng))
 
 
 def slice_interval(dos: Any, a: float, b: float, nslices: int, npts: int,

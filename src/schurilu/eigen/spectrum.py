@@ -46,8 +46,7 @@ from schurilu.eigen._evsl._hermitian import HermitianPencil
 from schurilu.eigen._hermitian import check_products, hermitian_mode, hermitian_pencil
 from schurilu.eigen._evsl._operators import OperatorPencil
 from schurilu.eigen._evsl._ops import EPS, Pencil, borth, random_bunit
-from schurilu.eigen._params import (check_int, check_interval, check_positive, check_real,
-                                   component_maximum)
+from schurilu.eigen._params import check_int, check_interval, check_positive, check_real
 
 __all__ = ["SpectralDensity", "spectrum_bounds", "spectral_density", "exact_density",
            "eigenvalue_count", "slice_spectrum", "default_sigma"]
@@ -122,7 +121,10 @@ def _pencil(A: Any, M: Any, n: Optional[int], bsolve: Any, bsqrt: Any,
     if bsolve_tol is not None:
         bsolve_tol = check_positive(bsolve_tol, "bsolve_tol")
     P: Pencil
-    if hermitian_mode(hermitian):
+    if getattr(A, "checked", False):
+        P = A.pencil(hermitian_mode(hermitian))(A, M, bsolve=bsolve, bsqrt=bsqrt,
+                                                tol=bsolve_tol, cap=cap, rng=rng, seed=seed)
+    elif hermitian_mode(hermitian):
         A, M = hermitian_pencil(A, M, n)
         P = HermitianPencil(A, M, bsolve=bsolve, bsqrt=bsqrt, tol=bsolve_tol or 1e-12,
                             cap=cap, seed=seed)
@@ -134,8 +136,8 @@ def _pencil(A: Any, M: Any, n: Optional[int], bsolve: Any, bsqrt: Any,
         # Unit vectors in the norm of M have entries near M^(-1/2).
         x = random_bunit(P, np.random.default_rng(seed))[0]
         with np.errstate(over="ignore", invalid="ignore"):
-            peak = component_maximum(P.op(x))
-        if not np.isfinite(peak) or (peak < 1e-305 and np.any(P.A @ x)):
+            peak = P.peak(P.op(x))
+        if not np.isfinite(peak) or (peak < 1e-305 and P.peak(P.A @ x) > 0.):
             raise ValueError("M^-1 A x leaves the range of float64, multiply A and M by "
                              "the same factor")
         if callable(bsolve):
@@ -181,11 +183,11 @@ def _quadrature(P: Pencil, msteps: int, nvec: int,
     n = P.n
     m = min(int(msteps), n)
     W = P.inv_sqrt
-    out = []
-    for i in range(nvec):
-        V = np.zeros((n, m), dtype=P.dtype)
-        BV = np.zeros((n, m), dtype=P.dtype)
-        g = P.random(rng)
+    V = np.zeros((P.nloc, m), dtype=P.dtype, order="F")
+    BV = V if P.B is None else np.zeros_like(V)
+
+    def rule(probes: list) -> Tuple[np.ndarray, np.ndarray]:
+        g, = probes
         v = g if W is None else W(g)
         Bv = P.bmul(v)
         nv = P.sqrt_bnorm(P.dot(v, Bv), v, Bv)
@@ -203,9 +205,10 @@ def _quadrature(P: Pencil, msteps: int, nvec: int,
             V[:, j + 1], BV[:, j + 1] = w / bt, Bw / bt
         k = len(alpha)
         T = np.diag(alpha) + np.diag(beta[:k - 1], 1) + np.diag(beta[:k - 1], -1)
-        th, S = np.linalg.eigh(T)
-        out.append((i, th, S[0, :] ** 2))
-    return out
+        th, S = P.small(np.linalg.eigh, T)
+        return th, S[0, :] ** 2
+
+    return [(i, th, w) for i, (th, w) in enumerate(P.probes(rule, nvec, 1, rng))]
 
 
 def _point_density(lmin: float, lmax: float, n: int, mass: int, method: str,
@@ -295,7 +298,7 @@ def _density(P, rng, *, method, interval, npts, msteps, nvec, deg,
     # Rounding errors or those of bsolve can be larger than a narrow interval.
     narrow = max(1e-4, 20 * P.solve_error) * max(abs(lmin), abs(lmax))
     if bounds is not None and lmax - lmin <= narrow:
-        lo, hi, _, _, point = find(rng=np.random.default_rng(seed))
+        lo, hi, _, _, point = P.first(lambda: find(rng=np.random.default_rng(seed)))
         if (lo > lmax or hi < lmin) if point else lmin == lmax:
             raise ValueError(f"bounds [{lmin:g}, {lmax:g}] do not enclose the spectrum")
         if point:

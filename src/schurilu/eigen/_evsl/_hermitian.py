@@ -16,7 +16,7 @@ from schurilu.eigen._evsl._ops import (EPS, NEG_TOL, NotPositiveDefiniteError, P
                                       norm_estimate)
 
 
-def complex_norm(q, x, Bx, n, size):
+def complex_norm(q, x, Bx, n, size, norms):
     """Accept only roundoff-size violations of a real nonnegative xᴴ M x.
 
     Forming M x commits errors of order eps ||M|| ||x||, which can exceed
@@ -25,7 +25,7 @@ def complex_norm(q, x, Bx, n, size):
     if not np.isfinite(q):
         raise ValueError("nonfinite mass inner product")
     if q.real < 0 or abs(q.imag) > NEG_TOL * q.real:
-        nx, nb = np.linalg.norm(x), np.linalg.norm(Bx)
+        nx, nb = norms(np.column_stack([x, Bx]))
         floor = NEG_TOL * nx * nb
         if max(abs(q.imag), -q.real) > floor:
             floor = max(floor, 8 * EPS * np.sqrt(n) * size() * nx * nx)
@@ -66,7 +66,7 @@ class HermitianPencil(Pencil):
 
     def _polynomial(self, name, exponent, fallback=True):
         if "mass_bounds" not in self.stats:
-            mass = HermitianPencil(self.B)
+            mass = type(self)(self.B)
             rng = np.random.default_rng([self.seed, 8])
             self._ends = bounds_or_point(mass, lanm=100, rng=rng)
             self.stats.update(mass_bounds=self._ends[:2], mass_bound_matvecs=mass.matvecs)
@@ -109,12 +109,16 @@ class HermitianPencil(Pencil):
         return (rng.standard_normal(size) + 1j * rng.standard_normal(size)) / np.sqrt(2.)
 
     def dot(self, X, Y):
+        if Y.ndim < X.ndim:
+            # Does not copy the basis X.
+            return (Y.conj() @ X).conj()
         return X.conj().T @ Y
 
     def _mass_norm(self):
         if self._size is None:
-            self._size = norm_estimate(self.B, self.random(np.random.default_rng([self.seed, 9])))
+            x = self.random(np.random.default_rng([self.seed, 9]))
+            self._size = norm_estimate(self.bmul, x, self.norms)
         return self._size
 
     def sqrt_bnorm(self, xBx, x, Bx):
-        return complex_norm(xBx, x, Bx, self.n, self._mass_norm)
+        return complex_norm(xBx, x, Bx, self.n, self._mass_norm, self.norms)

@@ -33,12 +33,17 @@ def column_norms(R: np.ndarray) -> np.ndarray:
     return np.ldexp(np.linalg.norm(scale_power2(R, -e), axis=0), e)
 
 
-def norm_estimate(M, x):
-    """Euclidean norm of ``M`` from below, by a few power steps."""
-    size, norm = 0., column_norms(x[:, None])[0]
+def explicit(X: Any) -> bool:
+    """Whether the entries of ``X`` are known."""
+    return sp.issparse(X) or isinstance(X, np.ndarray) or getattr(X, "explicit", False)
+
+
+def norm_estimate(product, x, norms=column_norms):
+    """Euclidean norm of a matrix from below, by a few power steps."""
+    size, norm = 0., norms(x[:, None])[0]
     for _ in range(10):
-        x = M @ (x / norm)
-        norm = float(column_norms(x[:, None])[0])
+        x = product(x / norm)
+        norm = float(norms(x[:, None])[0])
         size = max(size, norm)
         if not norm or not np.isfinite(norm):
             break
@@ -49,7 +54,7 @@ class NotPositiveDefiniteError(ValueError):
     """``B`` (the mass matrix ``M``) turned out not to be positive definite."""
 
 
-def bnorm_from(xBx: float, x: np.ndarray, Bx: np.ndarray) -> float:
+def bnorm_from(xBx: float, x: np.ndarray, Bx: np.ndarray, norms: Callable) -> float:
     """``sqrt(x^T B x)``; rounding-level negative values count as 0.
 
     A clearly negative ``x^T B x`` proves that ``B`` is not positive definite
@@ -57,7 +62,7 @@ def bnorm_from(xBx: float, x: np.ndarray, Bx: np.ndarray) -> float:
     """
     if xBx >= 0.0:
         return float(np.sqrt(xBx))
-    if xBx < -NEG_TOL * float(np.linalg.norm(x)) * float(np.linalg.norm(Bx)):
+    if xBx < -NEG_TOL * float(np.prod(norms(np.column_stack([x, Bx])))):
         raise NotPositiveDefiniteError(
             f"B (the matrix M) is not positive definite: x^T B x = {xBx:.3g} < 0")
     return 0.0
@@ -122,6 +127,48 @@ class Pencil:
     rough_sqrt = False
     # The caller's residual is D^{-1} times the residual of (D A D, D B D).
     residual_scale: Optional[np.ndarray] = None
+    # Other groups of processes that take a part of the work, see _rows.Groups.
+    groups: Any = None
+    # The RowLayout of vectors distributed by rows, see _rows.RowPencil. The methods below hide it.
+    rows: Any = None
+
+    @property
+    def nloc(self) -> int:
+        """Rows of a vector on this process."""
+        return self.n
+
+    def total(self, x: Any) -> Any:
+        """Sum over the processes."""
+        return x
+
+    def small(self, f: Callable, *args: Any, **options: Any) -> Any:
+        """``f`` of small arrays that all processes have, with the same result on all."""
+        return f(*args, **options)
+
+    def inner(self, X: np.ndarray, Y: np.ndarray) -> np.ndarray:
+        """``x^H y`` for each pair of columns."""
+        return self.total(np.einsum("ij,ij->j", X.conj(), Y))
+
+    def norms(self, X: np.ndarray) -> np.ndarray:
+        """Euclidean norm of each column."""
+        return column_norms(X)
+
+    def peak(self, X: np.ndarray, axis: Optional[int] = None) -> Any:
+        return component_maximum(X, axis=axis)
+
+    def first(self, f: Callable) -> Any:
+        """``f()``. All groups of processes take the result of the first one."""
+        return f() if self.groups is None else self.groups.share([()], lambda _: f())[0]
+
+    def probes(self, f: Callable, count: int, width: int, rng: np.random.Generator) -> list:
+        """``f`` of each list of at most ``width`` random vectors, ``count`` vectors in all."""
+        def draw(i: int) -> list:
+            return [self.random(rng) for _ in range(min(width, count - i))]
+
+        starts = range(0, count, width)
+        if self.groups is None:
+            return [f(draw(i)) for i in starts]
+        return self.groups.share((draw(i) for i in starts), f)
 
     @property
     def inv_sqrt(self) -> Optional[Callable]:
@@ -144,14 +191,14 @@ class Pencil:
         return float(r) if np.ndim(r) == 0 else r
 
     def sqrt_bnorm(self, xBx: float, x: np.ndarray, Bx: np.ndarray) -> float:
-        return bnorm_from(xBx, x, Bx)
+        return bnorm_from(xBx, x, Bx, self.norms)
 
     def random(self, rng: np.random.Generator, k: Optional[int] = None) -> np.ndarray:
         """A Gaussian vector or ``n x k`` block."""
         return rng.standard_normal(self.n if k is None else (self.n, k))
 
     def residual_norms(self, R: np.ndarray) -> np.ndarray:
-        return column_norms(R if self.residual_scale is None else R * self.residual_scale[:, None])
+        return self.norms(R if self.residual_scale is None else R * self.residual_scale[:, None])
 
     def dense_ends(self) -> Tuple[Tuple[float, float], np.ndarray]:
         """Both extreme eigenpairs of an explicit pencil by a dense solve."""
@@ -162,6 +209,9 @@ class Pencil:
 def borth(Q: np.ndarray, BQ: np.ndarray, x: np.ndarray, pencil: Pencil,
           scaled: bool = False) -> Tuple[np.ndarray, np.ndarray, np.ndarray, float, float]:
     """Gram-Schmidt of ``x`` against B-orthonormal ``Q`` (``BQ = B Q``).
+
+    The last two columns come first. In a Lanczos process they hold almost all that is
+    removed, and one pass over ``Q`` is then enough.
 
     Repeats a pass that removes more than about a third of the vector. The norm
     is 0 if every pass does, so ``x`` depends on ``Q``. Whether the remainder is
@@ -174,7 +224,7 @@ def borth(Q: np.ndarray, BQ: np.ndarray, x: np.ndarray, pencil: Pencil,
         q = pencil.dot(x, Bx)
     if not (SQUARES[0] < abs(q) < SQUARES[1] or scaled):
         # Squares of a vector in extreme units leave the floating point range.
-        peak = float(component_maximum(x))
+        peak = float(pencil.peak(x))
         if 0. < peak < np.inf:
             e = int(np.frexp(peak)[1])
             x, Bx, h, before, after = borth(Q, BQ, scale_power2(x, -e), pencil, True)
@@ -184,13 +234,14 @@ def borth(Q: np.ndarray, BQ: np.ndarray, x: np.ndarray, pencil: Pencil,
     h = np.zeros(Q.shape[1], dtype=pencil.dtype)
     if not h.size:
         return x, Bx, h, nrm0, nrm
-    for _ in range(5):
-        c = np.atleast_1d(pencil.dot(BQ, x))
-        x = x - Q @ c
-        h += c
+    last_two, whole = slice(-2, None), slice(None)
+    for part in [last_two] * (h.size > 2) + [whole] * 5:
+        c = np.atleast_1d(pencil.dot(BQ[:, part], x))
+        x = x - Q[:, part] @ c
+        h[part] += c
         Bx = pencil.bmul(x)
         last, nrm = nrm, pencil.sqrt_bnorm(pencil.dot(x, Bx), x, Bx)
-        if nrm > REORTH_TOL * last:
+        if part is whole and nrm > REORTH_TOL * last:
             return x, Bx, h, nrm0, nrm
     return x, Bx, h, nrm0, 0.
 

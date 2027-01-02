@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import warnings
-from typing import Any
+from typing import Any, Optional
 
 import numpy as np
 import scipy.sparse as sp
@@ -120,8 +120,12 @@ def interpolate_power(lo, hi, exponent, tol, cap, strict=True):
         deg = min(2 * deg, cap)
 
 
-def apply_series(M: Any, c: np.ndarray, cc: float, dd: float, X: np.ndarray) -> np.ndarray:
+def apply_series(M: Any, c: np.ndarray, cc: float, dd: float, X: np.ndarray,
+                 backend: Optional[str] = None) -> np.ndarray:
     """``sum_j c_j T_j((M - cc)/dd) X`` using only products."""
+    compiled = getattr(M, "compiled_series", None)
+    if compiled is not None and compiled(X, backend):
+        return M.series(c, cc, dd, X)
     w0 = X
     y = c[0] * w0
     if c.size == 1:
