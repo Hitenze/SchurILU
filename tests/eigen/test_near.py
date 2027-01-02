@@ -828,6 +828,20 @@ def test_copies_next_to_a_huge_entry_are_accurate(huge):
         np.testing.assert_allclose(r.eigenvalues, 0., atol=2 / huge + 1e-14)
 
 
+def test_residual_that_only_passes_before_the_last_check():
+    """The last residuals are the more accurate ones, which can ask for one step more."""
+    failed = 0
+    for seed in range(40):
+        try:
+            r = eigen.near(null_space_with_a_penalty(seed, 1e10), 6, 0., seed=seed)
+        except ValueError:    # the shift is an eigenvalue
+            failed += 1
+            continue
+        assert r.info["converged"]
+        np.testing.assert_allclose(r.eigenvalues, 0., atol=1e-14)
+    assert failed < 5
+
+
 @pytest.mark.parametrize("copies", [40, 100])
 @pytest.mark.parametrize("sigma", [-.2, .26])
 def test_many_copies_next_to_the_shift(copies, sigma):

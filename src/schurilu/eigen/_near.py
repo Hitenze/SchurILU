@@ -1074,9 +1074,21 @@ def _near(solver, options, v0):
         solver.precise = True
     # Rounding has changed the pairs since the projection. It shows in rows with a large mass.
     R = solver.difference(U, w)
-    better = sweep((w, distance, U) + solver.misfits(R, w, U), limit)[2]
-    if better is not U:
-        U, R = better, solver.difference(better, w)
+    pairs = sweep((w, distance, U) + solver.misfits(R, w, U), limit)
+    if complete is not None and np.any(misfit(pairs, limit) > 1):
+        # The residuals of the search were less accurate, so a last step may be missing.
+        before = products
+        try:
+            last, bound = refine(pairs)
+            # A value that changes more belongs to another eigenvalue.
+            if np.all(np.abs(last[0] - w) <= 1e-8 * distance + 1e-12 * solver.softest):
+                pairs, limit = last, bound
+        except _SolveFailed:
+            pass
+        refinements += products - before
+    if pairs[2] is not U:
+        w, distance, U = pairs[:3]
+        R = solver.difference(U, w)
     MU = solver.mass(U)
     move = np.sum(U.conj() * R, axis=0).real / np.sum(U.conj() * MU, axis=0).real
     ok = misfit((w, distance, U) + solver.misfits(R - MU * move, w, U), limit) <= 1
