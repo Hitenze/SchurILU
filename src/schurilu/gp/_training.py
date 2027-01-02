@@ -18,7 +18,6 @@ from schurilu.estimators._probes import _stderr
 from ._common import checked, same, solve, total
 
 _NAMES = ("length_scale", "amplitude", "noise")
-_ESTIMATE = ("parameters", "probes", "m", "batch_size", "control_variate")
 
 
 @dataclass(frozen=True)
@@ -88,7 +87,9 @@ def _parameters(K, requested, fitting):
 
 
 def _estimate_options(K, fitting, *, parameters=None, probes=8, m=None, batch_size=8,
-                      control_variate=None):
+                      control_variate=None, **unknown):
+    if unknown:
+        raise TypeError(f"unknown training options: {', '.join(sorted(map(str, unknown)))}")
     keys = _parameters(K, parameters, fitting)
     if not isinstance(probes, str) or probes != "basis":
         probes = check_int(probes, "probes", 1)
@@ -213,9 +214,6 @@ def _training_options(K, optimize):
     ftol = check_real(config.pop("ftol", 1.e-8), "ftol")
     gtol = check_real(config.pop("gtol", 1.e-5), "gtol")
     bounds = config.pop("bounds", {})
-    unknown = set(config) - set(_ESTIMATE)
-    if unknown:
-        raise TypeError(f"unknown training options: {', '.join(sorted(map(str, unknown)))}")
     settings = _estimate_options(K, True, **config)
     return settings, _bounds(K, settings["parameters"], bounds), steps, ftol, gtol
 

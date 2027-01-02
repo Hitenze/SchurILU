@@ -2,6 +2,7 @@
 
 import numpy as np
 import pytest
+from scipy.sparse.linalg import aslinearoperator
 
 from schurilu import gp, kernels
 from schurilu.gp._common import options
@@ -85,6 +86,15 @@ def test_bad_training_options(config):
     opts = options(K, None, None, 1.e-8, 100, 2)
     with pytest.raises((ValueError, TypeError)):
         train(K, y, systems, opts, config)
+
+
+def test_preconditioner_has_to_be_a_function():
+    K, _, y = problem()
+    for P in (kernels.nystrom(K, rank=3), aslinearoperator(np.eye(len(y)))):
+        with pytest.raises(TypeError, match="factory"):
+            gp.fit_regressor(K, y, preconditioner=P)
+    with pytest.raises(TypeError, match="unknown training options: max_steps"):
+        gp.regression_loss(K, y, max_steps=3)
 
 
 def test_fixed_zero_parameter():

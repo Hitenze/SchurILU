@@ -82,7 +82,8 @@ def options(K, rank, preconditioner, tol, maxiter, seed, extra_noise=0.):
         if r is not None and r > K.shape[0]:
             raise ValueError("rank exceeds the number of training points")
         if preconditioner is not None:
-            if not callable(preconditioner):
+            # Operators can be callable, but have a shape.
+            if not callable(preconditioner) or hasattr(preconditioner, "shape"):
                 raise TypeError("preconditioner must be a factory preconditioner(K)")
             if r:
                 raise ValueError("supply either rank or a preconditioner factory")

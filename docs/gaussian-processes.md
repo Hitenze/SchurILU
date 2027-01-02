@@ -35,9 +35,9 @@ solves. `batch_size` is the number of points per solve.
 ## Classification
 
 ```python
-X = np.linspace(-1., 1., 40)[:, None]
-labels = np.where(X[:, 0] < 0., "west", "east")
-K = kernels.matrix(X, length_scale=.3, noise=.02)
+points = np.linspace(-1., 1., 40)[:, None]
+labels = np.where(points[:, 0] < 0., "west", "east")
+K = kernels.matrix(points, length_scale=.3, noise=.02)
 model = gp.fit_classifier(K, labels)
 p = model.predict(np.array([[-.5], [.5]]))
 assert list(p.labels) == ["west", "east"]
