@@ -149,10 +149,10 @@ def schurcheb(A: Any, M: Any = None, a: float = 0.0, b: float = 1.0, nev: int = 
     500 unknowns, but 8 at least and 32 at most. At each of
     ``nnode`` Chebyshev nodes in ``[a, b]``, thick-restart Lanczos finds ``nev``
     eigenvectors of the Schur complement on the interface with a tolerance ``node_tol`` relative
-    to the norm of ``max(|a|, |b|) M``. It takes ``m`` steps per cycle (default ``2 nev``)
-    and up to ``maxiter`` cycles. ``node_vectors`` (default ``2 nev``) Ritz vectors of each
-    node enter the search space of the whole problem. More nodes, ``node_vectors`` or
-    subdomains make the result more accurate.
+    to the norm of ``max(|a|, |b|) M``. It takes ``m`` steps per cycle (default
+    ``2 nev + 20``) and up to ``maxiter`` cycles. ``node_vectors`` (default ``2 nev``) Ritz
+    vectors of each node enter the search space of the whole problem. More nodes,
+    ``node_vectors`` or subdomains make the result more accurate.
 
     A pair counts as converged if ``||A x - lambda M x||`` is at most ``tol`` times
     ``max(|a|, |b|) ||M x||``. ``partition`` is ``"auto"``, ``"kway"``, ``"spectral"`` or a
@@ -181,9 +181,9 @@ def schurcheb(A: Any, M: Any = None, a: float = 0.0, b: float = 1.0, nev: int = 
         size = min(check_int(nev, "nev", 1), n)
         if isinstance(partition, str) and partition not in ("auto", "kway", "spectral"):
             raise ValueError('partition must be "auto", "kway", "spectral" or (perm, dom_ptr)')
-        return (check_interval((a, b), "[a, b]"), size, 
+        return (check_interval((a, b), "[a, b]"), size,
                 min(32, max(8, n // 500)) if ndom is None else check_int(ndom, "ndom", 1),
-                check_int(nnode, "nnode", 1), 2 * size if m is None else check_int(m, "m", 1),
+                check_int(nnode, "nnode", 1), 2 * size + 20 if m is None else check_int(m, "m", 1),
                 2 * size if node_vectors is None else max(
                     size, check_int(node_vectors, "node_vectors", 1)),
                 check_int(maxiter, "maxiter", 1), check_int(seed, "seed", 0),

@@ -32,7 +32,7 @@ first, then `nnode` or `node_vectors`.
 | `nnode` | 8 | Number of Chebyshev nodes, with one factorization each |
 | `node_vectors` | `2 nev` | Vectors per node in the search space |
 | `tol` | 1e-5 | Largest `‖A x − λ M x‖ / (max(\|a\|, \|b\|) ‖M x‖)` of a converged pair |
-| `m`, `node_tol`, `maxiter` | `2 nev`, 1e-8, 100 | Lanczos steps per cycle, relative tolerance and largest number of cycles at each node |
+| `m`, `node_tol`, `maxiter` | `2 nev + 20`, 1e-8, 100 | Lanczos steps per cycle, relative tolerance and largest number of cycles at each node |
 | `partition` | `"auto"` | `"kway"`, `"spectral"` or a pair `(perm, dom_ptr)` |
 
 `info["relative_residuals"]` holds the errors that `tol` limits and `info["ritz_values"]` all

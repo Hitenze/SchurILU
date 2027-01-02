@@ -353,6 +353,17 @@ def test_default_options_on_a_larger_problem():
     assert r.info["relative_residuals"].max() < 1e-6
 
 
+@pytest.mark.parametrize("nev,b", [(1, .23), (4, .4)])
+def test_few_eigenvalues(nev, b):
+    """Lanczos needs more than 2 nev steps per cycle here."""
+    A = laplacian(12, 12, 12)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        r = ae.schurcheb(A, a=0., b=b, nev=nev)
+    assert r.info["converged"]
+    np.testing.assert_allclose(r.eigenvalues, np.linalg.eigvalsh(A.toarray())[:nev], rtol=1e-10)
+
+
 def test_eigenvalues_below_the_interval_count():
     with pytest.warns(RuntimeWarning, match="nev=10 eigenvalues lie below b"):
         r = ae.schurcheb(laplacian(12, 12), a=3., b=3.2, nev=10)
