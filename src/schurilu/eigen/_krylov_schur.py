@@ -238,7 +238,7 @@ def _norms(space, fun, columns):
 
 
 def _enlarge(Q, m):
-    X = np.empty((len(Q), m), dtype=Q.dtype)
+    X = np.empty((len(Q), m), dtype=Q.dtype, order="F")
     X[:, :Q.shape[1]] = Q
     return X
 
@@ -313,7 +313,7 @@ def search(space, op, inverse, k, which, m, maxiter, seed, start, dtype, tol, ai
     if aim is not None and inverse is not None:
         with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
             targets = 1./(aim - inverse.sigma)
-    Q = np.empty((space.nloc, m), dtype=dtype)
+    Q = np.empty((space.nloc, m), dtype=dtype, order="F")
     FQ = np.empty_like(Q)
     transform = op if inverse is None else inverse
     # Large entries can hide small eigenvalues of the direct search only.
@@ -339,9 +339,9 @@ def search(space, op, inverse, k, which, m, maxiter, seed, start, dtype, tol, ai
         if larger > m and iteration - grown >= (10 if previous is None else 3):
             m = larger
             # Free each old array before the next one is allocated.
-            Q = Q[:, :count].copy()
+            Q = Q[:, :count].copy(order="F")
             Q = _enlarge(Q, m)
-            FQ = FQ[:, :count].copy()
+            FQ = FQ[:, :count].copy(order="F")
             FQ = _enlarge(FQ, m)
             grown = iteration
         while count < m:
