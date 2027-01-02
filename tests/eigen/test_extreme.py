@@ -1,5 +1,6 @@
 """Extreme operators, product budgets and multiplicity checks."""
 
+import warnings
 from types import SimpleNamespace
 
 import numpy as np
@@ -9,6 +10,7 @@ import scipy.sparse as sp
 from scipy.sparse.linalg import LinearOperator, splu
 
 from schurilu import eigen
+from schurilu.eigen.linalg._trlanczos import SequentialSpace
 
 EPS = np.finfo(float).eps
 
@@ -331,6 +333,22 @@ def test_budget_includes_final_verification():
     assert all(full.residuals <= 1e-9)
 
 
+@pytest.mark.parametrize("m", [1, 2, 20])
+def test_budget_includes_the_rounding_errors(m):
+    rng = np.random.default_rng(0)
+    A = 1e6 * np.eye(20) + np.diag(rng.uniform(size=20))
+    for maxiter in range(1, 13):
+        calls = []
+
+        def inaccurate(x):
+            calls.append(1)
+            return A @ x * (1 + 1e-12 * rng.normal(size=20))
+
+        op = LinearOperator((20, 20), matvec=inaccurate, dtype=float)
+        r = eigen.extreme(op, 2, m=m, maxiter=maxiter, allow_dense=m == 20)
+        assert len(calls) == r.matvecs <= r.info["budget"]
+
+
 def test_dense_opt_in_and_scalar():
     calls = []
     A = SimpleNamespace(shape=(3, 3), dtype=float, matvec=lambda x: calls.append(None) or -x)
@@ -428,6 +446,70 @@ def test_trlan_checks_the_residuals_of_a_full_basis(m):
     calls.clear()
     r = eigen.trlan(multiply, 2, 2, m=1, maxiter=1)
     assert len(calls) == r.matvecs == 2 and not r.converged
+
+
+@pytest.mark.parametrize("own_space", [False, True])
+def test_trlan_keeps_its_basis_from_the_function(own_space):
+    d = np.arange(1., 401.)
+
+    def multiply(x):
+        z = np.ascontiguousarray(x)
+        y = d * z
+        z[:] = 0.
+        return y
+
+    space = SequentialSpace(400, np.random.default_rng(0)) if own_space else None
+    r = eigen.trlan(multiply, 400, 3, which="LA", space=space)
+    assert r.converged
+    np.testing.assert_allclose(r.eigenvalues, [400., 399., 398.], rtol=1e-12)
+
+
+def test_trlan_leaves_the_result_of_the_function_alone():
+    """The function may keep its input or return it, also read-only."""
+    saved = []
+
+    def identity(x):
+        saved.append(x)
+        x.flags.writeable = len(saved) % 2 == 0
+        return x
+
+    space = SequentialSpace(8, np.random.default_rng(0))
+    r = eigen.trlan(identity, 8, 1, m=2, space=space)
+    assert r.converged and r.eigenvalues[0] == pytest.approx(1., rel=1e-14)
+    np.testing.assert_allclose([np.linalg.norm(x) for x in saved], 1., rtol=1e-14)
+
+
+def test_trlan_keeps_its_basis_from_the_space():
+    class Space(SequentialSpace):
+        def orth(self, Q, x):
+            work = np.asfortranarray(Q)
+            result = super().orth(work, x)
+            work.fill(0)
+            return result
+
+    with pytest.raises(ValueError, match="read-only"):
+        eigen.trlan(np.arange(1., 9.).__mul__, 8, 1, m=7,
+                    space=Space(8, np.random.default_rng(0)))
+
+
+def test_trlan_returns_the_vectors_it_has_checked():
+    for seed in range(100):
+        B = np.random.default_rng(seed).normal(size=(4, 4))
+        A = (B + B.T) * 2**20
+        r = eigen.trlan(A.__matmul__, 4, 1, m=3, nreturn=3, tol=2e-9, check_multiplicity=False)
+        x = r.eigenvectors[:, 0].copy()
+        assert np.linalg.norm(A @ x - r.eigenvalues[0] * x) == r.residuals[0]
+
+
+def test_trlan_counts_its_products():
+    d = 1e13 + np.array([254, 127, 6, 99, 354, 103]) / 512
+    for seed in range(40):
+        calls = []
+        A = LinearOperator((6, 6), matvec=lambda x: calls.append(1) or d * x, dtype=float)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            r = eigen.extreme(A, 1, m=3, maxiter=3, seed=seed)
+        assert len(calls) == r.matvecs <= r.info["budget"]
 
 
 def test_restart_skips_a_random_vector_inside_the_basis():
