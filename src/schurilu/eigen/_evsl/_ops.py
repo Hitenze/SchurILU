@@ -163,6 +163,9 @@ def borth(Q: np.ndarray, BQ: np.ndarray, x: np.ndarray, pencil: Pencil,
           scaled: bool = False) -> Tuple[np.ndarray, np.ndarray, np.ndarray, float, float]:
     """Gram-Schmidt of ``x`` against B-orthonormal ``Q`` (``BQ = B Q``).
 
+    The last two columns come first. In a Lanczos process they hold almost all that is
+    removed, and one pass over ``Q`` is then enough.
+
     Repeats a pass that removes more than about a third of the vector. The norm
     is 0 if every pass does, so ``x`` depends on ``Q``. Whether the remainder is
     small compared with ``x`` does not matter.
@@ -184,13 +187,14 @@ def borth(Q: np.ndarray, BQ: np.ndarray, x: np.ndarray, pencil: Pencil,
     h = np.zeros(Q.shape[1], dtype=pencil.dtype)
     if not h.size:
         return x, Bx, h, nrm0, nrm
-    for _ in range(5):
-        c = np.atleast_1d(pencil.dot(BQ, x))
-        x = x - Q @ c
-        h += c
+    last_two, whole = slice(-2, None), slice(None)
+    for part in [last_two] * (h.size > 2) + [whole] * 5:
+        c = np.atleast_1d(pencil.dot(BQ[:, part], x))
+        x = x - Q[:, part] @ c
+        h[part] += c
         Bx = pencil.bmul(x)
         last, nrm = nrm, pencil.sqrt_bnorm(pencil.dot(x, Bx), x, Bx)
-        if nrm > REORTH_TOL * last:
+        if part is whole and nrm > REORTH_TOL * last:
             return x, Bx, h, nrm0, nrm
     return x, Bx, h, nrm0, 0.
 

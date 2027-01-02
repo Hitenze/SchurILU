@@ -182,9 +182,9 @@ def _quadrature(P: Pencil, msteps: int, nvec: int,
     m = min(int(msteps), n)
     W = P.inv_sqrt
     out = []
+    V = np.zeros((n, m), dtype=P.dtype, order="F")
+    BV = V if P.B is None else np.zeros_like(V)
     for i in range(nvec):
-        V = np.zeros((n, m), dtype=P.dtype)
-        BV = np.zeros((n, m), dtype=P.dtype)
         g = P.random(rng)
         v = g if W is None else W(g)
         Bv = P.bmul(v)

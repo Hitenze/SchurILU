@@ -109,6 +109,9 @@ class HermitianPencil(Pencil):
         return (rng.standard_normal(size) + 1j * rng.standard_normal(size)) / np.sqrt(2.)
 
     def dot(self, X, Y):
+        if Y.ndim < X.ndim:
+            # Does not copy the basis X.
+            return (Y.conj() @ X).conj()
         return X.conj().T @ Y
 
     def _mass_norm(self):

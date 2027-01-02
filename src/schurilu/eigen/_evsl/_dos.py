@@ -93,8 +93,8 @@ def solve_error(pencil: Pencil, rng: np.random.Generator, steps: int = 40) -> fl
     small mass, which moves the eigenvalues as much as any other.
     """
     m = min(steps, pencil.n)
-    V = np.zeros((pencil.n, m + 1), dtype=pencil.dtype)
-    BV = np.zeros((pencil.n, m + 1), dtype=pencil.dtype)
+    V = np.zeros((pencil.n, m + 1), dtype=pencil.dtype, order="F")
+    BV = np.zeros_like(V)
     H = np.zeros((m, m), dtype=pencil.dtype)
     V[:, 0], BV[:, 0] = random_bunit(pencil, rng, light=True)
     size, beta, error = m, 0., 0.
@@ -126,8 +126,8 @@ def _trlan_end(pencil: Pencil, which: str, m: int, maxit: int, tol: float,
     """
     n = pencil.n
     m = min(m, n)
-    V = np.zeros((n, m + 1), dtype=pencil.dtype)
-    BV = np.zeros((n, m + 1), dtype=pencil.dtype)
+    V = np.zeros((n, m + 1), dtype=pencil.dtype, order="F")
+    BV = V if pencil.B is None else np.zeros_like(V)
     H = np.zeros((m, m), dtype=pencil.dtype)
     # A loose tolerance needs a start that sees all eigenvectors alike.
     V[:, 0], BV[:, 0] = random_bunit(pencil, rng, pencil.inv_sqrt if coarse else None,
@@ -173,7 +173,8 @@ def _trlan_end(pencil: Pencil, which: str, m: int, maxit: int, tol: float,
         p = min(max(1, m // 4), size - 1)
         idx = np.arange(p) if which == "SA" else np.arange(size - 1, size - 1 - p, -1)
         V[:, :p] = V[:, :size] @ S[:, idx]
-        BV[:, :p] = BV[:, :size] @ S[:, idx]
+        if BV is not V:
+            BV[:, :p] = BV[:, :size] @ S[:, idx]
         V[:, p], BV[:, p] = V[:, size], BV[:, size]
         H[:, :] = 0.0
         H[np.arange(p), np.arange(p)] = shift + values[idx]

@@ -14,7 +14,7 @@ from schurilu import backend, eigen
 from schurilu.eigen._evsl import _operators, _solvers
 from schurilu.eigen._evsl._filter import cheb_eval, find_pol
 from schurilu.eigen._evsl._hermitian import HermitianPencil
-from schurilu.eigen._evsl._ops import NotPositiveDefiniteError, random_start
+from schurilu.eigen._evsl._ops import NotPositiveDefiniteError, borth, random_start
 from schurilu.eigen._evsl._solver import cut_slices, merge_slices, orthonormalize, spectral_range
 from schurilu.eigen._kernels import cheb_apply
 
@@ -509,6 +509,65 @@ def test_empty_interval_and_values_only():
     assert len(r) == 0 and r.eigenvectors.shape == (100, 0) and r.info["slice_results"] == []
     r = solve(A, None, 1., 2., "plann", eigvecs=False)
     assert r.eigenvectors is None and len(r) == len(between(np.linalg.eigvalsh(A.toarray()), 1., 2.))
+
+
+@pytest.mark.parametrize("kind", ["real", "mass", "complex"])
+def test_gram_schmidt(kind):
+    n, rng = 60, np.random.default_rng(4)
+    if kind == "complex":
+        pencil = HermitianPencil(sp.csr_matrix(rotated(np.arange(1., n + 1), dtype=complex)))
+    else:
+        pencil = _operators.OperatorPencil(grid(n), fem(n, 1)[1] if kind == "mass" else None)
+    Q = BQ = np.empty((n, 0), dtype=pencil.dtype, order="F")
+    for size in range(12):
+        # Almost all of the vector lies in the last two columns, or in all of them.
+        for part in (slice(-2, None), slice(None)):
+            C = pencil.random(rng, max(size, 1))[:size, 0]
+            x = Q[:, part] @ C[part] + 1e-6 * pencil.random(rng)
+            y, By, h, before, after = borth(Q, BQ, x, pencil)
+            np.testing.assert_allclose(y + Q @ h, x, rtol=0., atol=1e-14)
+            np.testing.assert_allclose(By, pencil.bmul(y), rtol=0., atol=1e-15)
+            assert np.max(np.abs(BQ.conj().T @ y), initial=0.) < 1e-14 * after
+            assert after == pytest.approx(np.sqrt(np.vdot(y, By).real))
+            assert before == pytest.approx(np.sqrt(np.vdot(x, pencil.bmul(x)).real))
+        Q, BQ = (np.asfortranarray(np.column_stack([U, u / after])) for U, u in ((Q, y), (BQ, By)))
+    assert borth(Q, BQ, Q @ np.ones(12), pencil)[-1] < 1e-14
+
+
+def test_restarted_lanczos_stops_with_its_basis_half_full():
+    # Both methods stop at the same step if no restart is needed.
+    A = grid(11, 12, 13)
+    A = A + sp.diags(np.random.default_rng(0).uniform(-.1, .1, A.shape[0]))
+    steps, pairs = [], []
+    for method in ("PLanN", "PLanR"):
+        r = solve(A, None, 2., 2.4, method, mlan=500)
+        steps.append(r.info["slice_results"][0].steps)
+        pairs.append(r.eigenvalues)
+    np.testing.assert_allclose(*pairs, rtol=0., atol=1e-12)
+    assert steps[1] <= steps[0] + 20 < 300
+
+
+def test_restarted_lanczos_fills_its_basis_after_a_failed_stop(monkeypatch):
+    w = np.random.default_rng(0).uniform(0., 10., 400)
+    pencil = _operators.OperatorPencil(sp.csr_matrix(rotated(w)))
+    ritz, sizes = _solvers._rayleigh_ritz, []
+
+    def first_fails(pencil, Y, *args):
+        out = ritz(pencil, Y, *args)
+        out.candidates += not sizes
+        sizes.append(len(out.eigenvalues))
+        return out
+
+    steps = []
+    for replaced in (ritz, first_fails):
+        monkeypatch.setattr(_solvers, "_rayleigh_ritz", replaced)
+        out = _solvers.lanczos_tr(pencil, find_pol(4., 4.5, 0., 10.), 4., 4.5, nev=24, mlan=200,
+                                  max_its=600, tol=1e-10, rng=np.random.default_rng(1))
+        assert out.converged
+        np.testing.assert_allclose(out.eigenvalues, between(np.sort(w), 4., 4.5), atol=1e-12)
+        steps.append(out.steps)
+    # Early, with the whole basis, and after one restart to confirm the number of pairs.
+    assert steps[0] < 150 and len(sizes) == 3 and 200 < steps[1] < 400
 
 
 @needs_cpp
