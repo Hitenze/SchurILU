@@ -108,7 +108,8 @@ class DistributedMatrix(RowOperator):
         caller has to agree on it before the next collective call.
         """
         if type(self).product is not DistributedMatrix.product:
-            # The override can fail on one rank before it gets here. The others meet it in this step.
+            # The override can fail on one rank before it gets here. The others meet it in
+            # this step.
             self.layout.checked("product", bool)
         halo = self._halo
         width = _row_bytes(x)

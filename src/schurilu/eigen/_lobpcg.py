@@ -319,7 +319,7 @@ def lobpcg(A, k, *, which, M, preconditioner, constraints, tol, m, maxiter, v0,
     mass = None if M is None else BlockMap(space, M, "M")
     diagonal = None if mass is None else space.checked("mass matrix", _mass_diagonal, mass, M)
     space.same(diagonal is None, "mass matrix")
-    if rows is not None and diagonal is not None and space.n <= 200:
+    if rows is not None and mass is not None and diagonal is not None and space.n <= 200:
         full = rows.allgather(mass(np.eye(space.n)[rows.rows]))
         space.root("mass matrix", _check_cholesky, full)
     B = (lambda X: X) if mass is None else mass
