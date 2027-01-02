@@ -1,5 +1,6 @@
 """Extreme operators, product budgets and multiplicity checks."""
 
+import warnings
 from types import SimpleNamespace
 
 import numpy as np
@@ -445,6 +446,54 @@ def test_trlan_keeps_its_basis_from_the_function(own_space):
     r = eigen.trlan(multiply, 400, 3, which="LA", space=space)
     assert r.converged
     np.testing.assert_allclose(r.eigenvalues, [400., 399., 398.], rtol=1e-12)
+
+
+def test_trlan_leaves_the_result_of_the_function_alone():
+    """The function may keep its input or return it, also read-only."""
+    saved = []
+
+    def identity(x):
+        saved.append(x)
+        x.flags.writeable = len(saved) % 2 == 0
+        return x
+
+    space = SequentialSpace(8, np.random.default_rng(0))
+    r = eigen.trlan(identity, 8, 1, m=2, space=space)
+    assert r.converged and r.eigenvalues[0] == pytest.approx(1., rel=1e-14)
+    np.testing.assert_allclose([np.linalg.norm(x) for x in saved], 1., rtol=1e-14)
+
+
+def test_trlan_keeps_its_basis_from_the_space():
+    class Space(SequentialSpace):
+        def orth(self, Q, x):
+            work = np.asfortranarray(Q)
+            result = super().orth(work, x)
+            work.fill(0)
+            return result
+
+    with pytest.raises(ValueError, match="read-only"):
+        eigen.trlan(np.arange(1., 9.).__mul__, 8, 1, m=7,
+                    space=Space(8, np.random.default_rng(0)))
+
+
+def test_trlan_returns_the_vectors_it_has_checked():
+    for seed in range(100):
+        B = np.random.default_rng(seed).normal(size=(4, 4))
+        A = (B + B.T) * 2**20
+        r = eigen.trlan(A.__matmul__, 4, 1, m=3, nreturn=3, tol=2e-9, check_multiplicity=False)
+        x = r.eigenvectors[:, 0].copy()
+        assert np.linalg.norm(A @ x - r.eigenvalues[0] * x) == r.residuals[0]
+
+
+def test_trlan_counts_its_products():
+    d = 1e13 + np.array([254, 127, 6, 99, 354, 103]) / 512
+    for seed in range(40):
+        calls = []
+        A = LinearOperator((6, 6), matvec=lambda x: calls.append(1) or d * x, dtype=float)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            r = eigen.extreme(A, 1, m=3, maxiter=3, seed=seed)
+        assert len(calls) == r.matvecs <= r.info["budget"]
 
 
 def test_restart_skips_a_random_vector_inside_the_basis():
