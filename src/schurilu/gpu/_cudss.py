@@ -387,18 +387,19 @@ class CuDSSResult(DirectSolver):
         rows, cols = self._positions(A)
         inside = (rows < self.nB) & (cols < self.nB)
         r, c = equilibrate(rows, cols, A.values() * inside, A.shape)
+        del rows, cols, inside  # cuDSS needs the memory
         error = self._factor_scaled(A, r, c, None, check)
         if not self.n_pivot_replaced and error <= torch.finfo(self._torch_dtype).eps ** 0.5:
             return error
         try:
             matching = _match_rows(A, self.nB)
-        except RuntimeError:  # no memory on the card
+        except (RuntimeError, MemoryError):  # no memory
             return error
         if matching is None:
             return error
         r, c, order = matching
+        assert self._handle is not None
         handle = self._handle
-        assert handle is not None
         first = handle, self.S, self._scales, self._order, self.n_pivot_replaced
         try:
             other = self._factor_scaled(A, r, c, order, check)
@@ -408,7 +409,7 @@ class CuDSSResult(DirectSolver):
         if better:
             handle.release()
             return other
-        if self._handle is not None and self._handle is not handle:
+        if self._handle is not handle:
             self._handle.release()
         self._handle, self.S, self._scales, self._order, self.n_pivot_replaced = first
         return error

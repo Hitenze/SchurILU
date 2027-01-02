@@ -248,7 +248,7 @@ def execute(handle, phase, config, data, matrix, solution, rhs):
 
     def forward(v):
         w = _triangular(lu, (data["r"][:, None] * v)[inner][data["order"]], lower=True,
-                                unit_diagonal=True)
+                        unit_diagonal=True)
         return np.concatenate((w, v[outer] - data["Ew"] @ w))
 
     def backward(w):

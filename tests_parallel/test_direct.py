@@ -415,7 +415,7 @@ def test_matched_rows_of_different_sizes(dtype, decades):
         np.testing.assert_allclose(M.S.to_dense(), S, atol=1e3 * np.finfo(dtype).eps * abs(S).max())
 
 
-@pytest.mark.parametrize("fault", ["worse", "memory"])
+@pytest.mark.parametrize("fault", ["worse", "memory", "host memory"])
 def test_the_first_factors_stay_if_matching_does_not_help(monkeypatch, fault):
     made: Any = []
     factor = _cudss._factor
@@ -429,8 +429,13 @@ def test_the_first_factors_stay_if_matching_does_not_help(monkeypatch, fault):
         made.append(factor(lib, A, *args, **options))
         return made[-1]
 
+    def full(*args):
+        raise MemoryError
+
     A, nB = pivot_case("cyclic", np.float64)
     monkeypatch.setattr(_cudss, "_factor", second)
+    if fault == "host memory":
+        monkeypatch.setattr(_core, "match_rows", full)
     with pytest.warns(RuntimeWarning, match="replaced"):
         M = fake(A, nB, check_stability=False)
     assert M._handle is made[0] and M._order is None

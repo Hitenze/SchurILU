@@ -49,24 +49,22 @@ std::vector<idx_t> match_rows(idx_t n, const I *ptr, const I *col, const double 
         for (idx_t k = ptr[i]; k < idx_t(ptr[i + 1]) && col_of[i] < 0; ++k) {
             if (cost[k] != u[i]) continue;
             idx_t j = col[k], other = row_of[j];
-            if (other >= 0) {
-                idx_t free = next[other] = tight_free(other, next[other]);
-                if (free == idx_t(ptr[other + 1])) continue;
-                assign(other, col[free]);
-            }
+            idx_t free = next[other] = tight_free(other, next[other]);
+            if (free == idx_t(ptr[other + 1])) continue;
+            assign(other, col[free]);
             assign(i, j);
         }
     }
     using Entry = std::pair<double, idx_t>;
     std::vector<Entry> heap;
     std::vector<double> dist(n, inf);
-    std::vector<idx_t> from(n), touched, done;
+    std::vector<idx_t> from(n), near, touched, done;
     std::vector<char> closed(n, 0);
     for (idx_t root = 0; root < n; ++root) {
         if (col_of[root] >= 0) continue;
         double base = 0, best = inf;
         idx_t end = -1, i = root;
-        heap.clear(), touched.clear(), done.clear();
+        heap.clear(), near.clear(), touched.clear(), done.clear();
         while (true) {
             for (idx_t k = ptr[i]; k < idx_t(ptr[i + 1]); ++k) {
                 idx_t j = col[k];
@@ -79,16 +77,24 @@ std::vector<idx_t> match_rows(idx_t n, const I *ptr, const I *col, const double 
                 } else {
                     if (dist[j] == inf) touched.push_back(j);
                     dist[j] = d;
+                    if (d == base) {  // depth first among ties, without the heap
+                        near.push_back(j);
+                        continue;
+                    }
                     heap.emplace_back(d, j);
                     std::push_heap(heap.begin(), heap.end(), std::greater<Entry>());
                 }
             }
-            while (!heap.empty() && closed[heap.front().second]) {
+            if (best <= base) break;
+            while (near.empty() && !heap.empty() && heap.front().first < best) {
+                idx_t j = heap.front().second;
+                if (!closed[j]) near.push_back(j);
                 std::pop_heap(heap.begin(), heap.end(), std::greater<Entry>());
                 heap.pop_back();
             }
-            if (heap.empty() || heap.front().first >= best) break;
-            idx_t j = heap.front().second;
+            if (near.empty()) break;
+            idx_t j = near.back();
+            near.pop_back();
             base = dist[j], closed[j] = 1, i = row_of[j];
             done.push_back(j);
         }
