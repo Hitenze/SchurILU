@@ -23,7 +23,8 @@ def _factor(plan, P, x, inverse=False):
     def factor():
         if blocks:
             return P.factor(v, inverse_transpose=inverse)
-        return np.column_stack([P.factor(c.copy(), inverse_transpose=inverse) for c in v.T])
+        return np.column_stack([np.array(P.factor(c.copy(), inverse_transpose=inverse))
+                                for c in v.T])
     out = plan.local("preconditioning factor", factor)
 
     def check():

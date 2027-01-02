@@ -6,6 +6,7 @@ from scipy import sparse
 from scipy.sparse.linalg import LinearOperator
 
 from schurilu import estimators as est, kernels, lanczos_tridiagonal
+from schurilu.estimators._probes import _Probes
 
 
 @pytest.mark.parametrize("dtype", [np.float32, np.float64, np.complex64, np.complex128])
@@ -310,3 +311,41 @@ def test_finished_probes_cost_nothing(monkeypatch):
     Z[1:, 1:] = 0.    # an eigenvector, which ends after one step
     est.logdet(np.diag(np.arange(1., 41.)), probes=Z, batch_size=4, m=20)
     assert counts[0] == 4 and set(counts[2:]) == {1}
+
+
+def test_factor_returns_its_work_array():
+    """Solvers with work space return the same array each time."""
+    class Reused(Scaled):
+        work = np.empty(3)
+
+        def factor(self, x, inverse_transpose=False):
+            self.work[:] = super().factor(x, inverse_transpose)
+            return self.work
+
+    A = np.diag(Scaled.d) + .1
+    for probes in ("basis", 4):
+        r, expected = (est.logdet(A, P=P, probes=probes) for P in (Reused(), Scaled()))
+        np.testing.assert_array_equal(r.samples, expected.samples)
+
+
+def test_width_of_the_products(monkeypatch):
+    """A SciPy matrix gains nothing from several columns, and the preconditioners here do."""
+    widths = []
+    batches = _Probes.map_batches
+    monkeypatch.setattr(_Probes, "map_batches", lambda self, width, evaluate:
+                        widths.append(width) or batches(self, width, evaluate))
+    A = sparse.diags(np.arange(1., 9.)).tocsr()
+    for run in (est.trace, est.logdet):
+        run(A, probes=6)
+        run(A, probes=6, batch_size=3)
+        run(A.toarray(), probes=6)
+    assert widths == [1, 3, 8]*2
+
+    K = kernels.matrix(np.random.default_rng(8).random((40, 2)), length_scale=.3, noise=.1)
+    P = kernels.nystrom(K, rank=5)
+    apply = type(P)._apply
+    monkeypatch.setattr(type(P), "_apply", lambda self, b, mode:
+                        widths.append((mode, *np.shape(b)[1:])) or apply(self, b, mode))
+    widths.clear()
+    est.logdet(K, P=P, probes=6)
+    assert ("factor", 6) in widths and ("factor",) not in widths and ("factor", 1) not in widths

@@ -9,7 +9,7 @@ from scipy.linalg import norm
 from scipy.sparse import issparse
 
 import schurilu
-from schurilu._operators import block_product, on_columns, own_action
+from schurilu._operators import belongs, block_product, on_columns, own_action, takes_blocks
 from schurilu._params import check_int
 from schurilu.krylov._vectors import require_serial
 from schurilu.krylov.planczos import _check_entries, _check_hermitian, _rounding_error
@@ -115,7 +115,7 @@ class _Probes:
                 if self.rows is None:
                     if getattr(P, "layout", None) is not None:
                         raise ValueError("P must be local")
-                elif not self.rows.compatible(getattr(P, "layout", self.rows)):
+                elif not local and not self.rows.compatible(P.layout):
                     raise ValueError("P must use the same layout as A")
                 dtype = np.result_type(dtype, getattr(P, "dtype", dtype))
             self.seed = check_int(seed, "seed")
@@ -173,11 +173,13 @@ class _Probes:
         x = self.local("operator input", np.array, V)
 
         def apply():
-            if getattr(D, "matvec", None) is None:
-                return D @ x
-            block = block_product(D)
-            return (np.column_stack([D.matvec(v.copy()) for v in x.T]) if block is None else
-                    block(x))
+            if getattr(D, "matvec", None) is None or not belongs(D, "matvec", "__matmul__"):
+                single, block = D.__matmul__, D.__matmul__ if takes_blocks(D, False) else None
+            else:
+                single, block = D.matvec, block_product(D)
+            # An operator can return the same array each time.
+            return (np.column_stack([np.array(single(v.copy())) for v in x.T]) if block is None
+                    else block(x))
         out = self.local("operator product", apply)
         return self.local("operator output", _validate, out, V.shape, dtype)
 

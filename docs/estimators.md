@@ -24,7 +24,9 @@ assert abs(r.value - exact) < 5*r.stderr
 | `logdet(A)` | `log det A`, for positive definite `A` |
 | `logdet_gradient(A)` | `tr(A⁻¹ dA)` for each parameter |
 
-`A` can be a matrix, a `LinearOperator` or a [kernel matrix](kernels.md).
+`A` can be a matrix, a `LinearOperator`, a [kernel matrix](kernels.md) or an object of your own
+with `shape` and `@`. Your own operators, also those in `derivatives`, get one vector at a time.
+With `accepts_blocks = True` they get several columns together, which can be much faster.
 
 ## Preconditioning
 
