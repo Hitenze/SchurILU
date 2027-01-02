@@ -1072,19 +1072,42 @@ def _near(solver, options, v0):
     if solver.explicit and any(np.max(x) >= 1e3 * np.min(x) for x in (solver.own, solver.weights)):
         # Rounding errors of large rows would take digits from the small eigenvalues.
         solver.precise = True
+
+    def verdict(pairs, limit):
+        """The values, vectors and residuals to return, and which pairs pass."""
+        w, distance, U = pairs[:3]
+        R, MU = solver.difference(U, w), solver.mass(U)
+        move = np.sum(U.conj() * R, axis=0).real / np.sum(U.conj() * MU, axis=0).real
+        plain, ok = (misfit((w, distance, U) + solver.misfits(R - MU * x, w, U), limit) <= 1
+                     for x in (0. * move, move))
+        # With M the residual of the Rayleigh quotient can be the larger one.
+        value = np.where(ok | ~plain, w + move, w)
+        res = _lengths(R - MU * (value - w))
+        return value, U, res, limit, (ok | plain) & (res <= limit)
+
     # Rounding has changed the pairs since the projection. It shows in rows with a large mass.
-    R = solver.difference(U, w)
-    better = sweep((w, distance, U) + solver.misfits(R, w, U), limit)[2]
-    if better is not U:
-        U, R = better, solver.difference(better, w)
-    MU = solver.mass(U)
-    move = np.sum(U.conj() * R, axis=0).real / np.sum(U.conj() * MU, axis=0).real
-    ok = misfit((w, distance, U) + solver.misfits(R - MU * move, w, U), limit) <= 1
-    rounded = w + move
-    res = _lengths(R - MU * (rounded - w))
-    order = np.argsort(rounded, kind="stable")
-    w, U, res, limit = rounded[order], U[:, order], res[order], limit[order]
-    ok = ok[order] & (res <= limit)
+    pairs = sweep((w, distance, U) + solver.misfits(solver.difference(U, w), w, U), limit)
+    result = verdict(pairs, limit)
+    if complete is not None and not result[4].all():
+        # The residuals of the search were less accurate, so a last step may be missing.
+        before = products
+        solver.precise = solver.explicit
+        try:
+            pairs = pairs[:3] + solver.misfits(solver.difference(pairs[2], w), w, pairs[2])
+            last, bound = refine(pairs)
+            # A value that changes more belongs to another eigenvalue. Dependent vectors drop out.
+            if last[0].size == w.size and np.all(
+                    np.abs(last[0] - w) <= 1e-8 * distance + 1e-12 * solver.softest):
+                result = max(verdict(last, bound), verdict(pairs, limit), key=lambda x: x[4].sum())
+        except la.LinAlgError:
+            pass
+        except _SolveFailed:
+            if solver.callback is not None:
+                raise
+        refinements += products - before
+    w, U, res, limit, ok = result
+    order = np.argsort(w, kind="stable")
+    w, U, res, limit, ok = w[order], U[:, order], res[order], limit[order], ok[order]
     finished = complete is not None
     spent = not finished and (exhausted or (w.size < k and bool(ok.all())))
     converged = finished and not undecided and bool(ok.all())

@@ -828,6 +828,20 @@ def test_copies_next_to_a_huge_entry_are_accurate(huge):
         np.testing.assert_allclose(r.eigenvalues, 0., atol=2 / huge + 1e-14)
 
 
+def test_residual_that_only_passes_before_the_last_check():
+    """The last residuals are the more accurate ones, which can ask for one step more."""
+    failed = 0
+    for seed in range(40):
+        try:
+            r = eigen.near(null_space_with_a_penalty(seed, 1e10), 6, 0., seed=seed)
+        except ValueError:    # the shift is an eigenvalue
+            failed += 1
+            continue
+        assert r.info["converged"]
+        np.testing.assert_allclose(r.eigenvalues, 0., atol=1e-14)
+    assert failed < 5
+
+
 @pytest.mark.parametrize("copies", [40, 100])
 @pytest.mark.parametrize("sigma", [-.2, .26])
 def test_many_copies_next_to_the_shift(copies, sigma):
@@ -1214,3 +1228,53 @@ def test_near_in_extreme_units(a, b, hermitian):
     if not b:
         R = scale(A, a) @ r.eigenvectors - (M @ r.eigenvectors) * r.eigenvalues
         np.testing.assert_allclose(la.norm(R / unit, axis=0), r.residuals / unit, atol=1e-13)
+
+
+@pytest.mark.parametrize("seed, n, k, mass, tol", [
+    (7, 5, 3, "chain", 1e-15), (107, 4, 2, None, 1e-15), (93, 5, 3, "heavy", 1e-14),
+    (437, 5, 2, None, 5e-16)])
+def test_limits_next_to_rounding(seed, n, k, mass, tol):
+    """The last step may lose a vector, and the Rayleigh quotient can have a larger residual."""
+    B = np.random.default_rng(seed).normal(size=(n, n))
+    A, M, sigma = B + B.T, None, .1
+    if mass == "chain":
+        A, M, sigma = np.diag(np.arange(5.)), np.eye(n) + B @ B.T / n, 0.
+        A[0, 1] = A[1, 0] = 1e-14
+    elif mass == "heavy":
+        M = np.diag([1e4, 1., 1., 1., 1.])
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        r = eigen.near(A, k, sigma, M=M, tol=tol)
+    w = la.eigh(A, M, eigvals_only=True)
+    w = np.sort(w[np.argsort(abs(w - sigma))[:k]])
+    assert len(r.eigenvalues) == k or not r.info["converged"]
+    assert np.all(np.min(abs(r.eigenvalues[:, None] - w), axis=1) < 1e-12)
+    if np.finfo(np.longdouble).eps < 1e-18:
+        X = r.eigenvectors.astype(np.longdouble)
+        R = A @ X - (X if M is None else M.astype(np.longdouble) @ X) * r.eigenvalues
+        assert np.all(np.linalg.norm(R.astype(float), axis=0) <= 1.1 * tol)
+
+
+def test_solver_that_fails_later():
+    """A solve above shift_tol raises in the last step as well."""
+    failed = 0
+    for seed in range(12):
+        B = np.random.default_rng(seed).normal(size=(5, 5))
+        A = B + B.T
+        for good in range(1, 12):
+            calls = []
+
+            def solve(z, b):
+                calls.append(1)
+                return la.solve(A - z * np.eye(5), b) if len(calls) <= good else 0. * b
+
+            try:
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore", RuntimeWarning)
+                    eigen.near(A, 2, .1, tol=5e-16, solve_shift=solve)
+            except ValueError as exc:
+                assert "shift_tol" in str(exc)
+                failed += 1
+            else:
+                assert len(calls) <= good
+    assert failed

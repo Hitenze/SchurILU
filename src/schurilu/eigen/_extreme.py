@@ -123,8 +123,8 @@ def _serial_operator(A: Any):
 
 def _run(apply: Callable, n: int, opts: _Options, v0, space=None):
     k = opts.k
-    # A dense solve can add two products that measure rounding errors.
-    budget = opts.maxiter * opts.m + k + 2 * (opts.m == n)
+    # A dense solve can add three products that measure rounding errors.
+    budget = opts.maxiter * opts.m + k + 3 * (opts.m == n)
     if n == 1:
         V = np.ones((1 if space is None else space.nloc, 1))
         Av = _vector(apply(V[:, 0].copy()), len(V), "matvec result")
@@ -190,7 +190,7 @@ def _run_rows(A, rows, args, v0):
             raise ValueError("v0 must be nonzero")
         v0 = np.ldexp(v0, -np.frexp(largest)[1])
     _check_symmetric_rows(A, rows)
-    return _run(lambda x: A.matvec(x.copy()), rows.n, opts, v0, RowSpace(rows, opts.seed))
+    return _run(A.matvec, rows.n, opts, v0, RowSpace(rows, opts.seed))
 
 
 @np.errstate(under="ignore")
