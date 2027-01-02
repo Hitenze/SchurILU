@@ -1,0 +1,305 @@
+"""Shared Gaussian likelihood scores and coordinated hyperparameter fitting."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from dataclasses import dataclass
+from typing import Any, Dict, Tuple
+
+import numpy as np
+from scipy.optimize import minimize
+
+from schurilu import estimators
+from schurilu._params import check_int, check_real
+from schurilu.estimators._probes import _stderr
+
+from ._common import checked, same, solve, total
+
+_NAMES = ("length_scale", "amplitude", "noise")
+
+
+@dataclass(frozen=True)
+class GPObjective:
+    """One estimate of the negative log likelihood and its physical gradient."""
+
+    loss: float
+    parameters: Tuple[Any, ...]
+    values: np.ndarray
+    gradient: np.ndarray
+    info: Dict[str, Any]
+
+
+@dataclass(frozen=True)
+class GPTraining:
+    """Optimizer status and all evaluated candidates, including line searches.
+
+    `failures` lists the parameters at which a solve failed, with the reason.
+    """
+
+    initial: GPObjective
+    final: GPObjective
+    history: Tuple[GPObjective, ...]
+    iterations: int
+    converged: bool
+    message: str
+    failures: Tuple[Tuple[np.ndarray, str], ...] = ()
+
+
+def _value(K, key):
+    if isinstance(key, tuple):
+        return float(K.length_scale[key[1]])
+    return float(getattr(K, key))
+
+
+def _parameters(K, requested, fitting):
+    available = tuple(key for key in _NAMES if key in K.derivative_names)
+    if requested is None:
+        requested = [key for key in available
+                     if not fitting or np.all(np.asarray(getattr(K, key)) > 0.)]
+    elif isinstance(requested, str):
+        requested = [requested]
+    elif (isinstance(requested, tuple) and len(requested) == 2
+          and requested[0] == "length_scale" and isinstance(requested[1], (int, np.integer))):
+        requested = [requested]
+    keys = []
+    ard = np.ndim(K.length_scale) == 1
+    for key in requested:
+        if isinstance(key, tuple):
+            if len(key) != 2 or key[0] != "length_scale" or not ard or key[0] not in available:
+                raise ValueError("axis keys require an ARD length_scale")
+            axis = check_int(key[1], "axis")
+            if axis >= len(K.length_scale):
+                raise ValueError("axis exceeds the number of length scales")
+            keys.append(("length_scale", axis))
+        elif key not in available:
+            raise ValueError(f"unknown or unavailable kernel parameter {key!r}")
+        elif key == "length_scale" and ard:
+            keys.extend((key, j) for j in range(len(K.length_scale)))
+        else:
+            keys.append(key)
+    if not keys or len(set(keys)) != len(keys):
+        raise ValueError("supply distinct, nonempty parameters")
+    if fitting and any(_value(K, key) <= 0. for key in keys):
+        raise ValueError("optimized parameters need positive initial values")
+    return tuple(keys)
+
+
+def _estimate_options(K, fitting, *, parameters=None, probes=8, m=None, batch_size=8,
+                      control_variate=False):
+    keys = _parameters(K, parameters, fitting)
+    if not isinstance(probes, str) or probes != "basis":
+        probes = check_int(probes, "probes", 1)
+    width = check_int(batch_size, "batch_size", 1)
+    if not isinstance(control_variate, bool):
+        raise TypeError("control_variate must be boolean")
+    m = min(K.shape[0], 30) if m is None else check_int(m, "m", 1)
+    return dict(parameters=keys, probes=probes, m=m, batch_size=width,
+                control_variate=control_variate)
+
+
+def _partial(K, key):
+    return K.derivative(key[0], axis=key[1]) if isinstance(key, tuple) else K.derivative(key)
+
+
+def _evaluate(K, targets, systems, opts, settings):
+    """Sum Gaussian objectives using one set of probes for every latent model."""
+    rows = getattr(K, "layout", None)
+    keys = settings["parameters"]
+    P = opts.build(K)
+    factored = all(callable(getattr(P, f, None)) for f in ("factor", "solve", "logdet"))
+    same(rows, factored, "GP quadrature preconditioner")
+    derivatives = {key: _partial(K, key) for key in keys}
+    probes = dict(probes=settings["probes"], seed=opts.seed, batch_size=settings["batch_size"])
+    scores = np.zeros(len(keys))
+    loss = 0.
+    iterations = []
+    lanczos_steps = 0
+    max_residual = 0.
+    trace_samples = None
+    trace_cache = None
+    tail = 0.
+    info = dict(settings, seed=opts.seed, preconditioned_logdet=factored,
+                loss_stderr=np.nan, gradient_stderr=np.full(len(keys), np.nan))
+    for j, A in enumerate(systems(K)):
+        y = targets[:, j]
+        x, report = solve(A, y, P, opts)
+        # Multiple regression outputs share a covariance. Compute the
+        # probe terms once, preserving their contribution to each score.
+        if trace_cache is None or trace_cache[0] is not A:
+            determinant = estimators.logdet(A, m=settings["m"], P=P if factored else None,
+                                            **probes)
+            gradient = estimators.logdet_gradient(
+                A, P=P, parameters=keys, derivatives=derivatives, tol=opts.tol,
+                maxiter=opts.maxiter, control_variate=settings["control_variate"], **probes)
+            trace_cache = A, determinant, gradient
+        _, determinant, gradient = trace_cache
+        data = total(rows, np.asarray([y @ x] + [x @ (D @ x) for D in derivatives.values()]))
+        loss += .5*(A.shape[0]*np.log(2.*np.pi) + data[0] + determinant.value)
+        scores += .5*(gradient.value - data[1:])
+        tail += .5*float(np.mean(determinant.tail))
+        iterations.append(report.iterations)
+        max_residual = max(max_residual, float(report.relative_residuals.max()))
+        lanczos_steps = max(lanczos_steps, int(determinant.steps.max()))
+        if determinant.seed is not None and len(determinant.samples) > 1:
+            # The same random probes are reused across classes. Sum by
+            # probe before estimating uncertainty to include covariance.
+            samples = np.column_stack((determinant.samples, gradient.samples))
+            trace_samples = samples if trace_samples is None else trace_samples + samples
+    if not np.isfinite(loss) or not np.isfinite(scores).all():
+        raise FloatingPointError("nonfinite GP objective or gradient")
+    if trace_samples is not None:
+        stderr = .5*_stderr(trace_samples)
+        info.update(loss_stderr=float(stderr[0]), gradient_stderr=stderr[1:])
+    info.update(loss_truncation=abs(tail), data_steps=tuple(iterations),
+                max_lanczos_steps=lanczos_steps, max_relative_residual=max_residual)
+    return GPObjective(float(loss), keys, np.asarray([_value(K, k) for k in keys]), scores, info)
+
+
+def objective(K, targets, systems, opts, **estimate):
+    rows = getattr(K, "layout", None)
+    settings = checked(rows, "GP estimator options",
+                       lambda: _estimate_options(K, False, **estimate))
+    same(rows, settings, "GP estimator options")
+    return _evaluate(K, targets, systems, opts, settings)
+
+
+def _replace(K, keys, values):
+    changes: Dict[str, Any] = {}
+    for key, value in zip(keys, values):
+        if isinstance(key, tuple):
+            if "length_scale" not in changes:
+                changes["length_scale"] = np.array(K.length_scale, dtype=float, copy=True)
+            changes["length_scale"][key[1]] = value
+        else:
+            changes[key] = float(value)
+    return K.with_params(**changes)
+
+
+def _bounds(K, keys, supplied):
+    if not isinstance(supplied, Mapping):
+        raise TypeError("bounds must be a mapping from parameters to (lower, upper)")
+    valid = set(keys)
+    if any(isinstance(key, tuple) for key in keys):
+        valid.add("length_scale")
+    if set(supplied) - valid:
+        raise ValueError("bounds must refer to the optimized parameters")
+    limits = []
+    for key in keys:
+        value = _value(K, key)
+        group = key[0] if isinstance(key, tuple) else key
+        default = (value/100., value*100.)
+        lo, hi = supplied.get(key, supplied.get(group, default))
+        lo, hi = check_real(lo, "lower bound"), check_real(hi, "upper bound")
+        if lo <= 0. or lo >= hi or not lo <= value <= hi:
+            raise ValueError(f"bounds for {key} must be positive, ordered and contain {value}")
+        limits.append((lo, hi))
+    return tuple(limits)
+
+
+def _training_options(K, optimize):
+    if optimize is False:
+        return None
+    if optimize is True:
+        optimize = {}
+    if not isinstance(optimize, Mapping):
+        raise TypeError("optimize must be a boolean or a dictionary of training options")
+    config = dict(optimize)
+    steps = check_int(config.pop("max_steps", 100), "max_steps", 1)
+    ftol = check_real(config.pop("ftol", 1.e-8), "ftol")
+    gtol = check_real(config.pop("gtol", 1.e-5), "gtol")
+    bounds = config.pop("bounds", {})
+    settings = _estimate_options(K, True, **config)
+    return settings, _bounds(K, settings["parameters"], bounds), steps, ftol, gtol
+
+
+def _minimize(values, limits, steps, ftol, gtol, count, evaluate):
+    """Run only on rank zero. Bounds and reported scores use physical units."""
+    cache: Dict[Tuple[float, ...], GPObjective] = {}
+    failures: Dict[Tuple[float, ...], Tuple[np.ndarray, str]] = {}
+    bounds = np.asarray(limits)
+    start = np.log(values)
+
+    def candidate(x):
+        key = tuple(x)
+        if key not in cache:
+            # Keep the supplied starting point exact across the log transform.
+            trial = np.where(x == start, values, np.exp(x))
+            cache[key] = evaluate(np.clip(trial, bounds[:, 0], bounds[:, 1]))
+        return cache[key]
+
+    def value_gradient(x):
+        try:
+            item = candidate(x)
+        except (np.linalg.LinAlgError, FloatingPointError) as exc:
+            failures[tuple(x)] = np.exp(x), str(exc)
+            # Rise quadratically from the best point, which shortens the step.
+            origin, best = min(cache.items(), key=lambda pair: pair[1].loss)
+            step = x - np.asarray(origin)
+            rise = 1. + abs(best.loss)/count
+            return best.loss/count + rise, 2.*rise*step/(step @ step)
+        # Normalize only the optimizer's problem. Otherwise the first
+        # steepest-descent step can grow linearly with the data set size.
+        return item.loss/count, item.gradient*item.values/count
+
+    initial = candidate(start)
+    result = minimize(value_gradient, start, jac=True, method="L-BFGS-B", bounds=np.log(bounds),
+                      options=dict(maxiter=steps, ftol=ftol, gtol=gtol))
+    final = cache.get(tuple(result.x))
+    success = bool(result.success) and final is not None
+    if final is None:
+        final = min(cache.values(), key=lambda item: item.loss)
+    return GPTraining(initial, final, tuple(cache.values()), int(result.nit), success,
+                      str(result.message), tuple(failures.values()))
+
+
+def train(K, targets, systems, opts, optimize):
+    """Coordinate a single optimizer and broadcast each physical trial point.
+
+    All ranks enter each numerical evaluation. Workers return to the command
+    loop even on a collectively propagated error, so the optimizer can close
+    the loop on failure as well as on normal termination.
+    """
+    rows = getattr(K, "layout", None)
+    config = checked(rows, "GP training options", _training_options, K, optimize)
+    same(rows, config, "GP training options")
+    if config is None:
+        return K, None
+    settings, limits, steps, ftol, gtol = config
+    keys = settings["parameters"]
+    initial = np.array([_value(K, key) for key in keys])
+    count = K.shape[0] * targets.shape[1]
+
+    def evaluate(values):
+        trial = _replace(K, keys, values)
+        return _evaluate(trial, targets, systems, opts, settings)
+
+    if rows is None:
+        result = _minimize(initial, limits, steps, ftol, gtol, count, evaluate)
+    elif rows.rank == 0:
+        def request(values):
+            rows.comm.bcast(("evaluate", values), root=0)
+            return rows.checked("GP trial", evaluate, values)
+
+        try:
+            result = _minimize(initial, limits, steps, ftol, gtol, count, request)
+        except Exception as exc:
+            rows.comm.bcast(("abort", str(exc)), root=0)
+            raise
+        _, result = rows.comm.bcast(("done", result), root=0)
+    else:
+        error = None
+        while True:
+            action, data = rows.comm.bcast(None, root=0)
+            if action == "done":
+                result = data
+                break
+            if action == "abort":
+                if error is not None:
+                    raise error
+                raise RuntimeError(f"GP optimization failed on rank zero: {data}")
+            try:
+                error = None
+                rows.checked("GP trial", evaluate, data)
+            except Exception as exc:
+                error = exc
+    return _replace(K, keys, result.final.values), result

@@ -137,6 +137,7 @@ With sparse LU it converges in **29 iterations**, before the first restart.
 | [Preconditioners for kernel matrices](https://github.com/Hitenze/SchurILU/blob/main/docs/kernel-preconditioners.md) | `kernels.nystrom`, `kernels.fsai`, `kernels.afn` |
 | [H² and HSS compression](https://github.com/Hitenze/SchurILU/blob/main/docs/kernel-hierarchies.md) of kernel matrices | `kernels.h2`, `kernels.hss` |
 | [Traces and log determinants](https://github.com/Hitenze/SchurILU/blob/main/docs/estimators.md) from random probes | `estimators.logdet`, `estimators.trace`, `estimators.slq` |
+| [Gaussian process regression and classification](https://github.com/Hitenze/SchurILU/blob/main/docs/gaussian-processes.md) | `gp.fit_regressor`, `gp.fit_classifier` |
 | [Lanczos quadrature](https://github.com/Hitenze/SchurILU/blob/main/docs/lanczos.md) and [selected PCG iterates](https://github.com/Hitenze/SchurILU/blob/main/docs/pcg-snapshots.md) | `lanczos_tridiagonal`, `pcg_snapshots` |
 | [Matrices and vectors spread over MPI processes](https://github.com/Hitenze/SchurILU/blob/main/docs/distributed.md), with [FGMRES](https://github.com/Hitenze/SchurILU/blob/main/docs/distributed-fgmres.md) and [PCG](https://github.com/Hitenze/SchurILU/blob/main/docs/distributed-pcg.md) | `distributed.matrix`, `distributed.RowLayout`, `distributed.RowOperator`, `fgmres`, `pcg` |
 | [Reordering](https://github.com/Hitenze/SchurILU/blob/main/docs/usage.md#reordering-utilities) | `ddpq`, `rcm`, `amd`, `nested_dissection`, `permute` |
