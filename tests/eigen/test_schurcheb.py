@@ -451,3 +451,13 @@ def test_end_on_an_eigenvalue(seed):
     for count in range(1, 12):
         r = ae.schurcheb(A, M, 0., w[count - 1], count + 1)
         assert len(r.eigenvalues) == count or not r.info["converged"]
+
+
+def test_end_with_very_different_units():
+    """The bound of the rounding errors grows with the units of the unknowns, the errors do not."""
+    A = laplacian(12, 12)
+    S = sp.diags(10.**(7 * np.random.default_rng(0).random(144)))
+    w = reference(A)
+    r = ae.schurcheb(S @ A @ S, S @ S, 0., w[8] / 1.01, nev=12, ndom=4)
+    assert r.info["converged"]
+    np.testing.assert_allclose(r.eigenvalues, w[:8])
