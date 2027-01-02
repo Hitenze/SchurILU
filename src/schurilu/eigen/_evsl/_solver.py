@@ -18,20 +18,20 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import scipy.sparse as sp
-from scipy.sparse.linalg import LinearOperator, aslinearoperator
+from scipy.sparse.linalg import aslinearoperator
 
 from schurilu import backend as _backend
 from schurilu._operators import scale_power2
 from schurilu.eigen._evsl._dos import (BoundsError, bounds_or_point, lanczos_bounds, slice_interval)
 from schurilu.eigen._evsl._filter import ChebFilter, find_pol
 from schurilu.eigen._evsl._operators import as_operator
-from schurilu.eigen._evsl._ops import EPS, Pencil, column_norms, norm_estimate, random_bunit
+from schurilu.eigen._evsl._ops import EPS, Pencil, explicit, norm_estimate, random_bunit
 from schurilu.eigen._evsl._solvers import (Sides, SliceSolve, block_size, complete_slice,
                                            lanczos_nr, lanczos_tr, project, quotient_errors,
                                            subspace_iteration)
-from schurilu.eigen._params import (check_int, check_interval, check_positive,
-                                    component_maximum)
+from schurilu.eigen._params import check_int, check_interval, check_positive
 from schurilu.eigen._result import EigResult, SliceResult
+from schurilu.krylov._vectors import layout_of
 from schurilu.eigen.spectrum import SpectralDensity, _check_bounds, _density, _pencil
 
 # Defaults of the EVSL 1.1.1 test drivers for the standard and the generalized
@@ -90,8 +90,7 @@ def _scaled_norm(pencil: Pencil, seed: int, inverse: bool = False) -> float:
     def product(v: np.ndarray) -> np.ndarray:
         return pencil.solve(v / d) / d if inverse else d * pencil.bmul(d * v)
 
-    return norm_estimate(LinearOperator(pencil.B.shape, matvec=product, dtype=pencil.dtype),
-                         pencil.random(np.random.default_rng([seed, 7])))
+    return norm_estimate(product, pencil.random(np.random.default_rng([seed, 7])), pencil.norms)
 
 
 def residual_limit(pencil: Pencil, default: float, a: float, b: float, lmin: float,
@@ -161,7 +160,7 @@ def solve_slice(pencil: Pencil, method: str, sa: float, sb: float, first: bool, 
     if fb < lmin or fa > lmax or (sa == sb and not first):
         empty = np.zeros(0)
         return (SliceResult((sa, sb), empty, empty, 0, 0, 0, True),
-                np.empty((n, 0), pencil.dtype), tol)
+                np.empty((pencil.nloc, 0), pencil.dtype), tol)
     # Tolerances relative to an end must not exceed those of the spectrum.
     size = max(abs(lmin), abs(lmax))
     fa, fb = max(fa, -2. * size), min(fb, 2. * size)
@@ -197,7 +196,7 @@ def solve_slice(pencil: Pencil, method: str, sa: float, sb: float, first: bool, 
                         out.converged), out.eigenvectors, tol)
 
 
-def merge_slices(A: Any, bmul: Callable[[np.ndarray], np.ndarray], lams: List[np.ndarray],
+def merge_slices(pencil: Pencil, A: Any, lams: List[np.ndarray],
                  vecs: List[np.ndarray], size: float) -> Tuple[np.ndarray, np.ndarray]:
     """Sort the pairs of all slices and drop copies found by two of them.
 
@@ -208,9 +207,8 @@ def merge_slices(A: Any, bmul: Callable[[np.ndarray], np.ndarray], lams: List[np
     the spectral radius.
     """
     def eigh(X: np.ndarray, Y: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
-        G = X.conj().T @ Y
-        w, U = np.linalg.eigh(0.5 * (G + G.conj().T))
-        return w, U
+        G = pencil.total(X.conj().T @ Y)
+        return pencil.small(np.linalg.eigh, 0.5 * (G + G.conj().T))
 
     lam = np.concatenate(lams)
     X = np.hstack(vecs)
@@ -229,7 +227,7 @@ def merge_slices(A: Any, bmul: Callable[[np.ndarray], np.ndarray], lams: List[np
             out_l.append(lam[g])
             out_x.append(X[:, g])
             continue
-        w, U = eigh(X[:, g], bmul(X[:, g]))
+        w, U = eigh(X[:, g], pencil.bmul(X[:, g]))
         keep = w > 0.5
         Y = (X[:, g] @ U[:, keep]) / np.sqrt(w[keep])
         mu, Z = eigh(Y, A @ Y)
@@ -238,12 +236,12 @@ def merge_slices(A: Any, bmul: Callable[[np.ndarray], np.ndarray], lams: List[np
     return np.concatenate(out_l), np.hstack(out_x)
 
 
-def _independent(A: Any, bmul: Callable[[np.ndarray], np.ndarray], Y: np.ndarray, tol: float,
-                 a: float, b: float, error: float) -> np.ndarray:
+def _independent(pencil: Pencil, A: Any, bmul: Callable[[np.ndarray], np.ndarray], Y: np.ndarray,
+                 tol: float, a: float, b: float, error: float) -> np.ndarray:
     """Which normalized columns of ``Y`` are eigenvectors to ``tol`` with eigenvalues in [a, b]."""
     AY, BY = A @ Y, bmul(Y)
-    mu = np.einsum("ij,ij->j", Y.conj(), AY).real
-    res = column_norms(AY - BY * mu)
+    mu = pencil.inner(Y, AY).real
+    res = pencil.norms(AY - BY * mu)
     slack = np.minimum(res, 1e-3 * (b - a)) + error
     return (res < tol) & (mu >= a - slack) & (mu <= b + slack)
 
@@ -261,28 +259,28 @@ def _quotient_errors(pencil: Pencil, X: np.ndarray, size: float, seed: int) -> n
 
     They are relative to ``|x|^H |B| |x|``, which reaches the condition number of ``B``.
     """
-    if not sp.issparse(pencil.B):
+    if not explicit(pencil.B):
         return np.zeros(X.shape[1])
-    squares = column_norms(X * np.sqrt(np.abs(pencil.B.diagonal()))[:, None]) ** 2
+    squares = pencil.norms(X * np.sqrt(np.abs(pencil.B.diagonal()))[:, None]) ** 2
     # From a condition number of about 1e13 on there is a warning.
     return size * np.minimum(2. * EPS * _scaled_norm(pencil, seed) * squares, 1e-3)
 
 
-def _residual_errors(M: Any, R: np.ndarray, res: np.ndarray,
+def _residual_errors(pencil: Pencil, M: Any, R: np.ndarray, res: np.ndarray,
                      dscale: Optional[np.ndarray]) -> np.ndarray:
     """Estimates of the norms of R in M⁻¹, which bound the eigenvalue errors."""
     if M is None:
         return res
     # A lower bound, sharp up to the condition of the diagonally scaled M.
     Z = R if dscale is None else R * dscale[:, None] ** 2
-    Z = scale_power2(Z, -np.frexp(component_maximum(Z, axis=0))[1])
-    down, up = (np.einsum("ij,ij->j", Z.conj(), Y).real for Y in (M @ Z, R))
+    Z = scale_power2(Z, -np.frexp(pencil.peak(Z, axis=0))[1])
+    down, up = (pencil.inner(Z, Y).real for Y in (M @ Z, R))
     return np.abs(up) / np.sqrt(np.where(down > 0., down, 1.))
 
 
-def original_pairs(A: Any, M: Any, lam: np.ndarray, X: np.ndarray, dscale: Optional[np.ndarray],
-                   tol: float, records: List[SliceResult], size: float, a: float, b: float,
-                   fuzz: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+def original_pairs(pencil: Pencil, A: Any, M: Any, lam: np.ndarray, X: np.ndarray,
+                   dscale: Optional[np.ndarray], tol: float, records: List[SliceResult],
+                   size: float, a: float, b: float, fuzz: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Normalize the merged vectors and check their residuals with the caller's matrices.
 
     Eigenvalues farther outside ``[a, b]`` than rounding errors explain are dropped. ``fuzz``
@@ -294,20 +292,20 @@ def original_pairs(A: Any, M: Any, lam: np.ndarray, X: np.ndarray, dscale: Optio
     if dscale is not None:
         X = X * dscale[:, None]
     MX = X if M is None else M @ X
-    norms = np.sqrt(np.einsum("ij,ij->j", X.conj(), MX).real)
+    norms = np.sqrt(pencil.inner(X, MX).real)
     X = X / norms
     # Not MX / norms: with an ill-conditioned M its rounding errors would show in the quotients.
     MX = X if M is None else M @ X
     AX = A @ X
     # The Rayleigh quotients of the normalized vectors.
-    lam = lam + np.einsum("ij,ij->j", X.conj(), AX - MX * lam).real
+    lam = lam + pencil.inner(X, AX - MX * lam).real
     order = np.argsort(lam, kind="stable")
     lam, X, fuzz = lam[order], X[:, order], fuzz[order]
     R = AX[:, order] - MX[:, order] * lam
-    res = column_norms(R)
+    res = pencil.norms(R)
     away = np.maximum(a - lam, lam - b)
     if np.any(away > 0.):
-        error = _residual_errors(M, R, res, dscale)
+        error = _residual_errors(pencil, M, R, res, dscale)
         near = away <= 10. * (error + EPS * np.abs(lam)) + fuzz
         if M is None:
             # With M the errors grow with its condition number.
@@ -321,9 +319,9 @@ def original_pairs(A: Any, M: Any, lam: np.ndarray, X: np.ndarray, dscale: Optio
     return lam[ok], X[:, ok], res[ok]
 
 
-def orthonormalize(A: Any, M: Any, lam: np.ndarray, X: np.ndarray, res: np.ndarray, tol: float,
-                   records: Sequence[SliceResult] = (), a: float = -np.inf, b: float = np.inf,
-                   error: float = 0.) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+def orthonormalize(pencil: Pencil, A: Any, M: Any, lam: np.ndarray, X: np.ndarray,
+                   res: np.ndarray, tol: float, records: Sequence[SliceResult] = (),
+                   a: float = -np.inf, b: float = np.inf, error: float = 0.) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     """A Rayleigh-Ritz step on the pairs of all slices.
 
     Vectors of two slices are orthogonal only up to their residuals over the
@@ -334,23 +332,23 @@ def orthonormalize(A: Any, M: Any, lam: np.ndarray, X: np.ndarray, res: np.ndarr
     if lam.size < 2:
         return lam, X, res
     MX = X if M is None else M @ X
-    G = X.conj().T @ MX
+    G = pencil.total(X.conj().T @ MX)
     if np.max(np.abs(G - np.eye(len(G)))) <= 1e-12:
         return lam, X, res
-    w, U = np.linalg.eigh(0.5 * (G + G.conj().T))
+    w, U = pencil.small(np.linalg.eigh, 0.5 * (G + G.conj().T))
     keep = w > 0.25
     copies = not np.all(keep)
     rest = ~keep & (w > 1e-10)
     if np.any(rest):
         # Two slices can also find two vectors of one eigenspace that are almost parallel.
-        keep[rest] = _independent(A, lambda Y: Y if M is None else M @ Y,
+        keep[rest] = _independent(pencil, A, lambda Y: Y if M is None else M @ Y,
                                   (X @ U[:, rest]) / np.sqrt(w[rest]), tol, a, b, error)
     Y = (X @ U[:, keep]) / np.sqrt(w[keep])
     MY = Y if M is None else M @ Y
-    mu, Z, _ = project(A @ Y, Y, MY, np.eye(Y.shape[1]))
+    mu, Z, _ = project(pencil, A @ Y, Y, MY, np.eye(Y.shape[1]))
     Y = Y @ Z
     # Of the returned vectors, not A Y times Z.
-    new = column_norms(A @ Y - (Y if M is None else M @ Y) * mu)
+    new = pencil.norms(A @ Y - (Y if M is None else M @ Y) * mu)
     ok = new < tol
     # Of two vectors that were almost parallel, one can belong to an eigenvalue outside.
     moved = np.minimum(new, 1e-3 * (b - a)) + error
@@ -410,7 +408,7 @@ def evsl(A: Any, M: Any = None, a: float = 0.0, b: float = 1.0, method: str = "P
          eigvecs: bool = True, seed: int = 0,
          backend: Optional[str] = None, bsolve: Any = "lu", bsqrt: Any = None,
          bsolve_tol: float = 1e-12, bsolve_deg: int = 500, n: Optional[int] = None,
-         hermitian: bool = False) -> EigResult:
+         hermitian: bool = False, groups: Optional[int] = None) -> EigResult:
     """All eigenpairs of ``A x = lambda M x`` with ``a <= lambda <= b``.
 
     ``method`` is ``"PLanN"`` (Lanczos without restart), ``"PLanR"`` (thick-restart
@@ -447,7 +445,70 @@ def evsl(A: Any, M: Any = None, a: float = 0.0, b: float = 1.0, method: str = "P
     A slice that stops early raises a ``RuntimeWarning`` and has ``converged=False``
     in ``info["slice_results"]``.  So does an interval that is too narrow for the rounding
     errors, which grow with the spectral radius.
+
+    ``A`` and ``M`` can also be distributed by rows, with the same layout. All processes call this
+    with the same options and get the local rows of the eigenvectors. The processes form
+    ``groups`` groups, by default one for each slice or process. The groups share the slices
+    and the processes of a group its rows. A factorization of ``M`` needs one process in each
+    group. Otherwise ``bsolve="lu"`` also means the polynomial. Functions for ``M^{-1}`` get
+    and return local rows, with ``groups=1``.
     """
+    given = dict(locals())
+    groups = given.pop("groups")
+    if layout_of(A) is None:
+        if groups is not None:
+            raise ValueError("groups needs a distributed matrix")
+        return _evsl(**given)
+    from schurilu.eigen._evsl._rows import Groups, RowMatrix
+    from schurilu.eigen._extreme import _check_symmetric_rows, numpy_rows
+
+    op, rows = numpy_rows(A)
+    options = {key: value for key, value in given.items() if key not in ("A", "M")}
+    functions = [callable(options.pop(name)) for name in ("bsolve", "bsqrt")]
+    rows.require_same((options, functions, groups, M is None), "options")
+
+    def compatible() -> None:
+        if M is not None and not rows.compatible(layout_of(M)):
+            raise ValueError("M must be distributed like A, with layout=A.layout")
+        if op.dtype.kind == "c" and not hermitian:
+            raise TypeError("a complex matrix needs hermitian=True")
+
+    rows.checked("matrices", compatible)
+    pair = RowMatrix(op), None if M is None else RowMatrix(numpy_rows(M)[0])
+    # Functions of the caller know only the layout of A.
+    fixed = any(functions) or not all(X is None or X.explicit for X in pair)
+    count = 1 if fixed else min(check_int(nslices, "nslices", 1), rows.comm.size)
+    if groups is not None:
+        count = check_int(groups, "groups", 1)
+        if count > rows.comm.size:
+            raise ValueError("more groups than processes")
+        if count > 1 and fixed:
+            raise ValueError("functions for a matrix or for M^-1 need groups=1")
+    for X in pair:
+        if X is not None:
+            _check_symmetric_rows(X.op, rows)
+    if rows.comm.size == 1 and all(X is None or X.explicit for X in pair):
+        given.update(A=op._local_rows, M=pair[1] and pair[1].op._local_rows)
+        return _evsl(**given)
+    team = Groups(*pair, count, diag_scale and not hermitian and not any(functions), hermitian)
+
+    def run() -> EigResult:
+        try:
+            return _evsl(team=team, **given)
+        except ValueError as exc:
+            # The other processes know the type of this one, but not of its subclasses.
+            raise ValueError(str(exc)) from exc
+
+    try:
+        return rows.checked("eigen.evsl", run)
+    finally:
+        team.close()
+
+
+def _evsl(A: Any, M: Any, a: float, b: float, method: str, nslices: int, *, tol, bounds, dos,
+          dos_deg, dos_nvec, nev, nev_factor, mlan, max_its, damping, thresh_int, thresh_ext,
+          max_deg, filter_deg, diag_scale, eigvecs, seed, backend, bsolve, bsqrt, bsolve_tol,
+          bsolve_deg, n, hermitian, team: Any = None) -> EigResult:
     a, b = check_interval((a, b), "[a, b]")
     nslices = check_int(nslices, "nslices", 1)
     method, opts = _options(method, M is not None, tol, dos, dos_deg, dos_nvec, nev, nev_factor,
@@ -455,8 +516,11 @@ def evsl(A: Any, M: Any = None, a: float = 0.0, b: float = 1.0, method: str = "P
     bounds = None if bounds is None else _check_bounds(bounds)
     rng = np.random.default_rng(check_int(seed, "seed", 0))
     dscale = None
+    if team is not None:
+        A, M, dscale = team.A, team.M, team.dscale
     A_, M_ = A, M
-    if (diag_scale and not hermitian and not callable(bsolve) and not callable(bsqrt)
+    if (team is None and diag_scale and not hermitian and not callable(bsolve)
+            and not callable(bsqrt)
             and (sp.issparse(M) or isinstance(M, (np.ndarray, list, tuple)))):
         if n is None and hasattr(M, "shape") and not hasattr(A, "shape"):
             n = M.shape[0]
@@ -468,19 +532,23 @@ def evsl(A: Any, M: Any = None, a: float = 0.0, b: float = 1.0, method: str = "P
             A_, M_, dscale = _scaled(A, M)
     pencil = _pencil(A_, M_, n, bsolve, bsqrt, rng, hermitian, seed, bsolve_tol, bsolve_deg)
     n = pencil.n
+    solver = pencil
+    if team is not None and team.count > 1:
+        pencil.groups = team
+        pencil.solve_error = pencil.first(lambda: pencil.solve_error)
     if dscale is None:
         A, M = pencil.A, pencil.B
     else:
         pencil.residual_scale = 1.0 / dscale
     pencil.backend = _backend._resolve(backend)
     # A polynomial for the inverse reports a large condition number by itself.
-    if (sp.issparse(pencil.B) and not (isinstance(bsolve, str) and bsolve == "poly")
-            and np.all(pencil.B.diagonal().real > 0.)):
+    if (explicit(pencil.B) and getattr(pencil, "bsolve_kind") != "poly"
+            and not pencil.peak((pencil.B.diagonal().real <= 0.).astype(float))):
         condition = _scaled_norm(pencil, seed) * _scaled_norm(pencil, seed, inverse=True)
         if not condition * EPS < .002:
             warnings.warn(f"eigen.evsl: M has a condition number of about {condition:.0e} after "
                           "scaling its diagonal to 1, eigenvalues can be missing",
-                          RuntimeWarning, stacklevel=2)
+                          RuntimeWarning, stacklevel=3)
         if not pencil.solve_error and not condition * EPS < 1e-9:
             # It moves the eigenvalues that the filter sees, like that of a given bsolve.
             pencil.solve_error = min(condition * EPS, .5)
@@ -490,7 +558,8 @@ def evsl(A: Any, M: Any = None, a: float = 0.0, b: float = 1.0, method: str = "P
 
     times: Dict[str, float] = {}
     start = time.perf_counter()
-    lmin, lmax = lanczos_bounds(pencil, rng=rng) if bounds is None else bounds
+    (lmin, lmax), rng = pencil.first(
+        lambda: (lanczos_bounds(pencil, rng=rng) if bounds is None else bounds, rng))
     # The solver sees the eigenvalues that the solves with M give. The computed bounds allow for
     # errors relative to each eigenvalue.
     if pencil.rounding:
@@ -502,13 +571,15 @@ def evsl(A: Any, M: Any = None, a: float = 0.0, b: float = 1.0, method: str = "P
     times["bounds"] = time.perf_counter() - start
     limit, mass = opts["absolute"], 0.
     if limit is None:
-        limit, mass = residual_limit(pencil, opts["tol"], a, b, lmin, lmax, seed)
-    error = limit / (mass or _mass_size(pencil, seed))
+        limit, mass = pencil.first(
+            lambda: residual_limit(pencil, opts["tol"], a, b, lmin, lmax, seed))
+    error = limit / (mass or pencil.first(lambda: _mass_size(pencil, seed)))
     info: Dict[str, Any] = dict(method=method, lmin=lmin, lmax=lmax, tol=limit, seed=seed,
                                 backend=pencil.backend, times=times, ecount=0.,
                                 ecount_stderr=0., slices=np.array([a, b]), slice_results=[])
     info.update(getattr(pencil, "stats", {}))
-    lam, X, res = np.zeros(0), np.zeros((n, 0), dtype=pencil.dtype), np.zeros(0)
+    lam, res = np.zeros(0), np.zeros(0)
+    X = np.zeros((pencil.nloc if team is None else team.rows.nloc, 0), dtype=pencil.dtype)
     # Rounding error allowed to an eigenvalue on an end of [a, b].
     slack = 1e3 * EPS * max(abs(lmin), abs(lmax))
     if b >= lmin - slack and a <= lmax + slack:
@@ -532,25 +603,36 @@ def evsl(A: Any, M: Any = None, a: float = 0.0, b: float = 1.0, method: str = "P
                     ecount_stderr=density.count_stderr(max(a, lmin), min(b, lmax)))
         times["density"] = time.perf_counter() - start
         start = time.perf_counter()
-        records, vecs, limits = info["slice_results"], [], [limit]
         # An interval too narrow to divide is all in the first slice.
         parts = 1 if whole or cuts[1] == cuts[-1] else nslices
+        tasks = []
         for i, (sa, sb) in enumerate(zip(cuts[:-1], cuts[1:])):
             k = opts["nev"]
             if k is None and M is not None and not whole:
                 k = int(density.count(sa, sb)) + 2
             elif k is None:
                 k = int(opts["nev_factor"] * int(1 + count / parts))
+            tasks.append((i, float(sa), float(sb), k))
+
+        def solve(i: int, sa: float, sb: float, k: int) -> Tuple[SliceResult, np.ndarray, float]:
+            # Slices that run at the same time need their own random numbers.
+            own = rng if team is None or nslices == 1 else np.random.default_rng([seed, 10, i])
             # The merge can add the residuals of two copies.
-            rec, Y, used = solve_slice(pencil, method, float(sa), float(sb), i == 0, lmin, lmax,
-                                       k, opts, 0.5 * limit, mass, 0.5 * error, (a, b), rng)
-            limits.append(2. * used)
-            records.append(rec)
-            vecs.append(Y)
+            return solve_slice(pencil, method, sa, sb, i == 0, lmin, lmax, k, opts, 0.5 * limit,
+                               mass, 0.5 * error, (a, b), own)
+
+        if team is None:
+            records, vecs, limits = map(list, zip(*(solve(*t) for t in tasks)))
+        else:
+            records, vecs, limits = team.solve(tasks, solve, pencil.dtype)
+            times["slices_here"] = team.busy
+            pencil, (A, M), dscale = team.merger(pencil), team.given, team.local_scale
+        info["slice_results"] = records
+        limits = [limit] + [2. * used for used in limits]
         info["tol"] = limit = max(limits)
         times["slices"] = time.perf_counter() - start
         size = max(abs(lmin), abs(lmax))
-        lam, X = merge_slices(_Counted(pencil.A, pencil), pencil.bmul,
+        lam, X = merge_slices(pencil, _Counted(pencil.A, pencil),
                               [r.eigenvalues for r in records], vecs, size)
         fuzz = _quotient_errors(pencil, X, size, seed)
         own = quotient_errors(pencil, lam, X)
@@ -559,29 +641,32 @@ def evsl(A: Any, M: Any = None, a: float = 0.0, b: float = 1.0, method: str = "P
         fuzz = np.where((fuzz > 0.) & (own > 0.), np.minimum(fuzz, own), np.maximum(fuzz, own))
         inside = (lam >= a - wide) & (lam <= b + wide)
         A = _Counted(A, pencil)
-        lam, X, res = original_pairs(A, M, lam[inside], X[:, inside], dscale, limit, records,
+        lam, X, res = original_pairs(pencil, A, M, lam[inside], X[:, inside], dscale, limit, records,
                                      size, a, b, fuzz[inside])
         if nslices > 1:
-            lam, X, res = orthonormalize(A, M, lam, X, res, limit, records, a, b,
+            lam, X, res = orthonormalize(pencil, A, M, lam, X, res, limit, records, a, b,
                                          10. * float(np.max(own[inside], initial=0.)))
         for rec in records:
             if not rec.converged:
                 warnings.warn("eigen.evsl: slice [{!r}, {!r}] stopped before convergence, "
                               "eigenvalues can be missing".format(*rec.interval),
-                              RuntimeWarning, stacklevel=2)
+                              RuntimeWarning, stacklevel=3)
         outside = float(np.maximum(a - lam, lam - b).max(initial=0.))
         if b > a and outside > 1e-3 * (b - a):
             for rec in records:
                 rec.converged = False
             warnings.warn(f"eigen.evsl: with a spectral radius of {size:.1e} rounding errors do not "
                           f"show which eigenvalues are in [{a!r}, {b!r}], some are up to "
-                          f"{outside:.1e} outside", RuntimeWarning, stacklevel=2)
+                          f"{outside:.1e} outside", RuntimeWarning, stacklevel=3)
     elif bounds is not None:
         # Nothing else shows that the bounds are too narrow.
-        ends = bounds_or_point(pencil, rng=rng)
+        ends = pencil.first(lambda: bounds_or_point(pencil, rng=rng))
         if (ends.last > lmax + slack and a <= ends.hi if a > lmax
                 else ends.first < lmin - slack and b >= ends.lo):
             raise BoundsError(f"bounds [{lmin!r}, {lmax!r}] do not enclose the spectrum, "
                               f"which reaches {ends.last if a > lmax else ends.first:g}")
-    info.update(matvecs=pencil.matvecs, solves=pencil.solves)
+    counts = np.array([pencil.matvecs, pencil.solves])
+    if team is not None:
+        counts = team.products(solver, pencil)
+    info.update(matvecs=int(counts[0]), solves=int(counts[1]))
     return EigResult(lam, X if eigvecs else None, res, info)

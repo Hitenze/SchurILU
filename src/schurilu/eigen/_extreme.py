@@ -175,7 +175,7 @@ def _check_symmetric_rows(A, rows):
         G = rows.dot(X, AX)
         # The entries can be results of single precision.
         limit = float(np.sqrt(np.finfo(np.float32).eps)) / np.sqrt(rows.n)
-        if np.max(np.abs(G - G.T)) > limit * rows.norm(X) * rows.norm(AX):
+        if np.max(np.abs(G - G.conj().T)) > limit * rows.norm(X) * rows.norm(AX):
             raise ValueError("A is not symmetric")
 
 

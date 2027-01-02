@@ -459,7 +459,7 @@ def test_copies_from_two_slices_are_merged():
     # Two bases of the same null space with very different rounding errors.
     V = np.eye(3)[:, :2]
     W = V @ np.array([[1., 1.], [-1., 1.]])/np.sqrt(2)
-    mu, X = merge_slices(np.diag([0., 0., 1.]), lambda x: x,
+    mu, X = merge_slices(_operators.OperatorPencil(np.diag([0., 0., 1.])), np.diag([0., 0., 1.]),
                          [np.array([1e-37, 2e-36]), np.array([1e-32, 4e-31])], [V, W], 1.)
     np.testing.assert_allclose(mu, [0., 0.], atol=1e-15)
     np.testing.assert_allclose(X @ X.T, V @ V.T, atol=1e-15)
@@ -473,7 +473,7 @@ def test_copies_with_a_large_tolerance_are_merged():
         u /= np.linalg.norm(u)
         X = np.c_[np.eye(4)[:, 0], u, np.eye(4)[:, 2]]
         lam = np.array([1., u @ A @ u, 1.2])
-        lam, X, res = orthonormalize(A, None, lam, X, np.full(3, 1e-4), 1e-3)
+        lam, X, res = orthonormalize(_operators.OperatorPencil(A), A, None, lam, X, np.full(3, 1e-4), 1e-3)
         np.testing.assert_allclose(lam, [1., 1.2] if count == 2 else [1., 1.1, 1.2], atol=1e-6)
         np.testing.assert_allclose(X.T @ X, np.eye(count), atol=1e-13)
         assert np.all(res < 1e-3)
@@ -934,7 +934,7 @@ def test_projection_when_divide_and_conquer_fails(monkeypatch):
 
     monkeypatch.setattr(_solvers.sla, "eigh", fail)
     A = np.diag([1., 2., 2., 3.])
-    lam, Z, R = _solvers.project(A, np.eye(4), np.eye(4), np.eye(4))
+    lam, Z, R = _solvers.project(_operators.OperatorPencil(A), A, np.eye(4), np.eye(4), np.eye(4))
     np.testing.assert_allclose(lam, [1., 2., 2., 3.])
     assert np.max(np.abs(R)) < 1e-14
 
@@ -1029,7 +1029,7 @@ def test_the_last_step_keeps_to_the_interval():
     X = np.c_[[1., 0.], u]
     lam = np.array([1., u @ A @ u])
     res = np.linalg.norm(A @ X - X*lam, axis=0)
-    lam, _, _ = orthonormalize(A, None, lam, X, res, 1e-3, a=.95, b=1.09999999)
+    lam, _, _ = orthonormalize(_operators.OperatorPencil(A), A, None, lam, X, res, 1e-3, a=.95, b=1.09999999)
     np.testing.assert_allclose(lam, [1.])
 
 
@@ -1045,7 +1045,7 @@ def test_a_pair_lost_in_the_last_step_is_reported():
     records = [eigen.SliceResult((1., 1.1), np.ones(1), np.zeros(1), 1, 1, 1, True),
                eigen.SliceResult((1.1, 1.3), np.ones(1), np.zeros(1), 1, 1, 1, True)]
     X = np.c_[u, u]
-    lam, _, _ = orthonormalize(A, None, np.full(2, u @ A @ u), X, np.full(2, 1e-4), 1e-5, records)
+    lam, _, _ = orthonormalize(_operators.OperatorPencil(A), A, None, np.full(2, u @ A @ u), X, np.full(2, 1e-4), 1e-5, records)
     assert len(lam) == 0 and [r.converged for r in records] == [False, True]
 
 
@@ -1074,5 +1074,5 @@ def test_almost_parallel_vectors_and_an_end_on_an_eigenvalue(b):
     X = np.c_[[1., 0.], u]
     lam = np.diag(X.T @ A @ X)
     res = np.linalg.norm(A @ X - X*lam, axis=0)
-    lam, _, _ = orthonormalize(A, None, lam, X, res, 2e-6, a=.9, b=b)
+    lam, _, _ = orthonormalize(_operators.OperatorPencil(A), A, None, lam, X, res, 2e-6, a=.9, b=b)
     np.testing.assert_allclose(lam, [1., 1.001])

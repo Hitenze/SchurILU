@@ -17,6 +17,7 @@ import scipy.sparse as sp
 from scipy.fft import dct
 from scipy.optimize import brentq
 
+from schurilu.eigen._evsl._mass import apply_series
 from schurilu.eigen._evsl._ops import Pencil
 from schurilu.eigen._kernels import cheb_apply
 
@@ -82,6 +83,9 @@ class ChebFilter:
         """``p(B^{-1} A) v`` for a vector or a block."""
         cc, dd, mu = self.cc, self.dd, self.mu
         cols = 1 if v.ndim == 1 else v.shape[1]
+        if pencil.B is None and pencil.rows is not None:
+            pencil.matvecs += cols * self.deg
+            return apply_series(pencil.A, mu, cc, dd, v, pencil.backend)
         if pencil.B is None and sp.issparse(pencil.A) and pencil.dtype == np.float64:
             # The whole recurrence is one kernel call.
             pencil.matvecs += cols * self.deg
