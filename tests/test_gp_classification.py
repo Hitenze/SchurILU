@@ -1,12 +1,14 @@
 """Dense moment and independent probability integrals for GP classification."""
 
+import pickle
+
 import numpy as np
 import pytest
 from scipy.integrate import quad
 from scipy.special import expit, ndtr, softmax
 
 from schurilu import kernels
-from schurilu.gp.classification import ClassPrediction, GPClassifier, _binary, fit_classifier
+from schurilu.gp._classification import ClassPrediction, GPClassifier, _binary, fit_classifier
 
 
 def reference(X, y, Z, length, amplitude, noise, alpha):
@@ -85,9 +87,9 @@ def test_multiclass_probabilities_against_tensor_quadrature():
     ref = np.array([weights @ softmax(mu + grid*np.sqrt(v), axis=1) for mu, v in zip(mean, var)])
     assert np.all(np.abs(out.probabilities-ref) < 6*out.probability_error + 1.e-6)
     np.testing.assert_allclose(out.probabilities.sum(axis=1), 1., atol=1.e-14)
-    again = model.predict_proba(Z, samples=2048, batch_size=3)
+    again = model.predict(Z, samples=2048, batch_size=3).probabilities
     np.testing.assert_allclose(again, out.probabilities, atol=1.e-10)
-    assert not np.allclose(model.predict_proba(Z, samples=2048, seed=99), again)
+    assert not np.allclose(model.predict(Z, samples=2048, seed=99).probabilities, again)
     np.testing.assert_array_equal(out.labels, model.classes[out.probabilities.argmax(axis=1)])
 
 
@@ -123,7 +125,7 @@ def test_bounded_prediction_batches(monkeypatch):
         return value
 
     monkeypatch.setattr(kernels.KernelOperator, "block", tracked)
-    model = fit_classifier(K, X[:, 0] > .5)
+    model = fit_classifier(K, X[:, 0] > .5, rank=0)
     model.predict(X, batch_size=5)
     assert widths == [5, 5, 5, 5, 1]
 
@@ -157,7 +159,7 @@ def test_failed_solve_and_invalid_prediction():
 
 
 def test_shared_physical_kernel_training():
-    from schurilu.gp.classification import classification_loss
+    from schurilu.gp._classification import classification_loss
 
     X = np.linspace(-1., 1., 8)[:, None]
     y = np.where(X[:, 0] > 0., "B", "A")
@@ -226,3 +228,12 @@ def test_binary_probability_with_any_latent_scale():
     np.testing.assert_allclose(smaller, exact, rtol=1.e-11)
     assert np.all(error <= 1.e-10)
     np.testing.assert_allclose(prob.sum(axis=1), 1.)
+
+
+@pytest.mark.parametrize("classes", [2, 3])
+def test_pickle(classes):
+    X = np.random.default_rng(0).random((30, 1))
+    model = fit_classifier(kernels.matrix(X, length_scale=.2, noise=.1),
+                           (classes*X[:, 0]).astype(int))
+    again = pickle.loads(pickle.dumps(model))
+    np.testing.assert_array_equal(again.predict(X).probabilities, model.predict(X).probabilities)

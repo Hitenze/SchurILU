@@ -8,7 +8,7 @@ from mpi4py import MPI
 
 from schurilu import kernels
 from schurilu.distributed import RowLayout
-from schurilu.gp.classification import fit_classifier
+from schurilu.gp._classification import fit_classifier
 
 
 @pytest.mark.parametrize("count", [2, 3])
@@ -63,7 +63,7 @@ def test_empty_rank_labels_and_failures():
 
 
 def test_shared_classifier_training():
-    from schurilu.gp.classification import classification_loss
+    from schurilu.gp._classification import classification_loss
 
     rows = RowLayout.from_global_size(6)
     X = np.linspace(-1., 1., rows.n)[:, None]

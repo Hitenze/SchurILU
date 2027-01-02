@@ -8,7 +8,7 @@ from mpi4py import MPI
 
 from schurilu import kernels
 from schurilu.distributed import RowLayout
-from schurilu.gp.regression import fit_regressor, regression_loss
+from schurilu.gp._regression import fit_regressor, regression_loss
 
 
 def test_fit_and_predict_multicolumn():

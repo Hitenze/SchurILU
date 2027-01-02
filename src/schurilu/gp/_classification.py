@@ -8,6 +8,7 @@ uncentered targets follow the HiGP classification convention.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from functools import partial
 from typing import Any, Callable, Dict, Mapping, Optional, Tuple, Union
 
 import numpy as np
@@ -81,11 +82,13 @@ def _targets(K, labels, alpha):
     return values, y, noise
 
 
+def _shifted(K, noise, x):
+    return K @ x + (noise if x.ndim == 1 else noise[:, None])*x
+
+
 def _system(K, noise):
     """Class-specific covariance with a local diagonal correction."""
-    def apply(x):
-        return K @ x + (noise if x.ndim == 1 else noise[:, None])*x
-
+    apply = partial(_shifted, K, noise)
     rows = getattr(K, "layout", None)
     if rows is None:
         return LinearOperator(K.shape, matvec=apply, matmat=apply, rmatvec=apply, dtype=float)
@@ -257,10 +260,6 @@ class GPClassifier:
         labels = self.classes[np.argmax(prob, axis=1)]
         return ClassPrediction(mean, var, prob, labels, error, info)
 
-    def predict_proba(self, Xnew: Any, **kwargs: Any) -> np.ndarray:
-        """Return the probability matrix for the locally held test points."""
-        return self.predict(Xnew, **kwargs).probabilities
-
 
 def fit_classifier(K: Any, labels: Any, *, alpha: float = .01, rank: Optional[int] = None,
                    preconditioner: Optional[Callable] = None, tol: float = 1.e-8,
@@ -270,8 +269,9 @@ def fit_classifier(K: Any, labels: Any, *, alpha: float = .01, rank: Optional[in
 
     `K` is a serial or row-distributed `kernels.matrix`. The solver uses
     class-dependent positive diagonal variances and retains one coefficient
-    per training point and class. Set `rank` to precondition with Nyström
-    or supply `preconditioner(K)` for the common signal plus noise floor.
+    per training point and class. `rank` is that of the Nyström preconditioner,
+    100 by default and 0 for none. `preconditioner(K)` replaces it, for the
+    common signal plus noise floor.
     Set `optimize=True` or pass a training options dictionary to fit
     shared kernel parameters across the independent class responses.
     """
@@ -291,6 +291,6 @@ def fit_classifier(K: Any, labels: Any, *, alpha: float = .01, rank: Optional[in
     weights.setflags(write=False)
     info = dict(method="dirichlet", iterations=iterations, relative_residuals=residuals,
                 rank=opts.rank, effective_rank=getattr(P, "effective_rank", None),
-                seed=opts.seed, tol=opts.tol, converged=True,
+                seed=opts.seed, tol=opts.tol,
                 optimizer_converged=None if training is None else training.converged)
     return GPClassifier(K, classes, alpha, weights, info, systems, P, opts, training)

@@ -104,7 +104,7 @@ def test_a_failed_trial_shortens_the_step():
     T = kernels.matrix(X, length_scale=.2, amplitude=1.5) @ np.eye(300)
     y = np.linalg.cholesky(T + .05*np.eye(300)) @ rng.normal(size=300)
     K = kernels.matrix(X, noise=.5)
-    fit = gp.fit_regressor(K, y, rank=40, optimize=True)
+    fit = gp.fit_regressor(K, y, rank=40, optimize=dict(control_variate=False))
     training = fit.training
     assert training.converged and training.failures
     values, reason = training.failures[0]
@@ -116,13 +116,68 @@ def test_a_failed_trial_shortens_the_step():
 def test_failure_at_the_start_raises():
     K, X, y = problem()
     with pytest.raises(np.linalg.LinAlgError):
-        train(K, y, systems, options(K, None, None, 1e-12, 1, 0), True)
+        train(K, y, systems, options(K, 0, None, 1e-12, 1, 0), True)
 
 
 def test_loss_reports_the_change_over_the_last_steps():
     X = np.random.default_rng(0).random((400, 2))
     K = kernels.matrix(X, length_scale=.2, noise=1e-3)
     y = np.sin(6*X[:, 0])
-    few = gp.regression_loss(K, y, m=10, maxiter=2000).info["loss_truncation"]
-    many = gp.regression_loss(K, y, m=100, maxiter=2000).info["loss_truncation"]
+    few = gp.regression_loss(K, y, rank=0, m=10, maxiter=2000).info["loss_truncation"]
+    many = gp.regression_loss(K, y, rank=0, m=100, maxiter=2000).info["loss_truncation"]
     assert few > 10. and many < 1e-2*few
+
+
+def dense_loss(X, y, length, amplitude, noise):
+    A = kernels.matrix(X, length_scale=length, amplitude=amplitude, noise=noise, kind="matern52")
+    L = np.linalg.cholesky(A @ np.eye(len(X)))
+    z = np.linalg.solve(L, y)
+    return .5*(z @ z + len(X)*np.log(2.*np.pi)) + np.log(np.diag(L)).sum()
+
+
+@pytest.mark.parametrize("options", [{}, {"rank": 50}])
+def test_training_reaches_the_optimum(options):
+    rng = np.random.default_rng(1)
+    X = rng.random((300, 2))
+    y = np.sin(3*X[:, 0]) + X[:, 1] + .01*rng.normal(size=300)
+    model = gp.fit_regressor(kernels.matrix(X, kind="matern52", noise=.01), y, optimize=True,
+                             **options)
+    K = model.kernel
+    assert model.training.converged and model.training.final.info["control_variate"]
+    best = min(dense_loss(X, y, 3.7*s, 2.5*a, 1e-4*t) for s in (.8, 1., 1.25, 1.6)
+               for a in (.6, .8, 1., 1.3, 1.7, 2.2) for t in (.8, .9, 1., 1.1))
+    assert dense_loss(X, y, K.length_scale, K.amplitude, K.noise) < best + .3
+
+
+def test_stop_next_to_failed_solves_is_not_convergence():
+    rng = np.random.default_rng(0)
+    X = rng.random((300, 2))
+    y = np.sin(6*X[:, 0]) + .003*rng.normal(size=300)
+    K = kernels.matrix(X, length_scale=.5, noise=.1)
+    training = gp.fit_regressor(K, y, rank=0, maxiter=60, optimize=True).training
+    assert training.failures and not training.converged and "fails" in training.message
+
+
+def test_parameter_at_a_bound_warns():
+    rng = np.random.default_rng(0)
+    X = rng.random((60, 2))
+    y = np.sin(6*X[:, 0]) + .1*rng.normal(size=60)
+    K = kernels.matrix(X, length_scale=.1, noise=.1)
+    with pytest.warns(RuntimeWarning, match="bound of length_scale"):
+        fit = gp.fit_regressor(K, y, optimize=dict(bounds={"length_scale": (.05, .2)}))
+    np.testing.assert_allclose(fit.kernel.length_scale, .2)
+
+
+def test_training_keeps_the_cache():
+    K, _, y = problem()
+    K = K.cached(max_bytes=10**6)
+    model = gp.fit_regressor(K, y[:, 0], optimize=dict(max_steps=2))
+    assert model.kernel.storage == "cached" and model.kernel.cache_bytes == K.cache_bytes
+    assert model.kernel.noise != K.noise
+
+
+@pytest.mark.parametrize("wrong", [dict(probe=3), dict(bounds={"noise": .1})])
+def test_wrong_option_is_named(wrong):
+    K, _, y = problem()
+    with pytest.raises((TypeError, ValueError), match="probe|noise"):
+        gp.fit_regressor(K, y[:, 0], optimize=wrong)

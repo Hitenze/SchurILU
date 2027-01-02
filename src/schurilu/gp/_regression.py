@@ -95,7 +95,8 @@ def fit_regressor(K: Any, y: Any, *, rank: Optional[int] = None,
     """Fit a zero-mean GP with a serial or row-distributed kernel covariance K.
 
     Supply a vector or response matrix with one local row per training point.
-    Set `rank` for Nyström or pass an inverse-action factory `preconditioner(K)`.
+    `rank` is that of the Nyström preconditioner, 100 by default and 0 for none.
+    A function `preconditioner(K)` that returns an inverse action replaces it.
     `optimize=True` fits positive kernel parameters by log-coordinate L-BFGS-B.
     A dictionary may override estimator options from `regression_loss` and
     set `bounds`, `max_steps`, `ftol` and `gtol`. After training the posterior
@@ -110,6 +111,6 @@ def fit_regressor(K: Any, y: Any, *, rank: Optional[int] = None,
     weights.setflags(write=False)
     info = dict(iterations=report.iterations, relative_residuals=report.relative_residuals,
                 rank=opts.rank, effective_rank=getattr(P, "effective_rank", None),
-                seed=opts.seed, tol=opts.tol, converged=True,
+                seed=opts.seed, tol=opts.tol,
                 optimizer_converged=None if training is None else training.converged)
     return GPRegressor(fitted, weights, training, info, P, opts)

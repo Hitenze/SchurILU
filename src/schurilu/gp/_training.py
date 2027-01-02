@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import warnings
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Dict, Tuple
@@ -11,11 +12,13 @@ from scipy.optimize import minimize
 
 from schurilu import estimators
 from schurilu._params import check_int, check_real
+from schurilu.estimators._gradient import _partial
 from schurilu.estimators._probes import _stderr
 
 from ._common import checked, same, solve, total
 
 _NAMES = ("length_scale", "amplitude", "noise")
+_ESTIMATE = ("parameters", "probes", "m", "batch_size", "control_variate")
 
 
 @dataclass(frozen=True)
@@ -85,20 +88,16 @@ def _parameters(K, requested, fitting):
 
 
 def _estimate_options(K, fitting, *, parameters=None, probes=8, m=None, batch_size=8,
-                      control_variate=False):
+                      control_variate=None):
     keys = _parameters(K, parameters, fitting)
     if not isinstance(probes, str) or probes != "basis":
         probes = check_int(probes, "probes", 1)
     width = check_int(batch_size, "batch_size", 1)
-    if not isinstance(control_variate, bool):
-        raise TypeError("control_variate must be boolean")
+    if control_variate is not None and not isinstance(control_variate, bool):
+        raise TypeError("control_variate must be a boolean or None")
     m = min(K.shape[0], 30) if m is None else check_int(m, "m", 1)
     return dict(parameters=keys, probes=probes, m=m, batch_size=width,
                 control_variate=control_variate)
-
-
-def _partial(K, key):
-    return K.derivative(key[0], axis=key[1]) if isinstance(key, tuple) else K.derivative(key)
 
 
 def _evaluate(K, targets, systems, opts, settings):
@@ -107,7 +106,10 @@ def _evaluate(K, targets, systems, opts, settings):
     keys = settings["parameters"]
     P = opts.build(K)
     factored = all(callable(getattr(P, f, None)) for f in ("factor", "solve", "logdet"))
-    same(rows, factored, "GP quadrature preconditioner")
+    control = settings["control_variate"]
+    if control is None:
+        control = factored and callable(getattr(P, "derivative", None))
+    same(rows, (factored, control), "GP quadrature preconditioner")
     derivatives = {key: _partial(K, key) for key in keys}
     probes = dict(probes=settings["probes"], seed=opts.seed, batch_size=settings["batch_size"])
     scores = np.zeros(len(keys))
@@ -118,7 +120,7 @@ def _evaluate(K, targets, systems, opts, settings):
     trace_samples = None
     trace_cache = None
     tail = 0.
-    info = dict(settings, seed=opts.seed, preconditioned_logdet=factored,
+    info = dict(settings, seed=opts.seed, control_variate=control, preconditioned_logdet=factored,
                 loss_stderr=np.nan, gradient_stderr=np.full(len(keys), np.nan))
     for j, A in enumerate(systems(K)):
         y = targets[:, j]
@@ -130,7 +132,7 @@ def _evaluate(K, targets, systems, opts, settings):
                                             **probes)
             gradient = estimators.logdet_gradient(
                 A, P=P, parameters=keys, derivatives=derivatives, tol=opts.tol,
-                maxiter=opts.maxiter, control_variate=settings["control_variate"], **probes)
+                maxiter=opts.maxiter, control_variate=control, **probes)
             trace_cache = A, determinant, gradient
         _, determinant, gradient = trace_cache
         data = total(rows, np.asarray([y @ x] + [x @ (D @ x) for D in derivatives.values()]))
@@ -172,7 +174,8 @@ def _replace(K, keys, values):
             changes["length_scale"][key[1]] = value
         else:
             changes[key] = float(value)
-    return K.with_params(**changes)
+    other = K.with_params(**changes)
+    return other.cached(max_bytes=K.cache_bytes) if K.storage == "cached" else other
 
 
 def _bounds(K, keys, supplied):
@@ -187,8 +190,10 @@ def _bounds(K, keys, supplied):
     for key in keys:
         value = _value(K, key)
         group = key[0] if isinstance(key, tuple) else key
-        default = (value/100., value*100.)
-        lo, hi = supplied.get(key, supplied.get(group, default))
+        pair = supplied.get(key, supplied.get(group, (value/100., value*100.)))
+        if np.shape(pair) != (2,):
+            raise ValueError(f"bounds for {key} must be a pair (lower, upper)")
+        lo, hi = pair
         lo, hi = check_real(lo, "lower bound"), check_real(hi, "upper bound")
         if lo <= 0. or lo >= hi or not lo <= value <= hi:
             raise ValueError(f"bounds for {key} must be positive, ordered and contain {value}")
@@ -208,6 +213,9 @@ def _training_options(K, optimize):
     ftol = check_real(config.pop("ftol", 1.e-8), "ftol")
     gtol = check_real(config.pop("gtol", 1.e-5), "gtol")
     bounds = config.pop("bounds", {})
+    unknown = set(config) - set(_ESTIMATE)
+    if unknown:
+        raise TypeError(f"unknown training options: {', '.join(sorted(map(str, unknown)))}")
     settings = _estimate_options(K, True, **config)
     return settings, _bounds(K, settings["parameters"], bounds), steps, ftol, gtol
 
@@ -242,14 +250,21 @@ def _minimize(values, limits, steps, ftol, gtol, count, evaluate):
         return item.loss/count, item.gradient*item.values/count
 
     initial = candidate(start)
+    failed = [0, 0]    # failures before each of the last two steps
+    def mark(_):
+        failed[:] = failed[1], len(failures)
     result = minimize(value_gradient, start, jac=True, method="L-BFGS-B", bounds=np.log(bounds),
+                      callback=mark,
                       options=dict(maxiter=steps, ftol=ftol, gtol=gtol))
     final = cache.get(tuple(result.x))
-    success = bool(result.success) and final is not None
+    success, message = bool(result.success) and final is not None, str(result.message)
+    if success and len(failures) > failed[0]:
+        # The step was small since solves failed, not since this is a minimum.
+        success, message = False, "stopped next to parameters at which a solve fails"
     if final is None:
         final = min(cache.values(), key=lambda item: item.loss)
     return GPTraining(initial, final, tuple(cache.values()), int(result.nit), success,
-                      str(result.message), tuple(failures.values()))
+                      message, tuple(failures.values()))
 
 
 def train(K, targets, systems, opts, optimize):
@@ -302,4 +317,9 @@ def train(K, targets, systems, opts, optimize):
                 rows.checked("GP trial", evaluate, data)
             except Exception as exc:
                 error = exc
+    ends = [key for key, value, (lo, hi) in zip(keys, result.final.values, limits)
+            if not lo*(1. + 1e-6) < value < hi*(1. - 1e-6)]
+    if ends and (rows is None or rows.rank == 0):
+        warnings.warn(f"training stopped at a bound of {', '.join(map(str, ends))}. Set wider "
+                      "bounds or start closer", RuntimeWarning, stacklevel=3)
     return _replace(K, keys, result.final.values), result

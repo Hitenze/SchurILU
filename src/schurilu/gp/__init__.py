@@ -1,13 +1,13 @@
 """Matrix-free Gaussian processes for local and row-distributed observations."""
 
 from ._training import GPObjective, GPTraining
-from .classification import (
+from ._classification import (
     ClassPrediction,
     GPClassifier,
     classification_loss,
     fit_classifier,
 )
-from .regression import (
+from ._regression import (
     GPRegressor,
     RegressionPrediction,
     fit_regressor,

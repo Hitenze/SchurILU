@@ -12,6 +12,9 @@ from schurilu import kernels, krylov
 from schurilu._params import check_int, check_real
 
 
+_RANK = 100    # of the default Nyström preconditioner
+
+
 def checked(rows, stage, fn, *args):
     return fn(*args) if rows is None else rows.checked(stage, fn, *args)
 
@@ -36,6 +39,8 @@ def _signal_source(K):
 
 @dataclass(frozen=True)
 class SolveOptions:
+    """How to solve. A rank of None means no Nyström preconditioner."""
+
     tol: float
     maxiter: int
     rank: Optional[int]
@@ -69,17 +74,21 @@ def options(K, rank, preconditioner, tol, maxiter, seed, extra_noise=0.):
     def prepare():
         if (not getattr(K, "is_self", False) or not getattr(K, "is_symmetric", False)
                 or K.derivative_name is not None or K.shape[0] < 1):
-            raise ValueError("training requires a nonempty symmetric kernel self-covariance")
+            raise ValueError("K must be a nonempty symmetric kernel matrix, as from "
+                             "kernels.matrix(X)")
         if K.dtype.kind != "f":
             raise TypeError("training requires a real kernel")
-        r = check_int(rank, "rank", 1) if rank is not None else None
+        r = check_int(rank, "rank", 0) if rank is not None else None
         if r is not None and r > K.shape[0]:
             raise ValueError("rank exceeds the number of training points")
         if preconditioner is not None:
             if not callable(preconditioner):
                 raise TypeError("preconditioner must be a factory preconditioner(K)")
-            if r is not None:
+            if r:
                 raise ValueError("supply either rank or a preconditioner factory")
+        elif r is None and K.noise + extra_noise > 0.:
+            r = min(K.shape[0], _RANK)
+        r = r or None
         rt = check_real(tol, "tol")
         if not 0. < rt < 1.:
             raise ValueError("tol must lie strictly between zero and one")
@@ -109,10 +118,11 @@ def solve(A, B, P, opts):
         nonlocal steps
         steps += 1
 
-    X, status = pcg(A, B, M=P, method="pseudo", tol=opts.tol,
-                    maxiter=opts.maxiter, callback=count)
+    X, status = pcg(A, B, M=P, tol=opts.tol, maxiter=opts.maxiter, callback=count)
     if np.any(np.asarray(status) != 0):
-        raise np.linalg.LinAlgError(f"GP PCG failed after {steps} steps with status {status}")
+        end = ("broke down" if np.any(np.asarray(status) < 0) else
+               f"did not converge in {opts.maxiter} steps")
+        raise np.linalg.LinAlgError(f"GP PCG {end}. Try a larger rank, noise or maxiter")
     X = X.reshape(B.shape)
     b = B[:, None] if B.ndim == 1 else B
     x = X[:, None] if X.ndim == 1 else X

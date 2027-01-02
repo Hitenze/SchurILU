@@ -4,7 +4,12 @@ import numpy as np
 import pytest
 
 from schurilu import estimators, kernels
-from schurilu.gp.regression import GPRegressor, RegressionPrediction, fit_regressor, regression_loss
+from schurilu.gp._regression import (
+    GPRegressor,
+    RegressionPrediction,
+    fit_regressor,
+    regression_loss,
+)
 
 
 @pytest.mark.parametrize("rank", [None, 3])
