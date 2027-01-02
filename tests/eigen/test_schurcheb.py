@@ -447,10 +447,12 @@ def test_end_on_an_eigenvalue(seed):
     R = R + R.T
     A = sp.csr_matrix(sp.diags(np.asarray(abs(R).sum(1)).ravel() + rng.uniform(0, .3, n)) - R)
     M = sp.diags(10.**rng.uniform(-1, 1, n), format="csr")
-    w = reference(A, M)
+    w, V = sla.eigh(A.toarray(), M.toarray())
+    error = np.finfo(float).eps * abs(A).sum(axis=1).max() * (V**2).sum(axis=0)
     for count in range(1, 12):
-        r = ae.schurcheb(A, M, 0., w[count - 1], count + 1)
-        assert len(r.eigenvalues) == count or not r.info["converged"]
+        for b in (w[count - 1], w[count - 1] - 30 * error[count - 1]):
+            r = ae.schurcheb(A, M, 0., b, count + 1)
+            assert len(r.eigenvalues) == count or not r.info["converged"]
 
 
 def test_end_with_very_different_units():

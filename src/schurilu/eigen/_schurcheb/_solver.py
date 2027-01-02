@@ -148,8 +148,7 @@ def _distributed(A, M, ndom, partition, seed):
     A, M = (X if X is None or X.dtype == float else
             matrix(rows.checked("matrices", X._local_rows.astype, float), layout=rows)
             for X in (A, M))
-    pencil = DistributedSplit(A, M, rows.checked("partition", split))
-    return rows, pencil, lambda X: X if X is None else matrix(abs(X._local_rows), layout=rows)
+    return rows, DistributedSplit(A, M, rows.checked("partition", split))
 
 
 def _warn(message: str) -> None:
@@ -217,9 +216,9 @@ def schurcheb(A: Any, M: Any = None, a: float = 0.0, b: float = 1.0, nev: int = 
     (a, b), nev, ndom, nnode, steps, count, maxiter, seed, node_tol, tol = opts
     split: SplitPencil
     if rows is None:
-        split, absolute = SplitPencil(A, M, decompose(A, M, ndom, partition, seed)), abs
+        split = SplitPencil(A, M, decompose(A, M, ndom, partition, seed))
     else:
-        rows, split, absolute = _distributed(A, M, ndom, partition, seed)
+        rows, split = _distributed(A, M, ndom, partition, seed)
     dd = split.dd
     ni = dd.n_interior
     interface = getattr(split, "rows", None)
@@ -271,9 +270,8 @@ def schurcheb(A: Any, M: Any = None, a: float = 0.0, b: float = 1.0, nev: int = 
     MV = V if M is None else M @ V
     R = A @ V - MV * w
     residuals = space.norms(R)
-    # Rounding errors of the products can move an eigenvalue across an end of [a, b].
-    forms = space.column_dots(np.abs(V), absolute(A) @ np.abs(V))
-    slack = np.finfo(float).eps * (100 * (np.abs(w) + forms) + 16 * size * space.norms(V)**2)
+    # Rounding errors, also those of an end computed elsewhere, can move an eigenvalue across it.
+    slack = 100 * np.finfo(float).eps * size * space.norms(V)**2
     slack = np.minimum(slack, tol * peak)    # the bound is far too large for very different units
     inside = (w >= a - slack) & (w <= b + slack)
     # How far the eigenvalue can be from w. An inaccurate pair can stand for one farther away.
