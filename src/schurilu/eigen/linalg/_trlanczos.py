@@ -264,7 +264,7 @@ def trlan(matvec: Callable[[np.ndarray], np.ndarray], n: int, nev: int, *,
     # Internal Hermitian spaces use complex bases and restart couplings.
     # The public real matvec interface keeps its strict float64 checks.
     dtype = getattr(space, "dtype", np.float64)
-    V = np.zeros((nloc, min(n, 2 * m + nev) + 1), dtype=dtype)
+    V = np.zeros((nloc, min(n, 2 * m + nev) + 1), dtype=dtype, order="F")
     H = np.zeros((V.shape[1], V.shape[1]), dtype=dtype)
     v = space.random() if v0 is None else np.array(v0, dtype=dtype, copy=True)
     nrm = space.norm(v)
@@ -294,7 +294,7 @@ def trlan(matvec: Callable[[np.ndarray], np.ndarray], n: int, nev: int, *,
         msz = min(trlen + m, n)
         if msz + 1 > V.shape[1]:
             grow = msz + 1 + m
-            V = np.hstack([V, np.zeros((nloc, grow - V.shape[1]), dtype=dtype)])
+            V = np.hstack([V, np.zeros((nloc, grow - V.shape[1]), dtype=dtype, order="F")])
             H2 = np.zeros((grow, grow), dtype=dtype)
             H2[:H.shape[0], :H.shape[1]] = H
             H = H2
