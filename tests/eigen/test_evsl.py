@@ -547,6 +547,29 @@ def test_restarted_lanczos_stops_with_its_basis_half_full():
     assert steps[1] <= steps[0] + 20 < 300
 
 
+def test_restarted_lanczos_fills_its_basis_after_a_failed_stop(monkeypatch):
+    w = np.random.default_rng(0).uniform(0., 10., 400)
+    pencil = _operators.OperatorPencil(sp.csr_matrix(rotated(w)))
+    ritz, sizes = _solvers._rayleigh_ritz, []
+
+    def first_fails(pencil, Y, *args):
+        out = ritz(pencil, Y, *args)
+        out.candidates += not sizes
+        sizes.append(len(out.eigenvalues))
+        return out
+
+    steps = []
+    for replaced in (ritz, first_fails):
+        monkeypatch.setattr(_solvers, "_rayleigh_ritz", replaced)
+        out = _solvers.lanczos_tr(pencil, find_pol(4., 4.5, 0., 10.), 4., 4.5, nev=24, mlan=200,
+                                  max_its=600, tol=1e-10, rng=np.random.default_rng(1))
+        assert out.converged
+        np.testing.assert_allclose(out.eigenvalues, between(np.sort(w), 4., 4.5), atol=1e-12)
+        steps.append(out.steps)
+    # Early, with the whole basis, and after one restart to confirm the number of pairs.
+    assert steps[0] < 150 and len(sizes) == 3 and 200 < steps[1] < 400
+
+
 @needs_cpp
 @pytest.mark.parametrize("index", [np.int32, np.int64])
 def test_compiled_filter(index):
