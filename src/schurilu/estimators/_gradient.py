@@ -78,6 +78,8 @@ class _Differentials:
             if control and not (callable(getattr(P, "factor", None)) and
                                 callable(getattr(P, "derivative", None))):
                 raise TypeError("control_variate requires P.factor and P.derivative")
+            if control and plan.rows is not None and getattr(P, "layout", None) is None:
+                raise TypeError("P must act on all rows of A and have its layout")
             return keys, control, derivatives is None
 
         options = plan.all("derivative options", prepare)

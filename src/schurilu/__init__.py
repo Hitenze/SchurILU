@@ -56,10 +56,11 @@ if TYPE_CHECKING:
     from schurilu import distributed as distributed
     from schurilu import eigen as eigen
     from schurilu import estimators as estimators
+    from schurilu import gp as gp
     from schurilu import kernels as kernels
 
 
-_SUBMODULES = ("distributed", "eigen", "estimators", "kernels")
+_SUBMODULES = ("distributed", "eigen", "estimators", "gp", "kernels")
 
 
 def __getattr__(name: str) -> ModuleType:
@@ -76,6 +77,7 @@ __all__ = [
     "distributed",
     "eigen",
     "estimators",
+    "gp",
     "kernels",
     "backend",
     "get_backend",

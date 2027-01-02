@@ -708,10 +708,12 @@ The solvers also work alone:
   `C - E inv(B) F` as a CSR tensor. `w, g = M.eliminate(b)` gives the right-hand
   side for `S`, and `M.back_substitute(w, y)` the full solution from its solution
   `y`. Pass `w` on as it is, to the same `M`. `M.with_schur_solver(dense_lu(M.S))`
-  combines the steps. Here cuDSS pivots only within diagonal blocks, so a leading
-  block with zeros on its diagonal can need replaced pivots. The trial solve
-  checks the factors and `S`. When the leading block is close to singular, `S` has
-  large entries and the full solution loses digits without a warning.
+  combines the steps. If cuDSS replaces pivots of `B` or the trial solve is
+  inaccurate, the rows of `B` are reordered and scaled for a large diagonal, and
+  `B` is factored once more. This helps with zeros on the diagonal, as in saddle
+  point problems. `S` stays the same. The trial solve checks the factors and `S`.
+  When the leading block is close to singular, `S` has large entries and the full
+  solution loses digits without a warning.
 - `dense_lu(A)` is a dense LU with partial pivoting, on the CPU or the GPU. It scales
   the rows and columns first when their largest entries differ by more than a factor
   of 10. A trial solve then checks the factors. If they are inaccurate, it tries other

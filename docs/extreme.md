@@ -51,7 +51,7 @@ A false declaration or a lack of symmetry can invalidate the algorithm.
   eigenvalues closer than about `1e-6` in relative terms, the result can be a
   neighbor of the extreme one. Request a few more pairs or a smaller `tol`.
 - The product budget is `m * maxiter`, including independent searches for
-  missed directions, plus `k` for the final direct residuals, and two more for
+  missed directions, plus `k` for the final direct residuals, and three more for
   a dense solve that measures rounding errors.
   `info["ritz_converged"]` records how many leading Ritz pairs passed the
   inner solver's test.
