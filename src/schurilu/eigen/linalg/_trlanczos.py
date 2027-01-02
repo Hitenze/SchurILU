@@ -355,7 +355,7 @@ def trlan(matvec: Callable[[np.ndarray], np.ndarray], n: int, nev: int, *,
         estimates = np.abs(beta * Y[msz - 1, :])
         reach = 0.5 * limit if verify else limit
         if (tol is None and custom is None and 1e-4 * spread < 10 * eps * anorm
-                and matvecs + m <= maxiter * m
+                and matvecs + max(m, 3) <= maxiter * m
                 and not np.all(estimates[:nev] <= reach[:nev]) and error is None):
             # Rounding errors of the products can be wider than the spectrum.
             error = _rounding_error(space, matvec, V[:, :msz] @ Y[:, 0])

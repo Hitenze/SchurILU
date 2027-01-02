@@ -333,6 +333,22 @@ def test_budget_includes_final_verification():
     assert all(full.residuals <= 1e-9)
 
 
+@pytest.mark.parametrize("m", [1, 2, 20])
+def test_budget_includes_the_rounding_errors(m):
+    rng = np.random.default_rng(0)
+    A = 1e6 * np.eye(20) + np.diag(rng.uniform(size=20))
+    for maxiter in range(1, 13):
+        calls = []
+
+        def inaccurate(x):
+            calls.append(1)
+            return A @ x * (1 + 1e-12 * rng.normal(size=20))
+
+        op = LinearOperator((20, 20), matvec=inaccurate, dtype=float)
+        r = eigen.extreme(op, 2, m=m, maxiter=maxiter, allow_dense=m == 20)
+        assert len(calls) == r.matvecs <= r.info["budget"]
+
+
 def test_dense_opt_in_and_scalar():
     calls = []
     A = SimpleNamespace(shape=(3, 3), dtype=float, matvec=lambda x: calls.append(None) or -x)
