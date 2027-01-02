@@ -29,6 +29,9 @@ def _parameters(A, parameters, derivatives):
                     parameters.extend((name, j) for j in range(len(A.length_scale)))
                 else:
                     parameters.append(name)
+            # A kernel of the user can have further parameters.
+            parameters.extend(name for name in getattr(A, "derivative_names", ())
+                              if name not in (*_NAMES, "x", "y", "xy"))
     if isinstance(parameters, str):
         parameters = [parameters]
     keys = tuple(parameters)
@@ -62,7 +65,7 @@ def _columns(plan, X, Y):
 
 
 def _apply(plan, D, V):
-    return plan.product(D, V, np.result_type(plan.dtype, V.dtype))
+    return plan.product(D, V, np.result_type(plan.dtype, V.dtype, getattr(D, "dtype", V.dtype)))
 
 
 class _Differentials:
@@ -107,17 +110,14 @@ class _Differentials:
                                           lambda: _real(DP.logdet_derivative(), "trace"))
         plan.same(self.offset, "control traces")
 
-    def products(self, V):
-        return [_apply(self.plan, D, V) for D in self.dA]
-
     def correction(self, V):
         samples = np.broadcast_to(self.offset, (V.shape[1], len(self.offset))).copy()
         for j, D in enumerate(self.dP):
             samples[:, j] -= _columns(self.plan, V, _apply(self.plan, D, V))
         return samples
 
-    def forms(self, X, products):
-        return np.column_stack([_columns(self.plan, X, action) for action in products])
+    def forms(self, X, V):
+        return np.column_stack([_columns(self.plan, X, _apply(self.plan, D, V)) for D in self.dA])
 
 
 @dataclass(frozen=True)
@@ -174,7 +174,7 @@ def logdet_gradient(A, *, parameters=None, derivatives=None, P=None,
         if np.any(np.asarray(info) != 0):
             raise np.linalg.LinAlgError(f"gradient PCG did not converge for batch {ids}: {info}")
         X = X.reshape(B.shape)
-        scores = diff.forms(X, diff.products(V)) + diff.correction(V)
+        scores = diff.forms(X, V) + diff.correction(V)
         if not np.isfinite(scores).all():
             raise FloatingPointError("nonfinite derivative samples")
         return list(scores)

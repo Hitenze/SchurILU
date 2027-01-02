@@ -279,8 +279,10 @@ def _minimize(values, limits, steps, ftol, gtol, count, evaluate):
         g = np.where(np.clip(x - g, *np.log(bounds).T) == x, 0., g)
         gain = .5*count*float(g @ (result.hess_inv @ g))
         success = gain < _GAIN
-        if result.status:
-            message = f"the estimates allow no further decrease, a gain of {gain:.1g} is left"
+        if result.status or not success:
+            why = ("the estimates allow no further decrease" if result.status else
+                   "ftol or gtol is met")
+            message = f"{why}, a gain of {gain:.1g} is left"
     return GPTraining(initial, final, tuple(cache.values()), int(result.nit), success,
                       message, tuple(failures.values()))
 
@@ -337,9 +339,14 @@ def train(K, targets, systems, opts, optimize):
                 error = exc
     ends = [key for key, value, (lo, hi) in zip(keys, result.final.values, limits)
             if not lo*(1. + 1e-6) < value < hi*(1. - 1e-6)]
+    texts = []
+    if not result.converged:
+        texts.append(f"training did not converge: {result.message}")
     if ends:
-        text = (f"training stopped at a bound of {', '.join(map(str, ends))}. Set wider bounds "
-                "or start closer")
+        texts.append(f"training stopped at a bound of {', '.join(map(str, ends))}. Set wider "
+                     "bounds or start closer")
+    if texts:
+        text = ". ".join(texts)
         if rows is None:
             warnings.warn(text, RuntimeWarning, stacklevel=3)
         else:    # by one process, but an exception from it goes to all

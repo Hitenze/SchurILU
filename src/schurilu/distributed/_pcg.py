@@ -62,7 +62,7 @@ def _preconditioner_signature(rows, M):
     if (not rows.compatible(getattr(M, "layout", None) or rows_within(M) or rows)
             or not rows.compatible(getattr(M, "column_layout", rows))):
         raise ValueError("preconditioner layout must match A")
-    distributed = hasattr(M, "layout")
+    distributed = getattr(M, "layout", None) is not None
     dim = rows.n if distributed else rows.nloc
     if tuple(getattr(M, "shape", (dim, dim))) != (dim, dim):
         raise ValueError(f"preconditioner must have shape {(dim, dim)}")

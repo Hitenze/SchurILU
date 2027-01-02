@@ -6,6 +6,7 @@ from scipy import sparse
 from scipy.sparse.linalg import LinearOperator
 
 from schurilu import estimators as est, kernels, lanczos_tridiagonal
+from schurilu.estimators._probes import _Probes
 
 
 @pytest.mark.parametrize("dtype", [np.float32, np.float64, np.complex64, np.complex128])
@@ -238,3 +239,113 @@ def test_truncation_bounds_the_bias_of_few_steps():
     # Three distinct eigenvalues end the recurrence early with the exact value.
     r = est.logdet(np.diag(np.repeat([1., 2., 3.], 20)), probes=4, m=30)
     assert r.truncation == 0. and max(r.steps) <= 4
+
+
+class Scaled:
+    """Diagonal products that are right for a vector only, as a matrix with @ and as P."""
+
+    shape, dtype = (3, 3), float
+    d = np.array([1., 2., 8.])
+
+    def __matmul__(self, x):
+        return self.d * x
+
+    def solve(self, x):
+        return x / self.d
+
+    def factor(self, x, inverse_transpose=False):
+        return x / np.sqrt(self.d) if inverse_transpose else x * np.sqrt(self.d)
+
+    def logdet(self):
+        return float(np.log(self.d).sum())
+
+
+@pytest.mark.parametrize("width", [1, 3])
+def test_operators_for_one_vector(width):
+    rng = np.random.default_rng(0)
+    Q = np.linalg.qr(rng.normal(size=(3, 3)))[0]
+    K, Z = Q * Scaled.d @ Q.T, Q * np.sqrt(3.)
+    options = dict(probes=Z, batch_size=width)
+    assert est.trace(Scaled(), **options).value == pytest.approx(11.)
+    assert est.logdet(Scaled(), **options).value == pytest.approx(np.log(16.))
+    assert est.logdet(K, P=Scaled(), **options).value == pytest.approx(np.log(16.))
+    grad = est.logdet_gradient(np.diag(Scaled.d), derivatives={"a": Scaled()}, **options)
+    assert grad.value == pytest.approx([3.])
+
+
+def test_pole_at_a_ritz_value_of_the_first_half():
+    A = np.diag([-2., -1., 1., 2.])
+    r = est.slq(A, lambda t: 1. / t, m=2, probes=np.ones((4, 1)))
+    assert r.value == pytest.approx(0., abs=1e-12) and np.isinf(r.truncation)
+
+
+def test_singular_to_rounding():
+    with pytest.raises(np.linalg.LinAlgError, match="positive Ritz values"):
+        est.logdet(np.diag([0., 1.]))
+    # Small, but far above the rounding errors.
+    r = est.logdet(np.diag([1e-12, 1.]), probes="basis")
+    assert r.value == pytest.approx(np.log(1e-12), 1e-4)
+
+
+def test_complex_forms_of_an_operator():
+    """The operator gives no entries to compare, but x* A x is clearly complex."""
+    A = np.diag([1., 2., 3.]) + .3j*np.eye(3)
+    op = LinearOperator((3, 3), matvec=lambda x: A @ x, dtype=complex)
+    for run in (est.trace, est.logdet):
+        with pytest.raises(ValueError, match="Hermitian"):
+            run(op)
+
+
+def test_finished_probes_cost_nothing(monkeypatch):
+    from schurilu.estimators import _lanczos
+
+    counts = []
+    subtract = _lanczos._Basis.subtract
+
+    def counted(self, W, C, columns):
+        counts.append(len(columns))
+        return subtract(self, W, C, columns)
+
+    monkeypatch.setattr(_lanczos._Basis, "subtract", counted)
+    Z = np.ones((40, 4))
+    Z[1:, 1:] = 0.    # an eigenvector, which ends after one step
+    est.logdet(np.diag(np.arange(1., 41.)), probes=Z, batch_size=4, m=20)
+    assert counts[0] == 4 and set(counts[2:]) == {1}
+
+
+def test_factor_returns_its_work_array():
+    """Solvers with work space return the same array each time."""
+    class Reused(Scaled):
+        work = np.empty(3)
+
+        def factor(self, x, inverse_transpose=False):
+            self.work[:] = super().factor(x, inverse_transpose)
+            return self.work
+
+    A = np.diag(Scaled.d) + .1
+    for probes in ("basis", 4):
+        r, expected = (est.logdet(A, P=P, probes=probes) for P in (Reused(), Scaled()))
+        np.testing.assert_array_equal(r.samples, expected.samples)
+
+
+def test_width_of_the_products(monkeypatch):
+    """A SciPy matrix gains nothing from several columns, and the preconditioners here do."""
+    widths = []
+    batches = _Probes.map_batches
+    monkeypatch.setattr(_Probes, "map_batches", lambda self, width, evaluate:
+                        widths.append(width) or batches(self, width, evaluate))
+    A = sparse.diags(np.arange(1., 9.)).tocsr()
+    for run in (est.trace, est.logdet):
+        run(A, probes=6)
+        run(A, probes=6, batch_size=3)
+        run(A.toarray(), probes=6)
+    assert widths == [1, 3, 8]*2
+
+    K = kernels.matrix(np.random.default_rng(8).random((40, 2)), length_scale=.3, noise=.1)
+    P = kernels.nystrom(K, rank=5)
+    apply = type(P)._apply
+    monkeypatch.setattr(type(P), "_apply", lambda self, b, mode:
+                        widths.append((mode, *np.shape(b)[1:])) or apply(self, b, mode))
+    widths.clear()
+    est.logdet(K, P=P, probes=6)
+    assert ("factor", 6) in widths and ("factor",) not in widths and ("factor", 1) not in widths

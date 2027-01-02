@@ -24,7 +24,9 @@ assert abs(r.value - exact) < 5*r.stderr
 | `logdet(A)` | `log det A`, for positive definite `A` |
 | `logdet_gradient(A)` | `tr(A⁻¹ dA)` for each parameter |
 
-`A` can be a matrix, a `LinearOperator` or a [kernel matrix](kernels.md).
+`A` can be a matrix, a `LinearOperator`, a [kernel matrix](kernels.md) or an object of your own
+with `shape` and `@`. Your own operators, also those in `derivatives`, get one vector at a time.
+With `accepts_blocks = True` they get several columns together, which can be much faster.
 
 ## Preconditioning
 
@@ -33,7 +35,8 @@ A preconditioner `P = F Fᴴ` needs `P.solve`, `P.factor` and `P.logdet()`. The
 in `pcg(K, b, M=P)`. `logdet(A, P=P)` adds `log det P` to an estimate of the remaining part,
 which needs fewer steps and has less variance. `logdet_P` supplies the log determinant when
 `P` has no such method. In a class of your own, `factor(x, inverse_transpose=False)` returns
-`F x` or, if true, `F⁻ᴴ x`. For a distributed matrix it also needs the `layout` of `A`.
+`F x` or, if true, `F⁻ᴴ x`. Its methods get one vector at a time, or several columns with
+`accepts_blocks = True`. For a distributed matrix it also needs the `layout` of `A`.
 `slq(A, f, P=P)` estimates `tr f(F⁻¹ A F⁻ᴴ)`.
 
 ## Errors
@@ -52,7 +55,8 @@ which needs fewer steps and has less variance. `logdet_P` supplies the log deter
 - `probes` can also be an array with one probe `z` per column, drawn so that the mean of
   `z zᴴ` is the identity. `probes="basis"` uses all coordinate directions, for an exact trace.
 
-`logdet` raises a `LinAlgError` when it meets a value that is not positive.
+`logdet` raises a `LinAlgError` when it meets a value that is not positive, or not above
+`2e-16` times the largest one.
 
 ## Derivatives of the log determinant
 
@@ -63,7 +67,9 @@ for name, value, error in zip(g.parameters, g.value, g.stderr):
 ```
 
 Each probe is one right-hand side for PCG, shared by all parameters. `parameters` selects
-some of them, with `("length_scale", j)` for one of several length scales.
+some of them, with `("length_scale", j)` for one of several length scales. By default these
+are all parameters that `A` has derivatives for. For a distributed matrix `P` can also act on
+the rows of each process, as in `pcg`.
 `derivatives={"theta": D}` passes the matrices of derivatives for an `A` without a
 `derivative` method.
 

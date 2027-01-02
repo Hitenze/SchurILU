@@ -24,15 +24,15 @@ class _Basis:
                 self.Z[:, self.size % self.window] = Z
             self.size += 1
 
-    def coefficients(self, W):
+    def coefficients(self, W, columns):
         k = min(self.size, self.window)
-        C = np.empty((k, W.shape[1]), dtype=W.dtype, order="F")
-        for j in range(W.shape[1]):
+        C = np.zeros((k, W.shape[1]), dtype=W.dtype, order="F")
+        for j in columns:
             C[:, j] = (W[:, j].conj() @ self.Z[:, :k, j]).conj()
         return C
 
-    def subtract(self, W, C):
-        for j in range(W.shape[1]):
+    def subtract(self, W, C, columns):
+        for j in columns:
             W[:, j] -= self.Q[:, :len(C), j] @ C[:, j].astype(W.dtype, copy=False)
 
 
@@ -111,11 +111,12 @@ def lanczos(plan, A, P, V, m, window) -> list[Optional[LanczosResult]]:
             if before is not None:
                 W[:] -= before * beta
         vectors(recurrence)
+        columns = np.flatnonzero(active)
         for _ in range(2 if window else 0):
-            C = vectors(basis.coefficients, W)
+            C = vectors(basis.coefficients, W, columns)
             if plan.rows is not None:
                 C = plan.rows.sum(C)
-            vectors(basis.subtract, W, C)
+            vectors(basis.subtract, W, C, columns)
         before, last = Q, beta
         Q, Z, beta, active = direction(W, active)
         active = active & (beta > eps * (np.abs(alpha) + last))

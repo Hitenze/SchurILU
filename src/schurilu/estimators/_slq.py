@@ -6,23 +6,26 @@ from typing import Optional
 import numpy as np
 from scipy.sparse import issparse
 
+from schurilu._operators import belongs, own_method
 from schurilu._params import check_int
 
 from ._lanczos import lanczos
 from ._probes import TraceEstimate, _Probes, _real
 
 
-def _log(nodes):
-    if np.any(nodes <= 0.):
-        raise np.linalg.LinAlgError("logdet requires positive Ritz values")
-    return np.log(nodes)
-
-
 def _factor(plan, P, x, inverse=False):
     v = plan.local("preconditioning input", x.copy)
     if P is None:
         return v
-    out = plan.local("preconditioning factor", lambda: P.factor(v, inverse_transpose=inverse))
+    blocks = own_method(P.factor) or (getattr(P, "accepts_blocks", False) and
+                                      belongs(P, "accepts_blocks", "factor"))
+
+    def factor():
+        if blocks:
+            return P.factor(v, inverse_transpose=inverse)
+        return np.column_stack([np.array(P.factor(c.copy(), inverse_transpose=inverse))
+                                for c in v.T])
+    out = plan.local("preconditioning factor", factor)
 
     def check():
         a = np.asarray(out)
@@ -74,6 +77,12 @@ def _estimate(A, function, P, probes, seed, m, reorth, batch_size, probe_start, 
     plan = _Probes(A, probes, seed, probe_start, probe_comm, P)
     limit, window, offset = _controls(plan, P, m, reorth, determinant, logdet_P)
     width = _width(plan, batch_size, A)
+    if determinant:
+        def function(nodes):
+            if nodes[0] <= np.finfo(float).eps * nodes[-1]:
+                raise np.linalg.LinAlgError("logdet requires positive Ritz values above rounding "
+                                            f"errors, got {nodes[0]:.1e} to {nodes[-1]:.1e}")
+            return np.log(nodes)
 
     def value(T):
         if T is None:
@@ -84,7 +93,12 @@ def _estimate(A, function, P, probes, seed, m, reorth, batch_size, probe_start, 
             return offset + q, T.steps, 0.
         if T.steps == 1:
             return offset + q, 1, np.inf
-        return offset + q, T.steps, q - _real(T.quadrature(function, T.steps//2), "quadrature")
+        try:
+            with np.errstate(all="ignore"):
+                half = _real(T.quadrature(function, T.steps//2), "quadrature")
+        except ValueError:    # a pole at a Ritz value of the first half
+            half = -np.inf
+        return offset + q, T.steps, q - half
 
     def evaluate(B, ids):
         results = lanczos(plan, A, P, _factor(plan, P, B), limit, window)
@@ -115,7 +129,7 @@ def logdet(A, *, P=None, probes=16, seed: int = 0, m: int = 50,
     supplied logdet_P. Distribute A by rows, or set probe_comm on identical
     local copies to split the probes among ranks.
     """
-    return _estimate(A, _log, P, probes, seed, m, reorth, batch_size, probe_start, probe_comm,
+    return _estimate(A, None, P, probes, seed, m, reorth, batch_size, probe_start, probe_comm,
                      True, logdet_P)
 
 
@@ -123,7 +137,7 @@ def trace(A, *, probes=16, seed: int = 0, batch_size: Optional[int] = None,
           probe_start: int = 0, probe_comm=None) -> TraceEstimate:
     """Estimate tr(A) with one Hermitian quadratic form per probe."""
     plan = _Probes(A, probes, seed, probe_start, probe_comm, symmetric=False)
-    width = _width(plan, batch_size)
+    width = _width(plan, batch_size, A)
 
     def product(X):
         return plan.product(A, X, plan.dtype)

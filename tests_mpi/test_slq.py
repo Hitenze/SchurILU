@@ -5,7 +5,7 @@ pytest.importorskip("mpi4py")
 from mpi4py import MPI
 
 from schurilu import estimators as est, kernels
-from schurilu.distributed import RowLayout, RowOperator
+from schurilu.distributed import RowLayout, RowOperator, pcg
 
 comm = MPI.COMM_WORLD
 
@@ -100,3 +100,73 @@ def test_nonsymmetric_rows():
     A = 2.*np.eye(30) - np.eye(30, k=-1)
     with pytest.raises(ValueError, match="A must be symmetric"):
         est.logdet(RowOperator.from_local_matrix(rows, rows.local(A)))
+
+
+def test_replaced_products_and_local_preconditioner():
+    r = RowLayout.from_global_size(8)
+    d = np.arange(1., 9.)
+
+    class Doubled(RowOperator):
+        def matvec(self, x):
+            return 2. * super().matvec(x)
+
+    A = Doubled(r, lambda x: d[r.rows] * x, matmat=lambda X: d[r.rows, None] * X)
+    assert est.trace(A, probes="basis").value == pytest.approx(72.)
+    assert est.logdet(A, probes="basis").value == pytest.approx(np.log(2. * d).sum())
+
+    class Local:
+        """An inverse for the rows of this process."""
+        shape = (r.nloc, r.nloc)
+
+        def solve(self, x):
+            return x / d[r.rows]
+
+        def factor(self, x, inverse_transpose=False):
+            return x
+
+    D = RowOperator(r, lambda x: d[r.rows] * x)
+    g = est.logdet_gradient(D, derivatives={"a": D}, P=Local(), probes=4)
+    assert g.value == pytest.approx([8.])
+    with pytest.raises(TypeError, match="P must act on all rows"):
+        est.slq(D, np.log, P=Local())
+
+
+def test_row_operator_returns_its_work_array():
+    r = RowLayout.from_global_size(8)
+    d, work = np.arange(1., 9.)[r.rows], np.empty(r.nloc)
+
+    class Reused(RowOperator):
+        def matvec(self, x):
+            work[:] = super().matvec(x)
+            return work
+
+    A = Reused(r, lambda x: d * x)
+    assert est.trace(A, probes="basis").value == pytest.approx(36.)
+    assert est.logdet(A, probes="basis").value == pytest.approx(np.log(np.arange(1., 9.)).sum())
+    g = est.logdet_gradient(A, derivatives={"a": A}, probes="basis")
+    assert g.value == pytest.approx([8.])
+
+
+def test_replaced_matmul_of_a_row_operator():
+    class Doubled(RowOperator):
+        def __matmul__(self, x):
+            return 2. * super().__matmul__(x)
+
+    A = Doubled(RowLayout.from_global_size(8), lambda x: x)
+    assert est.trace(A, probes="basis").value == pytest.approx(16.)
+    assert est.logdet(A, probes="basis").value == pytest.approx(8. * np.log(2.))
+
+
+def test_nystrom_of_each_process_as_preconditioner():
+    """Its layout is None, as the points of the other processes play no part in it."""
+    X = np.random.default_rng(3).random((40, 2))
+    r = RowLayout.from_global_size(40)
+    options = dict(length_scale=.3, noise=.1)
+    K = kernels.matrix(X[r.rows], layout=r, **options)
+    P = kernels.nystrom(kernels.matrix(X[r.rows], **options), rank=5)
+    full = kernels.matrix(X, **options) @ np.eye(40)
+    x, info = pcg(K, np.ones(r.nloc), M=P, tol=1e-10)
+    assert info == 0
+    np.testing.assert_allclose(full @ r.allgather(x), 1., rtol=1e-8)
+    g = est.logdet_gradient(K, P=P, parameters="noise", probes="basis", tol=1e-11)
+    assert g.value == pytest.approx([np.trace(np.linalg.inv(full))], rel=1e-7)

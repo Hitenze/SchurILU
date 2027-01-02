@@ -114,9 +114,10 @@ early, so compare a few starting points.
 `model.training` holds `initial`, `final` and all trials in `history`, with
 `converged` and `message`. The estimates limit the accuracy of the minimum, so
 `converged` means that gradient and curvature promise a further decrease of the
-loss by less than 0.5. A parameter that ends at a bound gives
-a warning. When a trial fails, for example at a tiny noise, the optimizer takes a
-shorter step and `failures` lists it. If it stops there, `converged` is false.
+loss by less than 0.5. Training that does not converge gives a warning, and so does
+a parameter that ends at a bound. When a trial fails, for example at a tiny noise,
+the optimizer takes a shorter step and `failures` lists it. If it stops there,
+`converged` is false.
 
 `gp.regression_loss(K, y)` and `gp.classification_loss(K, labels)` evaluate the loss
 and gradient once.

@@ -111,3 +111,24 @@ def test_single_precision_kernel_at_any_tolerance(tol, preconditioned):
     dense = np.linalg.inv(D @ np.eye(150))
     exact = [np.trace(dense @ (D.derivative(k) @ np.eye(150))) for k in g.parameters]
     np.testing.assert_allclose(g.value, exact, rtol=max(1.e-4, 100*tol))
+
+
+def test_parameters_of_a_custom_kernel():
+    def values(X, Y, *, length_scale):
+        return 2. * np.exp(-((X[:, None] - Y)**2).sum(2) / length_scale**2)
+
+    def gain(X, Y, *, length_scale):
+        return values(X, Y, length_scale=length_scale) / 2.
+
+    kind = kernels.CustomKernel(values, name="gain", symmetric=True, derivatives={"gain": gain})
+    K = kernels.matrix(np.random.default_rng(0).uniform(size=(12, 2)), kind=kind, noise=.1)
+    g = estimators.logdet_gradient(K, probes="basis", tol=1e-11)
+    assert g.parameters == ("amplitude", "noise", "gain")
+    A, D = (B @ np.eye(12) for B in (K, K.derivative("gain")))
+    assert g.value[2] == pytest.approx(np.trace(np.linalg.solve(A, D)))
+
+
+def test_complex_derivative_of_a_real_matrix():
+    D = np.array([[1., 1j], [-1j, 1.]])
+    g = estimators.logdet_gradient(np.diag([2., 4.]), derivatives={"a": D}, probes="basis")
+    assert g.value == pytest.approx([.75])
