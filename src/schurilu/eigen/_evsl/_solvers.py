@@ -169,7 +169,7 @@ def _apply(pencil: Pencil, f: Any, v: np.ndarray, V: np.ndarray, BV: np.ndarray)
     The filter is at most 1 on the spectrum up to rounding errors.
     """
     w = f.apply(pencil, v)
-    if np.all(np.isfinite(w)):
+    if np.isfinite(pencil.peak(w)):
         out = borth(V, BV, w, pencil)
         if out[3] <= 2. + 8. * EPS * f.deg * (abs(f.cc) / f.dd + 1.):
             return out

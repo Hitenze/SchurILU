@@ -280,7 +280,8 @@ def _residual_errors(pencil: Pencil, M: Any, R: np.ndarray, res: np.ndarray,
 
 def original_pairs(pencil: Pencil, A: Any, M: Any, lam: np.ndarray, X: np.ndarray,
                    dscale: Optional[np.ndarray], tol: float, records: List[SliceResult],
-                   size: float, a: float, b: float, fuzz: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+                   size: float, a: float, b: float, fuzz: np.ndarray
+                   ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Normalize the merged vectors and check their residuals with the caller's matrices.
 
     Eigenvalues farther outside ``[a, b]`` than rounding errors explain are dropped. ``fuzz``
@@ -321,7 +322,8 @@ def original_pairs(pencil: Pencil, A: Any, M: Any, lam: np.ndarray, X: np.ndarra
 
 def orthonormalize(pencil: Pencil, A: Any, M: Any, lam: np.ndarray, X: np.ndarray,
                    res: np.ndarray, tol: float, records: Sequence[SliceResult] = (),
-                   a: float = -np.inf, b: float = np.inf, error: float = 0.) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+                   a: float = -np.inf, b: float = np.inf, error: float = 0.
+                   ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     """A Rayleigh-Ritz step on the pairs of all slices.
 
     Vectors of two slices are orthogonal only up to their residuals over the
@@ -496,13 +498,21 @@ def evsl(A: Any, M: Any = None, a: float = 0.0, b: float = 1.0, method: str = "P
         try:
             return _evsl(team=team, **given)
         except ValueError as exc:
+            if type(exc) is ValueError:
+                raise
             # The other processes know the type of this one, but not of its subclasses.
             raise ValueError(str(exc)) from exc
 
     try:
-        return rows.checked("eigen.evsl", run)
+        # A filter can make a warning an error on one process, so they come after the last message.
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            result = rows.checked("eigen.evsl", run)
     finally:
         team.close()
+    for w in {(w.category, str(w.message)): w for w in caught}.values():
+        warnings.warn(w.message, stacklevel=2)
+    return result
 
 
 def _evsl(A: Any, M: Any, a: float, b: float, method: str, nslices: int, *, tol, bounds, dos,
@@ -544,7 +554,8 @@ def _evsl(A: Any, M: Any, a: float, b: float, method: str, nslices: int, *, tol,
     # A polynomial for the inverse reports a large condition number by itself.
     if (explicit(pencil.B) and getattr(pencil, "bsolve_kind") != "poly"
             and not pencil.peak((pencil.B.diagonal().real <= 0.).astype(float))):
-        condition = _scaled_norm(pencil, seed) * _scaled_norm(pencil, seed, inverse=True)
+        condition = pencil.first(
+            lambda: _scaled_norm(pencil, seed) * _scaled_norm(pencil, seed, inverse=True))
         if not condition * EPS < .002:
             warnings.warn(f"eigen.evsl: M has a condition number of about {condition:.0e} after "
                           "scaling its diagonal to 1, eigenvalues can be missing",
@@ -641,8 +652,8 @@ def _evsl(A: Any, M: Any, a: float, b: float, method: str, nslices: int, *, tol,
         fuzz = np.where((fuzz > 0.) & (own > 0.), np.minimum(fuzz, own), np.maximum(fuzz, own))
         inside = (lam >= a - wide) & (lam <= b + wide)
         A = _Counted(A, pencil)
-        lam, X, res = original_pairs(pencil, A, M, lam[inside], X[:, inside], dscale, limit, records,
-                                     size, a, b, fuzz[inside])
+        lam, X, res = original_pairs(pencil, A, M, lam[inside], X[:, inside], dscale, limit,
+                                     records, size, a, b, fuzz[inside])
         if nslices > 1:
             lam, X, res = orthonormalize(pencil, A, M, lam, X, res, limit, records, a, b,
                                          10. * float(np.max(own[inside], initial=0.)))

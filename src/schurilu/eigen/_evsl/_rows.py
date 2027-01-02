@@ -5,7 +5,7 @@ group share the rows of its vectors."""
 from __future__ import annotations
 
 import time
-from typing import Any, Callable, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Iterable, List, Optional, Sequence, Tuple
 
 import numpy as np
 import scipy.sparse as sp
@@ -15,7 +15,7 @@ from schurilu.distributed._halo import private_comm
 from schurilu.distributed._layout import RowLayout, _mpi
 from schurilu.distributed._matrix import DistributedMatrix
 from schurilu.distributed._messages import allgather, alltoall
-from schurilu.distributed._operator import RowOperator
+from schurilu.distributed._operator import RowOperator, _invoke
 from schurilu.distributed._schwarz import _fetch
 from schurilu.eigen._evsl._hermitian import HermitianPencil
 from schurilu.eigen._evsl._operators import OperatorPencil
@@ -31,14 +31,14 @@ class RowMatrix:
     def __init__(self, op: RowOperator):
         self.op: Any = op
         self.layout, self.shape, self.dtype = op.layout, op.shape, op.dtype
-        # Without the checks of matvec.
+        # Without the checks of matvec. A function of the caller gets a copy.
         self._product: Callable = getattr(op, "product", self._apply)
         self.explicit = isinstance(op, DistributedMatrix)
         self._abs: Any = None
         self._step: Any = None
 
     def _apply(self, X: np.ndarray) -> np.ndarray:
-        return self.op.matvec(X) if X.ndim == 1 else self.op.matmat(X)
+        return self.op.matvec(X.copy()) if X.ndim == 1 else self.op.matmat(X.copy())
 
     def __matmul__(self, X: np.ndarray) -> np.ndarray:
         return self._product(X)
@@ -129,6 +129,13 @@ class _Rows(Pencil):
         return self.rows.max(component_maximum(X, axis=axis))
 
 
+def _function(f: Any, name: str, A: RowMatrix, dtype: type = np.float64) -> Any:
+    """``f`` of local rows. All processes raise if it fails or is not finite on one."""
+    rows = A.layout
+    return (lambda x: rows.checked(name, _invoke, f, x, rows.nloc, np.dtype(dtype))
+            ) if callable(f) else f
+
+
 def _solver(bsolve: Any) -> Any:
     # There is no distributed factorization.
     return "poly" if bsolve is None or isinstance(bsolve, str) and bsolve == "lu" else bsolve
@@ -139,8 +146,8 @@ class RowPencil(_Rows, OperatorPencil):
                  bsqrt: Any = None, tol: float = 1e-12, cap: int = 500, rng: Any = None,
                  seed: int = 0):
         self.rows = A.layout
-        super().__init__(A, M, bsolve=_solver(bsolve), bsqrt=bsqrt, poly_tol=tol, poly_deg=cap,
-                         rng=rng)
+        super().__init__(A, M, bsolve=_function(_solver(bsolve), "bsolve", A),
+                         bsqrt=_function(bsqrt, "bsqrt", A), poly_tol=tol, poly_deg=cap, rng=rng)
 
 
 class HermitianRowPencil(_Rows, HermitianPencil):
@@ -148,7 +155,9 @@ class HermitianRowPencil(_Rows, HermitianPencil):
                  bsqrt: Any = None, tol: float = 1e-12, cap: int = 500, rng: Any = None,
                  seed: int = 0):
         self.rows = A.layout
-        super().__init__(A, M, bsolve=_solver(bsolve), bsqrt=bsqrt, tol=tol, cap=cap, seed=seed)
+        super().__init__(A, M, bsolve=_function(_solver(bsolve), "bsolve", A, np.complex128),
+                         bsqrt=_function(bsqrt, "bsqrt", A, np.complex128), tol=tol, cap=cap,
+                         seed=seed)
 
 
 class Groups:
@@ -192,7 +201,7 @@ class Groups:
         return mine if self.count == self.comm.size else RowMatrix(
             DistributedMatrix(mine, self.layout))
 
-    def share(self, items: Sequence[Any], f: Callable) -> List[Any]:
+    def share(self, items: Iterable[Any], f: Callable) -> List[Any]:
         """``f`` of each item, each found by one group. All groups get all results."""
         mine: List[Any] = []
         error = None

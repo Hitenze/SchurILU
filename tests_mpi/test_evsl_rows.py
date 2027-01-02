@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: LGPL-2.1-only
 """eigen.evsl with slices and rows distributed over MPI processes."""
+import warnings
+
 import numpy as np
 import pytest
 import scipy.sparse as sp
@@ -190,3 +192,74 @@ def test_bounds_that_miss_the_spectrum_fail_everywhere():
     for groups in GROUPS:
         with pytest.raises(Exception, match="bounds"):
             eigen.evsl(rows_of(A, rows), None, 1., 2., bounds=(0., 6.), nslices=2, groups=groups)
+
+
+def test_bounds_far_too_narrow_on_one_process():
+    # Only the last process sees the overflow of the filter.
+    A = fd3d(5, 5, 5).tolil()
+    A[-1, -1] = 1e9
+    rows = RowLayout.from_global_size(A.shape[0])
+    for method in ("PLanN", "PLanR", "PSI"):
+        with pytest.raises(Exception, match="bounds"):
+            eigen.evsl(rows_of(A, rows), None, 1., 1.5, bounds=(0., 12.), method=method,
+                       filter_deg=200)
+
+
+@pytest.mark.parametrize("fault", ["raise", "nan", "shape"])
+@pytest.mark.parametrize("name", ["bsolve", "bsqrt"])
+def test_function_that_fails_on_one_process(name, fault):
+    A, M, rows = mass_problem((3, 4, 5))
+    K = np.linalg.cholesky(np.linalg.inv(M.toarray()))
+    functions = dict(bsolve=K @ K.T, bsqrt=K)
+    calls = []
+
+    def function(key):
+        def f(x):
+            y = (functions[key] @ rows.allgather(x))[rows.rows]
+            calls.append(key)
+            if key == name and calls.count(key) == 2 and COMM.rank == COMM.size - 1:
+                if fault == "raise":
+                    raise RuntimeError("stop")
+                y = y * np.nan if fault == "nan" else y[:-1]
+            return y
+        return f
+
+    with pytest.raises((RuntimeError, ValueError)):
+        eigen.evsl(rows_of(A, rows), rows_of(M, rows), 0., .3, dos="lanczos",
+                   bsolve=function("bsolve"), bsqrt=function("bsqrt"))
+
+
+def test_functions_that_overwrite_their_input():
+    A, M, rows = mass_problem((3, 4, 5))
+    D, inverse = rows_of(A, rows), np.linalg.inv(M.toarray())
+
+    def product(x):
+        y = D @ x
+        x[:] = 7.
+        return y
+
+    def solve(x):
+        y = (inverse @ rows.allgather(x))[rows.rows]
+        x[:] = 7.
+        return y
+
+    op = dist.RowOperator(rows, product)
+    for B, options in ((None, {}), (M, dict(bsolve=solve))):
+        s = eigen.evsl(A, B, 1. if B is None else 0., 3. if B is None else .3)
+        r = eigen.evsl(op, None if B is None else rows_of(B, rows), *s.info["slices"], **options)
+        np.testing.assert_allclose(r.eigenvalues, s.eigenvalues, rtol=0, atol=1e-12)
+
+
+def test_warning_that_is_an_error_on_one_process():
+    A = fd3d(6, 7, 8)
+    rows = RowLayout.from_global_size(A.shape[0])
+    for groups in GROUPS:
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("error" if COMM.rank == COMM.size - 1 else "always")
+            try:
+                eigen.evsl(rows_of(A, rows), None, 1., 1.5, method="PLanR", max_its=5, nslices=2,
+                           groups=groups)
+            except RuntimeWarning as exc:
+                caught.append(exc)
+        assert caught
+        COMM.Barrier()

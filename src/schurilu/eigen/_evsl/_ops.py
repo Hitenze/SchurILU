@@ -168,7 +168,7 @@ class Pencil:
         starts = range(0, count, width)
         if self.groups is None:
             return [f(draw(i)) for i in starts]
-        return self.groups.share([draw(i) for i in starts], f)
+        return self.groups.share((draw(i) for i in starts), f)
 
     @property
     def inv_sqrt(self) -> Optional[Callable]:
