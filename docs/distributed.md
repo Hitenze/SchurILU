@@ -19,6 +19,10 @@ assert info == 0 and rows.norm(b - A @ x) <= 2e-8 * rows.norm(b)
 Save it as `example.py` and start it with `mpiexec -n 4 python example.py`.
 Importing `schurilu.distributed` alone leaves MPI uninitialized.
 
+For preconditioners see [Preconditioners over MPI rows](distributed-preconditioners.md), for
+eigenvalues [`eigen.extreme`](extreme.md#distributed-matrices) and
+[`eigen.eigs`](eigs.md#distributed-matrices).
+
 ## Installation
 
 1. Install an MPI library, for example `openmpi-bin` and `libopenmpi-dev` on

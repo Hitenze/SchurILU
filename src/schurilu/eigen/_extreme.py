@@ -13,6 +13,7 @@ from ._params import as_symmetric_csr, check_int, check_nonneg, check_tol, extre
 from ._lobpcg import choose_method, lobpcg
 from ._result import EigResult
 from .linalg import trlan
+from .linalg._rows import RowSpace
 from .linalg._trlanczos import _vector
 
 
@@ -93,8 +94,17 @@ def _check_operator(A):
         raise TypeError("trlan requires a real operator")
 
 
+def numpy_rows(A: Any):
+    """The checked RowOperator of a distributed matrix, and its layout."""
+    from schurilu.distributed import as_row_operator
+
+    op = as_row_operator(A)
+    if getattr(A, "device", None) is not None:
+        raise TypeError("the eigenvalue solvers take distributed matrices with NumPy rows only")
+    return op, op.layout
+
+
 def _serial_operator(A: Any):
-    require_serial("use a serial operator", A=A)
     if sp.issparse(A) or isinstance(A, (np.ndarray, list, tuple)):
         explicit = as_symmetric_csr(A, option="method='lobpcg'")
         return explicit.shape[0], explicit.__matmul__
@@ -155,6 +165,34 @@ def _run(apply: Callable, n: int, opts: _Options, v0, space=None):
     return w, V, result.residuals, info
 
 
+def _check_symmetric_rows(A, rows):
+    """Compare products of stored rows with random vectors."""
+    from schurilu.distributed._matrix import DistributedMatrix
+
+    if isinstance(A, DistributedMatrix) or getattr(A, "_local_rows", None) is not None:
+        X = rows.random(columns=3)
+        AX = A.matmat(X)
+        G = rows.dot(X, AX)
+        # The entries can be results of single precision.
+        limit = float(np.sqrt(np.finfo(np.float32).eps)) / np.sqrt(rows.n)
+        if np.max(np.abs(G - G.T)) > limit * rows.norm(X) * rows.norm(AX):
+            raise ValueError("A is not symmetric")
+
+
+def _run_rows(A, rows, args, v0):
+    rows.checked("operator", _check_operator, A)
+    opts = rows.checked("options", _options, rows.n, *args)
+    rows.require_same(opts, "options")
+    if v0 is not None:
+        v0 = rows.checked("starting vector", _vector, v0, rows.nloc, "v0")
+        largest = rows.max(np.max(np.abs(v0), initial=0.))
+        if not largest:
+            raise ValueError("v0 must be nonzero")
+        v0 = np.ldexp(v0, -np.frexp(largest)[1])
+    _check_symmetric_rows(A, rows)
+    return _run(lambda x: A.matvec(x.copy()), rows.n, opts, v0, RowSpace(rows, opts.seed))
+
+
 @np.errstate(under="ignore")
 def extreme(A: Any, k: int, *, which: str = "SA", method: str = "auto",
             M: Any = None, preconditioner: Any = None, constraints: Any = None,
@@ -182,19 +220,31 @@ def extreme(A: Any, k: int, *, which: str = "SA", method: str = "auto",
     Asking for the full spectrum or a TRLan cycle spanning all n directions
     requires explicit permission via `allow_dense=True`. LOBPCG uses maxiter
     for the number of subspace updates. It never assembles a matrix-free A.
+    With a distributed A, call it on all processes with the same options. M and
+    the preconditioner act on local rows, and v0, constraints and the
+    eigenvectors hold the local rows.
     """
-    if layout_of(A) is None:
+    rows: Any = None
+    if layout_of(A) is not None:
+        A, rows = numpy_rows(A)
+        method = rows.checked("method", choose_method, A, method, M, preconditioner,
+                              constraints, v0)
+        rows.require_same((method, v0 is None), "method")
+    else:
         require_serial("pass the distributed operator itself", A=A, preconditioner=preconditioner,
                        **{"the mass matrix": M})
-    method = choose_method(A, method, M, preconditioner, constraints, v0)
+        method = choose_method(A, method, M, preconditioner, constraints, v0)
     if method == "lobpcg":
         return ExtremeResult(*lobpcg(A, k, which=which, M=M, preconditioner=preconditioner,
                                      constraints=constraints, tol=tol, m=m, maxiter=maxiter,
                                      v0=v0, seed=seed, tr_factor=tr_factor,
-                                     check_multiplicity=check_multiplicity, allow_dense=allow_dense))
+                                     check_multiplicity=check_multiplicity, allow_dense=allow_dense,
+                                     rows=rows))
+    args = k, which, method, tol, m, maxiter, seed, tr_factor, check_multiplicity, allow_dense
+    if rows is not None:
+        return ExtremeResult(*_run_rows(A, rows, args, v0))
     n, apply = _serial_operator(A)
-    opts = _options(n, k, which, method, tol, m, maxiter, seed, tr_factor,
-                    check_multiplicity, allow_dense)
+    opts = _options(n, *args)
     if v0 is not None and n == 1 and not np.any(_vector(v0, n, "v0")):
         raise ValueError("v0 must be nonzero")
     return ExtremeResult(*_run(apply, n, opts, v0))
