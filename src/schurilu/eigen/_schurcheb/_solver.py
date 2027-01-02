@@ -273,7 +273,7 @@ def schurcheb(A: Any, M: Any = None, a: float = 0.0, b: float = 1.0, nev: int = 
     residuals = space.norms(R)
     # Rounding errors of the products can move an eigenvalue across an end of [a, b].
     forms = space.column_dots(np.abs(V), absolute(A) @ np.abs(V))
-    slack = np.finfo(float).eps * (100 * (np.abs(w) + forms) + 4 * size * space.norms(V)**2)
+    slack = np.finfo(float).eps * (100 * (np.abs(w) + forms) + 16 * size * space.norms(V)**2)
     inside = (w >= a - slack) & (w <= b + slack)
     # How far the eigenvalue can be from w. An inaccurate pair can stand for one farther away.
     if M is not None:

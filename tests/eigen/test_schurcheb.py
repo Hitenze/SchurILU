@@ -436,3 +436,18 @@ def test_residuals_and_lengths_of_the_returned_vectors():
 def test_partition_with_fractions():
     with pytest.raises(ValueError, match="integers"):
         ae.schurcheb(np.diag([1., 2.]), b=1.5, partition=([.1, 1.1], [.2, 1.9]))
+
+
+@pytest.mark.parametrize("seed", [126, 773])
+def test_end_on_an_eigenvalue(seed):
+    """Rounding errors can put the computed eigenvalue above b."""
+    rng = np.random.default_rng(seed)
+    n = int(rng.integers(30, 120))
+    R = sp.random(n, n, 3 / n, random_state=seed)
+    R = R + R.T
+    A = sp.csr_matrix(sp.diags(np.asarray(abs(R).sum(1)).ravel() + rng.uniform(0, .3, n)) - R)
+    M = sp.diags(10.**rng.uniform(-1, 1, n), format="csr")
+    w = reference(A, M)
+    for count in range(1, 12):
+        r = ae.schurcheb(A, M, 0., w[count - 1], count + 1)
+        assert len(r.eigenvalues) == count or not r.info["converged"]
