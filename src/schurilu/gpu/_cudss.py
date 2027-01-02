@@ -406,10 +406,13 @@ class CuDSSResult(DirectSolver):
             if not check:
                 error = self._trial(A)
             other = self._factor_scaled(A, r, c, order, True)
-            # Accurate factors first, then fewer replaced pivots unless the error is much larger.
-            better = ((other > limit, self.n_pivot_replaced, other) < (error > limit, first[-1], error)
-                      and other <= max(limit, 10 * error))
+            # Much more accurate factors first, then those with fewer replaced pivots.
+            better = other <= max(limit, 10 * error) and (
+                error > max(limit, 10 * other)
+                or (self.n_pivot_replaced, other) < (first[-1], error))
         except RuntimeError:
+            if handle._failed:
+                raise
             better = False
         if better:
             handle.release()

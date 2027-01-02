@@ -448,8 +448,8 @@ def test_the_first_factors_stay_if_matching_does_not_help(monkeypatch, fault):
     ((11, 1.6e-4), (10, 1.0), 0), ((16, 1.3e-2), (4, 1.0), 0), ((11, 1.6e-4), (0, 1e-3), 1),
     ((11, 1e-14), (0, 1e-10), 1),
     ((5, 1e-6), (5, 1e-9), 1), ((5, 1e-9), (5, 1e-6), 0), ((5, 1e-3), (6, 1e-4), 0),
-    ((5, 1e-3), (6, 1e-9), 1), ((5, 1e-9), (0, 1e-3), 0),
-    ((5, 1e-3), (0, np.inf), 0), ((5, np.inf), (4, np.inf), 1), ((5, np.inf), (4, 1e-9), 1)])
+    ((5, 1e-3), (6, 1e-9), 1), ((5, 1e-3), (6, 1e-5), 1), ((5, 1e-8), (0, 2e-8), 1),
+    ((5, 1e-3), (0, np.inf), 0), ((5, np.inf), (4, np.inf), 1), ((5, np.inf), (6, 1e-3), 1)])
 def test_which_factors_stay(monkeypatch, first, second, kept, check_stability):
     """Each pair is the number of replaced pivots and the trial error."""
     made: Any = []
@@ -468,8 +468,41 @@ def test_which_factors_stay(monkeypatch, first, second, kept, check_stability):
         warnings.simplefilter("always")
         M = fake(A, nB, check_stability=check_stability)
     assert M._handle is made[kept] and M.n_pivot_replaced == (first, second)[kept][0]
-    inaccurate = check_stability and (first, second)[kept][1] > 1e-7
+    inaccurate = check_stability and (first, second)[kept][1] > np.finfo(np.float64).eps ** 0.5
     assert any("inaccurate" in str(w.message) for w in caught) == inaccurate
+
+
+def test_more_accurate_factors_stay():
+    """Matching the rows replaces one more pivot of A and one less of B."""
+    A = np.eye(18, dtype=np.float32)
+    A[1:4, 1:4] = np.array([[2e-5, 0, 1], [1, 2e-5, 0], [0, 1, 2e-5]])
+    A[7:10, 7:10] = np.array([[0.5, 0, 1], [1, 1, 0.75], [1, 1, 0]])
+    rng = np.random.default_rng(2630)
+    B = (rng.random((12, 12)) < 0.25).astype(np.float32)
+    B += np.eye(12, dtype=np.float32)[rng.permutation(12)]
+    for C, error, check in ((A, 1e-4, True), (B, 2e-3, True), (B, 2e-3, False)):
+        nB = len(C) - 1
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            M = fake(C, nB, check_stability=check)
+        x = M.solve(np.ones(len(C), np.float32))
+        assert abs(C[:nB, :nB].astype(float) @ x[:nB] - 1).max() < error
+
+
+def test_failed_trial_of_the_first_factors(monkeypatch):
+    A, nB = pivot_case("cyclic", np.float64)
+    factor = _cudss._factor
+
+    def then_fail(*args, **options):
+        handle = factor(*args, **options)
+        fake_cudss.fail_next[:] = ["EXECUTION_FAILED (5)"]
+        return handle
+
+    monkeypatch.setattr(_cudss, "_factor", then_fail)
+    for check_stability in (True, False):
+        with pytest.raises(RuntimeError, match="EXECUTION_FAILED"):
+            fake(A, nB, check_stability=check_stability)
+    fake_cudss.fail_next.clear()
 
 
 def test_when_rows_are_matched(monkeypatch):
